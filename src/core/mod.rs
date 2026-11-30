@@ -1,0 +1,12 @@
+//! Background engine and network subsystems.
+//!
+//! Everything in this module runs off the egui thread. Async work belongs to
+//! the dedicated Tokio runtime; blocking work must use a bounded
+//! `spawn_blocking` boundary.
+
+pub mod host_checker;
+pub mod proxy_server;
+pub mod ssh_tunnel;
+pub mod system_proxy;
+pub mod tun_mode;
+pub mod xray_engine;

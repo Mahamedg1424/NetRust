@@ -1,0 +1,85 @@
+[package]
+name = "netrust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Cross-platform desktop network client for Linux and Windows"
+publish = false
+
+[dependencies]
+async-trait = "0.1"
+base64 = "0.22"
+meow-common = "0.30"
+meow-proxy = { version = "0.30", default-features = false, features = [
+    "vless",
+    "vless-vision",
+    "mux",
+    "vmess",
+] }
+meow-transport = { version = "0.30", default-features = false, features = [
+    "tls",
+    "ws",
+    "reality",
+] }
+percent-encoding = "2.3"
+russh-extra = { version = "0.1", default-features = false, features = [
+    "client",
+    "known-hosts",
+    "tunnel",
+    "ring",
+] }
+eframe = { version = "0.37", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "clipboard",
+    "x11",
+    "wayland",
+] }
+# Upstream egui-phosphor 0.14 targets egui 0.36. This maintained fork keeps the
+# same `egui_phosphor` API and fonts for egui 0.37.
+egui-phosphor = { version = "0.15", package = "egui-pop-phosphor", features = [
+    "regular",
+] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha1 = "0.10"
+tun = { version = "0.8.14", default-features = false, features = ["async"] }
+tun2proxy = { version = "0.8.7", default-features = false }
+tokio = { version = "1.54", features = [
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+    "net",
+    "io-util",
+    "io-std",
+    "macros",
+    "process",
+] }
+url = "2.5"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinInet",
+    "Win32_System_Registry",
+] }
+
+[patch.crates-io]
+# ipstack 1.0.1's build script looks for a `wintun` crate that is not in
+# tun2proxy's graph. The vendored copy only drops that example-only copy step.
+ipstack = { path = "vendor/ipstack" }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
