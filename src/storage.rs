@@ -14,12 +14,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::{AppSettings, Profile};
+use crate::models::{AppSettings, ConnectionMode, Profile};
 
 const SCHEMA_VERSION: u32 = 2;
 const PROFILES_FILE: &str = "profiles.json";
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const SETTINGS_SCHEMA_VERSION: u32 = 1;
+const SETTINGS_SCHEMA_VERSION: u32 = 4;
 const SETTINGS_FILE: &str = "settings.json";
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 
@@ -49,8 +49,16 @@ struct SettingsDocument<'a> {
     save_sudo_password: bool,
     saved_sudo_password: &'a str,
     auto_set_system_proxy: bool,
+    local_socks_port: u16,
+    tun_dns_server: &'a str,
+    bypass_lan: bool,
+    block_ipv6_in_tun: bool,
+    minimize_to_tray_on_close: bool,
+    connection_mode: ConnectionMode,
+    auto_connect_on_startup: bool,
 }
 
+/// Schema 1 files have no network fields; the `AppSettings` defaults fill them.
 #[derive(Deserialize)]
 struct LoadedSettings {
     #[serde(default)]
@@ -61,6 +69,32 @@ struct LoadedSettings {
     saved_sudo_password: String,
     #[serde(default)]
     auto_set_system_proxy: bool,
+    #[serde(default)]
+    local_socks_port: u16,
+    #[serde(default)]
+    tun_dns_server: String,
+    #[serde(default = "default_bypass_lan")]
+    bypass_lan: bool,
+    #[serde(default = "default_block_ipv6_in_tun")]
+    block_ipv6_in_tun: bool,
+    #[serde(default = "default_minimize_to_tray")]
+    minimize_to_tray_on_close: bool,
+    #[serde(default)]
+    connection_mode: ConnectionMode,
+    #[serde(default)]
+    auto_connect_on_startup: bool,
+}
+
+fn default_bypass_lan() -> bool {
+    true
+}
+
+fn default_block_ipv6_in_tun() -> bool {
+    true
+}
+
+fn default_minimize_to_tray() -> bool {
+    true
 }
 
 /// Platform config directory, or `NETRUST_CONFIG_DIR` when set.
@@ -123,8 +157,8 @@ pub fn profiles_path() -> Result<PathBuf, String> {
 
 /// Load profiles from the platform config directory.
 ///
-/// `Ok(None)` means no file exists yet, which lets the UI keep its starter
-/// profiles. Invalid or unsupported files return an error and are never
+/// `Ok(None)` means no file exists yet, which the UI treats as a clean first
+/// run with an empty profile list. Invalid or unsupported files return an error and are never
 /// overwritten automatically.
 pub fn load_profiles() -> Result<Option<Vec<Profile>>, String> {
     load_profiles_from(&profiles_path()?)
@@ -177,11 +211,26 @@ fn load_settings_from(path: &Path) -> Result<Option<AppSettings>, String> {
             loaded.schema_version
         ));
     }
+    let defaults = AppSettings::default();
     let mut settings = AppSettings {
         save_sudo_password: loaded.save_sudo_password,
         saved_sudo_password: loaded.saved_sudo_password,
         auto_set_system_proxy: loaded.auto_set_system_proxy,
+        local_socks_port: loaded.local_socks_port,
+        tun_dns_server: if loaded.tun_dns_server.trim().is_empty() {
+            defaults.tun_dns_server
+        } else {
+            loaded.tun_dns_server
+        },
+        bypass_lan: loaded.bypass_lan,
+        block_ipv6_in_tun: loaded.block_ipv6_in_tun,
+        minimize_to_tray_on_close: loaded.minimize_to_tray_on_close,
+        connection_mode: loaded.connection_mode,
+        auto_connect_on_startup: loaded.auto_connect_on_startup,
     };
+    // A schema 1 file has no port, so `0` means "never set" and must not
+    // silently become an invalid listener.
+    settings.normalize();
     if !settings.save_sudo_password {
         settings.saved_sudo_password.clear();
     }
@@ -206,6 +255,13 @@ fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<(), String> {
             ""
         },
         auto_set_system_proxy: settings.auto_set_system_proxy,
+        local_socks_port: settings.listener_port(),
+        tun_dns_server: settings.tun_dns_server.as_str(),
+        bypass_lan: settings.bypass_lan,
+        block_ipv6_in_tun: settings.block_ipv6_in_tun,
+        minimize_to_tray_on_close: settings.minimize_to_tray_on_close,
+        connection_mode: settings.connection_mode,
+        auto_connect_on_startup: settings.auto_connect_on_startup,
     };
     let bytes = serde_json::to_vec_pretty(&document)
         .map_err(|error| format!("Could not encode settings.json: {error}"))?;
@@ -437,6 +493,23 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_profiles_file_is_a_clean_first_run() {
+        let path = temp_path().with_file_name(PROFILES_FILE);
+        let parent = path.parent().expect("parent should exist");
+        let _ = fs::remove_dir_all(parent);
+        assert!(
+            load_profiles_from(&path)
+                .expect("a missing file is not an error")
+                .is_none(),
+            "a first run must not invent profiles"
+        );
+        assert!(
+            !path.exists(),
+            "loading must never create profiles.json with demo data"
+        );
+    }
+
+    #[test]
     fn round_trips_profiles_with_credentials() {
         let path = temp_path();
         let mut vless = parse_uri(
@@ -531,11 +604,23 @@ mod tests {
             save_sudo_password: true,
             saved_sudo_password: String::from("test-password"),
             auto_set_system_proxy: true,
+            local_socks_port: 18080,
+            tun_dns_server: String::from("9.9.9.9"),
+            bypass_lan: false,
+            block_ipv6_in_tun: false,
+            minimize_to_tray_on_close: false,
+            connection_mode: ConnectionMode::Tun,
+            auto_connect_on_startup: true,
         };
         save_settings_to(&path, &settings).expect("settings save should work");
 
         let raw = fs::read_to_string(&path).expect("settings file should exist");
-        assert!(raw.contains("\"schema_version\": 1"));
+        assert!(raw.contains("\"schema_version\": 4"));
+        assert!(raw.contains("\"local_socks_port\": 18080"));
+        assert!(raw.contains("\"tun_dns_server\": \"9.9.9.9\""));
+        assert!(raw.contains("\"minimize_to_tray_on_close\": false"));
+        assert!(raw.contains("\"connection_mode\": \"tun\""));
+        assert!(raw.contains("\"auto_connect_on_startup\": true"));
         assert!(raw.contains("test-password"));
         let loaded = load_settings_from(&path)
             .expect("settings load should work")
@@ -580,6 +665,93 @@ mod tests {
             .expect("settings file should exist");
         assert_eq!(loaded, AppSettings::default());
 
+        if let Some(parent) = path.parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn schema_one_settings_load_with_network_defaults() {
+        let path = temp_path().with_file_name(SETTINGS_FILE);
+        let parent = path.parent().expect("parent should exist");
+        fs::create_dir_all(parent).expect("test directory should be created");
+        fs::write(
+            &path,
+            br#"{"schema_version": 1, "save_sudo_password": false, "saved_sudo_password": "", "auto_set_system_proxy": true}"#,
+        )
+        .expect("fixture should be written");
+
+        let loaded = load_settings_from(&path)
+            .expect("schema 1 settings load should work")
+            .expect("settings file should exist");
+        assert!(loaded.auto_set_system_proxy);
+        assert_eq!(loaded.local_socks_port, crate::models::SOCKS5_PORT);
+        assert_eq!(loaded.tun_dns_server, crate::models::DEFAULT_TUN_DNS);
+        assert!(loaded.bypass_lan);
+        assert!(loaded.block_ipv6_in_tun);
+        assert!(loaded.minimize_to_tray_on_close);
+        let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn invalid_network_settings_fall_back_to_defaults() {
+        let path = temp_path().with_file_name(SETTINGS_FILE);
+        let parent = path.parent().expect("parent should exist");
+        fs::create_dir_all(parent).expect("test directory should be created");
+        fs::write(
+            &path,
+            br#"{"schema_version": 2, "local_socks_port": 80, "tun_dns_server": "not-an-ip"}"#,
+        )
+        .expect("fixture should be written");
+
+        let loaded = load_settings_from(&path)
+            .expect("settings load should work")
+            .expect("settings file should exist");
+        assert_eq!(loaded.local_socks_port, crate::models::SOCKS5_PORT);
+        assert_eq!(loaded.tun_dns_server, crate::models::DEFAULT_TUN_DNS);
+        let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn schema_three_settings_keep_every_value_and_default_the_new_fields() {
+        let path = temp_path().with_file_name(SETTINGS_FILE);
+        let parent = path.parent().expect("parent should exist");
+        fs::create_dir_all(parent).expect("test directory should be created");
+        fs::write(
+            &path,
+            br#"{"schema_version": 3, "save_sudo_password": false, "saved_sudo_password": "", "auto_set_system_proxy": true, "local_socks_port": 18080, "tun_dns_server": "9.9.9.9", "bypass_lan": false, "block_ipv6_in_tun": false, "minimize_to_tray_on_close": false}"#,
+        )
+        .expect("fixture should be written");
+
+        let loaded = load_settings_from(&path)
+            .expect("schema 3 settings load should work")
+            .expect("settings file should exist");
+        assert_eq!(loaded.local_socks_port, 18080);
+        assert_eq!(loaded.tun_dns_server, "9.9.9.9");
+        assert!(!loaded.bypass_lan && !loaded.block_ipv6_in_tun);
+        assert_eq!(
+            loaded.connection_mode,
+            crate::models::ConnectionMode::Proxy,
+            "a schema 3 file has no routing mode and must fall back to Proxy"
+        );
+        assert!(!loaded.auto_connect_on_startup);
+        let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn tun_mode_round_trips_through_settings_json() {
+        let path = temp_path().with_file_name(SETTINGS_FILE);
+        let settings = AppSettings {
+            connection_mode: crate::models::ConnectionMode::Tun,
+            auto_connect_on_startup: true,
+            ..AppSettings::default()
+        };
+        save_settings_to(&path, &settings).expect("settings save should work");
+        let loaded = load_settings_from(&path)
+            .expect("settings load should work")
+            .expect("settings file should exist");
+        assert_eq!(loaded.connection_mode, crate::models::ConnectionMode::Tun);
+        assert!(loaded.auto_connect_on_startup);
         if let Some(parent) = path.parent() {
             let _ = fs::remove_dir_all(parent);
         }

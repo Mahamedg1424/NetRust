@@ -257,6 +257,10 @@ async fn handle_socks5(
             return Err(error.to_string());
         }
     };
+    if reject_local_target(&target, events, peer) {
+        socks_reply(stream, 0x02).await;
+        return Ok(());
+    }
     log(
         events,
         LogLevel::Info,
@@ -378,7 +382,7 @@ async fn handle_socks5_udp_associate(
     let requested_client = udp_client_hint(&client_host, client_port);
     log(
         events,
-        LogLevel::Info,
+        LogLevel::Debug,
         "PROXY",
         format!(
             "SOCKS5 UDP ASSOCIATE from {peer} on 127.0.0.1:{port} via {}.",
@@ -394,6 +398,7 @@ async fn handle_socks5_udp_associate(
     let mut control = [0u8; 1];
     let mut client = requested_client;
     let mut limit_logged = false;
+    let mut local_only_logged = false;
 
     loop {
         tokio::select! {
@@ -467,6 +472,23 @@ async fn handle_socks5_udp_associate(
                     continue;
                 }
 
+                if target.is_local_only() {
+                    // mDNS/SSDP/LLMNR and neighbor discovery are link-local:
+                    // never open an upstream association for them.
+                    if !local_only_logged {
+                        local_only_logged = true;
+                        log(
+                            events,
+                            LogLevel::Debug,
+                            "PROXY",
+                            format!(
+                                "Dropping local-only UDP traffic (for example {}).",
+                                target.authority()
+                            ),
+                        );
+                    }
+                    continue;
+                }
                 if sessions.len() >= MAX_UDP_TARGETS {
                     if !limit_logged {
                         limit_logged = true;
@@ -506,7 +528,7 @@ async fn handle_socks5_udp_associate(
     while tasks.join_next().await.is_some() {}
     log(
         events,
-        LogLevel::Info,
+        LogLevel::Debug,
         "PROXY",
         format!("SOCKS5 UDP ASSOCIATE from {peer} closed."),
     );
@@ -766,6 +788,10 @@ async fn handle_http(
             return Err(error);
         }
     };
+    if reject_local_target(&target, events, peer) {
+        write_http_status(stream, 403, "Forbidden", false).await?;
+        return Ok(());
+    }
 
     log(
         events,
@@ -885,6 +911,26 @@ async fn read_http_head(stream: &mut TcpStream) -> Result<(Vec<u8>, Vec<u8>), St
             return Err(String::from("HTTP request headers exceed 16 KiB"));
         }
     }
+}
+
+/// Local-only destinations (multicast, broadcast, link-local, loopback) are
+/// refused before any outbound socket is opened, so mDNS/SSDP/LLMNR noise is
+/// never relayed to a remote proxy. The rejection is debug-level: a chatty
+/// LAN can emit these constantly.
+fn reject_local_target(target: &Target, events: &EventSender, peer: SocketAddr) -> bool {
+    if !target.is_local_only() {
+        return false;
+    }
+    log(
+        events,
+        LogLevel::Debug,
+        "PROXY",
+        format!(
+            "Blocked local-only destination {} from {peer}; it is not routed to the upstream proxy.",
+            target.authority()
+        ),
+    );
+    true
 }
 
 fn find_header_end(bytes: &[u8]) -> Option<usize> {
@@ -1069,6 +1115,10 @@ async fn handle_http_forward(
     early: Vec<u8>,
     request: ForwardRequest,
 ) -> Result<(), String> {
+    if reject_local_target(&request.target, events, peer) {
+        write_http_status(stream, 403, "Forbidden", false).await?;
+        return Ok(());
+    }
     log(
         events,
         LogLevel::Info,
@@ -1924,6 +1974,97 @@ mod tests {
         let head = String::from_utf8_lossy(&head);
         assert!(head.starts_with("HTTP/1.1 405"), "head was {head}");
         assert!(head.contains("Allow: CONNECT"), "head was {head}");
+
+        let _ = shutdown_tx.send(true);
+        timeout(Duration::from_secs(2), proxy)
+            .await
+            .expect("proxy stop timeout")
+            .expect("proxy task");
+    }
+
+    /// Counts dial attempts so a refused local destination can be proven to
+    /// never reach the upstream connector.
+    struct RecordingConnector(Arc<AtomicU64>);
+
+    #[async_trait::async_trait]
+    impl OutboundConnector for RecordingConnector {
+        async fn connect(&self, _target: &Target) -> Result<BoxedStream, ConnectError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(ConnectError::new("recording", "no upstream in this test"))
+        }
+
+        fn describe(&self) -> String {
+            String::from("recording")
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn refuses_mdns_and_multicast_before_dialing_the_upstream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("proxy bind");
+        let proxy_addr = listener.local_addr().expect("proxy addr");
+        let (events, _events_rx) = tokio::sync::mpsc::channel(16);
+        let events = EventSender::new(events);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let traffic = Arc::new(TrafficCounters::default());
+        let dials = Arc::new(AtomicU64::new(0));
+        let proxy = tokio::spawn(serve(
+            listener,
+            Arc::new(RecordingConnector(Arc::clone(&dials))),
+            events,
+            shutdown_rx,
+            traffic,
+        ));
+
+        // SOCKS5 CONNECT to the mDNS group must be answered 0x02 without a dial.
+        let mut socks = TcpStream::connect(proxy_addr).await.expect("socks connect");
+        socks.write_all(&[5, 1, 0]).await.expect("socks greeting");
+        let mut method = [0u8; 2];
+        socks.read_exact(&mut method).await.expect("socks method");
+        assert_eq!(method, [5, 0]);
+
+        let mut request = vec![5, 1, 0, 1];
+        request.extend_from_slice(&[224, 0, 0, 251]);
+        request.extend_from_slice(&5353u16.to_be_bytes());
+        socks.write_all(&request).await.expect("socks request");
+        let mut reply = [0u8; 10];
+        timeout(Duration::from_secs(2), socks.read_exact(&mut reply))
+            .await
+            .expect("socks reply timeout")
+            .expect("socks reply");
+        assert_eq!(reply[1], 0x02, "mDNS must be refused by ruleset");
+
+        // HTTP CONNECT to an IPv6 multicast group must be answered 403.
+        let mut http = TcpStream::connect(proxy_addr).await.expect("http connect");
+        http.write_all(b"CONNECT [ff02::fb]:5353 HTTP/1.1\r\nHost: [ff02::fb]\r\n\r\n")
+            .await
+            .expect("http request");
+        let head = timeout(Duration::from_secs(2), read_http_reply(&mut http))
+            .await
+            .expect("http reply timeout");
+        assert!(
+            String::from_utf8_lossy(&head).starts_with("HTTP/1.1 403"),
+            "head was {}",
+            String::from_utf8_lossy(&head)
+        );
+
+        // Plain forwarding to a loopback origin is refused before the dial.
+        let mut forward = TcpStream::connect(proxy_addr)
+            .await
+            .expect("forward connect");
+        forward
+            .write_all(b"GET http://127.0.0.1:8080/x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .expect("forward request");
+        let head = timeout(Duration::from_secs(2), read_http_reply(&mut forward))
+            .await
+            .expect("forward reply timeout");
+        assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 403"));
+
+        assert_eq!(
+            dials.load(Ordering::Relaxed),
+            0,
+            "no upstream dial may happen for local-only destinations"
+        );
 
         let _ = shutdown_tx.send(true);
         timeout(Duration::from_secs(2), proxy)

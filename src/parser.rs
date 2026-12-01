@@ -48,6 +48,15 @@ pub fn parse_uri(input: &str) -> Result<Profile, String> {
     if lower.starts_with("vmess://") {
         return parse_vmess(candidate);
     }
+    if lower.starts_with("ss://") {
+        return parse_shadowsocks_uri(candidate);
+    }
+    if lower.starts_with("slipstream+ssh://") {
+        return parse_slipstream_uri(candidate, true);
+    }
+    if lower.starts_with("slipstream://") {
+        return parse_slipstream_uri(candidate, false);
+    }
 
     let url = Url::parse(candidate).map_err(|error| format!("Invalid URI: {error}"))?;
     match url.scheme().to_ascii_lowercase().as_str() {
@@ -67,6 +76,9 @@ fn has_supported_scheme(line: &str) -> bool {
         "vmess://",
         "trojan://",
         "ssh://",
+        "ss://",
+        "slipstream://",
+        "slipstream+ssh://",
         "socks5://",
         "socks://",
         "http://",
@@ -119,6 +131,7 @@ fn parse_vless(url: Url) -> Result<Profile, String> {
     profile.flow = normalize_vless_flow(&first_query(&query, &["flow"]));
     profile.alpn = first_query(&query, &["alpn"]);
     profile.custom_payload = first_query(&query, &["payload"]);
+    apply_mux_query(&mut profile, &query);
     Ok(profile)
 }
 
@@ -162,6 +175,7 @@ fn parse_trojan(url: Url) -> Result<Profile, String> {
     profile.flow = first_query(&query, &["flow"]);
     profile.alpn = first_query(&query, &["alpn"]);
     profile.custom_payload = first_query(&query, &["payload"]);
+    apply_mux_query(&mut profile, &query);
     Ok(profile)
 }
 
@@ -304,7 +318,105 @@ fn parse_vmess(input: &str) -> Result<Profile, String> {
     profile.host = host;
     profile.flow = json_string(&value, "flow").unwrap_or_default();
     profile.alpn = json_string(&value, "alpn").unwrap_or_default();
+    profile.mux_enabled = json_flag(&value, "mux");
+    if let Some(raw) = json_string(&value, "mux_concurrency")
+        && let Ok(value) = raw.trim().parse::<u16>()
+    {
+        profile.mux_concurrency = value.clamp(1, crate::models::MAX_MUX_CONCURRENCY);
+    }
     Ok(profile)
+}
+
+/// Parse `slipstream://` and `slipstream+ssh://` URIs.
+///
+/// `slipstream://token@host:53?domain=t.example.com&resolvers=8.8.8.8:53,...`
+/// uses the user info as the auth token; the SSH variant instead carries
+/// `sshuser:password` there. Unknown query keys are ignored so SlipNet files
+/// with extra parameters still import.
+fn parse_slipstream_uri(input: &str, ssh: bool) -> Result<Profile, String> {
+    let url = Url::parse(input).map_err(|error| format!("Invalid URI: {error}"))?;
+    let address = url_host(&url, "Slipstream")?;
+    let port = url_port(&url, 53, "Slipstream")?;
+    let query = query_map(&url);
+    let name = profile_name(&url, Protocol::Slipstream, &address)?;
+
+    let mut profile = Profile::new(
+        0,
+        if ssh {
+            Protocol::SlipstreamSsh
+        } else {
+            Protocol::Slipstream
+        },
+        name,
+        address,
+        port,
+    );
+    profile.security = Security::Tls;
+    profile.slipstream_domain = first_query(&query, &["domain", "tunnel", "host"]);
+    if profile.slipstream_domain.is_empty() {
+        return Err(String::from(
+            "Slipstream URIs need a tunnel domain (domain=…)",
+        ));
+    }
+    let resolvers = first_query(&query, &["resolvers", "resolver", "dns"]);
+    profile.slipstream_resolvers = resolvers
+        .split([',', ';', ' '])
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let congestion = first_query(&query, &["cc", "congestion"]);
+    profile.slipstream_congestion = if congestion.is_empty() {
+        String::from(crate::models::DEFAULT_SLIPSTREAM_CONGESTION)
+    } else {
+        congestion.to_ascii_lowercase()
+    };
+    if let Ok(keep_alive) = first_query(&query, &["keepalive", "keep_alive"]).parse::<u64>() {
+        profile.slipstream_keep_alive_ms = keep_alive.clamp(
+            crate::models::MIN_SLIPSTREAM_KEEP_ALIVE_MS,
+            crate::models::MAX_SLIPSTREAM_KEEP_ALIVE_MS,
+        );
+    }
+    profile.slipstream_authoritative = query_flag(&query, &["authoritative", "direct"]);
+    profile.slipstream_cert_pin = first_query(&query, &["pin", "cert"]);
+    profile.allow_insecure = query_flag(&query, &["insecure", "allowinsecure"]);
+    profile.sni = first_query(&query, &["sni", "servername"]);
+    profile.alpn = first_query(&query, &["alpn"]);
+
+    let username = decode_component(url.username(), "Slipstream user info")?;
+    let password = match url.password() {
+        Some(password) => decode_component(password, "Slipstream password")?,
+        None => String::new(),
+    };
+    if ssh {
+        if username.is_empty() {
+            return Err(String::from(
+                "slipstream+ssh URIs need sshuser[:password] in the user info",
+            ));
+        }
+        profile.ssh_username = username;
+        profile.ssh_password = password;
+    } else if password.is_empty() {
+        profile.credential = username;
+    } else {
+        profile.credential = format!("{username}:{password}");
+    }
+    if profile.credential.is_empty() {
+        // SlipNet permits the token as a query parameter as well.
+        profile.credential = first_query(&query, &["auth", "token"]);
+    }
+    apply_mux_query(&mut profile, &query);
+    Ok(profile)
+}
+
+/// Read the per-profile mux options from a URI query.
+fn apply_mux_query(profile: &mut Profile, query: &HashMap<String, String>) {
+    profile.mux_enabled = query_flag(query, &["mux"]);
+    if let Some(raw) = query.get("mux_concurrency")
+        && let Ok(value) = raw.trim().parse::<u16>()
+    {
+        profile.mux_concurrency = value.clamp(1, crate::models::MAX_MUX_CONCURRENCY);
+    }
 }
 
 fn query_map(url: &Url) -> HashMap<String, String> {
@@ -445,9 +557,398 @@ fn json_flag(value: &Value, key: &str) -> bool {
     }
 }
 
+/// Parse the SIP002 and legacy `ss://` forms.
+///
+/// * SIP002: `ss://base64(method:password)@host:port#name` and
+///   `ss://method:password@host:port#name`.
+/// * Legacy: `ss://base64(method:password@host:port)#name`.
+///
+/// The cipher method is stored in `username` and the password in `credential`,
+/// which is exactly what [`export_uri`] writes back.
+fn parse_shadowsocks_uri(input: &str) -> Result<Profile, String> {
+    let body = input
+        .get(5..)
+        .ok_or_else(|| String::from("invalid Shadowsocks URI"))?;
+    let (body, name) = match body.split_once('#') {
+        Some((body, fragment)) => (body, decode_component(fragment, "Shadowsocks name")?),
+        None => (body, String::new()),
+    };
+
+    // `legacy` marks the fully Base64-encoded form, whose credential text is
+    // already decoded and must not be percent-decoded a second time.
+    let (userinfo, host_part, legacy) = match body.rsplit_once('@') {
+        Some((userinfo, host)) => (userinfo.to_owned(), host.to_owned(), false),
+        None => {
+            // Legacy form: the whole body is base64 of method:password@host:port.
+            let decoded = decode_base64(body)
+                .map_err(|_| String::from("Shadowsocks payload is not valid base64"))?;
+            let text = String::from_utf8(decoded)
+                .map_err(|_| String::from("Shadowsocks payload is not UTF-8"))?;
+            let (userinfo, host) = text
+                .rsplit_once('@')
+                .ok_or_else(|| String::from("Shadowsocks payload is missing the server"))?;
+            (userinfo.to_owned(), host.to_owned(), true)
+        }
+    };
+
+    let (method, password) = if userinfo.contains(':') {
+        // A plain `method:password` pair; percent-decoding is a no-op on the
+        // legacy form but keeps a ':' in a SIP002 password intact.
+        let (method, password) = userinfo
+            .split_once(':')
+            .ok_or_else(|| String::from("Shadowsocks URI is missing the password"))?;
+        let (method, password) = if legacy {
+            (method.to_owned(), password.to_owned())
+        } else {
+            (
+                decode_component(method, "Shadowsocks method")?,
+                decode_component(password, "Shadowsocks password")?,
+            )
+        };
+        (method, password)
+    } else {
+        let decoded = decode_base64(&userinfo)
+            .map_err(|_| String::from("Shadowsocks credentials are not valid base64"))?;
+        let text = String::from_utf8(decoded)
+            .map_err(|_| String::from("Shadowsocks credentials are not UTF-8"))?;
+        let (method, password) = text
+            .split_once(':')
+            .ok_or_else(|| String::from("Shadowsocks credentials are missing the method"))?;
+        (method.trim().to_owned(), password.to_owned())
+    };
+
+    let url = Url::parse(&format!("ss://placeholder@{host_part}"))
+        .map_err(|error| format!("invalid Shadowsocks endpoint: {error}"))?;
+    let query = query_map(&url);
+    if !first_query(&query, &["plugin"]).is_empty() {
+        return Err(String::from("Shadowsocks SIP003 plugins are not supported"));
+    }
+    let address = url_host(&url, "Shadowsocks")?;
+    let port = url_port(&url, 8388, "Shadowsocks")?;
+
+    let method = method.trim().to_ascii_lowercase();
+    if method.is_empty() {
+        return Err(String::from("Shadowsocks URI is missing the cipher method"));
+    }
+    if !crate::models::is_supported_shadowsocks_method(&method) {
+        return Err(format!(
+            "unsupported Shadowsocks method {method}; use an AEAD method such as aes-256-gcm"
+        ));
+    }
+    if password.is_empty() {
+        return Err(String::from("Shadowsocks URI is missing the password"));
+    }
+
+    let mut profile = Profile::new(
+        0,
+        Protocol::Shadowsocks,
+        if name.trim().is_empty() {
+            format!("Shadowsocks {address}")
+        } else {
+            name
+        },
+        address,
+        port,
+    );
+    profile.username = method;
+    profile.credential = password;
+    profile.security = Security::None;
+    profile.transport = Transport::Tcp;
+    apply_mux_query(&mut profile, &query);
+    Ok(profile)
+}
+
+/// Percent-encode one URI component (user info, query value, or fragment).
+///
+/// Only RFC 3986 unreserved characters survive; everything else is escaped, so
+/// a password or SNI containing `@`, `/`, `?`, or `#` round-trips exactly.
+fn encode_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        let byte = *byte;
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Wrap a host for use in a URI authority.
+fn authority_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    }
+}
+
+fn push_query(query: &mut String, key: &str, value: &str) {
+    if value.is_empty() {
+        return;
+    }
+    query.push(if query.is_empty() { '?' } else { '&' });
+    query.push_str(key);
+    query.push('=');
+    query.push_str(&encode_component(value));
+}
+
+/// Append the mux query parameters when the profile has mux enabled.
+fn push_mux_query(query: &mut String, profile: &Profile) {
+    if !profile.mux_enabled {
+        return;
+    }
+    push_query(query, "mux", "1");
+    push_query(
+        query,
+        "mux_concurrency",
+        &profile
+            .mux_concurrency
+            .clamp(1, crate::models::MAX_MUX_CONCURRENCY)
+            .to_string(),
+    );
+}
+
+/// Canonical URI for a saved profile, used by the Profiles page "Copy URI"
+/// action. The result carries the profile's own credential, so it is only ever
+/// placed on the user's clipboard and never logged.
+pub fn export_uri(profile: &Profile) -> Result<String, String> {
+    let host = authority_host(&profile.address);
+    let name = encode_component(profile.name.trim());
+    let fragment = if name.is_empty() {
+        String::new()
+    } else {
+        format!("#{name}")
+    };
+    let mut query = String::new();
+
+    match profile.protocol {
+        Protocol::Vmess => {
+            let mut json = serde_json::Map::new();
+            json.insert(String::from("v"), Value::String(String::from("2")));
+            json.insert(String::from("ps"), Value::String(profile.name.clone()));
+            json.insert(String::from("add"), Value::String(profile.address.clone()));
+            json.insert(
+                String::from("port"),
+                Value::String(profile.port.to_string()),
+            );
+            json.insert(
+                String::from("id"),
+                Value::String(profile.credential.clone()),
+            );
+            json.insert(
+                String::from("net"),
+                Value::String(profile.transport.label().to_ascii_lowercase()),
+            );
+            if profile.security != Security::None {
+                json.insert(String::from("tls"), Value::String(String::from("tls")));
+            }
+            for (key, value) in [
+                ("sni", profile.sni.as_str()),
+                ("host", profile.host.as_str()),
+                ("path", profile.path.as_str()),
+                ("fp", profile.fingerprint.as_str()),
+                ("alpn", profile.alpn.as_str()),
+            ] {
+                if !value.trim().is_empty() {
+                    json.insert(key.to_owned(), Value::String(value.to_owned()));
+                }
+            }
+            if profile.allow_insecure {
+                json.insert(String::from("allowInsecure"), Value::Bool(true));
+            }
+            if profile.mux_enabled {
+                json.insert(String::from("mux"), Value::Bool(true));
+                json.insert(
+                    String::from("mux_concurrency"),
+                    Value::String(profile.mux_concurrency.to_string()),
+                );
+            }
+            let encoded = STANDARD.encode(serde_json::Value::Object(json).to_string());
+            Ok(format!("vmess://{encoded}{fragment}"))
+        }
+        Protocol::Vless => {
+            push_query(
+                &mut query,
+                "security",
+                match profile.security {
+                    Security::None => "none",
+                    Security::Tls => "tls",
+                    Security::Reality => "reality",
+                },
+            );
+            if profile.security == Security::Reality {
+                push_query(&mut query, "pbk", &profile.reality_public_key);
+                push_query(&mut query, "sid", &profile.reality_short_id);
+            }
+            push_query(
+                &mut query,
+                "type",
+                &profile.transport.label().to_ascii_lowercase(),
+            );
+            for (key, value) in [
+                ("sni", profile.sni.as_str()),
+                ("host", profile.host.as_str()),
+                ("path", profile.path.as_str()),
+                ("fp", profile.fingerprint.as_str()),
+                ("flow", profile.flow.as_str()),
+                ("alpn", profile.alpn.as_str()),
+                ("payload", profile.custom_payload.as_str()),
+            ] {
+                push_query(&mut query, key, value.trim());
+            }
+            if profile.allow_insecure {
+                push_query(&mut query, "insecure", "1");
+            }
+            push_mux_query(&mut query, profile);
+            Ok(format!(
+                "vless://{}@{host}:{}{query}{fragment}",
+                encode_component(&profile.credential),
+                profile.port
+            ))
+        }
+        Protocol::Trojan => {
+            push_query(&mut query, "security", "tls");
+            push_query(
+                &mut query,
+                "type",
+                &profile.transport.label().to_ascii_lowercase(),
+            );
+            for (key, value) in [
+                ("sni", profile.sni.as_str()),
+                ("host", profile.host.as_str()),
+                ("path", profile.path.as_str()),
+                ("alpn", profile.alpn.as_str()),
+            ] {
+                push_query(&mut query, key, value.trim());
+            }
+            if profile.allow_insecure {
+                push_query(&mut query, "insecure", "1");
+            }
+            push_mux_query(&mut query, profile);
+            Ok(format!(
+                "trojan://{}@{host}:{}{query}{fragment}",
+                encode_component(&profile.credential),
+                profile.port
+            ))
+        }
+        Protocol::Ssh => {
+            let username = profile.ssh_login_name();
+            if username.is_empty() {
+                return Err(String::from("SSH profiles need a login name to export"));
+            }
+            let password = profile.ssh_auth_password();
+            let userinfo = if password.is_empty() {
+                encode_component(username)
+            } else {
+                format!(
+                    "{}:{}",
+                    encode_component(username),
+                    encode_component(password)
+                )
+            };
+            Ok(format!(
+                "ssh://{userinfo}@{host}:{}{fragment}",
+                profile.port
+            ))
+        }
+        Protocol::Socks5 | Protocol::Http => {
+            let scheme = if profile.protocol == Protocol::Http {
+                "http"
+            } else {
+                "socks5"
+            };
+            let userinfo = if profile.username.is_empty() && profile.credential.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "{}:{}@",
+                    encode_component(&profile.username),
+                    encode_component(&profile.credential)
+                )
+            };
+            Ok(format!(
+                "{scheme}://{userinfo}{host}:{}{fragment}",
+                profile.port
+            ))
+        }
+        Protocol::Slipstream | Protocol::SlipstreamSsh => {
+            let ssh = profile.protocol == Protocol::SlipstreamSsh;
+            let userinfo = if ssh {
+                if profile.ssh_username.trim().is_empty() {
+                    return Err(String::from(
+                        "Slipstream + SSH profiles need an SSH username to export",
+                    ));
+                }
+                if profile.ssh_password.is_empty() {
+                    encode_component(profile.ssh_username.trim())
+                } else {
+                    format!(
+                        "{}:{}",
+                        encode_component(profile.ssh_username.trim()),
+                        encode_component(profile.ssh_password.as_str())
+                    )
+                }
+            } else {
+                encode_component(profile.credential.as_str())
+            };
+            let mut query = String::new();
+            if !ssh && userinfo.is_empty() {
+                push_query(&mut query, "auth", profile.credential.trim());
+            }
+            push_query(&mut query, "domain", profile.slipstream_domain.trim());
+            if !profile.slipstream_resolvers.is_empty() {
+                push_query(
+                    &mut query,
+                    "resolvers",
+                    &profile.slipstream_resolvers.join(","),
+                );
+            }
+            push_query(&mut query, "cc", profile.slipstream_congestion.trim());
+            push_query(
+                &mut query,
+                "keepalive",
+                &profile.slipstream_keep_alive_ms.to_string(),
+            );
+            if profile.slipstream_authoritative {
+                push_query(&mut query, "authoritative", "1");
+            }
+            push_query(&mut query, "sni", profile.sni.trim());
+            push_query(&mut query, "alpn", profile.alpn.trim());
+            push_query(&mut query, "pin", profile.slipstream_cert_pin.trim());
+            if profile.allow_insecure {
+                push_query(&mut query, "insecure", "1");
+            }
+            push_mux_query(&mut query, profile);
+            let scheme = if ssh { "slipstream+ssh" } else { "slipstream" };
+            Ok(format!(
+                "{scheme}://{userinfo}@{host}:{}{query}{fragment}",
+                profile.port
+            ))
+        }
+        Protocol::Shadowsocks => {
+            let method = profile.username.trim();
+            if method.is_empty() || profile.credential.is_empty() {
+                return Err(String::from(
+                    "Shadowsocks profiles need a method and a password to export",
+                ));
+            }
+            let credentials = format!("{method}:{}", profile.credential);
+            let encoded = URL_SAFE_NO_PAD.encode(credentials.as_bytes());
+            push_mux_query(&mut query, profile);
+            Ok(format!(
+                "ss://{encoded}@{host}:{}{query}{fragment}",
+                profile.port
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::is_supported_shadowsocks_method;
 
     #[test]
     fn parses_vless_reality_uri() {
@@ -663,5 +1164,255 @@ mod tests {
     fn rejects_oversized_input() {
         let long = format!("vless://{}", "a".repeat(MAX_INPUT_BYTES));
         assert!(parse_uri(&long).is_err());
+    }
+    #[test]
+    fn exported_vless_uri_round_trips_non_secret_fields() {
+        let uri = "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443?security=tls&type=ws&sni=www.example.com&host=cdn.example.com&path=%2Fws&fp=chrome&flow=xtls-rprx-vision&alpn=h2&insecure=1#Tokyo";
+        let profile = parse_uri(uri).expect("vless parses");
+        let exported = export_uri(&profile).expect("vless exports");
+        assert!(exported.starts_with("vless://"));
+        assert!(!exported.contains("\n"));
+        let reparsed = parse_uri(&exported).expect("exported vless parses again");
+        assert_eq!(reparsed.protocol, profile.protocol);
+        assert_eq!(reparsed.address, profile.address);
+        assert_eq!(reparsed.port, profile.port);
+        assert_eq!(reparsed.transport, profile.transport);
+        assert_eq!(reparsed.security, profile.security);
+        assert_eq!(reparsed.sni, profile.sni);
+        assert_eq!(reparsed.host, profile.host);
+        assert_eq!(reparsed.path, profile.path);
+        assert_eq!(reparsed.fingerprint, profile.fingerprint);
+        assert_eq!(reparsed.flow, profile.flow);
+        assert_eq!(reparsed.alpn, profile.alpn);
+        assert_eq!(reparsed.allow_insecure, profile.allow_insecure);
+        assert_eq!(reparsed.name, profile.name);
+        assert_eq!(reparsed.credential, profile.credential);
+    }
+
+    #[test]
+    fn exported_vmess_uri_round_trips_non_secret_fields() {
+        let json = r#"{"v":"2","ps":"Test VMess","add":"vmess.example.com","port":"8443","id":"4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42","net":"ws","tls":"tls","sni":"vmess.example.com","host":"cdn.example.com","path":"/ray","fp":"chrome"}"#;
+        let profile =
+            parse_uri(&format!("vmess://{}", STANDARD.encode(json))).expect("vmess parses");
+        let exported = export_uri(&profile).expect("vmess exports");
+        let reparsed = parse_uri(&exported).expect("exported vmess parses again");
+        assert_eq!(reparsed.protocol, profile.protocol);
+        assert_eq!(reparsed.address, profile.address);
+        assert_eq!(reparsed.port, profile.port);
+        assert_eq!(reparsed.transport, profile.transport);
+        assert_eq!(reparsed.sni, profile.sni);
+        assert_eq!(reparsed.host, profile.host);
+        assert_eq!(reparsed.path, profile.path);
+        assert_eq!(reparsed.credential, profile.credential);
+    }
+
+    #[test]
+    fn exported_ss_uri_round_trips_non_secret_fields() {
+        // SIP002 with base64(method:password) user info.
+        let encoded = URL_SAFE_NO_PAD.encode(b"aes-256-gcm:s3cret-pass");
+        let sip002 = format!("ss://{encoded}@example.net:8388#Tokyo%20SS");
+        let profile = parse_uri(&sip002).expect("SIP002 ss URI parses");
+        assert_eq!(profile.protocol, Protocol::Shadowsocks);
+        assert_eq!(profile.address, "example.net");
+        assert_eq!(profile.port, 8388);
+        assert_eq!(profile.username, "aes-256-gcm");
+        assert_eq!(profile.credential, "s3cret-pass");
+        assert_eq!(profile.security, Security::None);
+        assert_eq!(profile.name, "Tokyo SS");
+
+        let exported = export_uri(&profile).expect("ss exports");
+        assert!(exported.starts_with("ss://"), "exported {exported}");
+        let reparsed = parse_uri(&exported).expect("exported ss parses again");
+        assert_eq!(reparsed.protocol, Protocol::Shadowsocks);
+        assert_eq!(reparsed.address, profile.address);
+        assert_eq!(reparsed.port, profile.port);
+        assert_eq!(reparsed.username, profile.username);
+        assert_eq!(reparsed.credential, profile.credential);
+        assert_eq!(reparsed.name, profile.name);
+
+        // Plain `ss://method:password@host:port` form.
+        let plain = parse_uri("ss://chacha20-ietf-poly1305:p%40ss@example.org:443#Plain")
+            .expect("plain ss URI parses");
+        assert_eq!(plain.username, "chacha20-ietf-poly1305");
+        assert_eq!(plain.credential, "p@ss");
+        assert_eq!(plain.port, 443);
+
+        // Legacy: the whole userinfo+server block is Base64.
+        let legacy_payload = STANDARD.encode(b"aes-128-gcm:legacy-pass@legacy.example.com:8388");
+        let legacy =
+            parse_uri(&format!("ss://{legacy_payload}#Legacy")).expect("legacy ss URI parses");
+        assert_eq!(legacy.address, "legacy.example.com");
+        assert_eq!(legacy.port, 8388);
+        assert_eq!(legacy.username, "aes-128-gcm");
+        assert_eq!(legacy.credential, "legacy-pass");
+        let reparsed = parse_uri(&export_uri(&legacy).expect("legacy exports"))
+            .expect("exported legacy profile parses");
+        assert_eq!(reparsed.credential, "legacy-pass");
+
+        // Unsupported methods and plugins are rejected with clear errors.
+        let bad = URL_SAFE_NO_PAD.encode(b"rc4-md5:pass");
+        let error = parse_uri(&format!("ss://{bad}@example.net:8388"))
+            .expect_err("stream cipher must be rejected");
+        assert!(error.contains("unsupported Shadowsocks method"), "{error}");
+        let plugin = format!("ss://{encoded}@example.net:8388/?plugin=obfs-local%3Bobfs%3Dhttp");
+        let error = parse_uri(&plugin).expect_err("plugins must be rejected");
+        assert!(error.contains("plugin"), "{error}");
+    }
+
+    #[test]
+    fn exported_trojan_uri_round_trips_non_secret_fields() {
+        let uri = "trojan://p%40ssw0rd@trojan.example.com:443?security=tls&type=tcp&sni=trojan.example.com&alpn=h2&insecure=1#Trojan%20Edge";
+        let profile = parse_uri(uri).expect("trojan parses");
+        assert_eq!(profile.protocol, Protocol::Trojan);
+        assert_eq!(profile.credential, "p@ssw0rd");
+        let exported = export_uri(&profile).expect("trojan exports");
+        let reparsed = parse_uri(&exported).expect("exported trojan parses again");
+        assert_eq!(reparsed.protocol, profile.protocol);
+        assert_eq!(reparsed.address, profile.address);
+        assert_eq!(reparsed.port, profile.port);
+        assert_eq!(reparsed.credential, profile.credential);
+        assert_eq!(reparsed.sni, profile.sni);
+        assert_eq!(reparsed.alpn, profile.alpn);
+        assert_eq!(reparsed.allow_insecure, profile.allow_insecure);
+        assert_eq!(reparsed.name, profile.name);
+    }
+
+    #[test]
+    fn mux_settings_round_trip_through_uris() {
+        let plain =
+            parse_uri("vless://test@example.com:443?security=tls#Plain").expect("vless parses");
+        assert!(!plain.mux_enabled);
+        assert_eq!(
+            plain.mux_concurrency,
+            crate::models::DEFAULT_MUX_CONCURRENCY
+        );
+
+        let mut profile =
+            parse_uri("vless://test@example.com:443?security=tls&type=ws&path=%2Fws#Mux")
+                .expect("vless parses");
+        profile.mux_enabled = true;
+        profile.mux_concurrency = 32;
+        let exported = export_uri(&profile).expect("vless exports");
+        assert!(exported.contains("mux=1"), "{exported}");
+        assert!(exported.contains("mux_concurrency=32"), "{exported}");
+        let reparsed = parse_uri(&exported).expect("exported vless parses");
+        assert!(reparsed.mux_enabled);
+        assert_eq!(reparsed.mux_concurrency, 32);
+
+        // Out-of-range values are clamped on import.
+        let clamped = parse_uri("vless://test@example.com:443?mux=1&mux_concurrency=9999#C")
+            .expect("vless parses");
+        assert_eq!(clamped.mux_concurrency, crate::models::MAX_MUX_CONCURRENCY);
+
+        // Shadowsocks keeps the mux parameters alongside its credentials.
+        let sip002 = format!(
+            "ss://{}@example.net:8388?mux=1&mux_concurrency=16#SS",
+            URL_SAFE_NO_PAD.encode(b"aes-256-gcm:secret")
+        );
+        let ss = parse_uri(&sip002).expect("ss parses");
+        assert!(ss.mux_enabled);
+        assert_eq!(ss.mux_concurrency, 16);
+        let reparsed = parse_uri(&export_uri(&ss).expect("ss exports")).expect("ss reparses");
+        assert!(reparsed.mux_enabled);
+        assert_eq!(reparsed.mux_concurrency, 16);
+
+        // VMess carries mux inside its JSON body.
+        let json = r#"{"add":"m.example.com","port":443,"id":"4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42","mux":true,"mux_concurrency":"12"}"#;
+        let vmess = parse_uri(&format!("vmess://{}", STANDARD.encode(json))).expect("vmess parses");
+        assert!(vmess.mux_enabled);
+        assert_eq!(vmess.mux_concurrency, 12);
+    }
+
+    #[test]
+    fn slipstream_uris_round_trip_through_export() {
+        let uri = "slipstream://secret-token@t.example.com:53?domain=tunnel.example.com&resolvers=8.8.8.8:53,1.1.1.1:53&cc=cubic&keepalive=900&sni=front.example.com&alpn=h3,slipstream&insecure=1&authoritative=1&pin=sha256:abc#Slip%20Edge";
+        let profile = parse_uri(uri).expect("slipstream parses");
+        assert_eq!(profile.protocol, Protocol::Slipstream);
+        assert_eq!(profile.address, "t.example.com");
+        assert_eq!(profile.port, 53);
+        assert_eq!(profile.credential, "secret-token");
+        assert_eq!(profile.slipstream_domain, "tunnel.example.com");
+        assert_eq!(
+            profile.slipstream_resolvers,
+            vec![String::from("8.8.8.8:53"), String::from("1.1.1.1:53")]
+        );
+        assert_eq!(profile.slipstream_congestion, "cubic");
+        assert_eq!(profile.slipstream_keep_alive_ms, 900);
+        assert!(profile.slipstream_authoritative);
+        assert_eq!(profile.slipstream_cert_pin, "sha256:abc");
+        assert_eq!(profile.sni, "front.example.com");
+        assert_eq!(profile.alpn, "h3,slipstream");
+        assert!(profile.allow_insecure);
+        assert_eq!(profile.security, Security::Tls);
+        assert_eq!(profile.name, "Slip Edge");
+
+        let exported = export_uri(&profile).expect("slipstream exports");
+        assert!(exported.starts_with("slipstream://"), "{exported}");
+        assert!(exported.contains("domain=tunnel.example.com"), "{exported}");
+        let reparsed = parse_uri(&exported).expect("exported slipstream parses");
+        assert_eq!(reparsed.protocol, Protocol::Slipstream);
+        assert_eq!(reparsed.credential, profile.credential);
+        assert_eq!(reparsed.slipstream_domain, profile.slipstream_domain);
+        assert_eq!(reparsed.slipstream_resolvers, profile.slipstream_resolvers);
+        assert_eq!(
+            reparsed.slipstream_congestion,
+            profile.slipstream_congestion
+        );
+        assert_eq!(
+            reparsed.slipstream_keep_alive_ms,
+            profile.slipstream_keep_alive_ms
+        );
+        assert_eq!(
+            reparsed.slipstream_authoritative,
+            profile.slipstream_authoritative
+        );
+        assert_eq!(reparsed.allow_insecure, profile.allow_insecure);
+        assert_eq!(reparsed.sni, profile.sni);
+        assert_eq!(reparsed.alpn, profile.alpn);
+
+        // Missing tunnel domain is a clear error.
+        let error = parse_uri("slipstream://host:53").expect_err("domain is required");
+        assert!(error.contains("tunnel domain"), "{error}");
+    }
+
+    #[test]
+    fn slipstream_ssh_uris_carry_inner_ssh_credentials() {
+        let uri =
+            "slipstream+ssh://deploy:p%40ss@t.example.com:53?domain=tunnel.example.com#Bastion";
+        let profile = parse_uri(uri).expect("slipstream+ssh parses");
+        assert_eq!(profile.protocol, Protocol::SlipstreamSsh);
+        assert_eq!(profile.ssh_username, "deploy");
+        assert_eq!(profile.ssh_password, "p@ss");
+        assert_eq!(profile.slipstream_domain, "tunnel.example.com");
+        assert_eq!(profile.sni, "", "no SNI override was requested");
+
+        let exported = export_uri(&profile).expect("slipstream+ssh exports");
+        assert!(exported.starts_with("slipstream+ssh://"), "{exported}");
+        let reparsed = parse_uri(&exported).expect("exported slipstream+ssh parses");
+        assert_eq!(reparsed.protocol, Protocol::SlipstreamSsh);
+        assert_eq!(reparsed.ssh_username, "deploy");
+        assert_eq!(reparsed.ssh_password, "p@ss");
+        assert_eq!(reparsed.slipstream_domain, "tunnel.example.com");
+    }
+
+    #[test]
+    fn supported_shadowsocks_methods_are_aead_only() {
+        assert!(is_supported_shadowsocks_method("aes-256-gcm"));
+        assert!(is_supported_shadowsocks_method(" AES-128-GCM "));
+        assert!(!is_supported_shadowsocks_method("rc4-md5"));
+        assert!(!is_supported_shadowsocks_method(""));
+        assert_eq!(crate::models::SHADOWSOCKS_METHODS.len(), 7);
+    }
+
+    #[test]
+    fn exported_ssh_uri_keeps_percent_encoded_credentials() {
+        let profile =
+            parse_uri("ssh://deploy:p%40ss@bastion.example.com:2222#Bastion").expect("ssh parses");
+        let exported = export_uri(&profile).expect("ssh exports");
+        assert!(exported.contains("%40"), "exported URI was {exported}");
+        let reparsed = parse_uri(&exported).expect("exported ssh parses again");
+        assert_eq!(reparsed.ssh_login_name(), "deploy");
+        assert_eq!(reparsed.ssh_auth_password(), "p@ss");
+        assert_eq!(reparsed.port, 2222);
     }
 }

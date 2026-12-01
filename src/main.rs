@@ -101,22 +101,42 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    // Claim the single-instance endpoint before any engine or listener exists.
+    // A second launch only asks the running window to come forward.
+    let instance = match storage::config_dir() {
+        Ok(dir) => match core::instance::claim_in(&dir) {
+            core::instance::Claim::Primary(guard) => Some(guard),
+            core::instance::Claim::Secondary => {
+                println!("netrust: already running; asked the existing window to show");
+                return Ok(());
+            }
+            core::instance::Claim::Unavailable(error) => {
+                eprintln!("netrust: single-instance guard unavailable: {error}");
+                None
+            }
+        },
+        Err(error) => {
+            eprintln!("netrust: {error}");
+            None
+        }
+    };
+
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
         viewport: egui::ViewportBuilder::default()
             .with_title("NetRust")
             .with_app_id("netrust")
             .with_inner_size([1020.0, 740.0])
-            .with_min_inner_size([960.0, 730.0]),
+            .with_min_inner_size([1000.0, 640.0]),
         ..Default::default()
     };
 
     eframe::run_native(
         "netrust",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
-            Ok(Box::new(ui::NetrustApp::new(cc)))
+            Ok(Box::new(ui::NetrustApp::new(cc, instance)))
         }),
     )
 }

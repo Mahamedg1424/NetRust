@@ -1,10 +1,11 @@
-//! Dashboard page: active profile bar, central connection card, and the
-//! bottom traffic / routing row.
+//! Dashboard page: a two-row layout with a compact control strip and a
+//! full-height analytics card.
 //!
-//! Sections use fixed outer heights so the whole Home tab fits a 1020x720
-//! window without scrolling. Rows are plain `ui.horizontal(...)` inside
-//! explicit allocations; icons are Phosphor glyphs and the logo/chart are
-//! vector-painted.
+//! Row one is a fixed-height strip split into three balanced columns
+//! (endpoint, session action, routing mode). Row two is the live traffic card,
+//! which claims the remaining vertical space so the chart is never clipped.
+//! Nothing here clones a whole `Profile`: the endpoint column renders a cached
+//! lightweight snapshot keyed by the selection and the profile revision.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -14,35 +15,78 @@ use eframe::egui::{
     RichText, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 
-use crate::models::{
-    AppState, ConnectionMode, ConnectionStatus, ProbeOutcome, SOCKS5_PORT, ToastKind,
-};
+use crate::models::{AppState, ConnectionMode, ConnectionStatus, ProbeOutcome, ToastKind};
 use crate::ui::{
     ACCENT, ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, ARROW_DOWN, ARROW_UP, BORDER, CARD, CARD_ALT,
-    CARD_PADDING, CARD_RADIUS, CHART_LINE, CYAN, FAINT, GLOBE, GREEN, MUTED, PLUS, PURPLE, RED,
-    SHIELD_CHECK, TEXT, chip, field_label, icon_text, persist_settings, primary_button,
-    protocol_color, secondary_button,
+    CARD_PADDING, CARD_RADIUS, CHART_LINE, CYAN, FAINT, GLOBE, GREEN, MUTED, PURPLE, RED,
+    SHIELD_CHECK, TEXT, chip, field_label, icon_text, persist_settings, protocol_color,
 };
 
-/// Total outer heights of the three Home sections.
-const PROFILE_CARD_HEIGHT: f32 = 80.0;
-const CONNECTION_CARD_HEIGHT: f32 = 300.0;
-const BOTTOM_CARD_HEIGHT: f32 = 257.0;
-/// Diameter of the circular START / STOP button.
-const ORB_SIZE: f32 = 124.0;
-const CHART_HEIGHT: f32 = 68.0;
+/// Fixed height of the top control strip. 148 px keeps the three columns
+/// inside the card with the session orb at 64 px and 3 px row spacing.
+const STRIP_HEIGHT: f32 = 148.0;
+const STRIP_GAP: f32 = 12.0;
+/// Diameter of the compact START / STOP button.
+const ORB_SIZE: f32 = 64.0;
+/// Tight row spacing inside a control-strip column.
+const COLUMN_SPACING: f32 = 3.0;
 const MIN_CHART_SCALE: f64 = 64.0 * 1024.0;
+/// Vertical room reserved below the plot for the time axis.
+const AXIS_HEIGHT: f32 = 16.0;
 
 pub fn show(ui: &mut Ui, state: &mut AppState) {
-    profile_card(ui, state);
-    ui.add_space(10.0);
-    connection_card(ui, state);
-    ui.add_space(10.0);
-    traffic_and_mode(ui, state);
+    if state.profiles.is_empty() {
+        onboarding_card(ui, state);
+    } else {
+        control_strip(ui, state);
+    }
+    ui.add_space(STRIP_GAP);
+    analytics_card(ui, state);
+}
+
+/// First-run card shown instead of the control strip while no profile exists.
+fn onboarding_card(ui: &mut Ui, state: &mut AppState) {
+    fixed_card(ui, STRIP_HEIGHT, |ui| {
+        ui.spacing_mut().item_spacing.y = COLUMN_SPACING;
+        field_label(ui, "GET STARTED");
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("No profiles yet")
+                .size(17.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.label(
+            RichText::new(
+                "Import a proxy URI from the clipboard or create a profile by hand. NetRust starts empty, so no demo endpoints are ever saved.",
+            )
+            .size(11.0)
+            .color(MUTED),
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if crate::ui::secondary_button(
+                ui,
+                icon_text(crate::ui::CLIPBOARD_TEXT, "Import from Clipboard"),
+            )
+            .clicked()
+            {
+                state.request_clipboard_import();
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            ui.add_space(8.0);
+            if crate::ui::primary_button(ui, icon_text(crate::ui::PLUS, "Create Profile")).clicked()
+            {
+                let id = state.allocate_profile_id();
+                state.editor = Some(crate::models::ProfileEditor::new(id));
+            }
+        });
+    });
 }
 
 /// Wrap `add` in a card whose total outer height is exactly `height`,
-/// including the shared 14 px inner padding.
+/// including the shared inner padding.
 fn fixed_card<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
     Frame::new()
         .fill(CARD)
@@ -52,324 +96,162 @@ fn fixed_card<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R 
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.set_min_height(height - 2.0 * f32::from(CARD_PADDING));
+            ui.set_max_height(height - 2.0 * f32::from(CARD_PADDING));
             add(ui)
         })
         .inner
 }
 
-fn profile_card(ui: &mut Ui, state: &mut AppState) {
+fn control_strip(ui: &mut Ui, state: &mut AppState) {
     let summary = selected_profile_summary(ui, state);
-    fixed_card(ui, PROFILE_CARD_HEIGHT, |ui| {
-        ui.allocate_ui(vec2(ui.available_width(), 52.0), |ui| {
-            match summary.profile.as_ref() {
-                None => {
-                    ui.horizontal(|ui| {
-                        icon_tile(ui, GLOBE, FAINT);
-                        ui.add_space(2.0);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            field_label(ui, "SELECTED PROFILE");
-                            ui.label(
-                                RichText::new("No profile selected")
-                                    .size(14.0)
-                                    .strong()
-                                    .color(TEXT),
-                            );
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if secondary_button(ui, icon_text(GLOBE, "Profiles")).clicked() {
-                                state.page = crate::models::Page::Profiles;
-                            }
-                            if primary_button(ui, icon_text(PLUS, "New Profile")).clicked() {
-                                let id = state.allocate_profile_id();
-                                state.editor = Some(crate::models::ProfileEditor::new(id));
-                            }
-                        });
-                    });
-                }
-                Some(profile) => {
-                    ui.horizontal(|ui| {
-                        compact_badge(
-                            ui,
-                            profile.protocol.label(),
-                            protocol_color(profile.protocol),
-                        );
-                        ui.add_space(6.0);
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 1.0;
-                            if let Some(next_id) = profile_selector(
-                                ui,
-                                &state.profiles,
-                                &profile.title,
-                                state.selected_profile_id,
-                            ) {
-                                if state.status == ConnectionStatus::Disconnected {
-                                    state.select_profile(next_id);
-                                } else {
-                                    state.notify(
-                                        ToastKind::Warning,
-                                        "Stop the connection before switching profiles",
-                                    );
-                                }
-                            }
-                            ui.label(
-                                RichText::new(&profile.endpoint)
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(MUTED),
-                            );
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let ping_result = state
-                                .ping
-                                .result
-                                .as_ref()
-                                .filter(|_| state.ping.profile_id == Some(profile.id));
-                            let ping_label = if state.ping.in_progress
-                                && state.ping.profile_id == Some(profile.id)
-                            {
-                                icon_text(ARROW_CLOCKWISE, "PING ...")
-                            } else if let Some(outcome) = ping_result {
-                                icon_text(ARROW_CLOCKWISE, &format!("PING {}", outcome.summary()))
-                            } else {
-                                icon_text(ARROW_CLOCKWISE, "PING -- ms")
-                            };
-                            let mut response = compact_action_button(ui, ping_label);
-                            if let Some(ProbeOutcome::Unreachable(message)) = ping_result {
-                                response = response.on_hover_text(message);
-                            }
-                            if response.clicked() {
-                                state.start_ping();
-                            }
-                            if state.ping.in_progress && state.ping.profile_id == Some(profile.id) {
-                                ui.spinner();
-                            }
-                            compact_badge(
-                                ui,
-                                profile.security.display(),
-                                security_color(profile.security),
-                            );
-                            compact_badge(ui, profile.transport.display(), CYAN);
-                        });
-                    });
-                }
-            }
+    fixed_card(ui, STRIP_HEIGHT, |ui| {
+        ui.columns(3, |columns| {
+            endpoint_column(&mut columns[0], state, &summary);
+            session_column(&mut columns[1], state, &summary);
+            routing_column(&mut columns[2], state);
         });
     });
 }
 
-fn icon_tile(ui: &mut Ui, icon: &str, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
-    ui.painter().rect_filled(
-        rect,
-        CornerRadius::same(CARD_RADIUS),
-        color.gamma_multiply(0.09),
-    );
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(CARD_RADIUS),
-        Stroke::new(1.0, color.gamma_multiply(0.22)),
-        StrokeKind::Inside,
-    );
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        icon,
-        FontId::proportional(17.0),
-        color,
-    );
-}
+// ---------------------------------------------------------------------------
+// Row 1, column 1: endpoint selection
+// ---------------------------------------------------------------------------
 
-/// Lightweight snapshot of the profile the Home bar renders. The full
-/// `Profile` carries credentials, protocol options, and tags, so cloning it on
-/// every frame (Home repaints at 50 ms while connected) is pure waste; the
-/// snapshot is rebuilt only when the selection or the profile store changes.
-#[derive(Clone)]
-struct DashboardProfile {
-    id: u64,
-    title: String,
-    endpoint: String,
-    protocol: crate::models::Protocol,
-    security: crate::models::Security,
-    transport: crate::models::Transport,
-}
+fn endpoint_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache) {
+    ui.spacing_mut().item_spacing.y = COLUMN_SPACING;
+    field_label(ui, "ENDPOINT");
 
-#[derive(Clone, Default)]
-struct ProfileCardCache {
-    valid: bool,
-    selected_id: Option<u64>,
-    revision: u64,
-    profile: Option<DashboardProfile>,
-}
-
-fn selected_profile_summary(ui: &Ui, state: &AppState) -> Arc<ProfileCardCache> {
-    let id = Id::unique("dashboard_profile_summary");
-    let selected_id = state.selected_profile_id;
-    let revision = state.profile_revision();
-    ui.data_mut(|data| {
-        let cache = data.get_temp_mut_or_insert_with(id, || Arc::new(ProfileCardCache::default()));
-        if !cache.valid || cache.selected_id != selected_id || cache.revision != revision {
-            let profile = state.selected_profile().map(|profile| {
-                let endpoint = profile.endpoint();
-                DashboardProfile {
-                    id: profile.id,
-                    title: if profile.name.trim().is_empty() {
-                        endpoint.clone()
-                    } else {
-                        profile.name.clone()
-                    },
-                    endpoint,
-                    protocol: profile.protocol,
-                    security: profile.security,
-                    transport: profile.transport,
-                }
-            });
-            *cache = Arc::new(ProfileCardCache {
-                valid: true,
-                selected_id,
-                revision,
-                profile,
-            });
-        }
-        Arc::clone(cache)
-    })
-}
-
-/// ComboBox profile switcher with the Phosphor caret supplied by egui.
-fn profile_selector(
-    ui: &mut Ui,
-    profiles: &[crate::models::Profile],
-    title: &str,
-    selected_id: Option<u64>,
-) -> Option<u64> {
-    let mut next_id = selected_id;
-    egui::ComboBox::from_id_salt("home_profile")
-        .selected_text(title)
-        .width(210.0)
-        .show_ui(ui, |ui| {
-            for candidate in profiles {
-                let label = format!("{}  ({})", candidate.name, candidate.protocol.label());
-                ui.selectable_value(&mut next_id, Some(candidate.id), label);
-            }
-        });
-    next_id.filter(|id| Some(*id) != selected_id)
-}
-
-fn compact_badge(ui: &mut Ui, text: &str, color: Color32) {
-    ui.scope(|ui| {
-        ui.spacing_mut().button_padding = vec2(8.0, 2.0);
-        ui.spacing_mut().interact_size.y = 22.0;
-        ui.add(
-            egui::Button::new(RichText::new(text).size(10.0).strong().color(color))
-                .fill(color.gamma_multiply(0.13))
-                .stroke(Stroke::new(1.0, color.gamma_multiply(0.32)))
-                .corner_radius(CornerRadius::same(6))
-                .min_size(vec2(0.0, 22.0)),
-        );
-    });
-}
-
-fn compact_action_button(ui: &mut Ui, text: String) -> Response {
-    ui.scope(|ui| {
-        ui.spacing_mut().button_padding = vec2(9.0, 3.0);
-        ui.spacing_mut().interact_size.y = 24.0;
-        ui.add(
-            egui::Button::new(RichText::new(text).size(10.0).color(MUTED))
-                .fill(CARD_ALT)
-                .stroke(Stroke::new(1.0, BORDER))
-                .corner_radius(CornerRadius::same(6))
-                .min_size(vec2(0.0, 24.0)),
-        )
-    })
-    .inner
-}
-
-fn connection_card(ui: &mut Ui, state: &mut AppState) {
-    fixed_card(ui, CONNECTION_CARD_HEIGHT, |ui| {
-        ui.allocate_ui(vec2(ui.available_width(), 272.0), |ui| {
-            ui.horizontal(|ui| {
-                chip(
-                    ui,
-                    if state.mode == ConnectionMode::Proxy {
-                        "PROXY MODE"
-                    } else {
-                        "TUN MODE"
-                    },
-                    ACCENT_BRIGHT,
-                );
-                ui.label(
-                    RichText::new(status_sentence(state.status))
-                        .size(11.0)
-                        .color(MUTED),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if state.status.is_connected() {
-                        ui.label(
-                            RichText::new(icon_text(SHIELD_CHECK, "ENCRYPTED"))
-                                .size(10.0)
-                                .strong()
-                                .color(GREEN),
-                        );
-                    } else if state.status == ConnectionStatus::Connecting {
-                        ui.spinner();
+    match summary.profile.as_ref() {
+        Some(profile) => {
+            let mut next_id = state.selected_profile_id;
+            egui::ComboBox::from_id_salt("home_profile")
+                .selected_text(profile.title.as_str())
+                .width((ui.available_width() - 4.0).max(120.0))
+                .show_ui(ui, |ui| {
+                    for candidate in &state.profiles {
+                        let label = format!("{}  ({})", candidate.name, candidate.protocol.label());
+                        ui.selectable_value(&mut next_id, Some(candidate.id), label);
                     }
                 });
-            });
-
-            ui.add_space(12.0);
-            let status = state.status;
-            ui.horizontal(|ui| {
-                let offset = ((ui.available_width() - ORB_SIZE) / 2.0).max(0.0);
-                ui.add_space(offset);
-                if connect_orb(ui, status).clicked() {
-                    state.toggle_connection();
+            if let Some(next_id) = next_id
+                && Some(next_id) != state.selected_profile_id
+            {
+                if state.status == ConnectionStatus::Disconnected {
+                    state.select_profile(next_id);
+                } else {
+                    state.notify(
+                        ToastKind::Warning,
+                        "Stop the connection before switching profiles",
+                    );
                 }
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                compact_badge(
+                    ui,
+                    profile.protocol.label(),
+                    protocol_color(profile.protocol),
+                );
+                compact_badge(ui, profile.transport.display(), CYAN);
+                compact_badge(
+                    ui,
+                    profile.security.display(),
+                    security_color(profile.security),
+                );
             });
+            ui.add_space(6.0);
+
+            // Ping state is read before any mutation so the button can borrow
+            // the state mutably afterwards.
+            let testing = state.ping.in_progress && state.ping.profile_id == Some(profile.id);
+            let outcome = state
+                .ping
+                .result
+                .as_ref()
+                .filter(|_| state.ping.profile_id == Some(profile.id));
+            let (label, hover) = if testing {
+                (String::from("PING ..."), None)
+            } else if let Some(outcome) = outcome {
+                (
+                    format!("PING {}", outcome.summary()),
+                    match outcome {
+                        ProbeOutcome::Unreachable(message) => Some(message.as_str()),
+                        ProbeOutcome::Timeout => {
+                            Some("No TCP handshake completed within 5 seconds")
+                        }
+                        ProbeOutcome::Latency(_) => None,
+                    },
+                )
+            } else {
+                (String::from("Ping"), None)
+            };
+            let mut response = compact_action_button(ui, icon_text(ARROW_CLOCKWISE, &label));
+            if let Some(hover) = hover {
+                response = response.on_hover_text(hover);
+            }
+            if response.clicked() && !testing {
+                state.start_ping();
+            }
+            if testing {
+                ui.add_space(4.0);
+                ui.spinner();
+            }
+        }
+        None => {
+            ui.label(
+                RichText::new("No profile selected")
+                    .size(13.0)
+                    .strong()
+                    .color(MUTED),
+            );
             ui.add_space(4.0);
+            ui.label(
+                RichText::new("Import a URI on the Profiles page to get started.")
+                    .size(10.5)
+                    .color(FAINT),
+            );
+        }
+    }
+}
 
-            let duration = state.session_duration();
-            let timer = format!(
-                "{:02}:{:02}:{:02}",
-                duration.as_secs() / 3600,
-                (duration.as_secs() / 60) % 60,
-                duration.as_secs() % 60
-            );
-            let timer_color = if status.is_connected() { TEXT } else { MUTED };
-            let width = ui.available_width();
-            let (timer_rect, _) = ui.allocate_exact_size(vec2(width, 42.0), Sense::hover());
-            ui.painter().text(
-                timer_rect.center() + vec2(0.0, -9.0),
-                Align2::CENTER_CENTER,
-                "SESSION TIME",
-                FontId::proportional(9.0),
-                FAINT,
-            );
-            ui.painter().text(
-                timer_rect.center() + vec2(0.0, 9.0),
-                Align2::CENTER_CENTER,
-                timer,
-                FontId::monospace(24.0),
-                timer_color,
-            );
+// ---------------------------------------------------------------------------
+// Row 1, column 2: session action
+// ---------------------------------------------------------------------------
 
-            let sub = state
-                .selected_profile()
-                .map(|profile| profile.endpoint())
-                .unwrap_or_else(|| String::from("No profile selected"));
-            let (sub_rect, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
-            ui.painter().text(
-                sub_rect.center(),
-                Align2::CENTER_CENTER,
-                format!("{GLOBE}  {sub}"),
-                FontId::monospace(11.0),
-                FAINT,
-            );
-        });
+fn session_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache) {
+    ui.spacing_mut().item_spacing.y = COLUMN_SPACING;
+    field_label(ui, "SESSION");
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        if connect_orb(ui, state.status).clicked() {
+            state.toggle_connection();
+        }
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(format!(
+                "SESSION TIME   {}",
+                format_duration(state.session_duration())
+            ))
+            .monospace()
+            .size(10.5)
+            .color(if state.status.is_connected() {
+                TEXT
+            } else {
+                MUTED
+            }),
+        );
+        ui.add_space(2.0);
+        let endpoint = summary
+            .profile
+            .as_ref()
+            .map(|profile| profile.endpoint.as_str())
+            .unwrap_or("no profile selected");
+        ui.label(RichText::new(endpoint).monospace().size(10.0).color(FAINT));
     });
 }
 
-/// Circular START / STOP button: breathing red halo while connected and a
-/// rotating amber arc while the tunnel is negotiating.
+/// Compact circular START / STOP control: breathing ring while connected and
+/// a rotating arc while the tunnel negotiates.
 fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ORB_SIZE, ORB_SIZE), Sense::click());
     let response = response
@@ -397,135 +279,242 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
         ConnectionStatus::Connected => (Color32::from_rgb(43, 21, 27), RED, RED, "STOP"),
     };
 
-    let radius = 54.0 - if pressed { 1.5 } else { 0.0 };
+    let radius = ORB_SIZE * 0.5 - 8.0;
     let painter = ui.painter();
     match status {
         ConnectionStatus::Connected => {
             let breath = 0.5 + 0.5 * (time * 2.1).sin();
             painter.circle_filled(
                 center,
-                radius + 16.0 + breath * 3.0,
+                radius + 10.0 + breath * 2.5,
                 RED.gamma_multiply(0.06),
             );
             painter.circle_stroke(
                 center,
-                radius + 9.0 + breath * 5.0,
+                radius + 6.0 + breath * 3.0,
                 Stroke::new(1.0, RED.gamma_multiply(0.18 + 0.12 * breath)),
             );
         }
         ConnectionStatus::Connecting => {
-            painter.circle_stroke(center, radius + 8.0, Stroke::new(1.0, BORDER));
+            painter.circle_stroke(center, radius + 6.0, Stroke::new(1.0, BORDER));
             let start = time * 4.2;
-            let points = (0..=26)
+            let points = (0..=24)
                 .map(|index| {
-                    let angle = start + index as f32 / 26.0 * std::f32::consts::TAU * 0.68;
-                    center + vec2(angle.cos(), angle.sin()) * (radius + 8.0)
+                    let angle = start + index as f32 / 24.0 * std::f32::consts::TAU * 0.68;
+                    center + vec2(angle.cos(), angle.sin()) * (radius + 6.0)
                 })
                 .collect::<Vec<_>>();
-            painter.add(Shape::line(points, Stroke::new(2.2, AMBER)));
+            painter.add(Shape::line(points, Stroke::new(2.0, AMBER)));
         }
         ConnectionStatus::Disconnected => {
-            painter.circle_filled(center, radius + 13.0, ACCENT.gamma_multiply(0.055));
+            painter.circle_filled(center, radius + 8.0, ACCENT.gamma_multiply(0.055));
         }
     }
     painter.circle_filled(center, radius, fill);
     painter.circle_stroke(center, radius, Stroke::new(1.0, ring.gamma_multiply(0.45)));
 
-    let icon_center = center + vec2(0.0, -8.0);
+    let icon_center = center + vec2(0.0, -6.0);
     match status {
         ConnectionStatus::Disconnected => {
             painter.add(Shape::convex_polygon(
                 vec![
-                    icon_center + vec2(-7.0, -9.0),
-                    icon_center + vec2(11.0, 0.0),
-                    icon_center + vec2(-7.0, 9.0),
+                    icon_center + vec2(-5.0, -7.0),
+                    icon_center + vec2(9.0, 0.0),
+                    icon_center + vec2(-5.0, 7.0),
                 ],
                 foreground,
                 Stroke::NONE,
             ));
         }
         ConnectionStatus::Connected => {
-            let square = egui::Rect::from_center_size(icon_center, vec2(18.0, 18.0));
+            let square = egui::Rect::from_center_size(icon_center, vec2(15.0, 15.0));
             painter.rect_filled(square, CornerRadius::same(3), foreground);
         }
         ConnectionStatus::Connecting => {
             let start = time * 4.6;
-            let points = (0..=18)
+            let points = (0..=16)
                 .map(|index| {
-                    let angle = start + index as f32 / 18.0 * std::f32::consts::TAU * 0.72;
-                    icon_center + vec2(angle.cos(), angle.sin()) * 11.0
+                    let angle = start + index as f32 / 16.0 * std::f32::consts::TAU * 0.72;
+                    icon_center + vec2(angle.cos(), angle.sin()) * 9.0
                 })
                 .collect::<Vec<_>>();
-            painter.add(Shape::line(points, Stroke::new(2.5, AMBER)));
+            painter.add(Shape::line(points, Stroke::new(2.2, AMBER)));
         }
     }
 
     painter.text(
-        center + vec2(0.0, 30.0),
+        center + vec2(0.0, radius * 0.52),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(10.5),
+        FontId::proportional(9.5),
         foreground,
     );
     response
 }
 
-fn traffic_and_mode(ui: &mut Ui, state: &mut AppState) {
-    ui.columns(2, |columns| {
-        fixed_card(&mut columns[0], BOTTOM_CARD_HEIGHT, |ui| {
-            traffic_card(ui, state);
-        });
-        fixed_card(&mut columns[1], BOTTOM_CARD_HEIGHT, |ui| {
-            mode_card(ui, state);
-        });
+// ---------------------------------------------------------------------------
+// Row 1, column 3: routing mode
+// ---------------------------------------------------------------------------
+
+fn routing_column(ui: &mut Ui, state: &mut AppState) {
+    ui.spacing_mut().item_spacing.y = COLUMN_SPACING;
+    field_label(ui, "ROUTING MODE");
+    let mut next_mode = state.mode;
+    ui.horizontal(|ui| {
+        let width = ((ui.available_width() - 8.0) * 0.5).max(60.0);
+        if mode_button(
+            ui,
+            width,
+            icon_text(GLOBE, "Proxy"),
+            state.mode == ConnectionMode::Proxy,
+        )
+        .clicked()
+        {
+            next_mode = ConnectionMode::Proxy;
+        }
+        if mode_button(
+            ui,
+            width,
+            icon_text(SHIELD_CHECK, "TUN"),
+            state.mode == ConnectionMode::Tun,
+        )
+        .clicked()
+        {
+            next_mode = ConnectionMode::Tun;
+        }
+    });
+    if next_mode != state.mode {
+        state.set_mode(next_mode);
+        // The routing mode is restored on the next launch, so persist it here
+        // rather than waiting for another settings action.
+        persist_settings(state);
+    }
+    ui.add_space(3.0);
+
+    let port = state.settings.listener_port();
+    match state.mode {
+        ConnectionMode::Proxy => {
+            status_line(ui, "GATEWAY", &format!("127.0.0.1:{port}"));
+            let mut system_proxy = state.system_proxy;
+            if ui.checkbox(&mut system_proxy, "Set System Proxy").changed() {
+                state.set_system_proxy(system_proxy);
+                persist_settings(state);
+            }
+        }
+        ConnectionMode::Tun => {
+            status_line(
+                ui,
+                "TUNNEL",
+                if state.status.is_connected() {
+                    "tun0 · L3 full tunnel"
+                } else {
+                    "standby · starts on START"
+                },
+            );
+            status_line(
+                ui,
+                "DNS",
+                &format!(
+                    "{} · IPv6 {}",
+                    state.settings.tun_dns_server,
+                    if state.settings.block_ipv6_in_tun {
+                        "blocked"
+                    } else {
+                        "allowed"
+                    }
+                ),
+            );
+        }
+    }
+}
+
+fn status_line(ui: &mut Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        field_label(ui, label);
+        ui.label(RichText::new(value).monospace().size(10.0).color(TEXT));
     });
 }
 
-fn traffic_card(ui: &mut Ui, state: &AppState) {
-    let labels = traffic_labels(ui, state);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(CHART_LINE).size(12.0).color(CYAN));
-        field_label(ui, "LIVE TRAFFIC");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            chip(ui, "60 SEC", FAINT);
+fn mode_button(ui: &mut Ui, width: f32, label: String, selected: bool) -> Response {
+    let fill = if selected { ACCENT } else { CARD_ALT };
+    let color = if selected { Color32::WHITE } else { MUTED };
+    let stroke = if selected {
+        Stroke::new(1.0, ACCENT_BRIGHT)
+    } else {
+        Stroke::new(1.0, BORDER)
+    };
+    ui.add_sized(
+        vec2(width, 30.0),
+        egui::Button::new(RichText::new(label).size(11.0).strong().color(color))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(7)),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Row 2: analytics
+// ---------------------------------------------------------------------------
+
+fn analytics_card(ui: &mut Ui, state: &mut AppState) {
+    let height = (ui.available_height() - 4.0).max(200.0);
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .inner_margin(Margin::same(CARD_PADDING))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let inner = (height - 2.0 * f32::from(CARD_PADDING)).max(160.0);
+            ui.set_min_height(inner);
+            let labels = traffic_labels(ui, state);
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(CHART_LINE).size(12.0).color(CYAN));
+                field_label(ui, "LIVE TRAFFIC");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    chip(ui, "1 S SAMPLE", FAINT);
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                traffic_metric(
+                    ui,
+                    ARROW_DOWN,
+                    "DOWNLOAD",
+                    &labels.download_speed,
+                    &labels.download_total,
+                    GREEN,
+                );
+                ui.add_space(26.0);
+                traffic_metric(
+                    ui,
+                    ARROW_UP,
+                    "UPLOAD",
+                    &labels.upload_speed,
+                    &labels.upload_total,
+                    CYAN,
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    legend_item(ui, CYAN, "UPLOAD");
+                    ui.add_space(10.0);
+                    legend_item(ui, GREEN, "DOWNLOAD");
+                });
+            });
+            ui.add_space(8.0);
+
+            // Everything that is left belongs to the chart, minus the legend
+            // row drawn underneath it, so the plot can never be clipped.
+            let reserved = 18.0;
+            let chart_height = (ui.available_height() - reserved).max(96.0);
+            sparkline(ui, &state.traffic_history, chart_height);
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("Auto-scaled · 64 KB/s floor · hover the chart for exact rates")
+                    .size(9.0)
+                    .color(FAINT),
+            );
         });
-    });
-    ui.add_space(8.0);
-    ui.columns(2, |columns| {
-        traffic_metric(
-            &mut columns[0],
-            ARROW_DOWN,
-            "DOWNLOAD",
-            &labels.download_speed,
-            &labels.download_total,
-            GREEN,
-        );
-        traffic_metric(
-            &mut columns[1],
-            ARROW_UP,
-            "UPLOAD",
-            &labels.upload_speed,
-            &labels.upload_total,
-            CYAN,
-        );
-    });
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        legend_item(ui, GREEN, "DOWNLOAD");
-        ui.add_space(10.0);
-        legend_item(ui, CYAN, "UPLOAD");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(RichText::new("1 S SAMPLE").size(8.5).strong().color(FAINT));
-        });
-    });
-    ui.add_space(3.0);
-    sparkline(ui, &state.traffic_history);
-    ui.add_space(4.0);
-    ui.label(
-        RichText::new("Auto-scaled · 64 KB/s floor · hover for exact rates")
-            .size(9.0)
-            .color(FAINT),
-    );
 }
 
 #[derive(Clone)]
@@ -592,7 +581,7 @@ fn traffic_metric(ui: &mut Ui, icon: &str, label: &str, speed: &str, total: &str
         ui.label(
             RichText::new(speed)
                 .monospace()
-                .size(23.0)
+                .size(20.0)
                 .strong()
                 .color(color),
         );
@@ -606,10 +595,12 @@ fn legend_item(ui: &mut Ui, color: Color32, text: &str) {
     ui.label(RichText::new(text).size(8.5).strong().color(MUTED));
 }
 
-/// Painter-drawn 60 second dual-series area chart with a hover crosshair.
-fn sparkline(ui: &mut Ui, history: &VecDeque<(f64, f64)>) {
+/// Painter-drawn 60 second dual-series area chart with a hover crosshair and a
+/// bottom time axis. `height` is supplied by the caller so the plot always
+/// fills the analytics card instead of a fixed height that used to overflow.
+fn sparkline(ui: &mut Ui, history: &VecDeque<(f64, f64)>, height: f32) {
     let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), CHART_HEIGHT), Sense::hover());
+        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(8), crate::ui::INPUT);
     painter.rect_stroke(
@@ -622,7 +613,13 @@ fn sparkline(ui: &mut Ui, history: &VecDeque<(f64, f64)>) {
         return;
     }
 
-    let plot = rect.shrink2(vec2(8.0, 7.0));
+    let plot = egui::Rect::from_min_max(
+        rect.min + vec2(10.0, 8.0),
+        rect.max - vec2(10.0, AXIS_HEIGHT),
+    );
+    if plot.height() < 24.0 {
+        return;
+    }
     for step in 1..4 {
         let y = plot.top() + plot.height() * step as f32 / 4.0;
         painter.line_segment(
@@ -666,6 +663,22 @@ fn sparkline(ui: &mut Ui, history: &VecDeque<(f64, f64)>) {
         [plot.left_bottom(), plot.right_bottom()],
         Stroke::new(1.0, BORDER),
     );
+
+    // Bottom time axis, drawn inside the reserved strip so it never clips.
+    let axis_y = rect.bottom() - AXIS_HEIGHT * 0.5;
+    for (fraction, label, align) in [
+        (0.0_f32, "-60s", Align2::LEFT_CENTER),
+        (0.5, "-30s", Align2::CENTER_CENTER),
+        (1.0, "now", Align2::RIGHT_CENTER),
+    ] {
+        painter.text(
+            pos2(plot.left() + plot.width() * fraction, axis_y),
+            align,
+            label,
+            FontId::monospace(9.0),
+            FAINT,
+        );
+    }
 
     if let Some(pointer) = response.hover_pos()
         && plot.x_range().contains(pointer.x)
@@ -732,118 +745,92 @@ fn area_mesh(points: &[Pos2], baseline: f32, color: Color32) -> egui::Mesh {
     mesh
 }
 
-fn mode_card(ui: &mut Ui, state: &mut AppState) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(GLOBE).size(12.0).color(ACCENT_BRIGHT));
-        field_label(ui, "ROUTING MODE");
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            chip(ui, state.mode.label(), ACCENT_BRIGHT);
-        });
-    });
-    ui.add_space(8.0);
-    let mut next_mode = state.mode;
-    ui.horizontal(|ui| {
-        let width = (ui.available_width() - 8.0) * 0.5;
-        if mode_button(
-            ui,
-            width,
-            icon_text(GLOBE, "Proxy"),
-            state.mode == ConnectionMode::Proxy,
-        )
-        .clicked()
-        {
-            next_mode = ConnectionMode::Proxy;
-        }
-        if mode_button(
-            ui,
-            width,
-            icon_text(SHIELD_CHECK, "TUN"),
-            state.mode == ConnectionMode::Tun,
-        )
-        .clicked()
-        {
-            next_mode = ConnectionMode::Tun;
-        }
-    });
-    state.set_mode(next_mode);
-    ui.add_space(10.0);
+// ---------------------------------------------------------------------------
+// Cached endpoint snapshot, badges, and formatting helpers
+// ---------------------------------------------------------------------------
 
-    Frame::new()
-        .fill(crate::ui::INPUT)
-        .stroke(Stroke::new(1.0, crate::ui::BORDER_SOFT))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            field_label(ui, "LOCAL GATEWAY");
-            ui.label(
-                RichText::new(format!("socks5://127.0.0.1:{SOCKS5_PORT}"))
-                    .monospace()
-                    .size(11.0)
-                    .color(CYAN),
-            );
-            ui.add_space(4.0);
-            match state.mode {
-                ConnectionMode::Proxy => {
-                    let mut system_proxy = state.system_proxy;
-                    if ui.checkbox(&mut system_proxy, "Set System Proxy").changed() {
-                        state.set_system_proxy(system_proxy);
-                        persist_settings(state);
-                    }
-                    ui.label(
-                        RichText::new("Applies while connected · restored on STOP")
-                            .size(9.0)
-                            .color(FAINT),
-                    );
-                }
-                ConnectionMode::Tun => {
-                    ui.label(
-                        RichText::new("Full-device L3 tunnel; local SOCKS5 stays active")
-                            .size(10.0)
-                            .color(MUTED),
-                    );
-                    ui.label(
-                        RichText::new("Administrator access requested on START")
-                            .size(9.5)
-                            .color(FAINT),
-                    );
-                }
-            }
-        });
-    ui.add_space(6.0);
-    ui.label(
-        RichText::new(match state.mode {
-            ConnectionMode::Proxy => "Loopback-only listeners · native engine routing",
-            ConnectionMode::Tun => "L3 split-default · DNS handled by the tunnel",
-        })
-        .size(9.0)
-        .color(FAINT),
-    );
+/// Lightweight snapshot of the profile the endpoint column renders. The full
+/// `Profile` carries credentials, tags, and protocol options, so cloning it on
+/// every frame (the Home page repaints every 50 ms while connected) is waste;
+/// the snapshot is rebuilt only when the selection or the store changes.
+#[derive(Clone)]
+struct DashboardProfile {
+    id: u64,
+    title: String,
+    endpoint: String,
+    protocol: crate::models::Protocol,
+    security: crate::models::Security,
+    transport: crate::models::Transport,
 }
 
-fn mode_button(ui: &mut Ui, width: f32, label: String, selected: bool) -> Response {
-    let fill = if selected { ACCENT } else { CARD_ALT };
-    let color = if selected { Color32::WHITE } else { MUTED };
-    let stroke = if selected {
-        Stroke::new(1.0, ACCENT_BRIGHT)
-    } else {
-        Stroke::new(1.0, BORDER)
-    };
-    ui.add_sized(
-        vec2(width, 36.0),
-        egui::Button::new(RichText::new(label).size(12.0).strong().color(color))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(7)),
-    )
+#[derive(Clone, Default)]
+struct ProfileCardCache {
+    valid: bool,
+    selected_id: Option<u64>,
+    revision: u64,
+    profile: Option<DashboardProfile>,
 }
 
-fn status_sentence(status: ConnectionStatus) -> &'static str {
-    match status {
-        ConnectionStatus::Disconnected => "Ready · press START to connect",
-        ConnectionStatus::Connecting => "Connecting · establishing tunnel",
-        ConnectionStatus::Connected => "Connected · tunnel is active",
-    }
+fn selected_profile_summary(ui: &Ui, state: &AppState) -> Arc<ProfileCardCache> {
+    let id = Id::unique("dashboard_profile_summary");
+    let selected_id = state.selected_profile_id;
+    let revision = state.profile_revision();
+    ui.data_mut(|data| {
+        let cache = data.get_temp_mut_or_insert_with(id, || Arc::new(ProfileCardCache::default()));
+        if !cache.valid || cache.selected_id != selected_id || cache.revision != revision {
+            let profile = state.selected_profile().map(|profile| {
+                let endpoint = profile.endpoint();
+                DashboardProfile {
+                    id: profile.id,
+                    title: if profile.name.trim().is_empty() {
+                        endpoint.clone()
+                    } else {
+                        profile.name.clone()
+                    },
+                    endpoint,
+                    protocol: profile.protocol,
+                    security: profile.security,
+                    transport: profile.transport,
+                }
+            });
+            *cache = Arc::new(ProfileCardCache {
+                valid: true,
+                selected_id,
+                revision,
+                profile,
+            });
+        }
+        Arc::clone(cache)
+    })
+}
+
+fn compact_badge(ui: &mut Ui, text: &str, color: Color32) {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = vec2(7.0, 1.0);
+        ui.spacing_mut().interact_size.y = 20.0;
+        ui.add(
+            egui::Button::new(RichText::new(text).size(9.5).strong().color(color))
+                .fill(color.gamma_multiply(0.13))
+                .stroke(Stroke::new(1.0, color.gamma_multiply(0.32)))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(vec2(0.0, 20.0)),
+        );
+    });
+}
+
+fn compact_action_button(ui: &mut Ui, text: String) -> Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = vec2(9.0, 3.0);
+        ui.spacing_mut().interact_size.y = 24.0;
+        ui.add(
+            egui::Button::new(RichText::new(text).size(10.0).color(MUTED))
+                .fill(CARD_ALT)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(vec2(0.0, 24.0)),
+        )
+    })
+    .inner
 }
 
 fn security_color(security: crate::models::Security) -> Color32 {
@@ -852,6 +839,16 @@ fn security_color(security: crate::models::Security) -> Color32 {
         crate::models::Security::Tls => GREEN,
         crate::models::Security::Reality => PURPLE,
     }
+}
+
+fn format_duration(duration: std::time::Duration) -> String {
+    let seconds = duration.as_secs();
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        (seconds / 60) % 60,
+        seconds % 60
+    )
 }
 
 fn format_speed(kilobytes_per_second: f32) -> String {
@@ -882,6 +879,164 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::AppSettings;
+
+    /// Render the whole shell — left rail plus this page — in a headless egui
+    /// context of exactly `window` and return `(page rect, sidebar card rect)`.
+    /// A rect taller than the window is what "clipped widgets" looks like from
+    /// the layout's side.
+    fn shell_used_rect(window: egui::Vec2) -> (egui::Rect, crate::ui::RailStatusLayout) {
+        // A first run has no profiles, so this exercises the onboarding card.
+        shell_used_rect_with_profile(window, false)
+    }
+
+    /// Render the shell with an optional saved profile so both the onboarding
+    /// card and the control strip are covered by the layout tests.
+    fn shell_used_rect_with_profile(
+        window: egui::Vec2,
+        with_profile: bool,
+    ) -> (egui::Rect, crate::ui::RailStatusLayout) {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.apply_settings(AppSettings::default());
+        if with_profile {
+            let mut profile = crate::models::Profile::new(
+                1,
+                crate::models::Protocol::Vless,
+                "Test",
+                "example.com",
+                443,
+            );
+            profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+            state.profiles.push(profile);
+            state.selected_profile_id = Some(1);
+        }
+        let mut page = egui::Rect::NOTHING;
+        let mut rail = crate::ui::RailStatusLayout::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, window)),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(Frame::NONE)
+                .show(ctx, |ui| {
+                    rail = crate::ui::nav_rail(ui, &mut state);
+                    show(ui, &mut state);
+                    page = ui.min_rect();
+                });
+        });
+        // The headless run still produces font texture deltas; consume them so
+        // the test does not trip epaint's drop assertion.
+        let mut textures = output.textures_delta;
+        textures.clear();
+        (page, rail)
+    }
+
+    #[test]
+    fn dashboard_fits_a_1024x700_window() {
+        let window = vec2(1024.0, 700.0);
+        let (used, rail) = shell_used_rect(window);
+
+        // The sidebar status card must end above the window edge.
+        assert!(
+            rail.card.max.y <= window.y,
+            "sidebar status card bottom {} exceeds the {} px window",
+            rail.card.max.y,
+            window.y
+        );
+        assert!(
+            rail.card.height() > 0.0,
+            "sidebar status card was never laid out"
+        );
+        // The state label and the mode pill must never overlap: the pill lives
+        // on row two, the state on row one.
+        assert!(
+            !rail.state_text.intersects(rail.mode_pill),
+            "state label {:?} overlaps the mode pill {:?}",
+            rail.state_text,
+            rail.mode_pill
+        );
+        assert!(
+            rail.card.contains_rect(rail.state_text) && rail.card.contains_rect(rail.mode_pill),
+            "status card children escaped the card: card {:?}, state {:?}, pill {:?}",
+            rail.card,
+            rail.state_text,
+            rail.mode_pill
+        );
+        // A sub-pixel rounding overshoot is expected from fractional glyph
+        // metrics; a real overflow is tens of pixels.
+        assert!(
+            used.height() <= window.y + 1.0,
+            "dashboard used {} px of {} available",
+            used.height(),
+            window.y
+        );
+        assert!(
+            used.width() <= window.x + 1.0,
+            "dashboard used {} px of {} available",
+            used.width(),
+            window.x
+        );
+    }
+
+    #[test]
+    fn dashboard_fits_a_1280x800_window() {
+        let window = vec2(1280.0, 800.0);
+        let (used, rail) = shell_used_rect(window);
+        assert!(
+            rail.card.max.y <= window.y,
+            "sidebar status card bottom {} exceeds the {} px window",
+            rail.card.max.y,
+            window.y
+        );
+        assert!(!rail.state_text.intersects(rail.mode_pill));
+        // A sub-pixel rounding overshoot is expected from fractional glyph
+        // metrics; a real overflow is tens of pixels.
+        assert!(
+            used.height() <= window.y + 1.0,
+            "dashboard used {} px of {} available",
+            used.height(),
+            window.y
+        );
+        assert!(
+            used.width() <= window.x + 1.0,
+            "dashboard used {} px of {} available",
+            used.width(),
+            window.x
+        );
+    }
+
+    #[test]
+    fn dashboard_fits_with_a_selected_profile() {
+        let window = vec2(1024.0, 700.0);
+        let (used, rail) = shell_used_rect_with_profile(window, true);
+        assert!(
+            used.height() <= window.y + 1.0,
+            "dashboard used {} px of {} available",
+            used.height(),
+            window.y
+        );
+        assert!(!rail.state_text.intersects(rail.mode_pill));
+    }
+
+    #[test]
+    fn sidebar_status_card_fits_a_640px_window() {
+        let window = vec2(1024.0, 640.0);
+        let (_page, rail) = shell_used_rect(window);
+        assert!(
+            rail.card.max.y <= window.y,
+            "sidebar status card bottom {} exceeds the {} px window",
+            rail.card.max.y,
+            window.y
+        );
+        assert!(
+            rail.card.max.y >= window.y - 24.0,
+            "card should stay pinned to the bottom margin, bottom was {}",
+            rail.card.max.y
+        );
+        assert!(!rail.state_text.intersects(rail.mode_pill));
+    }
 
     #[test]
     fn traffic_formats_use_binary_units() {
@@ -890,5 +1045,17 @@ mod tests {
         assert_eq!(format_bytes(1024), "1.0 KB");
         assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
         assert_eq!(format_bytes(1024 * 1024 * 1024), "1.00 GB");
+    }
+
+    #[test]
+    fn session_time_uses_hh_mm_ss() {
+        assert_eq!(
+            format_duration(std::time::Duration::from_secs(0)),
+            "00:00:00"
+        );
+        assert_eq!(
+            format_duration(std::time::Duration::from_secs(3_661)),
+            "01:01:01"
+        );
     }
 }

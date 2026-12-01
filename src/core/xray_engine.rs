@@ -13,16 +13,21 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use meow_common::{MeowError, Metadata, Network, ProxyAdapter, ProxyPacketConn};
 use meow_proxy::dialer::{DirectDialer, TcpDialer, UdpTarget};
+use meow_proxy::mux::MuxOptions;
+use meow_proxy::shadowsocks_adapter::ShadowsocksAdapter;
 use meow_proxy::transport_chain::TransportChain;
+use meow_proxy::trojan::TrojanAdapter;
 use meow_proxy::vless_adapter::{VlessAdapter, VlessFlow};
 use meow_proxy::vmess::{Security as VmessSecurity, VmessAdapter};
 use meow_transport::Stream;
+use meow_transport::grpc::{GrpcConfig, GrpcLayer};
+use meow_transport::h2::{H2Config, H2Layer};
 use meow_transport::tls::{RealityConfig, TlsConfig, TlsLayer};
 use meow_transport::ws::{WsConfig, WsLayer};
 use sha1::{Digest, Sha1};
@@ -36,8 +41,8 @@ use crate::core::proxy_server;
 use crate::core::ssh_tunnel;
 use crate::core::tun_mode;
 use crate::models::{
-    ConnectionMode, HostCheckResult, LogLevel, PROBE_CONCURRENCY, ProbeKind, ProbeOutcome,
-    ProbeRequest, Profile, Protocol, SOCKS5_PORT, Security, Transport, normalize_connection_id,
+    ConnectionMode, HostCheckResult, LogLevel, NetworkOptions, PROBE_CONCURRENCY, ProbeKind,
+    ProbeOutcome, ProbeRequest, Profile, Protocol, Security, Transport, normalize_connection_id,
     normalize_vless_flow, standard_uuid_bytes,
 };
 
@@ -47,6 +52,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// handshakes avoids the upstream TLS EOF / WSAECONNRESET storm.
 const HANDSHAKE_CONCURRENCY: usize = 16;
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(25);
+/// End-to-end delay probe: a real HTTP request through the profile's own
+/// outbound. `generate_204` is the smallest reliable "the tunnel works" reply.
+const DELAY_PROBE_HOST: &str = "www.gstatic.com";
+const DELAY_PROBE_PORT: u16 = 80;
+const DELAY_PROBE_PATH: &str = "/generate_204";
+const DELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_DELAY_HEAD: usize = 16 * 1024;
 /// Reply head cap for the HTTP CONNECT outbound. It bounds the accumulated
 /// header bytes against a broken or hostile proxy.
 const MAX_HTTP_REPLY_HEAD: usize = 16 * 1024;
@@ -69,6 +81,33 @@ pub struct Target {
 }
 
 impl Target {
+    /// Whether the destination is local-only: multicast, broadcast,
+    /// link-local, or loopback. Such traffic can never be usefully relayed by
+    /// a remote proxy, and forwarding it would leak local network topology
+    /// (mDNS, SSDP, LLMNR, router advertisements) to the upstream server.
+    pub fn is_local_only(&self) -> bool {
+        if self.host.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        match self.host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(address)) => {
+                address.is_multicast()
+                    || address.is_broadcast()
+                    || address.is_link_local()
+                    || address.is_loopback()
+                    || address.is_unspecified()
+            }
+            Ok(IpAddr::V6(address)) => {
+                let first_segment = address.segments()[0];
+                address.is_multicast()
+                    || first_segment & 0xffc0 == 0xfe80
+                    || address.is_loopback()
+                    || address.is_unspecified()
+            }
+            Err(_) => false,
+        }
+    }
+
     pub fn new(host: impl Into<String>, port: u16) -> Result<Self, ConnectError> {
         let host = host.into();
         let host = host
@@ -264,6 +303,7 @@ enum EngineCommand {
     Connect {
         profile: Box<Profile>,
         mode: ConnectionMode,
+        network: NetworkOptions,
         sudo_password: Option<String>,
     },
     Disconnect,
@@ -324,6 +364,7 @@ impl EngineHandle {
         &self,
         profile: Profile,
         mode: ConnectionMode,
+        network: NetworkOptions,
         sudo_password: Option<String>,
     ) -> bool {
         self.commands.as_ref().is_some_and(|commands| {
@@ -331,6 +372,7 @@ impl EngineHandle {
                 .try_send(EngineCommand::Connect {
                     profile: Box::new(profile),
                     mode,
+                    network,
                     sudo_password,
                 })
                 .is_ok()
@@ -498,11 +540,14 @@ impl ProbeTasks {
         batch: u64,
         target: String,
         mode: crate::models::HostCheckMode,
+        proxy_port: u16,
         events: EventSender,
     ) {
         self.cancel_host().await;
         let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
-        let task = tokio::spawn(run_host_batch(batch, target, mode, events, cancel_rx));
+        let task = tokio::spawn(run_host_batch(
+            batch, target, mode, proxy_port, events, cancel_rx,
+        ));
         self.host = Some(ProbeBatch { cancel, task });
     }
 }
@@ -527,14 +572,13 @@ async fn run_profile_batch(
     for target in targets {
         let semaphore = Arc::clone(&semaphore);
         let mut task_cancel = cancel.clone();
-        let host = target.host;
-        let port = target.port;
+        let profile = target.profile;
         let profile_id = target.profile_id;
         tasks.spawn(async move {
             let permit = semaphore.acquire_owned().await.ok()?;
             let result = tokio::select! {
                 _ = wait_for_probe_cancel(&mut task_cancel) => return None,
-                result = host_checker::tcp_latency(&host, port) => result,
+                result = real_delay(&profile) => result,
             };
             drop(permit);
             Some((profile_id, result))
@@ -556,13 +600,17 @@ async fn run_profile_batch(
                         completed += 1;
                         let outcome = match result {
                             Ok(milliseconds) => ProbeOutcome::Latency(milliseconds),
-                            Err(host_checker::ProbeError::Timeout) => ProbeOutcome::Timeout,
-                            Err(host_checker::ProbeError::Failed(message)) => {
-                                ProbeOutcome::Unreachable(message)
-                            }
+                            Err(error) if error.contains("timed out") => ProbeOutcome::Timeout,
+                            Err(error) => ProbeOutcome::Unreachable(error),
                         };
                         if !matches!(&outcome, ProbeOutcome::Latency(_)) {
                             failed += 1;
+                            log(
+                                &events,
+                                LogLevel::Warn,
+                                "PING",
+                                format!("End-to-end delay test failed: {}", outcome.summary()),
+                            );
                         }
                         let _ = events.send(EngineEvent::ProbeResult {
                             batch,
@@ -599,16 +647,103 @@ async fn run_profile_batch(
     });
 }
 
+/// Measure the end-to-end delay through `profile`: build that profile's real
+/// outbound connector, then send an HTTP request through it.
+async fn real_delay(profile: &Profile) -> Result<u32, String> {
+    let connector =
+        build_connector_with(profile, None, Arc::new(TrafficCounters::default()), None)?;
+    let result = measure_delay(connector.as_ref()).await;
+    connector.shutdown().await;
+    result
+}
+
+/// Send `GET /generate_204` through `connector` and time the response head.
+/// Only the head is read (capped at 16 KiB), so no body is downloaded and a
+/// bare TCP SYN is never reported as a tunnel delay.
+async fn measure_delay(connector: &dyn OutboundConnector) -> Result<u32, String> {
+    let target =
+        Target::new(DELAY_PROBE_HOST, DELAY_PROBE_PORT).map_err(|error| error.to_string())?;
+    let started = Instant::now();
+    let deadline = started + DELAY_PROBE_TIMEOUT;
+
+    let mut stream = timeout(delay_budget(deadline)?, connector.connect(&target))
+        .await
+        .map_err(|_| String::from("tunnel handshake timed out after 8 seconds"))?
+        .map_err(|error| format!("tunnel handshake failed: {error}"))?;
+
+    let request = format!(
+        "GET {DELAY_PROBE_PATH} HTTP/1.1\r\nHost: {DELAY_PROBE_HOST}\r\nUser-Agent: netrust/{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    timeout(
+        delay_budget(deadline)?,
+        stream.write_all(request.as_bytes()),
+    )
+    .await
+    .map_err(|_| String::from("tunnel write timed out after 8 seconds"))?
+    .map_err(|error| format!("tunnel write failed: {error}"))?;
+
+    let head = timeout(delay_budget(deadline)?, read_delay_head(&mut stream))
+        .await
+        .map_err(|_| String::from("HTTP response timed out after 8 seconds"))??;
+    let text = String::from_utf8_lossy(&head);
+    let status_line = text.lines().next().unwrap_or_default().trim();
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !matches!(code, 200 | 204) {
+        return Err(format!("probe target answered {status_line}"));
+    }
+    Ok(started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32)
+}
+
+fn delay_budget(deadline: Instant) -> Result<Duration, String> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(String::from("delay test timed out after 8 seconds"));
+    }
+    Ok(deadline - now)
+}
+
+async fn read_delay_head<S>(stream: &mut S) -> Result<Vec<u8>, String>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut head = Vec::with_capacity(512);
+    let mut chunk = [0u8; 512];
+    loop {
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|error| format!("HTTP response read failed: {error}"))?;
+        if read == 0 {
+            return Err(String::from(
+                "tunnel closed before the probe target answered",
+            ));
+        }
+        head.extend_from_slice(&chunk[..read]);
+        if head.windows(4).any(|window| window == b"\r\n\r\n") {
+            return Ok(head);
+        }
+        if head.len() >= MAX_DELAY_HEAD {
+            return Err(String::from("probe response headers exceeded 16 KiB"));
+        }
+    }
+}
+
 async fn run_host_batch(
     batch: u64,
     target: String,
     mode: crate::models::HostCheckMode,
+    proxy_port: u16,
     events: EventSender,
     mut cancel: tokio::sync::watch::Receiver<bool>,
 ) {
     let result = tokio::select! {
         _ = wait_for_probe_cancel(&mut cancel) => None,
-        result = host_checker::check_host(&target, mode) => Some(result),
+        result = host_checker::check_host(&target, mode, proxy_port) => Some(result),
     };
     let result = match result {
         Some(Ok(result)) => Ok(result),
@@ -643,6 +778,7 @@ async fn run_engine(
                     Some(EngineCommand::Connect {
                         profile,
                         mode,
+                        network,
                         sudo_password,
                     }) => {
                         probes.cancel_all().await;
@@ -661,6 +797,7 @@ async fn run_engine(
                             let result = prepare_route(
                                 *profile,
                                 mode,
+                                network,
                                 sudo_password,
                                 &task_events,
                             )
@@ -696,8 +833,11 @@ async fn run_engine(
                             batch,
                             target,
                             mode,
+                            proxy_port,
                         } => {
-                            probes.start_host(batch, target, mode, events.clone()).await;
+                            probes
+                                .start_host(batch, target, mode, proxy_port, events.clone())
+                                .await;
                         }
                         ProbeRequest::CancelProfileProbes => probes.cancel_profile().await,
                     },
@@ -798,9 +938,24 @@ async fn wait_for_tun_failure(
     }
 }
 
+fn enabled_label(enabled: bool) -> &'static str {
+    if enabled { "on" } else { "off" }
+}
+
+/// Map the connection's network snapshot onto the TUN runtime options.
+fn tun_options(network: NetworkOptions) -> tun_mode::TunOptions {
+    tun_mode::TunOptions {
+        socks_port: network.local_port,
+        dns_server: network.tun_dns,
+        bypass_lan: network.bypass_lan,
+        block_ipv6: network.block_ipv6_in_tun,
+    }
+}
+
 async fn prepare_route(
     profile: Profile,
     mode: ConnectionMode,
+    network: NetworkOptions,
     sudo_password: Option<String>,
     events: &EventSender,
 ) -> Result<PreparedRoute, PrepareError> {
@@ -816,6 +971,20 @@ async fn prepare_route(
             mode.label()
         ),
     );
+    if mode == ConnectionMode::Tun {
+        log(
+            events,
+            LogLevel::Info,
+            "NETWORK",
+            format!(
+                "TUN options: listener 127.0.0.1:{}, LAN bypass {}, IPv6 leak block {}, DNS {}.",
+                network.local_port,
+                enabled_label(network.bypass_lan),
+                enabled_label(network.block_ipv6_in_tun),
+                network.tun_dns
+            ),
+        );
+    }
 
     let mut profile = profile;
     let tun_server = if mode == ConnectionMode::Tun {
@@ -885,6 +1054,32 @@ async fn prepare_route(
         let events = events.clone();
         Arc::new(move |level, message| log(&events, level, "SSH", message)) as ssh_tunnel::LogSink
     });
+    if profile.mux_enabled {
+        if matches!(profile.transport, Transport::Grpc | Transport::Http2) {
+            log(
+                events,
+                LogLevel::Debug,
+                "MUX",
+                format!(
+                    "Mux skipped: the {} transport already multiplexes streams.",
+                    profile.transport.display()
+                ),
+            );
+        } else if !matches!(
+            profile.protocol,
+            Protocol::Vless | Protocol::Vmess | Protocol::Trojan | Protocol::Shadowsocks
+        ) {
+            log(
+                events,
+                LogLevel::Debug,
+                "MUX",
+                format!(
+                    "Mux is not available for {}; using single streams.",
+                    profile.protocol.label()
+                ),
+            );
+        }
+    }
     let connector = build_connector_with(&profile, outbound_bind, Arc::clone(&traffic), ssh_log)?;
     if profile.security == Security::Tls && profile.allow_insecure {
         log(
@@ -904,14 +1099,15 @@ async fn prepare_route(
         format!("Transport ready: {}.", connector.describe()),
     );
 
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", SOCKS5_PORT))
+    let local_port = network.local_port;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", local_port))
         .await
-        .map_err(|error| format!("cannot bind 127.0.0.1:{SOCKS5_PORT}: {error}"))?;
+        .map_err(|error| format!("cannot bind 127.0.0.1:{local_port}: {error}"))?;
     log(
         events,
         LogLevel::Info,
         "PROXY",
-        format!("Mixed SOCKS5/HTTP listener bound on 127.0.0.1:{SOCKS5_PORT}."),
+        format!("Mixed SOCKS5/HTTP listener bound on 127.0.0.1:{local_port}."),
     );
 
     // Probe the profile's own endpoint, never a third-party host: a sample
@@ -975,11 +1171,11 @@ async fn prepare_route(
                 log(events, LogLevel::Error, "TUN", message.clone());
                 return Err(PrepareError::Failed(message));
             };
-            tun_mode::start_privileged_worker(server_ip, SOCKS5_PORT, password, sink)
+            tun_mode::start_privileged_worker(server_ip, tun_options(network), password, sink)
                 .await
                 .map(tun_mode::TunSession::Privileged)
         } else {
-            tun_mode::start(server_ip, SOCKS5_PORT, sink)
+            tun_mode::start(server_ip, tun_options(network), sink)
                 .await
                 .map(tun_mode::TunSession::Direct)
                 .map_err(tun_mode::TunWorkerError::Failed)
@@ -1058,10 +1254,152 @@ fn build_connector_with(
             .map(|route| Arc::new(route) as Arc<dyn OutboundConnector>),
         Protocol::Http => build_http_connector(profile, bind_ip)
             .map(|route| Arc::new(route) as Arc<dyn OutboundConnector>),
-        Protocol::Trojan | Protocol::Shadowsocks => Err(format!(
-            "{} outbound is not implemented by the native engine",
+        Protocol::Trojan => build_trojan_connector(profile, bind_ip)
+            .map(|route| Arc::new(route) as Arc<dyn OutboundConnector>),
+        Protocol::Shadowsocks => build_shadowsocks_connector(profile, bind_ip)
+            .map(|route| Arc::new(route) as Arc<dyn OutboundConnector>),
+        // Slipstream profiles are modelled, imported, exported, and edited, but
+        // the DNS-framed QUIC transport is not wired into the engine yet.
+        // Fail loudly instead of silently downgrading to a different protocol.
+        Protocol::Slipstream | Protocol::SlipstreamSsh => Err(format!(
+            "Slipstream transport is not wired into the engine yet ({} profile)",
             profile.protocol.label()
         )),
+    }
+}
+
+/// Trojan owns its TLS handshake inside the adapter, so only `tcp` is valid.
+fn build_trojan_connector(
+    profile: &Profile,
+    bind_ip: Option<Ipv4Addr>,
+) -> Result<MeowRoute, String> {
+    if profile.transport != Transport::Tcp {
+        return Err(format!(
+            "Trojan only supports the tcp transport; {} is not supported",
+            profile.transport.label()
+        ));
+    }
+    let password = profile.credential.trim();
+    if password.is_empty() {
+        return Err(String::from("Trojan requires a password"));
+    }
+    let sni = effective_sni(profile);
+    if sni.trim().is_empty() {
+        return Err(String::from("Trojan requires a TLS server name"));
+    }
+    // `TrojanAdapter::new` builds its TLS layer with `expect`, so validate the
+    // same configuration here and return a readable error instead of panicking
+    // inside the adapter when the profile carries an unusable SNI.
+    let mut config = TlsConfig::new(sni.clone());
+    if profile.allow_insecure {
+        config.skip_cert_verify = true;
+    }
+    TlsLayer::new(&config).map_err(|error| format!("Trojan TLS configuration: {error}"))?;
+
+    let mut adapter = TrojanAdapter::new(
+        "netrust-trojan",
+        &profile.address,
+        profile.port,
+        password,
+        &sni,
+        profile.allow_insecure,
+        true,
+        dialer_for(bind_ip),
+    );
+    if let Some(options) = mux_options_for(profile) {
+        adapter = adapter.with_mux(options);
+    }
+    Ok(MeowRoute {
+        adapter: Arc::new(adapter),
+        label: String::from("Trojan tcp tls"),
+        handshake_limiter: Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY)),
+    })
+}
+
+/// Shadowsocks owns its AEAD cipher. The method lives in `username` and the
+/// password in `credential`, matching the `ss://` URI import/export format.
+fn build_shadowsocks_connector(
+    profile: &Profile,
+    bind_ip: Option<Ipv4Addr>,
+) -> Result<MeowRoute, String> {
+    if profile.transport != Transport::Tcp {
+        return Err(format!(
+            "Shadowsocks only supports the tcp transport; {} is not supported",
+            profile.transport.label()
+        ));
+    }
+    if profile.security != Security::None {
+        return Err(String::from(
+            "Shadowsocks does not use TLS; set the profile security to none",
+        ));
+    }
+    let method = profile.username.trim().to_ascii_lowercase();
+    if method.is_empty() {
+        return Err(String::from(
+            "Shadowsocks requires a cipher method, for example aes-256-gcm",
+        ));
+    }
+    if !crate::models::is_supported_shadowsocks_method(&method) {
+        return Err(format!(
+            "unsupported Shadowsocks method {method}; use an AEAD method such as aes-256-gcm"
+        ));
+    }
+    let password = profile.credential.as_str();
+    if password.is_empty() {
+        return Err(String::from("Shadowsocks requires a password"));
+    }
+    let mut adapter = ShadowsocksAdapter::new(
+        "netrust-ss",
+        &profile.address,
+        profile.port,
+        password,
+        &method,
+        true,
+        None,
+        None,
+        None,
+        dialer_for(bind_ip),
+    )
+    .map_err(|error| format!("Shadowsocks adapter: {error}"))?;
+    if let Some(options) = mux_options_for(profile) {
+        adapter = adapter.with_mux(options);
+    }
+    Ok(MeowRoute {
+        adapter: Arc::new(adapter),
+        label: format!("Shadowsocks tcp {method}"),
+        handshake_limiter: Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY)),
+    })
+}
+
+/// Build the mux options for a profile, or `None` when mux is off.
+///
+/// Transports that already multiplex (gRPC/HTTP2 streams carry many requests on
+/// one session) skip the extra layer: wrapping them would add a second mux over
+/// the first. That fallback is logged at debug level so the behaviour stays
+/// discoverable without adding noise to the info view.
+fn mux_options_for(profile: &Profile) -> Option<MuxOptions> {
+    if !profile.mux_enabled {
+        return None;
+    }
+    if matches!(profile.transport, Transport::Grpc | Transport::Http2) {
+        return None;
+    }
+    let concurrency = profile
+        .mux_concurrency
+        .clamp(1, crate::models::MAX_MUX_CONCURRENCY) as usize;
+    Some(MuxOptions {
+        max_connections: 1,
+        max_streams: concurrency,
+        min_streams: 1,
+        ..MuxOptions::default()
+    })
+}
+
+/// Direct dialer, or the physical-interface dialer while TUN mode is active.
+fn dialer_for(bind_ip: Option<Ipv4Addr>) -> Arc<dyn TcpDialer> {
+    match bind_ip {
+        Some(address) => Arc::new(PhysicalDialer::new(address)),
+        None => Arc::new(DirectDialer),
     }
 }
 
@@ -1070,9 +1408,15 @@ fn build_meow_connector(
     vless: bool,
     bind_ip: Option<Ipv4Addr>,
 ) -> Result<MeowRoute, String> {
-    if !matches!(profile.transport, Transport::Tcp | Transport::Ws) {
+    // Every supported transport is layered by `build_transport_chain`, so the
+    // protocol adapters only need to reject what they cannot carry. Trojan and
+    // Shadowsocks are handled by their own builders, which accept tcp only.
+    if !matches!(
+        profile.transport,
+        Transport::Tcp | Transport::Ws | Transport::Grpc | Transport::Http2
+    ) {
         return Err(format!(
-            "{} over {} is not supported; use tcp or ws",
+            "{} over {} is not supported",
             profile.protocol.label(),
             profile.transport.label()
         ));
@@ -1105,7 +1449,7 @@ fn build_meow_connector(
             }
             other => return Err(format!("unsupported VLESS flow: {other}")),
         };
-        let adapter = VlessAdapter::new(
+        let mut adapter = VlessAdapter::new(
             "netrust-vless",
             &profile.address,
             profile.port,
@@ -1115,13 +1459,16 @@ fn build_meow_connector(
             chain,
             dialer.clone(),
         );
+        if let Some(options) = mux_options_for(profile) {
+            adapter = adapter.with_mux(options);
+        }
         Ok(MeowRoute {
             adapter: Arc::new(adapter),
             label,
             handshake_limiter: Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY)),
         })
     } else {
-        let adapter = VmessAdapter::new(
+        let mut adapter = VmessAdapter::new(
             "netrust-vmess",
             &profile.address,
             profile.port,
@@ -1131,11 +1478,31 @@ fn build_meow_connector(
             chain,
             dialer.clone(),
         );
+        if let Some(options) = mux_options_for(profile) {
+            adapter = adapter.with_mux(options);
+        }
         Ok(MeowRoute {
             adapter: Arc::new(adapter),
             label,
             handshake_limiter: Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY)),
         })
+    }
+}
+
+/// `:authority` / `Host` value for the gRPC and h2 transports: the configured
+/// virtual host, then SNI, then the server address.
+fn transport_authority(profile: &Profile) -> String {
+    let host = if !profile.host.trim().is_empty() {
+        profile.host.trim()
+    } else if !profile.sni.trim().is_empty() {
+        profile.sni.trim()
+    } else {
+        profile.address.trim()
+    };
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
     }
 }
 
@@ -1171,6 +1538,36 @@ fn build_transport_chain(profile: &Profile) -> Result<TransportChain, String> {
 
         let layer = TlsLayer::new(&config).map_err(|error| format!("TLS layer: {error}"))?;
         chain.push(Box::new(layer));
+    }
+
+    // gRPC and plain HTTP/2 tunnel the protocol stream inside HTTP/2, so they
+    // are layered after TLS exactly like WebSocket.
+    if profile.transport == Transport::Grpc {
+        let service_name = profile.path.trim();
+        let service_name = if service_name.is_empty() {
+            String::from("GunService")
+        } else {
+            service_name.trim_matches('/').to_owned()
+        };
+        let authority = transport_authority(profile);
+        chain.push(Box::new(GrpcLayer::new(GrpcConfig {
+            service_name,
+            authority,
+        })));
+    }
+    if profile.transport == Transport::Http2 {
+        let path = profile.path.trim();
+        let path = if path.is_empty() {
+            String::from("/")
+        } else if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/{path}")
+        };
+        chain.push(Box::new(H2Layer::new(H2Config {
+            path,
+            hosts: vec![transport_authority(profile)],
+        })));
     }
 
     if profile.transport == Transport::Ws {
@@ -2131,6 +2528,45 @@ mod tests {
     }
 
     #[test]
+    fn blocked_destinations_are_never_routed_to_the_upstream() {
+        for host in [
+            "224.0.0.251",
+            "239.255.255.250",
+            "255.255.255.255",
+            "169.254.1.1",
+            "127.0.0.1",
+            "127.10.20.30",
+            "0.0.0.0",
+        ] {
+            let target = Target::new(host, 5353).expect("ipv4 literal");
+            assert!(target.is_local_only(), "{host} must be blocked");
+        }
+        for host in ["ff02::fb", "ff02::1", "fe80::1", "::1", "::"] {
+            let target = Target::new(host, 5353).expect("ipv6 literal");
+            assert!(target.is_local_only(), "{host} must be blocked");
+        }
+        assert!(
+            Target::new("localhost", 80)
+                .expect("localhost")
+                .is_local_only()
+        );
+        assert!(
+            Target::new("LocalHost", 80)
+                .expect("localhost")
+                .is_local_only()
+        );
+        for host in [
+            "1.1.1.1",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+            "example.com",
+        ] {
+            let target = Target::new(host, 443).expect("routable target");
+            assert!(!target.is_local_only(), "{host} must stay routable");
+        }
+    }
+
+    #[test]
     fn target_rejects_bad_input() {
         assert!(Target::new("", 443).is_err());
         assert!(Target::new("example.com", 0).is_err());
@@ -2273,6 +2709,194 @@ mod tests {
             .err()
             .expect("vision without tls");
         assert!(error.contains("tls or reality"));
+    }
+
+    /// Connector that ignores the probe target and dials a local HTTP server,
+    /// standing in for a fully established tunnel.
+    struct LocalHttpConnector(std::net::SocketAddr);
+
+    #[async_trait]
+    impl OutboundConnector for LocalHttpConnector {
+        async fn connect(&self, _target: &Target) -> Result<BoxedStream, ConnectError> {
+            let stream = TcpStream::connect(self.0)
+                .await
+                .map_err(|error| ConnectError::new("local mock", error.to_string()))?;
+            Ok(Box::new(stream))
+        }
+
+        fn describe(&self) -> String {
+            String::from("local mock tunnel")
+        }
+    }
+
+    async fn mock_http_server(response: &'static [u8]) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock server bind");
+        let address = listener.local_addr().expect("mock server address");
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut request = [0u8; 1024];
+                let _ = socket.read(&mut request).await;
+                let _ = socket.write_all(response).await;
+            }
+        });
+        address
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_delay_measures_a_204_through_the_tunnel() {
+        let address = mock_http_server(
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        let delay = measure_delay(&LocalHttpConnector(address))
+            .await
+            .expect("a 204 reply must count as a successful end-to-end measurement");
+        assert!(delay < 5_000, "measured delay was {delay} ms");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn real_delay_reports_http_status_and_handshake_failures() {
+        let address =
+            mock_http_server(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        let error = measure_delay(&LocalHttpConnector(address))
+            .await
+            .expect_err("a 503 reply must not count as latency");
+        assert!(error.contains("503"), "{error}");
+
+        struct FailingConnector;
+
+        #[async_trait]
+        impl OutboundConnector for FailingConnector {
+            async fn connect(&self, _target: &Target) -> Result<BoxedStream, ConnectError> {
+                Err(ConnectError::new(
+                    "protocol handshake",
+                    "credentials rejected",
+                ))
+            }
+
+            fn describe(&self) -> String {
+                String::from("failing tunnel")
+            }
+        }
+
+        let error = measure_delay(&FailingConnector)
+            .await
+            .expect_err("a failed handshake must not report a delay");
+        assert!(error.contains("handshake"), "{error}");
+    }
+
+    #[test]
+    fn trojan_and_shadowsocks_connectors_build() {
+        let mut trojan = Profile::new(11, Protocol::Trojan, "Trojan", "trojan.example.com", 443);
+        trojan.credential = String::from("secret");
+        trojan.security = Security::Tls;
+        trojan.sni = String::from("trojan.example.com");
+        let connector = build_connector(&trojan, None).expect("trojan connector should build");
+        assert_eq!(connector.describe(), "Trojan tcp tls");
+
+        let mut ss = Profile::new(12, Protocol::Shadowsocks, "SS", "ss.example.com", 8388);
+        ss.username = String::from("aes-256-gcm");
+        ss.credential = String::from("secret");
+        let connector = build_connector(&ss, None).expect("shadowsocks connector should build");
+        assert_eq!(connector.describe(), "Shadowsocks tcp aes-256-gcm");
+
+        // The TUN-mode physical dialer path must build as well.
+        let pinned = build_connector(&ss, Some(Ipv4Addr::new(192, 0, 2, 10)))
+            .expect("shadowsocks connector should build with a bound dialer");
+        assert!(pinned.describe().contains("Shadowsocks"));
+    }
+
+    #[test]
+    fn trojan_and_shadowsocks_reject_unsupported_configurations() {
+        let mut trojan = Profile::new(13, Protocol::Trojan, "Trojan", "trojan.example.com", 443);
+        trojan.credential = String::from("secret");
+        trojan.transport = Transport::Ws;
+        let error = build_connector(&trojan, None)
+            .err()
+            .expect("trojan over ws must be rejected");
+        assert!(error.contains("tcp"), "{error}");
+
+        trojan.transport = Transport::Tcp;
+        trojan.credential.clear();
+        let error = build_connector(&trojan, None)
+            .err()
+            .expect("trojan without a password must be rejected");
+        assert!(error.contains("password"), "{error}");
+
+        let mut ss = Profile::new(14, Protocol::Shadowsocks, "SS", "ss.example.com", 8388);
+        ss.username = String::from("aes-256-gcm");
+        ss.credential = String::from("secret");
+        ss.transport = Transport::Grpc;
+        let error = build_connector(&ss, None)
+            .err()
+            .expect("shadowsocks over grpc must be rejected");
+        assert!(error.contains("tcp"), "{error}");
+
+        ss.transport = Transport::Tcp;
+        ss.security = Security::Tls;
+        let error = build_connector(&ss, None)
+            .err()
+            .expect("shadowsocks with tls must be rejected");
+        assert!(error.contains("does not use TLS"), "{error}");
+
+        ss.security = Security::None;
+        ss.username = String::from("rc4-md5");
+        let error = build_connector(&ss, None)
+            .err()
+            .expect("an unknown cipher must be rejected");
+        assert!(error.contains("unsupported Shadowsocks method"), "{error}");
+
+        ss.username = String::from("aes-256-gcm");
+        ss.credential.clear();
+        let error = build_connector(&ss, None)
+            .err()
+            .expect("shadowsocks without a password must be rejected");
+        assert!(error.contains("password"), "{error}");
+    }
+
+    #[test]
+    fn mux_options_apply_to_meow_adapters_and_skip_multiplexed_transports() {
+        let mut vless = Profile::new(41, Protocol::Vless, "M", "m.example.com", 443);
+        vless.credential = String::from("b831381d-6324-4d53-ad4f-8cda48b30811");
+        vless.security = Security::Tls;
+        vless.mux_enabled = true;
+        vless.mux_concurrency = 24;
+        let options = mux_options_for(&vless).expect("mux options for vlss");
+        assert_eq!(options.max_streams, 24);
+        assert_eq!(options.max_connections, 1);
+        let connector = build_connector(&vless, None).expect("muxed vless builds");
+        assert!(connector.describe().contains("VLESS"));
+
+        // gRPC already multiplexes: mux is skipped instead of layered twice.
+        let mut grpc = vless.clone();
+        grpc.transport = Transport::Grpc;
+        assert!(
+            mux_options_for(&grpc).is_none(),
+            "grpc must not stack a second mux layer"
+        );
+
+        // Out-of-range concurrency is clamped in both directions.
+        let mut clamped = vless.clone();
+        clamped.mux_concurrency = 0;
+        assert_eq!(mux_options_for(&clamped).expect("clamped").max_streams, 1);
+
+        // Mux is available for every meow-backed protocol.
+        for (protocol, credential) in [
+            (Protocol::Vmess, "4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42"),
+            (Protocol::Trojan, "secret"),
+        ] {
+            let mut profile = Profile::new(42, protocol, "P", "p.example.com", 443);
+            profile.credential = String::from(credential);
+            profile.mux_enabled = true;
+            assert!(
+                build_connector(&profile, None).is_ok(),
+                "{} with mux should build",
+                protocol.label()
+            );
+        }
     }
 
     #[test]

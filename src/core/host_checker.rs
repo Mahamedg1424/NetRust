@@ -14,7 +14,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 use url::Url;
 
-use crate::models::{HostCheckMode, HostCheckResult, SOCKS5_PORT};
+use crate::models::{HostCheckMode, HostCheckResult};
 
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HTTP_HEAD: usize = 16 * 1024;
@@ -38,46 +38,26 @@ impl fmt::Display for ProbeError {
 
 impl std::error::Error for ProbeError {}
 
-/// Measure a real TCP handshake to `host:port`.
-pub async fn tcp_latency(host: &str, port: u16) -> Result<u32, ProbeError> {
-    let host = unbracket(host.trim());
-    if host.is_empty() {
-        return Err(ProbeError::Failed(String::from("empty probe host")));
-    }
-    if port == 0 {
-        return Err(ProbeError::Failed(String::from("probe port is zero")));
-    }
-    let started = Instant::now();
-    let deadline = started + PROBE_TIMEOUT;
-    let stream = connect_tcp(host, port, deadline).await?;
-    stream
-        .set_nodelay(true)
-        .map_err(|error| ProbeError::Failed(format!("TCP_NODELAY failed: {error}")))?;
-    Ok(elapsed_ms(started))
-}
-
 /// Resolve a URL (or bare host) and execute a real HTTP HEAD request.
-pub async fn check_host(target: &str, mode: HostCheckMode) -> Result<HostCheckResult, ProbeError> {
+pub async fn check_host(
+    target: &str,
+    mode: HostCheckMode,
+    proxy_port: u16,
+) -> Result<HostCheckResult, ProbeError> {
     let parsed = parse_target(target)?;
     let deadline = Instant::now() + PROBE_TIMEOUT;
     let started = Instant::now();
-    let mut stream = open_stream(&parsed, mode, deadline).await?;
+    let mut response = request_once(&parsed, mode, proxy_port, "HEAD", deadline).await?;
 
-    let response = if parsed.tls {
-        let config = TlsConfig::new(parsed.host.clone());
-        let layer = TlsLayer::new(&config)
-            .map_err(|error| ProbeError::Failed(format!("TLS setup failed: {error}")))?;
-        let budget = remaining(deadline)?;
-        let mut tls = timeout(budget, layer.connect_typed(stream))
-            .await
-            .map_err(|_| ProbeError::Timeout)?
-            .map_err(|error| {
-                ProbeError::Failed(format!("TLS handshake failed: {}", error.into_transport()))
-            })?;
-        request_head(&mut tls, &parsed, deadline).await?
-    } else {
-        request_head(&mut stream, &parsed, deadline).await?
-    };
+    // `HEAD` is only a preflight: some valid hosts answer 405 or 501 for it.
+    // Retry once with GET on a fresh connection and a fresh budget, then read
+    // the headers only, so a large body is never downloaded.
+    if matches!(response.status, 405 | 501) {
+        let retry_deadline = Instant::now() + PROBE_TIMEOUT;
+        if let Ok(retried) = request_once(&parsed, mode, proxy_port, "GET", retry_deadline).await {
+            response = retried;
+        }
+    }
 
     Ok(HostCheckResult {
         target: target.trim().to_owned(),
@@ -205,18 +185,19 @@ async fn connect_tcp(host: &str, port: u16, deadline: Instant) -> Result<TcpStre
 async fn open_stream(
     target: &CheckTarget,
     mode: HostCheckMode,
+    proxy_port: u16,
     deadline: Instant,
 ) -> Result<TcpStream, ProbeError> {
     let (host, port) = match mode {
         HostCheckMode::Direct => (target.host.as_str(), target.port),
-        HostCheckMode::ActiveProxy => ("127.0.0.1", SOCKS5_PORT),
+        HostCheckMode::ActiveProxy => ("127.0.0.1", proxy_port),
     };
     let mut stream = match connect_tcp(host, port, deadline).await {
         Ok(stream) => stream,
         Err(ProbeError::Timeout) => return Err(ProbeError::Timeout),
         Err(error) if mode == HostCheckMode::ActiveProxy => {
             return Err(ProbeError::Failed(format!(
-                "active proxy is not listening on 127.0.0.1:{SOCKS5_PORT}: {error}"
+                "active proxy is not listening on 127.0.0.1:{proxy_port}: {error}"
             )));
         }
         Err(error) => return Err(error),
@@ -246,16 +227,44 @@ async fn open_stream(
     Ok(stream)
 }
 
+/// Perform one HTTP probe over a fresh connection (TLS when the target asks
+/// for it) and return only the parsed response head.
+async fn request_once(
+    target: &CheckTarget,
+    mode: HostCheckMode,
+    proxy_port: u16,
+    method: &str,
+    deadline: Instant,
+) -> Result<HttpResponse, ProbeError> {
+    let mut stream = open_stream(target, mode, proxy_port, deadline).await?;
+    if target.tls {
+        let config = TlsConfig::new(target.host.clone());
+        let layer = TlsLayer::new(&config)
+            .map_err(|error| ProbeError::Failed(format!("TLS setup failed: {error}")))?;
+        let budget = remaining(deadline)?;
+        let mut tls = timeout(budget, layer.connect_typed(stream))
+            .await
+            .map_err(|_| ProbeError::Timeout)?
+            .map_err(|error| {
+                ProbeError::Failed(format!("TLS handshake failed: {}", error.into_transport()))
+            })?;
+        request_head(&mut tls, target, method, deadline).await
+    } else {
+        request_head(&mut stream, target, method, deadline).await
+    }
+}
+
 async fn request_head<S>(
     stream: &mut S,
     target: &CheckTarget,
+    method: &str,
     deadline: Instant,
 ) -> Result<HttpResponse, ProbeError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let request = format!(
-        "HEAD {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: netrust/{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: netrust/{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
         target.path,
         target.host_header(),
         env!("CARGO_PKG_VERSION")
@@ -373,12 +382,6 @@ fn elapsed_ms(started: Instant) -> u32 {
     u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)
 }
 
-fn unbracket(host: &str) -> &str {
-    host.strip_prefix('[')
-        .and_then(|value| value.strip_suffix(']'))
-        .unwrap_or(host)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,15 +424,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tcp_latency_reaches_a_local_listener() {
+    async fn host_check_retries_head_with_get_on_405() {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
         let port = listener.local_addr().expect("addr").port();
-        let accept = tokio::spawn(async move {
-            let _ = listener.accept().await;
+        let server = tokio::spawn(async move {
+            let mut methods = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 512];
+                loop {
+                    let read = stream.read(&mut chunk).await.expect("read");
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let first_line = String::from_utf8_lossy(&request)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_owned();
+                methods.push(first_line.clone());
+                let reply: &[u8] = if first_line.starts_with("HEAD ") {
+                    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n"
+                } else {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nX-Probe: get\r\n\r\n"
+                };
+                stream.write_all(reply).await.expect("write");
+            }
+            methods
         });
-        let latency = tcp_latency("127.0.0.1", port).await.expect("latency");
-        assert!(latency < 5_000);
-        accept.await.expect("accept task");
+        let result = check_host(
+            &format!("http://127.0.0.1:{port}/health"),
+            HostCheckMode::Direct,
+            0,
+        )
+        .await
+        .expect("check should succeed after the GET retry");
+        assert_eq!(result.status, 200);
+        assert!(
+            result
+                .headers
+                .iter()
+                .any(|(name, value)| name == "x-probe" && value == "get"),
+            "headers were {:?}",
+            result.headers
+        );
+        let methods = server.await.expect("server task");
+        assert_eq!(methods.len(), 2, "exactly one retry: {methods:?}");
+        assert!(methods[0].starts_with("HEAD /health"));
+        assert!(methods[1].starts_with("GET /health"));
     }
 
     #[tokio::test]
@@ -458,6 +506,7 @@ mod tests {
         let result = check_host(
             &format!("http://127.0.0.1:{port}/health"),
             HostCheckMode::Direct,
+            0,
         )
         .await
         .expect("host check");

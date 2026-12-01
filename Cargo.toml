@@ -1,6 +1,6 @@
 [package]
 name = "netrust"
-version = "0.1.0"
+version = "0.22.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Cross-platform desktop network client for Linux and Windows"
@@ -14,14 +14,21 @@ meow-proxy = { version = "0.30", default-features = false, features = [
     "vless",
     "vless-vision",
     "mux",
+    "ss",
+    "trojan",
     "vmess",
 ] }
 meow-transport = { version = "0.30", default-features = false, features = [
+    "grpc",
+    "h2",
     "tls",
     "ws",
     "reality",
 ] }
 percent-encoding = "2.3"
+# Matrix-only QR encoder for the profile export modal. No image codec is
+# compiled: the matrix is painted directly with egui.
+qrcode = { version = "0.14", default-features = false }
 russh-extra = { version = "0.1", default-features = false, features = [
     "client",
     "known-hosts",
@@ -61,7 +68,14 @@ url = "2.5"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# StatusNotifierItem tray over D-Bus; works on KDE and on GNOME/Wayland with
+# an AppIndicator host extension.
+ksni = { version = "0.2", default-features = false }
+
 [target.'cfg(windows)'.dependencies]
+# Native Win32 notification-area icon.
+tray-icon = "0.19"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",

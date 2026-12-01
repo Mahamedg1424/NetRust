@@ -5,7 +5,9 @@
 //! `spawn_blocking` boundary.
 
 pub mod host_checker;
+pub mod instance;
 pub mod proxy_server;
+pub mod slipstream;
 pub mod ssh_tunnel;
 pub mod system_proxy;
 pub mod tun_mode;

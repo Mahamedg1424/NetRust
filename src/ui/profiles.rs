@@ -3,22 +3,34 @@
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, Frame, Id, Layout, Margin, Response, RichText, Stroke, Ui,
-    vec2,
+    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Rect, Response,
+    RichText, Sense, Stroke, Ui, pos2, vec2,
 };
 
 use crate::models::{
-    AppState, Page, ProbeOutcome, Profile, ProfileEditor, Protocol, Security, Transport,
-    normalize_connection_id,
+    AppState, ConnectionStatus, Page, ProbeOutcome, Profile, ProfileEditor, Protocol, Security,
+    ToastKind, Transport, normalize_connection_id,
 };
 use crate::ui::{
     ACCENT, ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, BORDER, CARD, CARD_ALT, CHECK, CLIPBOARD_TEXT,
-    CYAN, FAINT, GLOBE, GREEN, MUTED, PLUS, POWER, RED, TEXT, TRASH, WRENCH, X, card, chip,
-    danger_button, empty_state, field_label, icon_text, multiline_input, page_heading_with_icon,
-    primary_button, protocol_badge, search_input, secondary_button, secret_input, text_input,
+    COPY, CYAN, FAINT, GLOBE, GREEN, MUTED, PLUS, POWER, PURPLE, QR_CODE, RED, TEXT, TRASH, WRENCH,
+    X, card, chip, danger_button, empty_state, field_label, icon_text, multiline_input,
+    page_heading_with_icon, primary_button, protocol_badge, search_input, secondary_button,
+    secret_input, text_input,
 };
 
 pub fn show(ui: &mut Ui, state: &mut AppState) {
+    egui::ScrollArea::vertical()
+        .id_salt("profiles_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            show_inner(ui, state);
+            ui.add_space(12.0);
+        });
+}
+
+fn show_inner(ui: &mut Ui, state: &mut AppState) {
     ui.horizontal(|ui| {
         page_heading_with_icon(
             ui,
@@ -74,14 +86,42 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
             });
     }
 
-    ui.add_space(18.0);
+    ui.add_space(16.0);
     if state.profiles.is_empty() {
         card(ui, |ui| {
-            empty_state(
-                ui,
-                "No saved profiles",
-                "Create a profile or copy a supported URI and use Import from Clipboard.",
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(GLOBE).size(11.0).color(ACCENT_BRIGHT));
+                field_label(ui, "QUICK START");
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("No saved profiles yet")
+                    .size(17.0)
+                    .strong()
+                    .color(TEXT),
             );
+            ui.label(
+                RichText::new(
+                    "Copy a vless, vmess, trojan, ss, ssh, socks5, or http URI and import it, or build a profile by hand.",
+                )
+                .size(11.5)
+                .color(MUTED),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if secondary_button(ui, icon_text(CLIPBOARD_TEXT, "Import from Clipboard"))
+                    .clicked()
+                {
+                    state.request_clipboard_import();
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                }
+                ui.add_space(8.0);
+                if primary_button(ui, icon_text(PLUS, "Create Profile")).clicked() {
+                    let id = state.allocate_profile_id();
+                    state.editor = Some(ProfileEditor::new(id));
+                }
+            });
         });
         return;
     }
@@ -91,9 +131,9 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
         ui.horizontal(|ui| {
             ui.label(RichText::new(GLOBE).size(11.0).color(ACCENT_BRIGHT));
             field_label(ui, "SAVED PROFILES");
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             ui.allocate_ui_with_layout(
-                vec2(260.0, 30.0),
+                vec2(250.0, 30.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     search_input(
@@ -120,14 +160,38 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
             );
         } else {
             for (index, profile) in filtered.iter().enumerate() {
-                profile_row(ui, state, profile);
+                let row = profile_row(ui, state, profile);
+                debug_assert!(
+                    !row.identity.intersects(row.actions)
+                        && row.card.contains_rect(row.identity)
+                        && row.card.contains_rect(row.actions),
+                    "profile row geometry escaped its card: card {:?}, identity {:?}, actions {:?}",
+                    row.card,
+                    row.identity,
+                    row.actions
+                );
                 if index + 1 < filtered.len() {
-                    ui.add_space(7.0);
+                    ui.add_space(6.0);
                 }
             }
         }
     });
 }
+
+/// Inner padding of a profile row card (14 horizontal, 12 vertical).
+const PROFILE_ROW_PADDING: Margin = Margin::symmetric(14, 12);
+/// Height shared by both row zones: two identity lines with the 28 px action
+/// zone vertically centred inside. Fixing it on both sides keeps the zones
+/// aligned to the same baseline and stops the card from growing.
+const PROFILE_ROW_CONTENT_HEIGHT: f32 = 50.0;
+/// Height shared by every row action and the latency pill.
+const ROW_ACTION_HEIGHT: f32 = 28.0;
+/// Horizontal space reserved for the right-hand action zone.
+const PROFILE_ROW_ACTIONS_WIDTH: f32 = 430.0;
+/// Minimum width the identity zone keeps before the action zone shrinks.
+const PROFILE_ROW_MIN_IDENTITY: f32 = 220.0;
+/// Gap between the identity and action zones.
+const PROFILE_ROW_GAP: f32 = 12.0;
 
 /// Cached filtered rows. Rebuilding is keyed by the search text and a
 /// monotonic profile revision, so typing and editing stay O(n) while normal
@@ -135,7 +199,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
 ///
 /// Rows hold only the fields the list renders. The full `Profile` (with its
 /// credentials, tags, and protocol options) is looked up from the store only
-/// when the user opens the editor, so a repaint never clones the whole list.
+/// when a row action needs it, so a repaint never clones the whole list.
 #[derive(Clone)]
 struct FilterCache {
     raw_query: String,
@@ -219,141 +283,362 @@ fn profile_matches(profile: &Profile, query: &str) -> bool {
     haystack.contains(query)
 }
 
-fn profile_row(ui: &mut Ui, state: &mut AppState, profile: &ProfileRow) {
+/// Geometry of one rendered row, returned so layout tests can assert that the
+/// identity zone and the action zone never overlap.
+#[derive(Clone, Copy, Debug)]
+struct RowLayout {
+    card: Rect,
+    identity: Rect,
+    actions: Rect,
+}
+
+impl Default for RowLayout {
+    fn default() -> Self {
+        Self {
+            card: Rect::NOTHING,
+            identity: Rect::NOTHING,
+            actions: Rect::NOTHING,
+        }
+    }
+}
+
+/// One profile row in two balanced zones: identity on the left, a
+/// right-aligned and vertically centred action zone on the right.
+fn profile_row(ui: &mut Ui, state: &mut AppState, profile: &ProfileRow) -> RowLayout {
+    let active = state.active_profile_id() == Some(profile.id);
     let selected = state.selected_profile_id == Some(profile.id);
-    let fill = if selected { CARD_ALT } else { CARD };
-    let stroke = if selected {
-        Stroke::new(1.0, ACCENT.gamma_multiply(0.45))
+    let fill = if active {
+        GREEN.gamma_multiply(0.07)
+    } else if selected {
+        CARD_ALT
+    } else {
+        CARD
+    };
+    let stroke_color = if active { GREEN } else { ACCENT };
+    let stroke = if active || selected {
+        Stroke::new(1.0, stroke_color.gamma_multiply(0.42))
     } else {
         Stroke::new(1.0, BORDER)
     };
-    Frame::new()
+
+    let mut identity_rect = Rect::NOTHING;
+    let mut actions_rect = Rect::NOTHING;
+    let card = Frame::new()
         .fill(fill)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(12))
+        .inner_margin(PROFILE_ROW_PADDING)
         .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let total = ui.available_width();
+            // Reserve a fixed action zone so the identity column keeps the same
+            // width on every row, and keep a sane minimum for the identity when
+            // the window is narrow.
+            let actions_width =
+                PROFILE_ROW_ACTIONS_WIDTH.min((total - PROFILE_ROW_MIN_IDENTITY).max(200.0));
+            let identity_width = (total - actions_width - PROFILE_ROW_GAP).max(120.0);
             ui.horizontal(|ui| {
-                protocol_badge(ui, profile.protocol);
-                ui.add_space(2.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
-                    ui.horizontal(|ui| {
-                        let title = if profile.name.trim().is_empty() {
-                            profile.endpoint.as_str()
-                        } else {
-                            profile.name.as_str()
-                        };
-                        ui.label(RichText::new(title).size(14.5).strong().color(TEXT));
-                        if selected {
-                            chip(ui, "SELECTED", GREEN);
-                        }
-                    });
-                    ui.label(
-                        RichText::new(profile.endpoint.as_str())
-                            .monospace()
-                            .size(10.5)
-                            .color(MUTED),
-                    )
-                    .on_hover_text(profile.summary.as_str());
+                // Both zones share one fixed height so they align to the same
+                // baseline: the identity column is a top-down stack of two
+                // lines, and the action zone fills the remaining width and
+                // right-aligns its 28 px buttons, centred vertically.
+                let identity = ui.allocate_ui_with_layout(
+                    vec2(identity_width, PROFILE_ROW_CONTENT_HEIGHT),
+                    Layout::top_down(Align::Min),
+                    |ui| identity_zone(ui, profile, active, selected),
+                );
+                identity_rect = identity.response.rect;
+                let actions = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.set_min_height(PROFILE_ROW_CONTENT_HEIGHT);
+                    actions_zone(ui, state, profile, active);
+                    ui.min_rect()
                 });
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if row_button(ui, &icon_text(TRASH, "Delete"), false, true).clicked() {
-                        state.delete_confirm = Some(profile.id);
-                    }
-                    if row_button(ui, &icon_text(WRENCH, "Edit"), false, false).clicked() {
-                        // Copy the full profile only for the editor, never per frame.
-                        if let Some(full) =
-                            state.profiles.iter().find(|entry| entry.id == profile.id)
-                        {
-                            state.editor = Some(ProfileEditor::existing(full.clone()));
-                        }
-                    }
-                    if row_button(ui, &icon_text(POWER, "Connect"), true, false).clicked() {
-                        state.select_profile(profile.id);
-                        state.page = Page::Home;
-                        state.start_connection();
-                    }
-                    latency_badge(
-                        ui,
-                        state.ping_all.results.get(&profile.id),
-                        state.ping_all.in_progress,
-                    );
-                    chip(
-                        ui,
-                        profile.security.display(),
-                        security_color(profile.security),
-                    );
-                    if profile.security == Security::Tls && profile.allow_insecure {
-                        chip(ui, "INSECURE", AMBER);
-                    }
-                    chip(ui, profile.transport.display(), CYAN);
-                });
+                actions_rect = actions.inner;
             });
-        });
+        })
+        .response
+        .rect;
+    RowLayout {
+        card,
+        identity: identity_rect,
+        actions: actions_rect,
+    }
 }
 
-fn row_button(ui: &mut Ui, text: &str, primary: bool, danger: bool) -> Response {
-    let (fill, color, stroke) = if danger {
-        (
-            RED.gamma_multiply(0.09),
-            RED,
-            Stroke::new(1.0, RED.gamma_multiply(0.28)),
+/// Left zone: protocol pill, title, and state badge on row one; endpoint and
+/// transport/security tags on row two. Both rows truncate instead of widening
+/// the card.
+fn identity_zone(ui: &mut Ui, profile: &ProfileRow, active: bool, selected: bool) {
+    // Fill the shared row height so the action zone's vertical centring lines
+    // up with this column, and so the card never gains dead bottom space.
+    ui.set_min_height(PROFILE_ROW_CONTENT_HEIGHT);
+    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+    ui.horizontal(|ui| {
+        protocol_badge(ui, profile.protocol);
+        ui.add_space(2.0);
+        let title = if profile.name.trim().is_empty() {
+            profile.endpoint.as_str()
+        } else {
+            profile.name.as_str()
+        };
+        ui.add(egui::Label::new(RichText::new(title).size(13.5).strong().color(TEXT)).truncate());
+        if active {
+            chip(ui, "ACTIVE", GREEN);
+        } else if selected {
+            chip(ui, "SELECTED", ACCENT_BRIGHT);
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::Label::new(
+                RichText::new(profile.endpoint.as_str())
+                    .monospace()
+                    .size(10.5)
+                    .color(MUTED),
+            )
+            .truncate(),
         )
-    } else if primary {
-        (ACCENT, Color32::WHITE, Stroke::new(1.0, ACCENT_BRIGHT))
-    } else {
-        (CARD_ALT, TEXT, Stroke::new(1.0, BORDER))
-    };
-    ui.add(
-        egui::Button::new(RichText::new(text).size(11.5).strong().color(color))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(7))
-            .min_size(vec2(68.0, 30.0)),
-    )
+        .on_hover_text(profile.summary.as_str());
+        chip(ui, profile.transport.display(), CYAN);
+        chip(
+            ui,
+            profile.security.display(),
+            security_color(profile.security),
+        );
+        if profile.allow_insecure {
+            chip(ui, "INSECURE", AMBER);
+        }
+    });
 }
 
-fn latency_badge(ui: &mut Ui, outcome: Option<&ProbeOutcome>, testing: bool) {
+/// Right zone: latency pill then the action buttons, right-aligned and
+/// vertically centred. Children are added in reverse because the layout runs
+/// right-to-left; the on-screen order is latency, Ping, URI, QR, Connect/Edit,
+/// Delete.
+fn actions_zone(ui: &mut Ui, state: &mut AppState, profile: &ProfileRow, active: bool) {
+    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+    ui.spacing_mut().button_padding = vec2(8.0, 3.0);
+    ui.spacing_mut().interact_size.y = ROW_ACTION_HEIGHT;
+
+    if row_action(ui, TRASH, None, "Delete profile", ButtonTone::Danger).clicked() {
+        state.delete_confirm = Some(profile.id);
+    }
+    if row_action(ui, WRENCH, None, "Edit profile", ButtonTone::Neutral).clicked()
+        && let Some(full) = state.profiles.iter().find(|entry| entry.id == profile.id)
+    {
+        state.editor = Some(ProfileEditor::existing(full.clone()));
+    }
+    // The active row must offer the matching action: a connected profile shows
+    // Disconnect, never Connect.
+    if active {
+        if row_action(
+            ui,
+            POWER,
+            Some("Disconnect"),
+            "Stop the tunnel",
+            ButtonTone::Stop,
+        )
+        .clicked()
+        {
+            state.stop_connection();
+        }
+    } else if state.status == ConnectionStatus::Disconnected {
+        if row_action(
+            ui,
+            POWER,
+            Some("Connect"),
+            "Start this profile",
+            ButtonTone::Primary,
+        )
+        .clicked()
+        {
+            state.select_profile(profile.id);
+            state.page = Page::Home;
+            state.start_connection();
+        }
+    } else {
+        ui.add_enabled(
+            false,
+            action_button(POWER, Some("Connect"), ButtonTone::Neutral),
+        )
+        .on_disabled_hover_text("Stop the current tunnel before switching profiles");
+    }
+
+    let mut copy = false;
+    let mut show_qr = false;
+    if row_action(
+        ui,
+        QR_CODE,
+        Some("QR"),
+        "Show the profile QR code",
+        ButtonTone::Neutral,
+    )
+    .clicked()
+    {
+        show_qr = true;
+    }
+    if row_action(ui, COPY, None, "Copy URI", ButtonTone::Neutral).clicked() {
+        copy = true;
+    }
+    let testing = state.ping_all.in_progress && !state.ping_all.results.contains_key(&profile.id);
+    if row_action(
+        ui,
+        ARROW_CLOCKWISE,
+        Some("Ping"),
+        "Measure the TCP handshake",
+        ButtonTone::Neutral,
+    )
+    .clicked()
+    {
+        state.select_profile(profile.id);
+        state.start_ping();
+    }
+    latency_pill(
+        ui,
+        state.ping_all.results.get(&profile.id),
+        state.ping_all.in_progress || testing,
+    );
+
+    if copy {
+        copy_uri(ui, state, profile.id);
+    }
+    if show_qr {
+        open_qr(state, profile.id);
+    }
+}
+
+/// Fixed-height row action. `label` adds a short caption; without one the
+/// button is icon-only and the tooltip carries the meaning.
+fn row_action(
+    ui: &mut Ui,
+    icon: &str,
+    label: Option<&str>,
+    tooltip: &str,
+    tone: ButtonTone,
+) -> Response {
+    ui.add(action_button(icon, label, tone))
+        .on_hover_text(tooltip)
+}
+
+fn action_button(icon: &str, label: Option<&str>, tone: ButtonTone) -> egui::Button<'static> {
+    let (fill, color, stroke) = tone_colors(tone);
+    let text = match label {
+        Some(label) => format!("{icon}  {label}"),
+        None => icon.to_owned(),
+    };
+    egui::Button::new(RichText::new(text).size(10.5).strong().color(color))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(7))
+        .min_size(vec2(
+            if label.is_some() { 0.0 } else { 30.0 },
+            ROW_ACTION_HEIGHT,
+        ))
+}
+
+/// Latency pill: `-- ms` until the first probe, then the measured latency
+/// coloured by speed. Replaces the cramped `PING --` label.
+fn latency_pill(ui: &mut Ui, outcome: Option<&ProbeOutcome>, testing: bool) -> Response {
     let (text, color, hover) = match (testing, outcome) {
-        (true, None) => (String::from("PING ..."), FAINT, None),
-        (_, None) => (String::from("PING --"), FAINT, None),
-        (_, Some(ProbeOutcome::Latency(ms))) if *ms < 120 => (format!("PING {ms} ms"), GREEN, None),
-        (_, Some(ProbeOutcome::Latency(ms))) if *ms < 300 => (format!("PING {ms} ms"), AMBER, None),
-        (_, Some(ProbeOutcome::Latency(ms))) => (format!("PING {ms} ms"), RED, None),
+        (true, None) => (String::from("... ms"), FAINT, None),
+        (_, None) => (String::from("-- ms"), FAINT, None),
+        (_, Some(ProbeOutcome::Latency(ms))) if *ms < 120 => {
+            (format!("{ms} ms"), GREEN, Some("Fast handshake"))
+        }
+        (_, Some(ProbeOutcome::Latency(ms))) if *ms < 300 => {
+            (format!("{ms} ms"), AMBER, Some("Moderate handshake"))
+        }
+        (_, Some(ProbeOutcome::Latency(ms))) => (format!("{ms} ms"), RED, Some("Slow handshake")),
         (_, Some(ProbeOutcome::Timeout)) => (
-            String::from("PING timeout"),
+            String::from("timeout"),
             AMBER,
             Some("No TCP handshake completed within 5 seconds"),
         ),
-        (_, Some(ProbeOutcome::Unreachable(message))) => (
-            String::from("PING unreachable"),
-            RED,
-            Some(message.as_str()),
-        ),
-    };
-    ui.scope(|ui| {
-        ui.spacing_mut().button_padding = vec2(7.0, 2.0);
-        ui.spacing_mut().interact_size.y = 22.0;
-        let response = ui.add(
-            egui::Button::new(RichText::new(text).size(9.5).strong().color(color))
-                .fill(color.gamma_multiply(0.10))
-                .stroke(Stroke::new(1.0, color.gamma_multiply(0.28)))
-                .corner_radius(CornerRadius::same(6))
-                .min_size(vec2(0.0, 22.0)),
-        );
-        if let Some(hover) = hover {
-            response.on_hover_text(hover);
+        (_, Some(ProbeOutcome::Unreachable(message))) => {
+            (String::from("error"), RED, Some(message.as_str()))
         }
-    });
+    };
+    let response = ui.add(
+        egui::Button::new(
+            RichText::new(text)
+                .monospace()
+                .size(10.0)
+                .strong()
+                .color(color),
+        )
+        .fill(color.gamma_multiply(0.12))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.3)))
+        .corner_radius(CornerRadius::same(7))
+        .min_size(vec2(58.0, ROW_ACTION_HEIGHT)),
+    );
+    if let Some(hover) = hover {
+        response.on_hover_text(hover)
+    } else {
+        response
+    }
+}
+
+/// Open the QR export modal for a profile. The profile is looked up here so
+/// the row cache stays free of credentials.
+fn open_qr(state: &mut AppState, profile_id: u64) {
+    let Some(profile) = state.profiles.iter().find(|entry| entry.id == profile_id) else {
+        return;
+    };
+    let title = if profile.name.trim().is_empty() {
+        profile.endpoint()
+    } else {
+        profile.name.clone()
+    };
+    match crate::parser::export_uri(profile) {
+        Ok(uri) => state.show_qr(profile_id, title, uri),
+        Err(error) => state.notify(ToastKind::Warning, error),
+    }
+}
+
+/// Copy a canonical URI for the profile to the clipboard. The profile is
+/// looked up only here, so the list cache never clones credentials.
+fn copy_uri(ui: &Ui, state: &mut AppState, profile_id: u64) {
+    let Some(profile) = state.profiles.iter().find(|entry| entry.id == profile_id) else {
+        return;
+    };
+    match crate::parser::export_uri(profile) {
+        Ok(uri) => {
+            ui.ctx().copy_text(uri);
+            state.notify(ToastKind::Success, "Profile URI copied to clipboard");
+        }
+        Err(error) => state.notify(ToastKind::Warning, error),
+    }
+}
+
+enum ButtonTone {
+    Primary,
+    Danger,
+    Stop,
+    Neutral,
+}
+
+fn tone_colors(tone: ButtonTone) -> (Color32, Color32, Stroke) {
+    match tone {
+        ButtonTone::Primary => (ACCENT, Color32::WHITE, Stroke::new(1.0, ACCENT_BRIGHT)),
+        ButtonTone::Stop => (
+            RED.gamma_multiply(0.14),
+            RED,
+            Stroke::new(1.0, RED.gamma_multiply(0.4)),
+        ),
+        ButtonTone::Danger => (
+            Color32::TRANSPARENT,
+            RED,
+            Stroke::new(1.0, RED.gamma_multiply(0.28)),
+        ),
+        ButtonTone::Neutral => (CARD_ALT, TEXT, Stroke::new(1.0, BORDER)),
+    }
 }
 
 fn security_color(security: Security) -> Color32 {
     match security {
         Security::None => FAINT,
         Security::Tls => GREEN,
-        Security::Reality => AMBER,
+        Security::Reality => PURPLE,
     }
 }
 
@@ -412,9 +697,10 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
 
             egui::ScrollArea::vertical()
                 .id_salt("profile_editor_scroll")
-                .max_height(480.0)
+                .max_height((ctx.content_rect().height() - 170.0).clamp(240.0, 480.0))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    editor_section(ui, PLUS, "GENERAL");
                     field_label(ui, "PROFILE NAME");
                     text_input(ui, &mut editor.profile.name, "Tokyo Edge");
                     ui.add_space(8.0);
@@ -439,7 +725,12 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                     });
                     ui.add_space(8.0);
 
-                    let ssh = editor.profile.protocol == Protocol::Ssh;
+                    editor_section(ui, GLOBE, "TRANSPORT & TLS SECURITY");
+                    let ssh = matches!(
+                        editor.profile.protocol,
+                        Protocol::Ssh | Protocol::SlipstreamSsh
+                    );
+                    let slipstream = editor.profile.protocol.is_slipstream();
                     let three_width = ((ui.available_width() - gap * 2.0) / 3.0).max(150.0);
                     if ssh {
                         field_label(ui, "PROTOCOL");
@@ -487,36 +778,57 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                                 }
                             });
                             ui.add_space(gap);
+                            // Trojan and Shadowsocks only speak tcp; offering
+                            // gRPC or h2 here would be rejected on save.
+                            let tcp_only = matches!(
+                                editor.profile.protocol,
+                                Protocol::Trojan | Protocol::Shadowsocks
+                            );
                             field_col(ui, three_width, |ui| {
                                 field_label(ui, "TRANSPORT");
-                                egui::ComboBox::from_id_salt("profile_transport")
-                                    .selected_text(editor.profile.transport.label())
-                                    .width(three_width)
-                                    .show_ui(ui, |ui| {
-                                        for transport in Transport::ALL {
-                                            ui.selectable_value(
-                                                &mut editor.profile.transport,
-                                                transport,
-                                                transport.label(),
-                                            );
-                                        }
-                                    });
+                                let transports: &[Transport] = if tcp_only {
+                                    &[Transport::Tcp]
+                                } else {
+                                    &Transport::ALL
+                                };
+                                ui.add_enabled_ui(!tcp_only, |ui| {
+                                    egui::ComboBox::from_id_salt("profile_transport")
+                                        .selected_text(editor.profile.transport.label())
+                                        .width(three_width)
+                                        .show_ui(ui, |ui| {
+                                            for transport in transports.iter().copied() {
+                                                ui.selectable_value(
+                                                    &mut editor.profile.transport,
+                                                    transport,
+                                                    transport.label(),
+                                                );
+                                            }
+                                        });
+                                });
                             });
                             ui.add_space(gap);
                             field_col(ui, three_width, |ui| {
                                 field_label(ui, "SECURITY");
-                                egui::ComboBox::from_id_salt("profile_security")
-                                    .selected_text(editor.profile.security.label())
-                                    .width(three_width)
-                                    .show_ui(ui, |ui| {
-                                        for security in Security::ALL {
-                                            ui.selectable_value(
-                                                &mut editor.profile.security,
-                                                security,
-                                                security.label(),
-                                            );
-                                        }
-                                    });
+                                // Trojan always runs TLS and Shadowsocks never
+                                // does, so the selector stays informational.
+                                let fixed_security = matches!(
+                                    editor.profile.protocol,
+                                    Protocol::Trojan | Protocol::Shadowsocks
+                                );
+                                ui.add_enabled_ui(!fixed_security, |ui| {
+                                    egui::ComboBox::from_id_salt("profile_security")
+                                        .selected_text(editor.profile.security.label())
+                                        .width(three_width)
+                                        .show_ui(ui, |ui| {
+                                            for security in Security::ALL {
+                                                ui.selectable_value(
+                                                    &mut editor.profile.security,
+                                                    security,
+                                                    security.label(),
+                                                );
+                                            }
+                                        });
+                                });
                             });
                         });
                     }
@@ -536,7 +848,84 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                     }
                     ui.add_space(8.0);
 
+                    if slipstream {
+                        editor_section(ui, GLOBE, "SLIPSTREAM & TRANSPORT");
+                        field_label(ui, "TUNNEL DOMAIN");
+                        text_input(
+                            ui,
+                            &mut editor.profile.slipstream_domain,
+                            "tunnel.example.com",
+                        );
+                        ui.add_space(6.0);
+                        field_label(ui, "DNS RESOLVERS (COMMA SEPARATED)");
+                        let resolvers_id = Id::unique("slipstream_resolvers_draft");
+                        let mut resolvers = ui
+                            .data_mut(|data| data.get_temp::<String>(resolvers_id))
+                            .unwrap_or_else(|| editor.profile.slipstream_resolvers.join(", "));
+                        text_input(ui, &mut resolvers, "8.8.8.8:53, 1.1.1.1:53");
+                        editor.profile.slipstream_resolvers = resolvers
+                            .split([',', ';', '\n'])
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        ui.data_mut(|data| data.insert_temp(resolvers_id, resolvers));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            field_label(ui, "CONGESTION");
+                            let cubic =
+                                editor.profile.slipstream_congestion.eq_ignore_ascii_case("cubic");
+                            if editor_choice(ui, "BBR", !cubic).clicked() {
+                                editor.profile.slipstream_congestion =
+                                    String::from(crate::models::DEFAULT_SLIPSTREAM_CONGESTION);
+                            }
+                            if editor_choice(ui, "Cubic", cubic).clicked() {
+                                editor.profile.slipstream_congestion = String::from("cubic");
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            field_label(ui, "KEEP-ALIVE (MS)");
+                            ui.add(
+                                egui::DragValue::new(&mut editor.profile.slipstream_keep_alive_ms)
+                                    .range(
+                                        crate::models::MIN_SLIPSTREAM_KEEP_ALIVE_MS
+                                            ..=crate::models::MAX_SLIPSTREAM_KEEP_ALIVE_MS,
+                                    )
+                                    .speed(10.0),
+                            );
+                            ui.checkbox(
+                                &mut editor.profile.slipstream_authoritative,
+                                "Authoritative (direct UDP)",
+                            );
+                        });
+                        ui.add_space(6.0);
+                        field_label(ui, "CERTIFICATE / SPKI PIN (OPTIONAL)");
+                        text_input(
+                            ui,
+                            &mut editor.profile.slipstream_cert_pin,
+                            "sha256:... or PEM",
+                        );
+                        ui.add_space(6.0);
+                    }
+
                     if ssh {
+                        editor_section(ui, WRENCH, "SSH AUTHENTICATION");
+                        let uses_key = !editor.profile.ssh_private_key_path.trim().is_empty();
+                        ui.horizontal(|ui| {
+                            field_label(ui, "AUTH TYPE");
+                            let password_active = !uses_key;
+                            if editor_choice(ui, "Password", password_active).clicked()
+                            {
+                                editor.profile.ssh_private_key_path.clear();
+                                editor.profile.ssh_key_passphrase.clear();
+                            }
+                            if editor_choice(ui, "Private Key", uses_key).clicked()
+                            {
+                                editor.profile.ssh_password.clear();
+                            }
+                        });
+                        ui.add_space(6.0);
                         field_label(ui, "SSH USERNAME");
                         text_input(ui, &mut editor.profile.ssh_username, "deploy");
                         ui.add_space(8.0);
@@ -586,6 +975,43 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                                 .color(MUTED),
                         );
                     } else {
+                        editor_section(ui, WRENCH, "AUTHENTICATION");
+                        let shadowsocks = editor.profile.protocol == Protocol::Shadowsocks;
+                        if shadowsocks {
+                            field_label(ui, "CIPHER METHOD");
+                            let current = if crate::models::is_supported_shadowsocks_method(
+                                &editor.profile.username,
+                            ) {
+                                editor.profile.username.trim().to_ascii_lowercase()
+                            } else {
+                                String::from("aes-256-gcm")
+                            };
+                            egui::ComboBox::from_id_salt("shadowsocks_cipher")
+                                .selected_text(current.as_str())
+                                .width(ui.available_width().min(260.0))
+                                .show_ui(ui, |ui| {
+                                    for method in crate::models::SHADOWSOCKS_METHODS {
+                                        ui.selectable_value(
+                                            &mut editor.profile.username,
+                                            method.to_owned(),
+                                            method,
+                                        );
+                                    }
+                                });
+                            editor.profile.username = if editor.profile.username.trim().is_empty() {
+                                String::from("aes-256-gcm")
+                            } else {
+                                editor.profile.username.trim().to_ascii_lowercase()
+                            };
+                            ui.label(
+                                RichText::new(
+                                    "AEAD methods only: aes-128-gcm, aes-256-gcm, chacha20-ietf-poly1305, xchacha20-ietf-poly1305, 2022-blake3-*.",
+                                )
+                                .size(10.0)
+                                .color(FAINT),
+                            );
+                            ui.add_space(8.0);
+                        }
                         ui.horizontal(|ui| {
                             field_label(ui, editor.profile.protocol.credential_label());
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -600,66 +1026,98 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                         );
                         ui.add_space(8.0);
 
-                        let two_width = ((ui.available_width() - gap) / 2.0).max(200.0);
-                        ui.horizontal_top(|ui| {
-                            field_col(ui, two_width, |ui| {
-                                field_label(ui, "SNI / SERVER NAME");
-                                text_input(ui, &mut editor.profile.sni, "www.microsoft.com");
-                            });
-                            ui.add_space(gap);
-                            field_col(ui, two_width, |ui| {
-                                field_label(ui, "FINGERPRINT");
-                                text_input(ui, &mut editor.profile.fingerprint, "chrome");
-                            });
-                        });
-                        ui.add_space(8.0);
-
-                        field_label(ui, "ALPN (COMMA-SEPARATED)");
-                        text_input(ui, &mut editor.profile.alpn, "http/1.1");
-                        ui.add_space(8.0);
-
-                        let websocket = editor.profile.transport == Transport::Ws;
-                        ui.add_enabled_ui(websocket, |ui| {
-                            field_label(ui, "WEBSOCKET HOST / PATH");
+                        // A Shadowsocks profile has no TLS, WebSocket, REALITY,
+                        // or HTTP payload settings, so those fields stay hidden.
+                        if !shadowsocks {
+                            let two_width = ((ui.available_width() - gap) / 2.0).max(200.0);
                             ui.horizontal_top(|ui| {
                                 field_col(ui, two_width, |ui| {
-                                    text_input(ui, &mut editor.profile.host, "cdn.example.com");
+                                    field_label(ui, "SNI / SERVER NAME");
+                                    text_input(ui, &mut editor.profile.sni, "www.microsoft.com");
                                 });
                                 ui.add_space(gap);
                                 field_col(ui, two_width, |ui| {
-                                    text_input(ui, &mut editor.profile.path, "/ws");
+                                    field_label(ui, "FINGERPRINT");
+                                    text_input(ui, &mut editor.profile.fingerprint, "chrome");
                                 });
                             });
-                        });
-                        ui.add_space(8.0);
+                            ui.add_space(8.0);
 
-                        let reality = editor.profile.security == Security::Reality;
-                        ui.add_enabled_ui(reality, |ui| {
-                            field_label(ui, "REALITY PUBLIC KEY / SHORT ID");
-                            ui.horizontal_top(|ui| {
-                                field_col(ui, two_width, |ui| {
-                                    text_input(
-                                        ui,
-                                        &mut editor.profile.reality_public_key,
-                                        "Reality public key",
-                                    );
-                                });
-                                ui.add_space(gap);
-                                field_col(ui, two_width, |ui| {
-                                    text_input(ui, &mut editor.profile.reality_short_id, "Short ID");
+                            field_label(ui, "ALPN (COMMA-SEPARATED)");
+                            text_input(ui, &mut editor.profile.alpn, "http/1.1");
+                            ui.add_space(8.0);
+
+                            let websocket = editor.profile.transport == Transport::Ws;
+                            ui.add_enabled_ui(websocket, |ui| {
+                                field_label(ui, "WEBSOCKET HOST / PATH");
+                                ui.horizontal_top(|ui| {
+                                    field_col(ui, two_width, |ui| {
+                                        text_input(ui, &mut editor.profile.host, "cdn.example.com");
+                                    });
+                                    ui.add_space(gap);
+                                    field_col(ui, two_width, |ui| {
+                                        text_input(ui, &mut editor.profile.path, "/ws");
+                                    });
                                 });
                             });
-                        });
-                        ui.add_space(8.0);
+                            ui.add_space(8.0);
 
-                        field_label(ui, "CUSTOM HTTP PAYLOAD");
-                        multiline_input(
-                            ui,
-                            &mut editor.profile.custom_payload,
-                            "CONNECT [host_port] [protocol][crlf]Host: [host][crlf][crlf]",
-                            4,
-                        );
+                            let reality = editor.profile.security == Security::Reality;
+                            ui.add_enabled_ui(reality, |ui| {
+                                field_label(ui, "REALITY PUBLIC KEY / SHORT ID");
+                                ui.horizontal_top(|ui| {
+                                    field_col(ui, two_width, |ui| {
+                                        text_input(
+                                            ui,
+                                            &mut editor.profile.reality_public_key,
+                                            "Reality public key",
+                                        );
+                                    });
+                                    ui.add_space(gap);
+                                    field_col(ui, two_width, |ui| {
+                                        text_input(ui, &mut editor.profile.reality_short_id, "Short ID");
+                                    });
+                                });
+                            });
+                            ui.add_space(8.0);
+
+                            field_label(ui, "CUSTOM HTTP PAYLOAD");
+                            multiline_input(
+                                ui,
+                                &mut editor.profile.custom_payload,
+                                "CONNECT [host_port] [protocol][crlf]Host: [host][crlf][crlf]",
+                                4,
+                            );
+                        }
                     }
+
+                    editor_section(ui, ARROW_CLOCKWISE, "MULTIPLEXING (MUX)");
+                    ui.checkbox(
+                        &mut editor.profile.mux_enabled,
+                        "Enable Mux (share one tunnel session across streams)",
+                    );
+                    ui.horizontal(|ui| {
+                        field_label(ui, "MAX CONCURRENCY");
+                        ui.add_enabled(
+                            editor.profile.mux_enabled,
+                            egui::DragValue::new(&mut editor.profile.mux_concurrency)
+                                .range(1..=crate::models::MAX_MUX_CONCURRENCY)
+                                .speed(1.0),
+                        );
+                        ui.label(
+                            RichText::new("1-128 concurrent streams")
+                                .size(10.0)
+                                .color(FAINT),
+                        );
+                    });
+                    ui.label(
+                        RichText::new(
+                            "gRPC and HTTP/2 already multiplex, so mux is skipped there; SSH, SOCKS5, and HTTP use single streams.",
+                        )
+                        .size(10.0)
+                        .color(FAINT),
+                    );
+                    ui.add_space(6.0);
 
                     if let Some(error) = &editor.error {
                         ui.add_space(10.0);
@@ -719,11 +1177,61 @@ fn validate_editor(editor: &mut ProfileEditor) -> Result<Profile, String> {
     if profile.port == 0 {
         return Err(String::from("Port must be between 1 and 65535"));
     }
+    // Trojan and Shadowsocks only speak tcp; the editor disables the other
+    // choices, and imports or hand-edited JSON still have to pass this check.
+    if matches!(profile.protocol, Protocol::Trojan | Protocol::Shadowsocks)
+        && profile.transport != Transport::Tcp
+    {
+        return Err(format!(
+            "{} only supports the tcp transport",
+            profile.protocol.label()
+        ));
+    }
+    if profile.protocol == Protocol::Shadowsocks {
+        let method = profile.username.trim().to_ascii_lowercase();
+        if !crate::models::is_supported_shadowsocks_method(&method) {
+            return Err(String::from(
+                "Shadowsocks needs an AEAD cipher method such as aes-256-gcm",
+            ));
+        }
+        profile.username = method;
+        // Shadowsocks owns its cipher and never layers TLS on top.
+        profile.security = Security::None;
+        if profile.credential.is_empty() {
+            return Err(String::from("Shadowsocks requires a password"));
+        }
+    }
+    if profile.protocol == Protocol::Trojan {
+        // The Trojan adapter always performs a TLS handshake.
+        profile.security = Security::Tls;
+    }
+    if profile.protocol.is_slipstream() {
+        profile.slipstream_domain = profile.slipstream_domain.trim().to_owned();
+        crate::core::slipstream::validate_domain(&profile.slipstream_domain)
+            .map_err(|error| error.to_string())?;
+        for resolver in &profile.slipstream_resolvers {
+            crate::core::slipstream::parse_resolver(resolver)?;
+        }
+        let congestion = profile.slipstream_congestion.trim().to_ascii_lowercase();
+        if !matches!(congestion.as_str(), "bbr" | "cubic") {
+            return Err(String::from(
+                "Slipstream congestion control must be bbr or cubic",
+            ));
+        }
+        profile.slipstream_congestion = congestion;
+        profile.slipstream_keep_alive_ms = profile.slipstream_keep_alive_ms.clamp(
+            crate::models::MIN_SLIPSTREAM_KEEP_ALIVE_MS,
+            crate::models::MAX_SLIPSTREAM_KEEP_ALIVE_MS,
+        );
+        // The Slipstream transport is QUIC + TLS by definition.
+        profile.security = Security::Tls;
+        profile.transport = Transport::Tcp;
+    }
     if matches!(profile.protocol, Protocol::Vless | Protocol::Vmess) {
         profile.credential = normalize_connection_id(profile.protocol, &profile.credential)?;
     } else if profile.protocol == Protocol::Trojan && profile.credential.trim().is_empty() {
         return Err(String::from("A password is required for this protocol"));
-    } else if profile.protocol == Protocol::Ssh {
+    } else if matches!(profile.protocol, Protocol::Ssh | Protocol::SlipstreamSsh) {
         profile.ssh_username = profile.ssh_username.trim().to_owned();
         profile.ssh_private_key_path = profile.ssh_private_key_path.trim().to_owned();
         if profile.ssh_username.is_empty() {
@@ -732,12 +1240,14 @@ fn validate_editor(editor: &mut ProfileEditor) -> Result<Profile, String> {
         if profile.ssh_password.is_empty() && profile.ssh_private_key_path.is_empty() {
             return Err(String::from("SSH password or private key path is required"));
         }
-        // Keep the pre-SSH-field JSON columns in sync for older builds and for
-        // profiles that are exported straight from the model.
-        profile.username = profile.ssh_username.clone();
-        profile.credential = profile.ssh_password.clone();
+        if profile.protocol == Protocol::Ssh {
+            // Keep the pre-SSH-field JSON columns in sync for older builds and
+            // for profiles that are exported straight from the model.
+            profile.username = profile.ssh_username.clone();
+            profile.credential = profile.ssh_password.clone();
+        }
     }
-    if profile.protocol != Protocol::Ssh {
+    if !matches!(profile.protocol, Protocol::Ssh | Protocol::SlipstreamSsh) {
         // Do not persist SSH-only secrets on a profile that no longer uses
         // them after a protocol change in the editor.
         profile.ssh_username.clear();
@@ -745,6 +1255,9 @@ fn validate_editor(editor: &mut ProfileEditor) -> Result<Profile, String> {
         profile.ssh_private_key_path.clear();
         profile.ssh_key_passphrase.clear();
     }
+    profile.mux_concurrency = profile
+        .mux_concurrency
+        .clamp(1, crate::models::MAX_MUX_CONCURRENCY);
     if profile.name.is_empty() {
         profile.name = format!("{} | {}", profile.protocol.label(), profile.address);
     }
@@ -756,11 +1269,13 @@ pub fn show_delete_modal(ctx: &egui::Context, state: &mut AppState) {
     let Some(id) = state.delete_confirm else {
         return;
     };
-    let Some(profile) = state
+    // Only the two rendered fields are copied; the full profile (with its
+    // credentials) is never cloned once per frame while the modal is open.
+    let Some((name, endpoint)) = state
         .profiles
         .iter()
         .find(|profile| profile.id == id)
-        .cloned()
+        .map(|profile| (profile.name.clone(), profile.endpoint()))
     else {
         state.delete_confirm = None;
         return;
@@ -786,9 +1301,7 @@ pub fn show_delete_modal(ctx: &egui::Context, state: &mut AppState) {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(format!(
-                    "{} ({}) will be removed from the saved list.",
-                    profile.name,
-                    profile.endpoint()
+                    "{name} ({endpoint}) will be removed from the saved list."
                 ))
                 .size(12.0)
                 .color(MUTED),
@@ -825,8 +1338,193 @@ pub fn show_delete_modal(ctx: &egui::Context, state: &mut AppState) {
     }
 }
 
+/// Small segmented choice button used inside the profile editor.
+fn editor_choice(ui: &mut Ui, label: &str, selected: bool) -> Response {
+    let (fill, color, stroke) = if selected {
+        (ACCENT, Color32::WHITE, Stroke::new(1.0, ACCENT_BRIGHT))
+    } else {
+        (CARD_ALT, MUTED, Stroke::new(1.0, BORDER))
+    };
+    ui.add(
+        egui::Button::new(RichText::new(label).size(10.5).strong().color(color))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(7))
+            .min_size(vec2(78.0, 26.0)),
+    )
+}
+
+/// Grouped section header inside the profile editor.
+fn editor_section(ui: &mut Ui, icon: &str, title: &str) {
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(icon).size(11.0).color(ACCENT_BRIGHT));
+        field_label(ui, title);
+        ui.add_space(4.0);
+        let remaining = ui.available_width();
+        ui.add(egui::Separator::default().horizontal().shrink(remaining));
+    });
+    ui.add_space(4.0);
+}
+
 fn field_col<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) {
     ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), add);
+}
+
+/// Render the profile QR modal: the exported URI as a scannable matrix plus
+/// the profile title and `Copy URI` / `Close` actions.
+pub fn show_qr_modal(ctx: &egui::Context, state: &mut AppState) {
+    let Some(request) = state.qr_request.clone() else {
+        return;
+    };
+    let mut copy = false;
+    let mut close = false;
+    let response = egui::Modal::new(Id::unique("profile_qr_modal"))
+        .frame(
+            Frame::new()
+                .fill(CARD)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(Margin::same(20)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(QR_CODE).size(15.0).color(ACCENT_BRIGHT));
+                ui.label(
+                    RichText::new("Scan to import")
+                        .size(15.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    chip(ui, "QR", ACCENT_BRIGHT);
+                });
+            });
+            ui.add_space(2.0);
+            ui.label(RichText::new(request.title.as_str()).size(12.0).color(MUTED));
+            ui.add_space(12.0);
+
+            qr_matrix(ui, &request.uri, 300.0);
+
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(
+                    "This code contains the profile credentials. Scan it only with a trusted device.",
+                )
+                .size(10.0)
+                .color(FAINT),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if secondary_button(ui, icon_text(X, "Close")).clicked() {
+                    close = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if primary_button(ui, icon_text(COPY, "Copy URI")).clicked() {
+                        copy = true;
+                    }
+                });
+            });
+        });
+    if response.should_close() {
+        close = true;
+    }
+    if copy {
+        ctx.copy_text(request.uri.clone());
+        state.notify(ToastKind::Success, "Profile URI copied to clipboard");
+    }
+    if close {
+        state.close_qr();
+    }
+}
+
+/// Paint the QR matrix for `uri` into a square of at most `max_size` pixels.
+///
+/// The module matrix is cached in egui temp data, so repainting the modal does
+/// not re-encode the URI, and it is painted with `ui.painter()` instead of an
+/// image texture.
+fn qr_matrix(ui: &mut Ui, uri: &str, max_size: f32) {
+    let size = max_size.min(ui.available_width()).max(96.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), size), Sense::hover());
+    let side = size.min(rect.width());
+    let square = egui::Rect::from_center_size(rect.center(), vec2(side, side));
+    let cache_id = Id::unique("profile_qr_matrix");
+    let matrix = ui.data_mut(|data| {
+        let cached = data.get_temp::<Arc<QrMatrix>>(cache_id);
+        if let Some(cached) = cached
+            && cached.uri == uri
+        {
+            return Arc::clone(&cached);
+        }
+        let encoded = Arc::new(QrMatrix::encode(uri));
+        data.insert_temp(cache_id, Arc::clone(&encoded));
+        encoded
+    });
+
+    let painter = ui.painter();
+    painter.rect_filled(square, CornerRadius::same(10), Color32::WHITE);
+    if let Some(matrix) = matrix.matrix.as_ref() {
+        let cell = side / matrix.width as f32;
+        for (index, dark) in matrix.modules.iter().enumerate() {
+            if !dark {
+                continue;
+            }
+            let x = square.left() + (index % matrix.width) as f32 * cell;
+            let y = square.top() + (index / matrix.width) as f32 * cell;
+            painter.rect_filled(
+                egui::Rect::from_min_size(pos2(x, y), vec2(cell, cell)),
+                0.0,
+                Color32::from_rgb(12, 16, 24),
+            );
+        }
+    } else {
+        painter.text(
+            square.center(),
+            Align2::CENTER_CENTER,
+            "QR unavailable",
+            FontId::proportional(13.0),
+            RED,
+        );
+    }
+}
+
+/// Cached QR payload: the encoded URI plus its module matrix.
+struct QrMatrix {
+    uri: String,
+    matrix: Option<EncodedMatrix>,
+}
+
+struct EncodedMatrix {
+    width: usize,
+    modules: Vec<bool>,
+}
+
+impl QrMatrix {
+    fn encode(uri: &str) -> Self {
+        Self {
+            uri: uri.to_owned(),
+            matrix: EncodedMatrix::encode(uri),
+        }
+    }
+}
+
+impl EncodedMatrix {
+    /// Encode `data` as a QR matrix. A QR code holds at most ~2.9 KB, so a
+    /// long profile URI can legitimately fail; the modal says so instead of
+    /// panicking.
+    fn encode(data: &str) -> Option<Self> {
+        let code = qrcode::QrCode::new(data.as_bytes()).ok()?;
+        let width = code.width();
+        let colors = code.to_colors();
+        Some(Self {
+            width,
+            modules: colors
+                .into_iter()
+                .map(|color| color == qrcode::Color::Dark)
+                .collect(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -850,6 +1548,369 @@ mod tests {
         assert!(saved.ssh_password.is_empty());
         assert!(saved.ssh_private_key_path.is_empty());
         assert!(saved.ssh_key_passphrase.is_empty());
+    }
+
+    fn sample_profile(protocol: Protocol) -> Profile {
+        let mut profile = Profile::new(
+            9,
+            protocol,
+            "Sample",
+            "example.com",
+            protocol.default_port(),
+        );
+        match protocol {
+            Protocol::Vless | Protocol::Vmess => {
+                profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+                profile.security = Security::Tls;
+            }
+            Protocol::Trojan => profile.credential = String::from("secret"),
+            Protocol::Shadowsocks => {
+                profile.username = String::from("aes-256-gcm");
+                profile.credential = String::from("secret");
+            }
+            Protocol::Ssh => {
+                profile.ssh_username = String::from("deploy");
+                profile.ssh_password = String::from("secret");
+            }
+            Protocol::Socks5 | Protocol::Http => {
+                profile.username = String::from("user");
+                profile.credential = String::from("pass");
+            }
+            Protocol::Slipstream => {
+                profile.slipstream_domain = String::from("tunnel.example.com");
+                profile.credential = String::from("auth-token");
+            }
+            Protocol::SlipstreamSsh => {
+                profile.slipstream_domain = String::from("tunnel.example.com");
+                profile.ssh_username = String::from("deploy");
+                profile.ssh_password = String::from("secret");
+            }
+        }
+        profile
+    }
+
+    #[test]
+    fn editor_validates_every_protocol_and_clamps_mux() {
+        for protocol in Protocol::ALL {
+            let mut editor = ProfileEditor::existing(sample_profile(protocol));
+            editor.profile.mux_enabled = true;
+            editor.profile.mux_concurrency = 9_999;
+            let saved = validate_editor(&mut editor)
+                .unwrap_or_else(|error| panic!("{} should validate: {error}", protocol.label()));
+            assert_eq!(saved.protocol, protocol);
+            assert!(
+                (1..=crate::models::MAX_MUX_CONCURRENCY).contains(&saved.mux_concurrency),
+                "{} kept an out-of-range mux concurrency",
+                protocol.label()
+            );
+            assert_eq!(saved.mux_concurrency, crate::models::MAX_MUX_CONCURRENCY);
+        }
+
+        // Shadowsocks with a missing method is rejected with a clear message.
+        let mut editor = ProfileEditor::existing(sample_profile(Protocol::Shadowsocks));
+        editor.profile.username.clear();
+        let error = validate_editor(&mut editor).expect_err("missing method");
+        assert!(error.contains("AEAD"), "{error}");
+    }
+
+    #[test]
+    fn editor_validates_slipstream_fields() {
+        let mut editor = ProfileEditor::existing(sample_profile(Protocol::Slipstream));
+        editor.profile.slipstream_domain.clear();
+        let error = validate_editor(&mut editor).expect_err("domain is required");
+        assert!(error.contains("tunnel domain"), "{error}");
+
+        let mut editor = ProfileEditor::existing(sample_profile(Protocol::Slipstream));
+        editor.profile.slipstream_resolvers = vec![String::from("not-a-resolver")];
+        let error = validate_editor(&mut editor).expect_err("resolver must be ip:port");
+        assert!(error.contains("resolver"), "{error}");
+
+        let mut editor = ProfileEditor::existing(sample_profile(Protocol::Slipstream));
+        editor.profile.slipstream_congestion = String::from("reno");
+        let error = validate_editor(&mut editor).expect_err("unknown congestion control");
+        assert!(error.contains("bbr or cubic"), "{error}");
+
+        let mut editor = ProfileEditor::existing(sample_profile(Protocol::Slipstream));
+        editor.profile.slipstream_keep_alive_ms = 5_000_000;
+        let saved = validate_editor(&mut editor).expect("clamped keep-alive saves");
+        assert_eq!(
+            saved.slipstream_keep_alive_ms,
+            crate::models::MAX_SLIPSTREAM_KEEP_ALIVE_MS
+        );
+        assert_eq!(saved.security, Security::Tls);
+
+        // Slipstream + SSH needs the inner SSH credentials.
+        let mut editor = ProfileEditor::existing(sample_profile(Protocol::SlipstreamSsh));
+        editor.profile.ssh_username.clear();
+        let error = validate_editor(&mut editor).expect_err("ssh username is required");
+        assert!(error.contains("SSH username"), "{error}");
+    }
+
+    #[test]
+    fn editor_modal_renders_for_every_protocol_at_1024x700() {
+        for protocol in Protocol::ALL {
+            let ctx = egui::Context::default();
+            let mut state = AppState::new();
+            state.editor = Some(ProfileEditor::existing(sample_profile(protocol)));
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1024.0, 700.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ctx| {
+                show_editor_modal(ctx, &mut state);
+            });
+            let mut textures = output.textures_delta;
+            textures.clear();
+            assert!(
+                state.editor.is_some(),
+                "the {} editor closed during rendering",
+                protocol.label()
+            );
+            assert!(
+                state
+                    .editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.error.is_none()),
+                "the {} editor reported an error while rendering",
+                protocol.label()
+            );
+        }
+    }
+
+    #[test]
+    fn profile_rows_fit_a_1024x700_viewport_without_overlap() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.apply_settings(crate::models::AppSettings::default());
+
+        let mut active = Profile::new(1, Protocol::Vless, "2czt8ytd9o", "www.nagwa.com", 443);
+        active.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        active.transport = Transport::Ws;
+        active.security = Security::Tls;
+        let mut idle = Profile::new(
+            2,
+            Protocol::Ssh,
+            "Bastion with a deliberately long title that must truncate",
+            "bastion.example.com",
+            22,
+        );
+        idle.ssh_username = String::from("deploy");
+        idle.ssh_password = String::from("secret");
+        state.profiles = vec![active, idle];
+        state.selected_profile_id = Some(1);
+        state.status = ConnectionStatus::Connected;
+
+        let rows: Vec<ProfileRow> = state.profiles.iter().map(ProfileRow::new).collect();
+        // A 1024x700 window: 200 px rail, 32 px page margins, then the card's
+        // own 14 px padding on each side leaves 764 px for a row.
+        let mut layouts = Vec::new();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(792.0, 676.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(Margin::symmetric(14, 0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            for row in &rows {
+                                layouts.push(profile_row(ui, &mut state, row));
+                                ui.add_space(6.0);
+                            }
+                        });
+                });
+        });
+        let mut textures = output.textures_delta;
+        textures.clear();
+
+        assert_eq!(layouts.len(), 2);
+        for layout in &layouts {
+            assert!(
+                layout.card.width() <= 764.0 + 1.0,
+                "a row widened to {} px",
+                layout.card.width()
+            );
+            // The action zone is vertically centred on the identity zone, so
+            // the row has no dead space at the bottom, and the card stays a
+            // compact two-line height instead of growing with the font.
+            assert!(
+                (layout.actions.center().y - layout.identity.center().y).abs() <= 1.0,
+                "zones are not vertically aligned: identity {:?}, actions {:?}",
+                layout.identity,
+                layout.actions
+            );
+            assert!(
+                (layout.identity.height() - PROFILE_ROW_CONTENT_HEIGHT).abs() <= 1.0,
+                "identity zone height {} does not match the shared row height",
+                layout.identity.height()
+            );
+            // 50 px of content + 12 px padding on both sides + the 1 px border.
+            assert!(
+                layout.card.height() <= PROFILE_ROW_CONTENT_HEIGHT + 27.0,
+                "row card height {} exceeds the compact two-line range",
+                layout.card.height()
+            );
+            assert!(
+                layout.identity.width() > 100.0,
+                "the identity zone collapsed to {} px",
+                layout.identity.width()
+            );
+            assert!(
+                layout.actions.width() > 200.0,
+                "the action zone collapsed to {} px",
+                layout.actions.width()
+            );
+            assert!(
+                !layout.identity.intersects(layout.actions),
+                "zones overlap: identity {:?}, actions {:?}",
+                layout.identity,
+                layout.actions
+            );
+            assert!(
+                layout.actions.right() <= layout.card.right()
+                    && layout.actions.right() >= layout.card.right() - 32.0,
+                "actions are not flush with the card's right edge: card {:?}, actions {:?}",
+                layout.card,
+                layout.actions
+            );
+            assert!(
+                layout.card.contains_rect(layout.identity)
+                    && layout.card.contains_rect(layout.actions),
+                "row content escaped the card"
+            );
+        }
+        assert!(
+            layouts[1].card.top() >= layouts[0].card.bottom() - 1.0,
+            "consecutive rows overlap vertically"
+        );
+        assert!(
+            layouts[1].card.bottom() <= 676.0 + 1.0,
+            "rows overflow the 700 px window"
+        );
+    }
+
+    #[test]
+    fn profile_qr_matrices_encode_exported_uris_for_every_protocol() {
+        let mut profiles = Vec::new();
+
+        let mut vless = Profile::new(31, Protocol::Vless, "V", "v.example.com", 443);
+        vless.credential = String::from("b831381d-6324-4d53-ad4f-8cda48b30811");
+        vless.security = Security::Tls;
+        vless.transport = Transport::Ws;
+        vless.path = String::from("/ws");
+        profiles.push(vless);
+
+        let mut vmess = Profile::new(32, Protocol::Vmess, "M", "m.example.com", 443);
+        vmess.credential = String::from("4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42");
+        profiles.push(vmess);
+
+        let mut trojan = Profile::new(33, Protocol::Trojan, "TJ", "t.example.com", 443);
+        trojan.credential = String::from("secret");
+        profiles.push(trojan);
+
+        let mut ss = Profile::new(34, Protocol::Shadowsocks, "SS", "s.example.com", 8388);
+        ss.username = String::from("aes-256-gcm");
+        ss.credential = String::from("secret");
+        profiles.push(ss);
+
+        let mut ssh = Profile::new(35, Protocol::Ssh, "SH", "h.example.com", 22);
+        ssh.ssh_username = String::from("deploy");
+        ssh.ssh_password = String::from("p@ss");
+        profiles.push(ssh);
+
+        let mut socks = Profile::new(36, Protocol::Socks5, "S5", "5.example.com", 1080);
+        socks.username = String::from("user");
+        socks.credential = String::from("pass");
+        profiles.push(socks);
+
+        let mut http = Profile::new(37, Protocol::Http, "H", "p.example.com", 8080);
+        http.username = String::from("user");
+        http.credential = String::from("pass");
+        profiles.push(http);
+
+        let mut slip = Profile::new(38, Protocol::Slipstream, "SL", "t.example.com", 53);
+        slip.slipstream_domain = String::from("tunnel.example.com");
+        slip.credential = String::from("token");
+        profiles.push(slip);
+
+        let mut slip_ssh = Profile::new(39, Protocol::SlipstreamSsh, "SL+SSH", "t.example.com", 53);
+        slip_ssh.slipstream_domain = String::from("tunnel.example.com");
+        slip_ssh.ssh_username = String::from("deploy");
+        slip_ssh.ssh_password = String::from("secret");
+        profiles.push(slip_ssh);
+
+        for profile in &profiles {
+            let uri = crate::parser::export_uri(profile).unwrap_or_else(|error| {
+                panic!("{} export failed: {error}", profile.protocol.label())
+            });
+            let matrix = EncodedMatrix::encode(&uri)
+                .unwrap_or_else(|| panic!("{} QR encoding failed", profile.protocol.label()));
+            assert!(
+                matrix.width > 0,
+                "{} QR has no modules",
+                profile.protocol.label()
+            );
+            assert_eq!(
+                matrix.modules.len(),
+                matrix.width * matrix.width,
+                "{} QR matrix is not square",
+                profile.protocol.label()
+            );
+            assert!(
+                matrix.modules.iter().any(|dark| *dark),
+                "{} QR matrix has no dark modules",
+                profile.protocol.label()
+            );
+        }
+    }
+
+    #[test]
+    fn editor_enforces_trojan_and_shadowsocks_transport_rules() {
+        let mut trojan = Profile::new(21, Protocol::Trojan, "T", "t.example.com", 443);
+        trojan.credential = String::from("secret");
+        trojan.transport = Transport::Grpc;
+        let mut editor = ProfileEditor::existing(trojan);
+        let error = validate_editor(&mut editor).expect_err("trojan over grpc");
+        assert!(error.contains("tcp"), "{error}");
+
+        let mut trojan = Profile::new(22, Protocol::Trojan, "T", "t.example.com", 443);
+        trojan.credential = String::from("secret");
+        let mut editor = ProfileEditor::existing(trojan);
+        let saved = validate_editor(&mut editor).expect("trojan saves");
+        assert_eq!(saved.security, Security::Tls, "trojan is always TLS");
+
+        let mut ss = Profile::new(23, Protocol::Shadowsocks, "S", "s.example.com", 8388);
+        ss.username = String::from("AES-256-GCM");
+        ss.credential = String::from("secret");
+        ss.transport = Transport::Ws;
+        let mut editor = ProfileEditor::existing(ss);
+        let error = validate_editor(&mut editor).expect_err("shadowsocks over ws");
+        assert!(error.contains("tcp"), "{error}");
+
+        let mut ss = Profile::new(24, Protocol::Shadowsocks, "S", "s.example.com", 8388);
+        ss.username = String::from("rc4-md5");
+        ss.credential = String::from("secret");
+        let mut editor = ProfileEditor::existing(ss);
+        let error = validate_editor(&mut editor).expect_err("stream cipher");
+        assert!(error.contains("AEAD"), "{error}");
+
+        let mut ss = Profile::new(25, Protocol::Shadowsocks, "S", "s.example.com", 8388);
+        ss.username = String::from("AES-256-GCM");
+        ss.credential = String::from("secret");
+        ss.security = Security::Tls;
+        let mut editor = ProfileEditor::existing(ss);
+        let saved = validate_editor(&mut editor).expect("shadowsocks saves");
+        assert_eq!(saved.username, "aes-256-gcm", "method is normalized");
+        assert_eq!(saved.security, Security::None, "shadowsocks never uses TLS");
     }
 
     #[test]

@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/SSH/SOCKS5/HTTP; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker and blackholes IPv6 on Linux and Windows; five UI pages including Settings; the separate SSH tunnel page remains a stub. |
-| Spec version | 0.2 |
-| Application version | 0.1.0 |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker and blackholes IPv6 on Linux and Windows; five UI pages with profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and an end-to-end delay test; Slipstream has its profile model, DNS framing codec, URI import/export, QR support, and editor UI, while the QUIC transport is not wired into the engine yet; the separate SSH tunnel page remains a stub. |
+| Spec version | 0.7 |
+| Application version | 0.22.0 |
 | Primary platforms | Linux and Windows 10/11 |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with the glow (OpenGL) renderer |
@@ -64,7 +64,7 @@ cryptography through Rust crates, and the TUN driver (for example Wintun on Wind
 ### 1.5 Non-goals for the first release
 
 - Reimplementing Xray-core wire protocols from scratch; the engine composes maintained crates.
-- Trojan, Shadowsocks, gRPC, HTTP/2, and subscription support in the first release.
+- Subscription support and SIP003 Shadowsocks plugins in the first release.
 - macOS, Android, iOS, or a web UI.
 - Acting as a multi-user system service.
 - A full packet-filtering firewall or per-process split tunneling.
@@ -228,7 +228,19 @@ models ---> std, serde, serde_json
   abnormal teardown waits up to 1,500 ms for the worker task to exit and run EOF cleanup before
   falling back to `kill_on_drop` and a Linux process-group kill.
 
-### 2.10 Error policy
+### 2.10 Single instance
+
+- Only one GUI process may own the loopback listener. Startup claims an instance endpoint in the
+  config directory before the engine starts: `instance.sock` (Unix domain socket) on Unix and a
+  loopback port recorded in `instance.port` on Windows.
+- A second process that finds a live primary sends one `SHOW_WINDOW` line, receives `OK`, and
+  exits with status `0`; it never binds the proxy port and never touches persisted state.
+- A stale endpoint that does not answer is removed and reclaimed, so a crashed process cannot
+  lock the user out.
+- The primary drains the wake-up signal on the UI thread and raises the window (visible, not
+  minimized, focused).
+
+### 2.11 Error policy
 
 - Library-like modules return typed errors or short owned messages; the engine converts them
   into one sanitized user-facing error at the command boundary.
@@ -247,17 +259,19 @@ netrust/
 |-- .gitignore
 `-- src/
     |-- main.rs              process bootstrap, eframe launch
-    |-- models.rs            shared profiles, connection state, stats, UI state
+    |-- models.rs            shared profiles, settings, stats, log filters, UI state
     |-- parser.rs            pure URI parsers and canonical exporters
     |-- ui/
     |   |-- mod.rs           page routing and shared UI helpers
     |   |-- dashboard.rs     status, active profile, traffic summary
     |   |-- profiles.rs      import, edit, validation, activation
     |   |-- tools.rs         host checker, SSH tunnel, TUN controls
-    |   |-- settings.rs      sudo settings page and authentication modal
+    |   |-- settings.rs      network, DNS, sudo, and app-behavior settings
+    |   |-- tray.rs          system tray service (ksni on Linux, tray-icon on Windows)
     |   `-- logs.rs          filterable, virtualized log viewer
     `-- core/
         |-- mod.rs           engine supervisor and module exports
+        |-- instance.rs      single-instance guard and SHOW_WINDOW wake-up channel
         |-- proxy_server.rs  local mixed SOCKS5/HTTP ingress and relays
         |-- ssh_tunnel.rs    async SSH session and direct-tcpip channel engine
         |-- xray_engine.rs   OutboundConnector, VLESS/VMess/SOCKS5/HTTP, engine thread
@@ -285,7 +299,10 @@ required even if names evolve.
 | `name` | User-visible display name; may come from the URI fragment. |
 | `protocol` | VMess, VLESS, SSH, SOCKS5, HTTP, Trojan, or Shadowsocks. |
 | `server`, `port` | Remote endpoint; port 1-65535. |
-| `credential` | Legacy VLESS/VMess id, SSH/Trojan password, or proxy password; persisted with the profile. |
+| `credential` | Legacy VLESS/VMess id, SSH/Trojan/Shadowsocks password, or proxy password; persisted with the profile. |
+| `username` | Proxy username for SOCKS5/HTTP, Shadowsocks method (for example `aes-256-gcm`), or the legacy SSH login name. |
+| `mux_enabled`, `mux_concurrency` | Per-profile multiplexing switch and stream limit (`1..=128`, default `8`); both are `#[serde(default)]` so older `profiles.json` files still load. |
+| `slipstream_domain`, `slipstream_resolvers`, `slipstream_congestion`, `slipstream_keep_alive_ms`, `slipstream_authoritative`, `slipstream_cert_pin` | Slipstream (DNS-over-QUIC) settings: authoritative tunnel domain, resolver `ip:port` list (empty means dial `address:port` directly), `bbr`/`cubic`, keep-alive in ms (`100..=10000`), direct-UDP authoritative mode, and an optional certificate/SPKI pin. All are `#[serde(default)]`, so existing `profiles.json` files keep loading. |
 | `ssh_username`, `ssh_password` | SSH login name and password. Empty `ssh_username` falls back to `username` on old files. |
 | `ssh_private_key_path`, `ssh_key_passphrase` | OpenSSH/PEM key and optional passphrase; used instead of the password when the path is set. |
 | `transport` | TCP, WebSocket, gRPC, or HTTP/2 as supported by the engine. |
@@ -316,9 +333,12 @@ private key, and strict known-hosts verification. The separate tunnel page is no
 
 ### 4.3 UI state
 
-`AppState` contains the page enum, profile list, selected profile/tunnel IDs, editor drafts,
-validation errors, persisted settings (including the optional sudo password), the sudo prompt
-draft, pending connect/disconnect requests, live connection state, log filters, host-check
+`AppState` starts with an **empty** profile list: a missing `profiles.json` is a first run, not
+a reason to invent demo endpoints, and an existing file is loaded verbatim. It contains the page
+enum, profile list, selected profile/tunnel IDs, editor drafts,
+validation errors, persisted settings (including the optional sudo password, the loopback
+listener port, the TUN DNS server, and the LAN/IPv6 routing switches), the sudo prompt draft,
+pending connect/disconnect requests, live connection state, log filters, host-check
 form/results, and transient banners. It does not contain sockets, child handles, or runtime
 locks.
 
@@ -328,11 +348,14 @@ Conceptual command surface:
 
 ```text
 EngineCommand
-  Connect(Profile, ConnectionMode, Option<String>)
+  Connect(Profile, ConnectionMode, NetworkOptions, Option<String>)
   Disconnect
 ```
 
-The optional string is the sudo password for a Linux TUN worker. It is never placed in argv,
+`NetworkOptions` carries the connection's network choices — the validated loopback listener
+port, the TUN DNS server, `bypass_lan`, and `block_ipv6_in_tun` — snapshotted from `AppSettings`
+when the UI queues the command, so a settings edit never mutates a running connection. The
+optional string is the sudo password for a Linux TUN worker. It is never placed in argv,
 logged, or returned in an event. `EngineEvent::SudoAuthFailed` distinguishes rejected sudo
 credentials from a generic start failure. Other events carry lifecycle transitions, traffic
 deltas, and sanitized log lines.
@@ -341,9 +364,16 @@ deltas, and sanitized log lines.
 
 Persisted JSON has a `schema_version` and is stored as two files in the platform config
 directory: `profiles.json` (profiles with their credentials; schema 2 adds persisted
-credentials and schema 1 still loads with empty credentials) and `settings.json` (schema 1,
-holding `save_sudo_password`, the optional plaintext sudo password, and
-`auto_set_system_proxy`). Writes are atomic: write
+credentials and schema 1 still loads with empty credentials) and `settings.json` (schema 4,
+holding `save_sudo_password`, the optional plaintext sudo password,
+`auto_set_system_proxy`, `local_socks_port`, `tun_dns_server`, `bypass_lan`,
+`block_ipv6_in_tun`, `minimize_to_tray_on_close`, `connection_mode`, and
+`auto_connect_on_startup`; schemas 1-3 still load and every new field falls back to its default:
+`minimize_to_tray_on_close = true`, `connection_mode = "proxy"`, and
+`auto_connect_on_startup = false`).
+Settings are normalized on load: `local_socks_port` must be `1024..=65535` and
+`tun_dns_server` must parse as an IPv4 address, otherwise the defaults `10808` and `1.1.1.1`
+are used and the corrected values are written back on the next save. Writes are atomic: write
 a temporary file in the same directory, flush and sync it, then rename over the target. On Unix
 both files use mode 0600 and the directory uses 0700; readers repair permissions when possible.
 Windows permissions are restricted to the current user where the platform allows. A newer
@@ -363,34 +393,112 @@ clear message instead of being overwritten.
 
 ## 5. UI Requirements
 
-The main window defaults to 1020 x 740 logical pixels with a minimum of 960 x 730 and scales
-with DPI. Navigation is a top tab strip with five pages: Home, Profiles, Tools, Logs, Settings.
+The main window defaults to 1020 x 740 logical pixels with a minimum of 1000 x 640 and scales
+with DPI, so a 1024 x 700 window renders every page without a clipped widget.
+
+Navigation is a fixed 200 px left rail: the `NetRust` brand and `PRIVATE NETWORK` subtitle at the
+top, five vertical entries (`Dashboard`, `Profiles`, `Tools`, `Logs`, `Settings`) with an accent
+bar and tinted surface for the active page, and a compact two-row status card pinned to the
+bottom. Row one is the status dot plus the connection state (`Connected` / `Connecting` /
+`Disconnected`); row two is the loopback listener (`127.0.0.1:<local_socks_port>`) on the left
+with a compact `Proxy` / `TUN` pill on the right. The pill never shares a row with the state text,
+so no label can overlap inside the 200 px rail. The whole card, including its bottom margin, must
+stay inside a 640 px-high window; rail items use 34 px rows and 3 px spacing to leave that room. Each page owns its vertical
+scrolling; the dashboard fills the remaining height exactly and the log viewer virtualizes its
+own rows.
+
+Closing the window does not kill a live tunnel by default: with `minimize_to_tray_on_close`
+enabled the close request is cancelled and the window is removed from view, while **Quit** in the
+tray (or explicit application shutdown) stops any active route first. Without a system tray the
+close request is honoured normally so the app can never become unreachable.
+
+The hide primitive is platform-specific because Wayland compositors ignore
+`ViewportCommand::Visible(false)` for an already-mapped surface, which would leave the window
+stuck on screen when the user clicks `X`. On Linux the close request therefore cancels the close
+and sends `ViewportCommand::Minimized(true)`; on Windows it sends
+`ViewportCommand::Visible(false)` to remove the window from the taskbar. Every restore path —
+the tray icon, **Show Window** in the tray menu, and the single-instance `SHOW_WINDOW` signal —
+sends `Visible(true)`, `Minimized(false)`, and `Focus` so the window is raised again in both
+behaviours.
+
+Restoring a minimized window is best-effort on Wayland, where some compositors ignore
+`Minimized(false)`. The Linux path therefore re-sends that command sequence for a few frames after
+a restore request and adds a non-visual nudge: `RequestUserAttention(Informational)` plus
+re-applying the current inner size to force a fresh surface configure. If a compositor still
+refuses programmatic un-minimize, running the app under XWayland (`WINIT_UNIX_BACKEND=x11`) is the
+documented fallback, where `Minimized`/`Visible` behave as they do on X11 and Windows.
+
+Tray actions arrive on the tray service thread, so the tray keeps a cloned `egui::Context` from
+the first status update and calls `request_repaint()` as soon as a menu item or icon click is
+handled. That wakes `eframe` even when the compositor throttled rendering for a minimized window,
+so `SHOW_WINDOW` is applied within one frame instead of waiting for the next incidental repaint.
 
 ### 5.1 Dashboard
 
-- Engine status, active profile, uptime, local proxy endpoint, and start/stop control.
+- Two rows. The fixed 140 px control strip holds three balanced columns:
+  1. **Endpoint:** profile dropdown, protocol/transport/security badges, and a Ping button with
+     a live latency readout.
+  2. **Session action:** the prominent START / STOP button, `SESSION TIME` as `00:00:00`, and a
+     single `host:port` subtitle.
+  3. **Routing mode:** a segmented `Proxy` / `TUN` toggle plus a concise gateway, tunnel, DNS, and
+     IPv6 summary.
+- The analytics card fills the remaining vertical space with a `LIVE TRAFFIC` header, download
+  and upload speed plus session totals, the sample interval, and a full-height chart whose
+  bottom time axis and padding are always visible. No fixed chart height may overflow the card.
 - In Proxy mode, a `Set System Proxy` toggle persists the preference and applies or reverts the
   desktop proxy immediately, including while connected. The desktop setting is restored on STOP
   and on application exit; the preference remains for the next connection.
-- Live upload/download rates, session totals, and active connection count.
-- Outbound protocol, transport, and TUN status indicators.
-- A compact recent-events card; the full history belongs on the Logs page.
+- With no saved profiles the control strip is replaced by an onboarding card: a short
+  explanation plus **Import from Clipboard** and **Create Profile** actions. The analytics card
+  stays visible underneath so the page never looks broken.
 - Destructive stop actions require confirmation only when other users may depend on the listener.
+- The dashboard shows no duplicate mode badge and no repeated `host:port` label: the routing
+  summary owns the mode and the session column owns the endpoint subtitle.
 
 ### 5.2 Profiles
 
-- List, search, tag-filter, create, edit, duplicate, delete, import, and export profiles.
+- List, search, tag-filter, create, edit, duplicate, delete, import, and export profiles. Rows
+  render from the lightweight `ProfileRow` cache in two balanced zones with 14x12 padding: the
+  left zone shows the protocol pill, title, and `ACTIVE`/`SELECTED` badge on row one and
+  `host:port` plus transport/security tags on row two; the right zone is right-aligned and
+  vertically centred and holds an end-to-end latency pill (`-- ms`, `32 ms`, `timeout`, or
+  `error`, coloured by result) followed by
+  fixed 28 px actions: Ping, Copy URI, QR, Connect/Disconnect, Edit, and Delete. Long titles and
+  endpoints truncate inside their zone, so a row can never widen the list or overlap its
+  neighbour.
+- **QR** opens a modal that renders the exported URI as a QR matrix with the profile title and
+  `Copy URI` / `Close` actions. The matrix is drawn with `ui.painter()`; no image crate or
+  external encoder is involved.
+- The empty list shows an onboarding card with **Import from Clipboard** and **Create Profile**
+  instead of a "no matches" message.
+- The add/edit modal is a scrollable, sectioned form: **General** (name, protocol, address,
+  port), **Authentication** (protocol-specific: UUID/flow for VLESS, the ID for VMess, password
+  for Trojan, AEAD cipher dropdown plus password for Shadowsocks, username plus an auth-type
+  selector and password/key path for SSH, optional credentials for SOCKS5/HTTP),
+  **Transport & TLS Security** (transport, security, SNI, ALPN, fingerprint, REALITY key/short
+  id, WS/gRPC/H2 host and path, allow-insecure), and **Multiplexing** (enable Mux plus a
+  `1..=128` concurrency `DragValue`). The scroll area shrinks with the window so the modal fits a
+  1000x640 desktop without clipping its footer.
 - Import accepts one URI at a time first; multi-line import is a later enhancement.
 - Validation errors appear inline next to the field and summarize the malformed URI.
-- Starting a profile is an explicit action. Editing the active profile does not hot-reload it;
-  the UI explains that the connection must be restarted.
+- Starting a profile is an explicit action. The connected row shows **Disconnect**, never
+  Connect, and Connect stays disabled on other rows until the tunnel stops.
+- Editing the active profile does not hot-reload it; the UI explains that the connection must be
+  restarted.
 - Secrets are masked by default and never shown in list rows or error banners.
 
 ### 5.3 Tools
 
 - Host checker: a real bounded HTTP `HEAD` (5-second deadline), TLS for `https`, direct or
-  active-proxy routing, status/headers/latency, timeout, and cancellation. Profile latency
-  badges measure the real TCP handshake, with at most eight concurrent Test All probes.
+  active-proxy routing, status/headers/latency, timeout, and cancellation. A `405`/`501` reply to
+  the `HEAD` retries once with `GET` and shows the retried result, so hosts that reject `HEAD`
+  are not reported as failures. The response is shown
+  in a scrollable monospace viewer at least 150 px tall so the full status line and every header
+  are readable without truncation. Profile latency badges measure the real TCP handshake, with at
+  most eight concurrent Test All probes.
+- Payload generator: `Keep-Alive`, `Forward Host`, `Online Host`, and `Split` share one aligned
+  two-column grid, and `Copy Payload` sits next to `Apply to Selected Profile`, which writes the
+  preview into the selected profile's stored payload.
 - SSH tunnel: select a tunnel profile, start/stop, local endpoint, last error.
 - TUN: enable/disable when the platform and privilege model support it; otherwise the control is
   disabled with an explanation rather than failing after the click.
@@ -398,8 +506,12 @@ with DPI. Navigation is a top tab strip with five pages: Home, Profiles, Tools, 
 
 ### 5.4 Logs
 
-- Virtualized fixed-height rows via `ScrollArea::show_rows` with truncated long messages, level
-  filter, text search, follow-tail toggle, copy sanitized lines, and clear.
+- Level toggles for `INFO`, `OK`, `WARN`, `ERROR`, and `DEBUG` (debug is off by default), a text
+  search across message, level, and module, a visible-line count badge, a follow-tail toggle, a
+  copy-visible action, and clear.
+- Rows wrap long messages instead of ending them with an ellipsis. Because wrapped rows have
+  variable heights, the viewer computes each row's height from the monospace glyph width and
+  paints only the rows inside the scroll viewport, keeping a 1,000-entry ring at O(visible rows).
 - The UI keeps its own 1,000-line bounded `VecDeque` display buffer and appends drained
   engine events, dropping the oldest entry first. Copy preallocates one string.
 - Autoscroll only when the user is already at the bottom.
@@ -407,11 +519,26 @@ with DPI. Navigation is a top tab strip with five pages: Home, Profiles, Tools, 
 
 ### 5.5 Settings
 
-- TUN Privilege & Sudo Settings card with a save-password toggle, a masked password field,
-  Save, Clear Saved Password, and a `Saved` / `Not saved` badge.
-- The password is persisted only in `settings.json` and never logged.
+- Five stacked cards inside one vertical scroll area:
+  1. **Network & Ports:** the loopback SOCKS5/HTTP listener port (`local_socks_port`,
+     `1024..=65535`, default `10808`), the `Bypass LAN ranges` switch (`bypass_lan`), and the
+     `Block IPv6 leaks in TUN mode` switch (`block_ipv6_in_tun`).
+  2. **DNS Configuration:** the TUN DNS server (`tun_dns_server`, validated IPv4, default
+     `1.1.1.1`) with `1.1.1.1`, `8.8.8.8`, and `9.9.9.9` presets.
+  3. **TUN Privileges & Sudo:** a save-password toggle, a masked password field, Save, Clear
+     Saved Password, a `Saved` / `Not saved` badge, and the stdin-only security guidance.
+  4. **App Behavior:** the `Minimize to tray when closing` switch
+     (`minimize_to_tray_on_close`, default on) with a short explanation of tray **Quit** versus
+     hiding the window, plus `Auto-connect to last active profile on startup`
+     (`auto_connect_on_startup`, default off). The routing mode used for that automatic
+     connection is the persisted `connection_mode`, and the Dashboard/tray toggles write it to
+     `settings.json` immediately.
+  5. **Local Storage:** the config directory path, the settings/profiles file paths, and the
+     enforced `0600` file / `0700` directory permissions.
+- The sudo password is persisted only in `settings.json` and never logged.
 - Turning the toggle off or clearing the saved password removes the secret from memory and disk.
-- The card shows the active settings path.
+- Network settings apply to the next connection; the card states that a running connection keeps
+  the values it started with.
 
 When START is pressed in TUN mode on Linux as a non-root user and no password is saved, a
 centered `egui::Window` titled `Administrator Authentication Required` appears. It uses a masked
@@ -420,7 +547,20 @@ single-line password field; Enter submits. A checkbox reads `Save sudo password 
 blocks background input. Rejected sudo credentials clear the saved password, show the exact toast
 `Incorrect sudo password`, and reopen the prompt.
 
-### 5.6 Interaction rules
+### 5.6 System tray
+
+- The tray is optional infrastructure: a platform without a tray host (or a headless run) logs
+  one warning and continues, and no test requires a desktop tray daemon.
+- Linux uses a StatusNotifierItem over D-Bus (`ksni`), which works on KDE and on GNOME/Wayland
+  with an AppIndicator host extension; Windows uses the native Win32 tray (`tray-icon`).
+- The icon is generated in-process from the brand mark; the tooltip is live and reads
+  `NetRust — <state>` (`Connected`, `Connecting`, `Disconnected`) plus the routing mode.
+- Menu actions: **Show Window**, **Connect** / **Disconnect**, **Switch Mode (Proxy / TUN)**,
+  and **Quit**. Quit stops an active route, restores the desktop proxy, and exits with status 0.
+- Activating the icon (left click) shows and focuses the window, exactly like the single-instance
+  `SHOW_WINDOW` signal.
+
+### 5.7 Interaction rules
 
 - Every command is submitted from the UI thread with `try_send` and an immediate local busy
   state. Never call `.await` or block on a channel in a widget callback.
@@ -442,8 +582,11 @@ a round-trippable profile.
 |---|---|---|
 | `vmess://` | Base64 of the v2rayN JSON object | URL-safe and standard base64, padded or unpadded; JSON field validation; `allowInsecure` accepts a boolean, `1`, or `"1"`/`"true"`. |
 | `vless://` | URL with relaxed id user info and query parameters | TLS/Reality, TCP/WebSocket, SNI, ALPN, fingerprint, flow, and an explicit `insecure`/`allowInsecure` override. |
-| `trojan://` | URL with password user info and query parameters | TLS by default; SNI, ALPN, insecure override only when explicit. |
-| `ss://` | SIP002 or legacy Base64 form | AEAD methods only; SIP003 plugins are rejected until explicitly supported. |
+| `trojan://` | URL with password user info and query parameters | TLS is mandatory (the adapter always performs a TLS handshake); SNI, ALPN, `tcp`, and insecure override only when explicit. |
+| `ss://` | `ss://base64(method:password)@host:port#name`, `ss://method:password@host:port#name`, or legacy `ss://base64(method:password@host:port)#name` | AEAD methods only (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`, `xchacha20-ietf-poly1305`, `2022-blake3-*`); the method is stored in `username`, the password in `credential`, and SIP003 `plugin=` parameters are rejected. |
+| `mux query` | `mux=1&mux_concurrency=8` on any query-bearing scheme, or `mux`/`mux_concurrency` in the VMess JSON | Round-trips through `export_uri`; omitted while mux is disabled. |
+| `slipstream://` | `slipstream://[user@]host:port?domain=...&resolvers=...&cc=bbr&sni=...&alpn=...&insecure=1&keepalive=400#name` | Optional `user` is the auth token (`credential`). Query keys: `domain`, `resolvers` (comma separated), `cc` (`bbr`/`cubic`), `sni`, `alpn`, `insecure`, `keepalive` (ms), `auth`/`token`, `pin`, `authoritative`.
+| `slipstream+ssh://` | `slipstream+ssh://sshuser[:password]@host:53?domain=...&...` | The QUIC+TLS outer tunnel carries an inner SSH session; the inner SSH port is fixed at `22` until the transport lands and can carry a configurable endpoint.
 | `ssh://` | `ssh://user:password@host:port` or `ssh://user@host:port` | Imports an SSH outbound profile. The password is persisted with the profile; a private key path and optional passphrase are entered in the profile editor. |
 
 Unsupported schemes fail with `UnsupportedScheme`. Unknown query keys may be ignored with a
@@ -468,7 +611,9 @@ security is unsafe.
 Required fixtures include: valid VMess JSON; padded/unpadded Base64; malformed JSON; empty and
 overlong ids; IPv6 hosts; missing ports; percent-encoded passwords; unknown security; overlong input;
 decompression-free Base64 size limits; and credentials that must not appear in `Debug` output.
-Canonical export tests must show that non-secret fields survive a parse/export/parse round trip.
+Canonical export tests must show that non-secret fields survive a parse/export/parse round trip for
+`vless://`, `vmess://`, `trojan://`, `ssh://`, `socks5://`, `http://`, and both `ss://` forms
+(SIP002 and legacy Base64).
 
 ## 7. Core Modules
 
@@ -491,6 +636,13 @@ protocol.
   receive `502/504`.
 - Preserve hostnames end-to-end so remote DNS resolution happens at the outbound, not locally.
   This is a DNS-leak requirement.
+- Local-only destinations are refused before any outbound socket is opened, because forwarding
+  them would push non-routable traffic to the upstream proxy. The blocked set is IPv4 multicast
+  `224.0.0.0/4` (including mDNS `224.0.0.251:5353`), `255.255.255.255/32`, link-local
+  `169.254.0.0/16`, and loopback `127.0.0.0/8`; IPv6 multicast `ff00::/8` (including
+  `[ff02::fb]:5353`), link-local `fe80::/10`, and `::1/128`; plus the `localhost` name. SOCKS5
+  answers `0x02` (not allowed by ruleset), HTTP answers `403`, and UDP associations drop the
+  datagram; each rejection is logged at debug level so an mDNS burst cannot flood the Logs page.
 - Relay bytes with two 64 KiB `copy_bidirectional_with_sizes` buffers per connection and
   half-close propagation. Set `TCP_NODELAY` on accepted clients and upstream sockets. Enforce a
   10 s client header timeout, a 25 s connect deadline, and a 256-connection cap. Request and
@@ -498,7 +650,9 @@ protocol.
   an active-connection gauge are pending.
 - UDP ASSOCIATE parses RFC 1928 IPv4, domain, and IPv6 headers (rejecting `FRAG != 0`), keeps at
   most 64 target sessions with bounded 8-datagram queues, drops payloads larger than 16 KiB
-  before queueing them, and expires idle sessions after 60 s.
+  before queueing them, and expires idle sessions after 60 s. Per-association
+  "opened"/"closed" lifecycle lines are debug-level; only rejections and failures reach
+  info/warn so the Logs page stays actionable.
   Unsupported upstreams are rejected with SOCKS5 status `0x07` and a debug log; per-target
   failures cool down for 5 s instead of spawning a handshake per datagram.
 - Count bytes atomically in both directions of the outbound transport and sample them every
@@ -519,27 +673,43 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
 - Define a unified `OutboundConnector` trait with `connect(Target) -> BoxedStream`, optional
   `supports_udp()`/`connect_udp(Target) -> BoxedUdp`, and a sanitized `describe()` label. Every
   profile type implements the same boundary.
-- VLESS and VMess use `meow-proxy` adapters. TLS and REALITY use `meow-transport` with SNI,
-  ALPN, browser fingerprint, REALITY public key, and short ID. WebSocket uses the configured
-  `Host` and decoded path, and is layered after TLS when both are present.
+- VLESS, VMess, Trojan, and Shadowsocks use `meow-proxy` adapters. Trojan owns its own TLS
+  handshake (SHA-224 password hash, mandatory TLS); Shadowsocks owns its AEAD cipher and takes
+  the method from `username` and the password from `credential`. TLS and REALITY use
+  `meow-transport` with SNI, ALPN, browser fingerprint, REALITY public key, and short ID.
+  WebSocket uses the configured `Host` and decoded path, and is layered after TLS when both are
+  present; gRPC uses `path` as the service name and h2 uses `path` plus `host` as the authority
+  candidates, both layered after TLS.
 - Non-canonical VLESS/VMess ids are mapped to RFC 4122 UUIDv5 with the Nil namespace and SHA-1,
   matching Xray's relaxed-id behavior. Canonical 32/36-character UUIDs are decoded directly.
 - SSH uses `russh-extra` with password or private-key authentication and `direct-tcpip`; SOCKS5
-  and HTTP CONNECT outbounds are implemented directly on Tokio sockets. The HTTP CONNECT outbound
+  and HTTP CONNECT outbounds are implemented directly on Tokio sockets. Trojan and Shadowsocks
+  run on the same `TcpDialer` boundary, so TUN mode still pins their sockets to the physical
+  interface address. The HTTP CONNECT outbound
   reads the proxy reply head through a small buffered reader capped at 16 KiB, which keeps early
   target bytes buffered and removes the one-syscall-per-byte header read.
-- UDP rides the selected VLESS/VMess adapter (`Cmd::Udp`, with Mux.Cool for VLESS Vision) or the
-  SOCKS5 upstream UDP relay. HTTP and SSH outbounds report no UDP capability and are rejected at
+- UDP rides the selected VLESS/VMess adapter (`Cmd::Udp`, with Mux.Cool for VLESS Vision), the
+  Trojan UDP_ASSOCIATE relay, the Shadowsocks UDP relay, or the SOCKS5 upstream UDP relay. HTTP and SSH outbounds report no UDP capability and are rejected at
   association time; a VLESS/VMess transport that cannot carry datagrams fails per target with a
   debug log instead of affecting TCP.
-- Accept only TCP and WebSocket transports in this release. Reject gRPC, HTTP/2, Trojan, and
-  Shadowsocks profiles with a clear error instead of silently downgrading.
+- Per-profile mux: VLESS, VMess, Trojan, and Shadowsocks build their adapters with the meow
+  multiplexer (`MuxOptions` capped at `mux_concurrency`), so many TCP streams share one tunnel
+  session. Transports that already multiplex (gRPC, HTTP/2) skip the extra layer, and protocols
+  without mux support (SSH, SOCKS5, HTTP) fall back to single streams; both cases log once at
+  debug level so the behaviour stays discoverable without noise. Multiplexing never changes the
+  credential or TLS configuration of the underlying adapter.
+- Accept `tcp`, `ws`, `grpc`, and `h2` transports for VLESS and VMess. Trojan and Shadowsocks
+  only support `tcp`; a profile that pairs them with another transport is rejected with a clear
+  error, and the profile editor reports the same restriction before saving. Shadowsocks does not
+  use TLS, so a Shadowsocks profile with `security` other than `none` is rejected rather than
+  silently downgraded. An unknown Shadowsocks method fails at connector build time with the
+  adapter's own cipher error.
 - Run on one named `netrust-engine` thread with a two-worker Tokio runtime. Commands arrive on a
   bounded channel; events leave on a bounded channel drained by the UI. Lifecycle events take
   priority over droppable logs and traffic samples when the queue is under pressure.
-- Start order: validate profile -> build connector -> bind `127.0.0.1:10808` -> run a real
-  handshake probe to the profile's own `address:port` endpoint -> spawn the ingress listener ->
-  publish `Connected`. The probe reuses the configured endpoint so no unrelated third-party host
+- Start order: validate profile -> build connector -> bind `127.0.0.1:<local_socks_port>`
+  (default `10808`) -> run a real handshake probe to the profile's own `address:port` endpoint
+  -> spawn the ingress listener -> publish `Connected`. The probe reuses the configured endpoint so no unrelated third-party host
   is contacted; a failed or timed-out probe is logged as a warning with the listener still
   starting, because the probe is advisory and real failures surface on the first proxied
   connection.
@@ -578,8 +748,11 @@ On Linux the GUI process stays unprivileged. It owns the loopback listener and l
 executable through sudo as a headless worker:
 
 ```text
-sudo -S -p "" <current_exe> --tun-worker --socks-port <local_port> --server-host <pinned_ipv4>
+sudo -S -p "" <current_exe> --tun-worker --socks-port <local_port> --server-host <pinned_ipv4> \
+    --dns-server <tun_dns_server> --bypass-lan <true|false> --block-ipv6 <true|false>
 ```
+
+Only non-secret routing choices travel in argv; the sudo password stays on stdin.
 
 The password is written to the child's stdin followed by a newline; stdin then remains open as the
 lifecycle pipe. The worker prints exactly `TUN_READY` on stdout once routes, tun2proxy, and
@@ -607,9 +780,10 @@ A password is never passed in argv or written to a log.
   WebSocket Host header so certificate and virtual-host checks still use the configured name.
 - Detect the physical IPv4 default gateway, its interface index, and its local source address.
   Install `<server>/32 via <gateway> dev <interface>` first (unless an exact route already
-  exists), then LAN bypass routes for `10.0.0.0/8`, `172.16.0.0/12`, and `192.168.0.0/16` via
-  that gateway so local services remain reachable, then `0.0.0.0/1` and `128.0.0.0/1` through
-  the TUN device. The `/32` TUN address avoids a wider connected route shadowing the LAN
+  exists), then, only while `bypass_lan` is enabled, LAN bypass routes for `10.0.0.0/8`,
+  `172.16.0.0/12`, and `192.168.0.0/16` via that gateway so local services remain reachable,
+  then `0.0.0.0/1` and `128.0.0.0/1` through the TUN device. With `bypass_lan` disabled the
+  tunnel is a full tunnel for private ranges too, and the skipped bypasses are logged. The `/32` TUN address avoids a wider connected route shadowing the LAN
   bypasses. Never replace or delete `0.0.0.0/0`; automatic recovery must stay intact while TUN
   runs. When the sudo worker's lifecycle pipe closes, give it up to 1,500 ms to delete its
   routes before killing its process group.
@@ -626,8 +800,8 @@ A password is never passed in argv or written to a log.
   before connecting, including the VLESS/VMess direct dialer and the SOCKS5/HTTP proxy sockets.
   Limit simultaneous VLESS/VMess TCP+TLS+WebSocket handshakes to 16 with a Tokio semaphore so a
   large browser startup burst does not trigger upstream TLS EOF or WSAECONNRESET errors.
-- While TUN is active, install `::/1` and `8000::/1` through the TUN device so IPv6 traffic
-  cannot escape through the physical adapter. Windows uses `netsh interface ipv6 add route`;
+- While TUN is active and `block_ipv6_in_tun` is enabled (the default), install `::/1` and
+  `8000::/1` through the TUN device so IPv6 traffic cannot escape through the physical adapter. Windows uses `netsh interface ipv6 add route`;
   Linux uses `ip -6 route add <prefix> dev <tun name>` through the sudo worker's privileged
   context. tun2proxy has IPv6 disabled, so the routes act as a blackhole. Both routes are
   skipped when the exact route already points at the TUN device, and are deleted on stop,
@@ -639,9 +813,10 @@ A password is never passed in argv or written to a log.
   reaches the TUN is answered inside the bridge. The virtual DNS address is `198.18.0.1`,
   deliberately outside the `/32` TUN address and outside the on-link TUN subnet, so the query
   is routed into the device instead of delivered to a local address. After the routes and bridge
-  are up, best effort
-  resolver handoff points systemd-resolved (`resolvectl`) or the Wintun adapter (`netsh`) at
-  that address and restores it on teardown. If that handoff is unavailable, DNS sent to a
+  are up, best effort resolver handoff points systemd-resolved (`resolvectl`) or the Wintun
+  adapter (`netsh`) at the configured `tun_dns_server` (default `1.1.1.1`, validated as an IPv4
+  address) and restores the previous resolver on teardown; the query itself travels through the
+  split-default routes, so it stays inside the tunnel. If that handoff is unavailable, DNS sent to a
   loopback stub resolver or to a LAN resolver reached through a more-specific physical route
   can still bypass the TUN.
 - A route guard removes only routes it added: the two IPv4 `/1` routes, the two IPv6 `/1`
@@ -669,6 +844,8 @@ A password is never passed in argv or written to a log.
   2 s for the worker to exit; the shutdown restore shares that single 2-second deadline across
   its `gsettings` calls (each call gets the remaining budget) instead of 5 s per call, so a hung
   desktop proxy backend can never stall application exit.
+- The controller receives the validated loopback listener port from settings
+  (`local_socks_port`), not a hard-coded `10808`.
 - Linux uses `gsettings get/set org.gnome.system.proxy` for `mode`, SOCKS host/port, HTTP/HTTPS
   host/port, and `ignore-hosts`. It sets mode `manual`, loopback listeners, and the bypass list
   `localhost`, `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`. If
@@ -685,14 +862,58 @@ A password is never passed in argv or written to a log.
 ### 7.6 `host_checker.rs` - reachability tools
 
 - Resolve A/AAAA records and measure DNS latency.
-- Measure TCP connect latency with a 1-10 s timeout and bounded concurrency (default 8).
+- **Profile delay is an end-to-end measurement, not a TCP handshake.** The engine builds the
+  profile's real outbound connector (VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP), sends
+  `GET /generate_204` with `Host: www.gstatic.com` through the tunnel, and times the response head
+  under an 8-second deadline. A `204` or `200` reply reports the measured latency; a handshake
+  failure, a timeout, or any other status reports `timeout`/`error` on the profile pill and logs
+  the concrete reason instead of a misleading SYN time. Only the response head is read (16 KiB
+  cap), so no body is downloaded. `Test All` keeps the same bounded concurrency (8) and runs each
+  profile through its own connector.
+- The HTTP `HEAD` probe is advisory, not a verdict: a `405 Method Not Allowed` or `501 Not
+  Implemented` response triggers one automatic `GET` retry on a fresh connection. Only the
+  response head is read (capped at 16 KiB) and the stream is dropped immediately, so a large body
+  is never downloaded.
 - Optional TLS handshake mode reports certificate subject/expiry without bypassing verification.
 - Do not use raw ICMP in the first release; it needs privileges and behaves inconsistently.
 - Checks are cancellable, and leaving the Tools page or starting a new batch cancels stale work.
 - Validate host input and never pass it to a shell. Results are displayed per host and are not
   written to disk by default.
 
-### 7.7 Resource state machines
+### 7.7 `instance.rs` - single instance and wake-up
+
+- `claim_in(config_dir)` binds the endpoint before the engine exists: a Unix domain socket at
+  `instance.sock`, or a loopback listener whose port is written to `instance.port` on Windows.
+- The primary serves one line per connection and answers `OK`: `SHOW_WINDOW` raises the window,
+  `PING` only proves liveness. The signal is delivered to the UI thread through an atomic flag
+  that the app drains once per frame.
+- A secondary process sends `SHOW_WINDOW`, waits for `OK`, never binds the proxy port, never
+  writes settings or profiles, and exits with status `0`.
+- A socket or port file that nobody answers is stale; the claimant removes it and continues, so
+  a crashed process cannot lock the user out. Dropping the guard wakes and joins the server
+  thread and removes the socket.
+
+### 7.9 `slipstream.rs` - DNS-framed QUIC tunnel (framing landed, transport pending)
+
+- Slipstream tunnels QUIC datagrams inside DNS queries. Outbound QUIC datagrams are encoded as
+  `base64url(payload)` in one or more DNS labels, appended to the authoritative
+  `slipstream_domain`, and sent as `TXT` queries to one of the configured resolvers (the future
+  transport rotates them). Responses are parsed as standard DNS answers and the concatenated
+  `TXT` character-strings are base64url-decoded back into QUIC datagrams. One DNS name carries at
+  most ~180 payload bytes, so a full QUIC datagram needs multi-query reassembly; the codec
+  rejects payloads that do not fit instead of truncating, and that reassembly is part of the
+  unimplemented transport. `authoritative` mode sends
+  the same packets straight to `address:port` without a recursive resolver. The wire format is
+  implemented in `src/core/slipstream.rs` and covered by round-trip tests.
+- **Not wired yet:** the `quinn`/`rustls` endpoint, the custom `AsyncUdpSocket` bridge, congestion
+  control, certificate pinning, per-target bidirectional streams, and the SSH-over-QUIC chaining
+  are specified here but not implemented. `build_connector_with` rejects both Slipstream
+  protocols with an explicit `Slipstream transport is not wired into the engine yet` error
+  instead of silently downgrading, and the editor still allows saving and exporting the profiles.
+- TUN-mode loop prevention is a hard requirement for the transport: the UDP socket must bind the
+  physical IPv4 address from `NetworkOptions` so encapsulated packets never re-enter the TUN.
+
+### 7.8 Resource state machines
 
 Each managed resource uses the same states: `Stopped`, `Starting`, `Running`, `Stopping`, and
 `Failed(reason)`. Transitions are serialized by the engine supervisor.
@@ -743,6 +964,9 @@ netrust handles credentials and listens on the user's machine. Safe defaults are
 - Event publication is sampled only for byte traffic (250 ms, one-second window, EMA smoothed).
   Lifecycle transitions are prioritized; log and traffic events may be dropped when the bounded
   event queue is nearly full so the UI can always catch up.
+- Default `info` output is reserved for actions and failures: route lifecycle, listener state,
+  rejections, and errors. Per-association and per-datagram detail (SOCKS5 UDP ASSOCIATE
+  opened/closed, datagram drops, per-target cooldowns) is debug-only.
 - Errors shown to users have a short action-oriented summary. Technical details go to the log and
   an expandable details area, sanitized.
 - Install a panic hook that writes a sanitized panic record before exit. Panics in engine tasks
@@ -816,10 +1040,19 @@ The current dependency set is deliberate:
 - `tokio` with `rt-multi-thread`, `sync`, `time`, `net`, `io-util`, and `macros` features.
 - `serde` and `serde_json` for typed persistence.
 - `url`, `base64`, and `percent-encoding` for URI parsing.
-- `meow-common`, `meow-proxy`, and `meow-transport` for VLESS/VMess and TLS/WS/REALITY.
+- `meow-common`, `meow-proxy`, and `meow-transport` for VLESS/VMess/Trojan/Shadowsocks and
+  TLS/WS/REALITY/gRPC/h2. `meow-proxy` is built with the `vless`, `vless-vision`, `vmess`,
+  `trojan`, `ss`, and `mux` features; `meow-transport` adds `grpc` and `h2`, which pull in `h2`
+  and `http`. The Shadowsocks AEAD implementation (`shadowsocks` crate) arrives transitively
+  through `meow-proxy`'s `ss` feature and is not a direct dependency.
 - `russh-extra` for SSH `direct-tcpip`.
 - `sha1` for RFC 4122 UUIDv5 mapping of relaxed VLESS/VMess ids.
 - `async-trait` for the connector boundary.
+- `qrcode` with `default-features = false` for the profile QR modal: it renders a module matrix
+  only, so no image codec, PNG encoder, or image crate enters the build.
+- `ksni` on Linux for a StatusNotifierItem tray over D-Bus, and `tray-icon` on Windows for the
+  Win32 notification area. Both are platform-target dependencies; Linux builds never compile
+  `tray-icon` and Windows builds never compile `ksni`.
 
 Do not add a second GUI toolkit, async runtime, logging framework, HTTP stack, or webview without
 a spec update. BoringSSL is a transitive build dependency of `meow-transport`; changing the TLS
@@ -831,6 +1064,21 @@ backend or enabling additional transports requires a spec update.
 
 - URI parsing: valid, malformed, oversized, wrong scheme, bad Base64, invalid ports/ids, IPv6,
   percent encoding, security downgrade attempts, and redaction of secret fields.
+- QR export: every supported protocol's `export_uri` output encodes into a non-empty QR matrix.
+- Delay test: a local mock tunnel returning `204` reports a real end-to-end latency, while a
+  `503` reply or a failed handshake reports `error` with the reason.
+- Routing mode: switching to TUN persists across a settings reload, schema 1-3 files keep every
+  existing value and default the new fields, and startup auto-connect reuses the restored mode.
+- Mux: profile defaults (`false`/`8`), URI query round trips, and connector builds with the mux
+  option applied.
+- Slipstream: DNS query/response framing round trips (encode → decode returns the original QUIC
+  datagram, oversized payloads split across labels, malformed responses rejected), `slipstream://`
+  and `slipstream+ssh://` URI round trips, profile-field defaults from legacy JSON, editor
+  validation for the domain/resolvers/SSH credentials, and a headless editor render at 1024x700.
+- Single instance: the first claim wins, the second claim is detected as a secondary, and the
+  primary receives the `SHOW_WINDOW` wake-up.
+- First run: a missing `profiles.json` starts with an empty list and the empty-state actions are
+  available; an existing file is never rewritten on load.
 - Model serialization: schema round trips, missing/unknown fields, migration behavior, and
   credential/Reality-field persistence.
 - Engine validation: id normalization, UUIDv5 mapping, REALITY key/short-id, target authority,
@@ -871,10 +1119,11 @@ in CI. Manual smoke tests cover the real glow window.
 | M0 | Skeleton, Cargo manifest, SPEC | Tree matches Section 3; `cargo check` passes; no runtime behavior. |
 | M1 | Models, channels, engine supervisor, eframe window, page shells | UI starts, sends a command, receives engine events, closes cleanly; idle has no redraw loop. |
 | M2 | URI parser, profile store, import/edit/export | All parser tests pass; profiles and credentials persist atomically in a user-only file; secrets stay out of logs/events. |
-| M3 | Native engine + proxy server | Start/stop VLESS/VMess/SSH/SOCKS5/HTTP profiles; local SOCKS5/HTTP CONNECT works; rollback and no orphans. |
+| M3 | Native engine + proxy server | Start/stop VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP profiles; local SOCKS5/HTTP CONNECT works; rollback and no orphans. |
 | M4 | Host checker | DNS/TCP results, cancellation, timeouts, bounded concurrency. |
 | M5 | SSH outbound | Password and private-key auth over `direct-tcpip` with strict host-key verification and keepalive; separate tunnel page pending. |
 | M6 | TUN mode | TUN bridge plus `/32` and `/1` routes on the `198.19.255.0/24` default subnet (with collision fallback); Windows routes bound to resolved interface indices; IPv6 blackholed on Windows and Linux; Linux sudo worker with `TUN_READY`/`STOP`; routes restored on stop, failure, EOF, or drop. |
+| M6 | Desktop integration | Profile QR export, single-instance wake-up, system tray with Connect/Mode/Quit, minimize-to-tray on close, and clean first-run onboarding. |
 | M7 | Hardening/release | CI green on Linux and Windows; performance budgets met; security review complete. |
 
 The UI must not expose a milestone's controls as enabled before that milestone is complete.
@@ -886,8 +1135,8 @@ The first usable release is complete when:
 1. A user can import a supported URI, edit it, persist it, and start/stop it.
 2. The local proxy works for SOCKS5 CONNECT, HTTP CONNECT, and absolute-form plain-HTTP
    forwarding on loopback.
-3. The native engine connects VLESS/VMess/SSH/SOCKS5/HTTP profiles with sanitized logs and
-   guaranteed cleanup.
+3. The native engine connects VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP profiles with
+   sanitized logs and guaranteed cleanup.
 4. The UI remains responsive while starting, stopping, and relaying traffic.
 5. Idle CPU/GPU behavior meets the budgets in Section 10.
 6. Secrets do not appear in logs, errors, engine events, or world-readable files.
@@ -895,6 +1144,8 @@ The first usable release is complete when:
 8. `cargo fmt`, `cargo clippy`, `cargo test`, and release builds pass on Linux and Windows.
 9. TUN is enabled with the sudo-worker and in-process privilege paths, and rollback tests cover
    route and DNS restoration.
+10. A second launch wakes the running window instead of failing on the proxy port, the tray can
+    show, connect, switch mode, and quit, and a first run starts from an empty profile list.
 
 ## 15. Boundaries
 
@@ -936,10 +1187,12 @@ The first usable release is complete when:
    (Credential Manager) when no keyring is available?
 2. **TUN privilege model:** the Linux sudo-worker path is implemented. Should Windows gain a
    service/helper equivalent, or remain an explicitly elevated app?
-3. **Protocol breadth:** Should Trojan, Shadowsocks, gRPC, and HTTP/2 be added after the first
-   release?
-4. **Configuration:** Should the mixed loopback port (currently fixed at 10808) be configurable
-   during first-run setup?
+3. **Protocol breadth:** Trojan, Shadowsocks (AEAD only), gRPC, and HTTP/2 are implemented
+   (0.4). Slipstream's model, DNS framing codec, URI layer, and editor landed in 0.22; the
+   QUIC/rustls transport and SSH-over-QUIC chaining remain open (the framing is documented in
+   Section 7.9). SIP003 Shadowsocks plugins, Hysteria2, and Snell are candidates for later.
+4. **Configuration (resolved in 0.3):** The mixed loopback port is the `local_socks_port`
+   setting (1024-65535, default 10808). Should the first-run flow prompt for it explicitly?
 5. **Desktop integration:** Is tray/autostart required, and on which platforms?
 
 Until these are resolved, the defaults in this document apply. TUN is available through the

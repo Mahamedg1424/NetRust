@@ -16,25 +16,26 @@
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Order, Response,
-    RichText, Sense, Stroke, StrokeKind, TextStyle, Ui, vec2,
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Layout, Margin,
+    Order, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextStyle, Ui, vec2,
 };
 
 pub use egui_phosphor::regular::{
     ARROW_CLOCKWISE, ARROW_DOWN, ARROW_UP, CHART_LINE, CHECK, CLIPBOARD_TEXT, COPY, GEAR, GLOBE,
-    HOUSE, LIGHTNING, MAGNIFYING_GLASS, PLUS, POWER, SHIELD_CHECK, TERMINAL_WINDOW, TRASH, WARNING,
-    WRENCH, X,
+    HOUSE, LIGHTNING, MAGNIFYING_GLASS, PLUS, POWER, QR_CODE, SHIELD_CHECK, TERMINAL_WINDOW, TRASH,
+    WARNING, WRENCH, X,
 };
 
 use crate::core::system_proxy::{SystemProxyAction, SystemProxyController, SystemProxyEvent};
 use crate::core::xray_engine::{EngineEvent, EngineHandle};
-use crate::models::{AppState, ConnectionStatus, LogLevel, Page, Protocol, SOCKS5_PORT, ToastKind};
+use crate::models::{AppState, ConnectionStatus, LogLevel, Page, Protocol, ToastKind};
 
 pub mod dashboard;
 pub mod logs;
 pub mod profiles;
 pub mod settings;
 pub mod tools;
+pub mod tray;
 
 /// Deep slate app background (#0E1219).
 pub const BG: Color32 = Color32::from_rgb(14, 18, 25);
@@ -75,11 +76,19 @@ pub const TERMINAL: Color32 = Color32::from_rgb(10, 14, 20);
 pub const CARD_RADIUS: u8 = 10;
 pub const CARD_PADDING: i8 = 14;
 
-/// Height of the top navigation bar in pixels.
-pub const TOP_BAR_HEIGHT: f32 = 56.0;
+/// Fixed width of the left navigation rail.
+pub const NAV_RAIL_WIDTH: f32 = 200.0;
+/// Height of one navigation rail entry.
+const RAIL_ITEM_HEIGHT: f32 = 34.0;
+/// Height of the pinned bottom status card, border box included.
+const RAIL_STATUS_CARD_HEIGHT: f32 = 58.0;
+/// Vertical gap between two rail entries.
+const RAIL_ITEM_GAP: f32 = 3.0;
 
 /// Delay before retrying a failed desktop-proxy restore.
 const SYSTEM_PROXY_RESTORE_RETRY: Duration = Duration::from_secs(5);
+/// How many frames re-send the restore sequence after a `SHOW_WINDOW` request.
+const RESTORE_NUDGE_FRAMES: u8 = 4;
 
 /// The eframe application. All durable widget state lives in [`AppState`].
 pub struct NetrustApp {
@@ -89,10 +98,25 @@ pub struct NetrustApp {
     system_proxy_applied: bool,
     system_proxy_pending: Option<(u64, SystemProxyAction)>,
     system_proxy_retry_at: Option<Instant>,
+    /// Set by a second launch (`SHOW_WINDOW`) or by the tray icon.
+    instance: Option<crate::core::instance::InstanceGuard>,
+    tray: tray::TrayService,
+    /// Set when the tray asked for a real quit; allows the close request.
+    quit_requested: bool,
+    /// True while the window is hidden (Windows) or minimized (Linux) by the
+    /// close-to-tray behaviour.
+    window_hidden: bool,
+    /// Remaining frames that re-send the restore sequence. Some Wayland
+    /// compositors drop an un-minimize request while they are still
+    /// re-configuring the surface, so the sequence is repeated briefly.
+    restore_nudge_frames: u8,
 }
 
 impl NetrustApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        instance: Option<crate::core::instance::InstanceGuard>,
+    ) -> Self {
         configure_style(&cc.egui_ctx);
         let mut state = AppState::new();
         match crate::storage::load_profiles() {
@@ -108,7 +132,7 @@ impl NetrustApp {
             Ok(None) => state.push_log(
                 LogLevel::Debug,
                 "PROFILES",
-                "No profiles.json yet; using starter profiles",
+                "No profiles.json yet; starting with an empty profile list",
             ),
             Err(error) => state.push_log(
                 LogLevel::Error,
@@ -141,6 +165,19 @@ impl NetrustApp {
                 format!("Could not load settings: {error}"),
             ),
         }
+        // Restore the last routing mode and, when the user asked for it, queue
+        // the automatic connection before the first frame is drawn.
+        let auto_connected = state.auto_connect_on_startup();
+        if auto_connected {
+            state.push_log(
+                LogLevel::Info,
+                "CORE",
+                format!(
+                    "Auto-connect on startup queued for the selected profile in {}.",
+                    state.mode.label()
+                ),
+            );
+        }
         let engine = EngineHandle::spawn();
         state.push_log(
             LogLevel::Debug,
@@ -158,6 +195,30 @@ impl NetrustApp {
                 None
             }
         };
+        let mut tray = tray::TrayService::start();
+        state.tray_available = tray.available();
+        state.push_log(
+            if tray.available() {
+                LogLevel::Info
+            } else {
+                LogLevel::Debug
+            },
+            "TRAY",
+            if tray.available() {
+                "System tray icon is available"
+            } else {
+                "No system tray host detected; the window keeps its normal close behaviour"
+            },
+        );
+        tray.update(
+            tray::TraySnapshot {
+                state: state.status.label().to_owned(),
+                mode: state.mode.short_label().to_owned(),
+                port: state.settings.listener_port(),
+                connected: state.status.is_connected(),
+            },
+            &cc.egui_ctx,
+        );
         Self {
             state,
             engine,
@@ -165,7 +226,123 @@ impl NetrustApp {
             system_proxy_applied: false,
             system_proxy_pending: None,
             system_proxy_retry_at: None,
+            instance,
+            tray,
+            quit_requested: false,
+            window_hidden: false,
+            restore_nudge_frames: 0,
         }
+    }
+
+    /// Apply one tray menu action on the UI thread.
+    fn apply_tray_action(&mut self, action: tray::TrayAction, ctx: &egui::Context) {
+        match action {
+            tray::TrayAction::ShowWindow => self.show_window(ctx),
+            tray::TrayAction::ToggleConnection => self.state.toggle_connection(),
+            tray::TrayAction::SetProxyMode => {
+                self.state.set_mode(crate::models::ConnectionMode::Proxy);
+                persist_settings(&mut self.state);
+            }
+            tray::TrayAction::SetTunMode => {
+                self.state.set_mode(crate::models::ConnectionMode::Tun);
+                persist_settings(&mut self.state);
+            }
+            tray::TrayAction::Quit => {
+                // Stop an active route before the window closes so no tunnel,
+                // route, or desktop proxy outlives the process.
+                self.state.stop_connection();
+                self.quit_requested = true;
+                self.window_hidden = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn sync_tray(&mut self, ctx: &egui::Context) {
+        self.tray.update(
+            tray::TraySnapshot {
+                state: self.state.status.label().to_owned(),
+                mode: self.state.mode.short_label().to_owned(),
+                port: self.state.settings.listener_port(),
+                connected: self.state.status.is_connected(),
+            },
+            ctx,
+        );
+    }
+
+    /// Hide instead of quitting when the tray owns the app lifecycle.
+    fn handle_close_request(&mut self, ctx: &egui::Context) {
+        let close_requested = ctx.input(|input| input.viewport().close_requested());
+        let action = close_decision(
+            self.quit_requested,
+            close_requested,
+            self.state.settings.minimize_to_tray_on_close,
+            self.tray.available(),
+        );
+        if action == CloseAction::HideToTray {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            Self::hide_to_tray(ctx);
+            self.window_hidden = true;
+        }
+    }
+
+    /// Raise the window after a `SHOW_WINDOW` signal (second launch, tray icon,
+    /// or tray menu).
+    ///
+    /// Every hide path is undone here: `Visible(true)` restores a window that
+    /// was hidden on Windows, `Minimized(false)` restores one that was
+    /// minimized on Linux/Wayland, and `Focus` brings it to the front. The
+    /// sequence is repeated for a few frames because Wayland compositors can
+    /// drop the first request while re-configuring the surface.
+    fn show_window(&mut self, ctx: &egui::Context) {
+        Self::send_restore_commands(ctx);
+        self.window_hidden = false;
+        self.restore_nudge_frames = RESTORE_NUDGE_FRAMES;
+        ctx.request_repaint();
+    }
+
+    fn send_restore_commands(ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        #[cfg(target_os = "linux")]
+        {
+            // Some compositors ignore `Minimized(false)`. A non-visual nudge
+            // (attention request plus a same-size resize that forces a fresh
+            // surface configure) un-minimizes them without flickering
+            // decorations. XWayland users get plain minimisation semantics.
+            if on_wayland() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+                let size = ctx.content_rect().size();
+                if size.x > 320.0 && size.y > 240.0 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                }
+            }
+        }
+    }
+
+    /// Re-issue the restore sequence while [`Self::restore_nudge_frames`] lasts.
+    fn pump_restore_nudges(&mut self, ctx: &egui::Context) {
+        if self.restore_nudge_frames == 0 {
+            return;
+        }
+        self.restore_nudge_frames -= 1;
+        Self::send_restore_commands(ctx);
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+
+    /// Remove the window from view while the tray keeps the app alive.
+    ///
+    /// Wayland compositors ignore `Visible(false)` for a mapped surface, so the
+    /// window would stay on screen after clicking `X`; minimizing is the
+    /// supported primitive there. Windows hides it from the taskbar instead.
+    fn hide_to_tray(ctx: &egui::Context) {
+        #[cfg(target_os = "linux")]
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        #[cfg(not(target_os = "linux"))]
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
     fn consume_clipboard_paste(&mut self, ctx: &egui::Context) {
@@ -256,9 +433,12 @@ impl NetrustApp {
                 .notify(ToastKind::Warning, "Engine is busy; try again");
         }
         if let Some(request) = self.state.take_pending_connection()
-            && !self
-                .engine
-                .connect(request.profile, request.mode, request.sudo_password)
+            && !self.engine.connect(
+                request.profile,
+                request.mode,
+                request.network,
+                request.sudo_password,
+            )
         {
             self.state
                 .mark_failed(String::from("Engine command queue is full"));
@@ -298,7 +478,10 @@ impl NetrustApp {
         if should_enable {
             self.system_proxy_retry_at = None;
             if !self.system_proxy_applied && pending_action != Some(SystemProxyAction::Enable) {
-                match controller.enable(SOCKS5_PORT, SOCKS5_PORT) {
+                match controller.enable(
+                    self.state.settings.listener_port(),
+                    self.state.settings.listener_port(),
+                ) {
                     Some(id) => {
                         self.system_proxy_pending = Some((id, SystemProxyAction::Enable));
                     }
@@ -479,37 +662,46 @@ impl eframe::App for NetrustApp {
         self.dispatch_pending();
         self.consume_clipboard_paste(&ctx);
 
-        top_nav(ui, &mut self.state);
+        if self
+            .instance
+            .as_ref()
+            .is_some_and(|guard| guard.take_show_window())
+        {
+            self.show_window(&ctx);
+        }
+        self.pump_restore_nudges(&ctx);
+        self.handle_close_request(&ctx);
+        for action in self.tray.drain() {
+            self.apply_tray_action(action, &ctx);
+        }
+        self.sync_tray(&ctx);
+
+        let rail_status = nav_rail(ui, &mut self.state);
+        debug_assert!(
+            rail_status.card.height() > 0.0
+                && !rail_status.state_text.intersects(rail_status.mode_pill),
+            "the rail status card must be laid out without overlapping labels"
+        );
 
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG))
             .show(ui, |ui| {
+                // Every page owns its scrolling: the dashboard fills the
+                // remaining height exactly, the log viewer virtualizes its own
+                // rows, and the form pages wrap their content in a scroll area.
                 Frame::new()
-                    .inner_margin(Margin::symmetric(16, 0))
-                    .show(ui, |ui| {
-                        if self.state.page == Page::Home {
-                            ui.add_space(12.0);
-                            dashboard::show(ui, &mut self.state);
-                        } else {
-                            egui::ScrollArea::vertical()
-                                .id_salt("main_scroll")
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.add_space(18.0);
-                                    match self.state.page {
-                                        Page::Profiles => profiles::show(ui, &mut self.state),
-                                        Page::Tools => tools::show(ui, &mut self.state),
-                                        Page::Logs => logs::show(ui, &mut self.state),
-                                        Page::Settings => settings::show(ui, &mut self.state),
-                                        Page::Home => {}
-                                    }
-                                    ui.add_space(24.0);
-                                });
-                        }
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| match self.state.page {
+                        Page::Home => dashboard::show(ui, &mut self.state),
+                        Page::Profiles => profiles::show(ui, &mut self.state),
+                        Page::Tools => tools::show(ui, &mut self.state),
+                        Page::Logs => logs::show(ui, &mut self.state),
+                        Page::Settings => settings::show(ui, &mut self.state),
                     });
             });
 
         profiles::show_editor_modal(&ctx, &mut self.state);
+        profiles::show_qr_modal(&ctx, &mut self.state);
         profiles::show_delete_modal(&ctx, &mut self.state);
         settings::show_sudo_modal(&ctx, &mut self.state);
         toast(&ctx, &self.state);
@@ -547,13 +739,61 @@ impl eframe::App for NetrustApp {
             // Wake exactly when the toast expires instead of polling at 10 Hz.
             ctx.request_repaint_after(toast.until.saturating_duration_since(Instant::now()));
         }
+        if self.window_hidden {
+            // A hidden window still has to drain tray actions and keep the
+            // tooltip current; half a second is cheap and imperceptible.
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Dropping the controller sends a shutdown request, joins its worker,
         // and lets the guard restore the desktop snapshot before exit.
         self.system_proxy = None;
+        self.tray.shutdown();
         self.engine.shutdown();
+    }
+}
+
+/// Whether the session is native Wayland (and the backend was not forced to
+/// X11). Kept pure so the detection rules are testable without a compositor.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_wayland_session(wayland_display: Option<&str>, backend: Option<&str>) -> bool {
+    let has_display = wayland_display.is_some_and(|value| !value.trim().is_empty());
+    let backend_is_wayland = backend.is_none_or(|value| !value.eq_ignore_ascii_case("x11"));
+    has_display && backend_is_wayland
+}
+
+#[cfg(target_os = "linux")]
+fn on_wayland() -> bool {
+    is_wayland_session(
+        std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+        std::env::var("WINIT_UNIX_BACKEND").ok().as_deref(),
+    )
+}
+
+/// What a window close request should do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloseAction {
+    /// Keep the process and any live tunnel, remove the window from view.
+    HideToTray,
+    /// Let eframe close the window; `on_exit` stops the engine and tray.
+    Quit,
+}
+
+/// Close-request policy, separated from the egui plumbing so it is testable
+/// without a compositor. Hiding only happens when a tray exists, so the app can
+/// never become unreachable, and an explicit Quit always wins.
+pub(crate) fn close_decision(
+    quit_requested: bool,
+    close_requested: bool,
+    minimize_to_tray: bool,
+    tray_available: bool,
+) -> CloseAction {
+    if !close_requested || quit_requested || !minimize_to_tray || !tray_available {
+        CloseAction::Quit
+    } else {
+        CloseAction::HideToTray
     }
 }
 
@@ -619,80 +859,229 @@ pub fn configure_style(ctx: &egui::Context) {
     });
 }
 
-fn top_nav(ui: &mut Ui, state: &mut AppState) {
-    egui::Panel::top("top_bar")
-        .exact_size(TOP_BAR_HEIGHT)
+/// Geometry of the rail's bottom status card, returned so layout tests can
+/// prove the card fits a short window and that no two labels overlap.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RailStatusLayout {
+    pub card: Rect,
+    pub state_text: Rect,
+    pub mode_pill: Rect,
+}
+
+impl Default for RailStatusLayout {
+    fn default() -> Self {
+        Self {
+            card: Rect::NOTHING,
+            state_text: Rect::NOTHING,
+            mode_pill: Rect::NOTHING,
+        }
+    }
+}
+
+/// Paint the left navigation rail and return the bottom status card geometry.
+pub(crate) fn nav_rail(ui: &mut Ui, state: &mut AppState) -> RailStatusLayout {
+    let mut status = RailStatusLayout::default();
+    egui::Panel::left("nav_rail")
+        .exact_size(NAV_RAIL_WIDTH)
+        .resizable(false)
         .frame(
             Frame::new()
                 .fill(NAV)
                 .stroke(Stroke::new(1.0, BORDER_SOFT))
-                .inner_margin(Margin::symmetric(18, 10)),
+                .inner_margin(Margin::symmetric(14, 12)),
         )
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                brand(ui);
-                ui.add_space(24.0);
-                for page in Page::ALL {
-                    if nav_tab(ui, page, state.page).clicked() {
-                        state.page = page;
-                    }
+            // Compact entries: 34 px rows with 3 px gaps leave room for the
+            // status card and its bottom margin even at 640 px height.
+            ui.spacing_mut().item_spacing.y = RAIL_ITEM_GAP;
+            brand(ui);
+            ui.add_space(14.0);
+            field_label(ui, "WORKSPACE");
+            ui.add_space(4.0);
+            for page in Page::ALL {
+                if rail_item(ui, page, state.page).clicked() {
+                    state.page = page;
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    status_badge(ui, state.status);
-                });
-            });
+                ui.add_space(RAIL_ITEM_GAP);
+            }
+
+            // Pin the live status card to the bottom of the rail. The card has
+            // a fixed height, so reserving exactly that space keeps its last
+            // row above the window edge.
+            let spacer = (ui.available_height() - RAIL_STATUS_CARD_HEIGHT - RAIL_ITEM_GAP).max(2.0);
+            ui.add_space(spacer);
+            status = rail_status_card(ui, state);
         });
+    status
 }
 
 fn brand(ui: &mut Ui) {
-    let (badge, response) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
-    let rect = badge.shrink(1.0);
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(9), CARD);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(9),
-        Stroke::new(1.0, Color32::from_rgb(42, 52, 68)),
-        StrokeKind::Inside,
-    );
-
-    let point = |x: f32, y: f32| rect.min + vec2(x, y);
-    painter.add(egui::Shape::line(
-        vec![
-            point(8.0, 27.0),
-            point(8.0, 9.0),
-            point(26.0, 27.0),
-            point(26.0, 9.0),
-        ],
-        Stroke::new(2.4, ACCENT),
-    ));
-    painter.add(egui::Shape::line(
-        vec![
-            point(11.5, 26.0),
-            point(11.5, 12.0),
-            point(23.5, 24.0),
-            point(23.5, 10.0),
-        ],
-        Stroke::new(1.1, ORANGE.gamma_multiply(0.9)),
-    ));
-    painter.rect_filled(
-        egui::Rect::from_min_size(rect.min + vec2(24.0, 27.0), vec2(6.0, 2.0)),
-        CornerRadius::same(1),
-        ORANGE,
-    );
-
-    ui.add_space(3.0);
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        ui.label(RichText::new("NetRust").size(15.5).strong().color(TEXT));
-        ui.label(
-            RichText::new("PRIVATE NETWORK")
-                .size(8.5)
-                .strong()
-                .color(FAINT),
+    ui.horizontal(|ui| {
+        let (badge, response) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+        let rect = badge.shrink(1.0);
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(10), CARD);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            Stroke::new(1.0, Color32::from_rgb(42, 52, 68)),
+            StrokeKind::Inside,
         );
+
+        let point = |x: f32, y: f32| rect.min + vec2(x, y);
+        painter.add(egui::Shape::line(
+            vec![
+                point(9.0, 30.0),
+                point(9.0, 10.0),
+                point(29.0, 30.0),
+                point(29.0, 10.0),
+            ],
+            Stroke::new(2.6, ACCENT),
+        ));
+        painter.add(egui::Shape::line(
+            vec![
+                point(13.0, 29.0),
+                point(13.0, 13.0),
+                point(26.0, 27.0),
+                point(26.0, 11.0),
+            ],
+            Stroke::new(1.2, ORANGE.gamma_multiply(0.9)),
+        ));
+
+        ui.add_space(2.0);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(RichText::new("NetRust").size(18.0).strong().color(TEXT));
+            ui.label(
+                RichText::new("PRIVATE NETWORK")
+                    .size(8.5)
+                    .strong()
+                    .color(FAINT),
+            );
+        });
+        response.on_hover_text("NetRust native tunnel client");
     });
-    response.on_hover_text("NetRust native tunnel client");
+}
+
+/// One left-rail navigation entry: evenly sized, left aligned, with an accent
+/// bar for the active page.
+fn rail_item(ui: &mut Ui, page: Page, current: Page) -> Response {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), RAIL_ITEM_HEIGHT), Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    let selected = page == current;
+    let hovered = response.hovered();
+    let fill = if selected {
+        ACCENT.gamma_multiply(0.16)
+    } else if hovered {
+        CARD_ALT
+    } else {
+        Color32::TRANSPARENT
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), fill);
+    if selected {
+        painter.rect_filled(
+            Rect::from_min_size(
+                rect.min + vec2(0.0, 8.0),
+                vec2(3.0, RAIL_ITEM_HEIGHT - 16.0),
+            ),
+            CornerRadius::same(2),
+            ACCENT_BRIGHT,
+        );
+    }
+    let icon_color = if selected { ACCENT_BRIGHT } else { MUTED };
+    let text_color = if selected || hovered { TEXT } else { MUTED };
+    painter.text(
+        rect.left_center() + vec2(14.0, 0.0),
+        Align2::LEFT_CENTER,
+        nav_icon(page),
+        FontId::proportional(15.0),
+        icon_color,
+    );
+    painter.text(
+        rect.left_center() + vec2(40.0, 0.0),
+        Align2::LEFT_CENTER,
+        page.label(),
+        FontId::proportional(12.5),
+        text_color,
+    );
+    response
+}
+
+/// Compact live status card pinned to the bottom of the rail: connection
+/// state, routing mode, and the loopback listener.
+fn rail_status_card(ui: &mut Ui, state: &AppState) -> RailStatusLayout {
+    let color = status_color(state.status);
+    let inner_height = RAIL_STATUS_CARD_HEIGHT - 2.0 * 8.0;
+    let mut state_text = Rect::NOTHING;
+    let mut mode_pill = Rect::NOTHING;
+    let card = Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.set_min_height(inner_height);
+            ui.set_max_height(inner_height);
+            ui.spacing_mut().item_spacing.y = 3.0;
+            // Row 1: dot + connection state. Nothing shares this row, so the
+            // state label can never be overlapped by the mode badge.
+            ui.horizontal(|ui| {
+                let (dot, _) = ui.allocate_exact_size(vec2(7.0, 7.0), Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.5, color);
+                state_text = ui
+                    .label(
+                        RichText::new(state.status.label())
+                            .size(11.5)
+                            .strong()
+                            .color(color),
+                    )
+                    .rect;
+            });
+            // Row 2: the listener on the left, the compact mode pill on the
+            // right. "Proxy"/"TUN" is short enough for the 200 px rail.
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("127.0.0.1:{}", state.settings.listener_port()))
+                        .monospace()
+                        .size(9.5)
+                        .color(CYAN),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    mode_pill = mode_pill_chip(ui, state.mode).rect;
+                });
+            });
+        })
+        .response
+        .rect;
+    RailStatusLayout {
+        card,
+        state_text,
+        mode_pill,
+    }
+}
+
+/// Compact `Proxy` / `TUN` pill sized for the narrow rail card.
+fn mode_pill_chip(ui: &mut Ui, mode: crate::models::ConnectionMode) -> Response {
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = vec2(6.0, 1.0);
+        ui.spacing_mut().interact_size.y = 16.0;
+        ui.add(
+            egui::Button::new(
+                RichText::new(mode.short_label())
+                    .size(9.0)
+                    .strong()
+                    .color(ACCENT_BRIGHT),
+            )
+            .fill(ACCENT_BRIGHT.gamma_multiply(0.14))
+            .stroke(Stroke::new(1.0, ACCENT_BRIGHT.gamma_multiply(0.32)))
+            .corner_radius(CornerRadius::same(5))
+            .min_size(vec2(0.0, 16.0)),
+        )
+    })
+    .inner
 }
 
 fn nav_icon(page: Page) -> &'static str {
@@ -703,49 +1092,6 @@ fn nav_icon(page: Page) -> &'static str {
         Page::Logs => TERMINAL_WINDOW,
         Page::Settings => GEAR,
     }
-}
-
-fn nav_tab(ui: &mut Ui, page: Page, current: Page) -> Response {
-    let selected = page == current;
-    let fill = if selected {
-        ACCENT.gamma_multiply(0.14)
-    } else {
-        Color32::TRANSPARENT
-    };
-    let color = if selected { ACCENT_BRIGHT } else { MUTED };
-    let stroke = if selected {
-        Stroke::new(1.0, ACCENT.gamma_multiply(0.38))
-    } else {
-        Stroke::NONE
-    };
-    let label = format!("{}  {}", nav_icon(page), page.label());
-    ui.add(
-        egui::Button::new(RichText::new(label).size(12.0).strong().color(color))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(8))
-            .min_size(vec2(84.0, 32.0)),
-    )
-}
-
-fn status_badge(ui: &mut Ui, status: ConnectionStatus) {
-    let color = status_color(status);
-    let (icon, text) = match status {
-        ConnectionStatus::Disconnected => (POWER, status.label()),
-        ConnectionStatus::Connecting => (LIGHTNING, status.label()),
-        ConnectionStatus::Connected => (SHIELD_CHECK, status.label()),
-    };
-    Frame::new()
-        .fill(color.gamma_multiply(0.11))
-        .stroke(Stroke::new(1.0, color.gamma_multiply(0.34)))
-        .corner_radius(CornerRadius::same(16))
-        .inner_margin(Margin::symmetric(12, 6))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(icon).size(13.0).color(color));
-                ui.label(RichText::new(text).size(11.0).strong().color(color));
-            });
-        });
 }
 
 pub fn status_color(status: ConnectionStatus) -> Color32 {
@@ -934,6 +1280,8 @@ pub fn protocol_color(protocol: Protocol) -> Color32 {
         Protocol::Shadowsocks => GREEN,
         Protocol::Ssh => AMBER,
         Protocol::Socks5 | Protocol::Http => CYAN,
+        Protocol::Slipstream => ORANGE,
+        Protocol::SlipstreamSsh => AMBER,
     }
 }
 
@@ -1011,4 +1359,33 @@ fn toast(ctx: &egui::Context, state: &AppState) {
                     });
                 });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_request_hides_only_when_a_tray_can_restore_the_window() {
+        // X with the setting on and a live tray: keep the tunnel, hide the window.
+        assert_eq!(
+            close_decision(false, true, true, true),
+            CloseAction::HideToTray
+        );
+        // Tray Quit, no tray, setting off, or no close request: real exit.
+        assert_eq!(close_decision(true, true, true, true), CloseAction::Quit);
+        assert_eq!(close_decision(false, true, true, false), CloseAction::Quit);
+        assert_eq!(close_decision(false, true, false, true), CloseAction::Quit);
+        assert_eq!(close_decision(false, false, true, true), CloseAction::Quit);
+    }
+
+    #[test]
+    fn wayland_detection_prefers_wayland_unless_x11_is_forced() {
+        assert!(is_wayland_session(Some("wayland-0"), None));
+        assert!(is_wayland_session(Some("wayland-0"), Some("wayland")));
+        assert!(is_wayland_session(Some("wayland-1"), Some("Wayland")));
+        assert!(!is_wayland_session(Some("wayland-0"), Some("x11")));
+        assert!(!is_wayland_session(None, None));
+        assert!(!is_wayland_session(Some("   "), None));
+    }
 }

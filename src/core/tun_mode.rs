@@ -226,9 +226,36 @@ fn unbracket(host: &str) -> &str {
 pub struct WorkerOptions {
     pub socks_port: u16,
     pub server_host: String,
+    pub dns_server: Ipv4Addr,
+    pub bypass_lan: bool,
+    pub block_ipv6: bool,
 }
 
-/// Parse `--tun-worker --socks-port <port> --server-host <host>`.
+/// Network choices the engine snapshots for one TUN start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TunOptions {
+    pub socks_port: u16,
+    /// DNS server handed to the OS resolver while the tunnel is up.
+    pub dns_server: Ipv4Addr,
+    /// Keep the private-range LAN bypass routes.
+    pub bypass_lan: bool,
+    /// Blackhole IPv6 into the TUN device.
+    pub block_ipv6: bool,
+}
+
+impl Default for TunOptions {
+    fn default() -> Self {
+        Self {
+            socks_port: crate::models::SOCKS5_PORT,
+            dns_server: DNS_ADDRESS,
+            bypass_lan: true,
+            block_ipv6: true,
+        }
+    }
+}
+
+/// Parse `--tun-worker --socks-port <port> --server-host <host> --dns-server <ipv4>
+/// --bypass-lan <bool> --block-ipv6 <bool>`.
 ///
 /// `Ok(None)` means the ordinary GUI should start. Arguments are only
 /// validated when the worker flag is present so a desktop launcher can pass
@@ -262,6 +289,9 @@ where
     let mut worker = false;
     let mut socks_port = None;
     let mut server_host = None;
+    let mut dns_server = None;
+    let mut bypass_lan = None;
+    let mut block_ipv6 = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -286,6 +316,40 @@ where
                     return Err(String::from("--socks-port must be between 1 and 65535"));
                 }
                 socks_port = Some(port);
+            }
+            "--dns-server" => {
+                if dns_server.is_some() {
+                    return Err(String::from("--dns-server was supplied more than once"));
+                }
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| String::from("--dns-server requires a value"))?;
+                dns_server = Some(
+                    value
+                        .parse::<Ipv4Addr>()
+                        .map_err(|_| format!("invalid --dns-server value: {value}"))?,
+                );
+            }
+            "--bypass-lan" => {
+                if bypass_lan.is_some() {
+                    return Err(String::from("--bypass-lan was supplied more than once"));
+                }
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| String::from("--bypass-lan requires a value"))?;
+                bypass_lan = Some(parse_worker_bool("--bypass-lan", value)?);
+            }
+            "--block-ipv6" => {
+                if block_ipv6.is_some() {
+                    return Err(String::from("--block-ipv6 was supplied more than once"));
+                }
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| String::from("--block-ipv6 requires a value"))?;
+                block_ipv6 = Some(parse_worker_bool("--block-ipv6", value)?);
             }
             "--server-host" => {
                 if server_host.is_some() {
@@ -312,7 +376,19 @@ where
         socks_port: socks_port.ok_or_else(|| String::from("--tun-worker requires --socks-port"))?,
         server_host: server_host
             .ok_or_else(|| String::from("--tun-worker requires --server-host"))?,
+        dns_server: dns_server.unwrap_or(DNS_ADDRESS),
+        bypass_lan: bypass_lan.unwrap_or(true),
+        block_ipv6: block_ipv6.unwrap_or(true),
     }))
+}
+
+/// Parse the `true`/`false` values the GUI passes for routing switches.
+fn parse_worker_bool(flag: &str, value: &str) -> Result<bool, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        other => Err(format!("invalid {flag} value: {other}")),
+    }
 }
 
 /// Run the privileged half of TUN mode: create the bridge, report readiness on
@@ -328,7 +404,17 @@ pub async fn run_worker(options: WorkerOptions) -> Result<(), String> {
         ),
     );
     let server_ip = resolve_host_ipv4(options.server_host.trim(), 443).await?;
-    let runtime = start(server_ip, options.socks_port, logs.clone()).await?;
+    let runtime = start(
+        server_ip,
+        TunOptions {
+            socks_port: options.socks_port,
+            dns_server: options.dns_server,
+            bypass_lan: options.bypass_lan,
+            block_ipv6: options.block_ipv6,
+        },
+        logs.clone(),
+    )
+    .await?;
 
     let mut stdout = std::io::stdout().lock();
     if let Err(error) = writeln!(stdout, "TUN_READY").and_then(|()| stdout.flush()) {
@@ -547,7 +633,7 @@ const WORKER_START_TIMEOUT: Duration = Duration::from_secs(30);
 /// Launch this executable through sudo and wait for its `TUN_READY` line.
 pub async fn start_privileged_worker(
     server_ip: Ipv4Addr,
-    local_port: u16,
+    options: TunOptions,
     password: &str,
     logs: LogSink,
 ) -> Result<SudoTunRuntime, TunWorkerError> {
@@ -579,9 +665,15 @@ pub async fn start_privileged_worker(
         .arg(&executable)
         .arg("--tun-worker")
         .arg("--socks-port")
-        .arg(local_port.to_string())
+        .arg(options.socks_port.to_string())
         .arg("--server-host")
         .arg(server_ip.to_string())
+        .arg("--dns-server")
+        .arg(options.dns_server.to_string())
+        .arg("--bypass-lan")
+        .arg(options.bypass_lan.to_string())
+        .arg("--block-ipv6")
+        .arg(options.block_ipv6.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -914,6 +1006,7 @@ impl Drop for TunRuntime {
 struct RouteGuard {
     server_ip: Ipv4Addr,
     layout: TunLayout,
+    options: TunOptions,
     physical: PhysicalRoute,
     bypass_owned: bool,
     lan_owned: [bool; LAN_BYPASS.len()],
@@ -932,6 +1025,7 @@ impl RouteGuard {
     fn install(
         server_ip: Ipv4Addr,
         layout: TunLayout,
+        options: TunOptions,
         physical: PhysicalRoute,
         logs: LogSink,
     ) -> Result<Self, String> {
@@ -955,6 +1049,7 @@ impl RouteGuard {
         let mut guard = Self {
             server_ip,
             layout,
+            options,
             physical,
             bypass_owned: false,
             lan_owned: [false; LAN_BYPASS.len()],
@@ -969,15 +1064,31 @@ impl RouteGuard {
             logs,
         };
         guard.add_bypass()?;
-        for (index, cidr) in LAN_BYPASS.iter().enumerate() {
-            guard.lan_owned[index] = guard.add_lan(cidr)?;
+        if options.bypass_lan {
+            for (index, cidr) in LAN_BYPASS.iter().enumerate() {
+                guard.lan_owned[index] = guard.add_lan(cidr)?;
+            }
+        } else {
+            emit(
+                &guard.logs,
+                LogLevel::Info,
+                "LAN bypass is disabled in Settings; private ranges are routed through the tunnel.",
+            );
         }
         guard.add_multicast()?;
         guard.add_subnet()?;
         guard.add_split(SPLIT_LOW)?;
         guard.add_split(SPLIT_HIGH)?;
-        guard.add_ipv6(IPV6_SPLIT_LOW);
-        guard.add_ipv6(IPV6_SPLIT_HIGH);
+        if options.block_ipv6 {
+            guard.add_ipv6(IPV6_SPLIT_LOW);
+            guard.add_ipv6(IPV6_SPLIT_HIGH);
+        } else {
+            emit(
+                &guard.logs,
+                LogLevel::Info,
+                "IPv6 leak blocking is disabled in Settings; IPv6 routes were not installed.",
+            );
+        }
         Ok(guard)
     }
 
@@ -988,7 +1099,7 @@ impl RouteGuard {
         if self.dns_override {
             return;
         }
-        self.dns_override = platform_enable_dns(&self.logs);
+        self.dns_override = platform_enable_dns(self.options.dns_server, &self.logs);
     }
 
     fn add_bypass(&mut self) -> Result<(), String> {
@@ -1444,7 +1555,7 @@ fn select_layout_with(probe: impl Fn(&str) -> Result<bool, String>, logs: &LogSi
 /// loopback SOCKS5 port.
 pub async fn start(
     server_ip: Ipv4Addr,
-    local_port: u16,
+    options: TunOptions,
     logs: LogSink,
 ) -> Result<TunRuntime, String> {
     emit(
@@ -1471,7 +1582,7 @@ pub async fn start(
         ),
     );
 
-    let proxy_url = format!("socks5://127.0.0.1:{local_port}");
+    let proxy_url = format!("socks5://127.0.0.1:{}", options.socks_port);
     let proxy = ProxyParameters::try_from(proxy_url.as_str())
         .map_err(|error| format!("invalid local SOCKS5 endpoint {proxy_url}: {error}"))?;
     // Keep UDP flows alive across normal QUIC/WebRTC idle gaps. tun2proxy
@@ -1533,7 +1644,7 @@ pub async fn start(
 
     let route_logs = logs.clone();
     let mut routes = tokio::task::spawn_blocking(move || {
-        RouteGuard::install(server_ip, layout, physical, route_logs)
+        RouteGuard::install(server_ip, layout, options, physical, route_logs)
     })
     .await
     .map_err(|error| format!("TUN route setup task failed: {error}"))?
@@ -1646,8 +1757,8 @@ fn route_is_already_absent(message: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn platform_enable_dns(logs: &LogSink) -> bool {
-    let dns = DNS_ADDRESS.to_string();
+fn platform_enable_dns(dns_server: Ipv4Addr, logs: &LogSink) -> bool {
+    let dns = dns_server.to_string();
     let mut changed = false;
 
     match run_resolvectl(&["dns", TUN_NAME, &dns]) {
@@ -1656,7 +1767,7 @@ fn platform_enable_dns(logs: &LogSink) -> bool {
             emit(
                 logs,
                 LogLevel::Success,
-                format!("System resolver DNS for {TUN_NAME} set to {DNS_ADDRESS}."),
+                format!("System resolver DNS for {TUN_NAME} set to {dns_server}."),
             );
         }
         Err(error) => emit(
@@ -1762,8 +1873,8 @@ fn run_resolvectl(arguments: &[&str]) -> Result<String, String> {
 }
 
 #[cfg(target_os = "windows")]
-fn platform_enable_dns(logs: &LogSink) -> bool {
-    let dns = DNS_ADDRESS.to_string();
+fn platform_enable_dns(dns_server: Ipv4Addr, logs: &LogSink) -> bool {
+    let dns = dns_server.to_string();
     let address = format!("address={dns}");
     match run_windows_command(
         "netsh.exe",
@@ -1783,7 +1894,7 @@ fn platform_enable_dns(logs: &LogSink) -> bool {
             emit(
                 logs,
                 LogLevel::Success,
-                format!("Wintun DNS set to {DNS_ADDRESS}."),
+                format!("Wintun DNS set to {dns_server}."),
             );
         }
         Err(error) => {
@@ -1860,7 +1971,7 @@ fn platform_disable_dns(logs: &LogSink) {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn platform_enable_dns(_logs: &LogSink) -> bool {
+fn platform_enable_dns(_dns_server: Ipv4Addr, _logs: &LogSink) -> bool {
     false
 }
 
@@ -3008,9 +3119,16 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
     #[ignore = "requires CAP_NET_ADMIN and an IPv4 default route"]
     async fn virtual_dns_answers_through_the_split_route() {
         let logs: LogSink = Arc::new(|_, message| eprintln!("{message}"));
-        let runtime = start(Ipv4Addr::new(203, 0, 113, 7), 9, logs)
-            .await
-            .expect("TUN start should succeed with CAP_NET_ADMIN");
+        let runtime = start(
+            Ipv4Addr::new(203, 0, 113, 7),
+            TunOptions {
+                socks_port: 9,
+                ..TunOptions::default()
+            },
+            logs,
+        )
+        .await
+        .expect("TUN start should succeed with CAP_NET_ADMIN");
 
         let mut query = vec![
             0x4e, 0x52, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -3048,9 +3166,16 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
     async fn start_and_stop_restore_the_split_routes() {
         let logs: LogSink = Arc::new(|_, message| eprintln!("{message}"));
         let server = Ipv4Addr::new(203, 0, 113, 7);
-        let runtime = start(server, 9, logs)
-            .await
-            .expect("TUN start should succeed with CAP_NET_ADMIN");
+        let runtime = start(
+            server,
+            TunOptions {
+                socks_port: 9,
+                ..TunOptions::default()
+            },
+            logs,
+        )
+        .await
+        .expect("TUN start should succeed with CAP_NET_ADMIN");
 
         let routes = run_linux_command(&["route", "show"]).expect("route table should be readable");
         assert!(routes.contains("203.0.113.7"));

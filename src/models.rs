@@ -11,6 +11,27 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SOCKS5_PORT: u16 = 10808;
+/// AEAD Shadowsocks methods the native adapter is allowed to use. Stream
+/// ciphers (for example `rc4-md5`) and SIP003 plugins are out of scope.
+pub const SHADOWSOCKS_METHODS: [&str; 7] = [
+    "aes-128-gcm",
+    "aes-256-gcm",
+    "chacha20-ietf-poly1305",
+    "xchacha20-ietf-poly1305",
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-chacha20-poly1305",
+];
+
+/// Whether `method` is an AEAD cipher this client supports.
+pub fn is_supported_shadowsocks_method(method: &str) -> bool {
+    let method = method.trim().to_ascii_lowercase();
+    SHADOWSOCKS_METHODS.contains(&method.as_str())
+}
+/// Lowest loopback listener port the settings page accepts.
+pub const MIN_LOCAL_PORT: u16 = 1024;
+/// Default TUN DNS server handed to the OS resolver while TUN is active.
+pub const DEFAULT_TUN_DNS: &str = "1.1.1.1";
 /// Maximum in-flight TCP handshakes for one Test All batch.
 pub const PROBE_CONCURRENCY: usize = 8;
 pub const MAX_LOG_ENTRIES: usize = 1_000;
@@ -59,7 +80,7 @@ impl std::fmt::Debug for Redacted {
 
 /// Persisted application settings. The sudo password is only used when TUN
 /// mode runs from a non-root GUI process on Linux.
-#[derive(Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub save_sudo_password: bool,
@@ -67,6 +88,74 @@ pub struct AppSettings {
     /// Apply the local HTTP/SOCKS listeners as the desktop proxy while a
     /// Proxy-mode connection is active.
     pub auto_set_system_proxy: bool,
+    /// Loopback port for the mixed SOCKS5/HTTP listener (`10808` by default).
+    pub local_socks_port: u16,
+    /// DNS server handed to the OS resolver while TUN mode is active.
+    pub tun_dns_server: String,
+    /// Keep the private-range LAN bypass routes while TUN mode is active.
+    pub bypass_lan: bool,
+    /// Blackhole IPv6 into the TUN device while TUN mode is active.
+    pub block_ipv6_in_tun: bool,
+    /// Hide the window to the tray instead of quitting when it is closed.
+    pub minimize_to_tray_on_close: bool,
+    /// Routing mode restored on startup and persisted on every switch.
+    pub connection_mode: ConnectionMode,
+    /// Connect to the last selected profile as soon as the app starts.
+    pub auto_connect_on_startup: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            save_sudo_password: false,
+            saved_sudo_password: String::new(),
+            auto_set_system_proxy: false,
+            local_socks_port: SOCKS5_PORT,
+            tun_dns_server: String::from(DEFAULT_TUN_DNS),
+            bypass_lan: true,
+            block_ipv6_in_tun: true,
+            minimize_to_tray_on_close: true,
+            connection_mode: ConnectionMode::Proxy,
+            auto_connect_on_startup: false,
+        }
+    }
+}
+
+impl AppSettings {
+    /// Replace invalid persisted values with their defaults. Settings files
+    /// written by an older build, hand-edited files, and negative tests all go
+    /// through this path, so the engine never sees an unusable port or host.
+    pub fn normalize(&mut self) {
+        if !(MIN_LOCAL_PORT..=u16::MAX).contains(&self.local_socks_port) {
+            self.local_socks_port = SOCKS5_PORT;
+        }
+        let dns = self.tun_dns_server.trim();
+        match dns.parse::<std::net::Ipv4Addr>() {
+            Ok(address) => self.tun_dns_server = address.to_string(),
+            Err(_) => self.tun_dns_server = String::from(DEFAULT_TUN_DNS),
+        }
+    }
+
+    /// The validated listener port, even if the field was never normalized.
+    pub fn listener_port(&self) -> u16 {
+        if (MIN_LOCAL_PORT..=u16::MAX).contains(&self.local_socks_port) {
+            self.local_socks_port
+        } else {
+            SOCKS5_PORT
+        }
+    }
+
+    /// The validated TUN DNS server, even if the field was never normalized.
+    pub fn tun_dns(&self) -> std::net::Ipv4Addr {
+        self.tun_dns_server
+            .trim()
+            .parse::<std::net::Ipv4Addr>()
+            .unwrap_or_else(|_| {
+                DEFAULT_TUN_DNS
+                    .parse::<std::net::Ipv4Addr>()
+                    .expect("default TUN DNS is a valid IPv4 address")
+            })
+    }
 }
 
 impl std::fmt::Debug for AppSettings {
@@ -76,8 +165,51 @@ impl std::fmt::Debug for AppSettings {
             .field("save_sudo_password", &self.save_sudo_password)
             .field("saved_sudo_password", &Redacted)
             .field("auto_set_system_proxy", &self.auto_set_system_proxy)
+            .field("local_socks_port", &self.local_socks_port)
+            .field("tun_dns_server", &self.tun_dns_server)
+            .field("bypass_lan", &self.bypass_lan)
+            .field("block_ipv6_in_tun", &self.block_ipv6_in_tun)
+            .field("minimize_to_tray_on_close", &self.minimize_to_tray_on_close)
+            .field("connection_mode", &self.connection_mode)
+            .field("auto_connect_on_startup", &self.auto_connect_on_startup)
             .finish()
     }
+}
+
+/// Network choices snapshotted for one connection attempt. The engine never
+/// reads settings itself, so a running route keeps the values it started with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetworkOptions {
+    pub local_port: u16,
+    pub tun_dns: std::net::Ipv4Addr,
+    pub bypass_lan: bool,
+    pub block_ipv6_in_tun: bool,
+}
+
+impl NetworkOptions {
+    pub fn from_settings(settings: &AppSettings) -> Self {
+        Self {
+            local_port: settings.listener_port(),
+            tun_dns: settings.tun_dns(),
+            bypass_lan: settings.bypass_lan,
+            block_ipv6_in_tun: settings.block_ipv6_in_tun,
+        }
+    }
+}
+
+impl Default for NetworkOptions {
+    fn default() -> Self {
+        Self::from_settings(&AppSettings::default())
+    }
+}
+
+/// An open QR export modal. The URI is built by the UI layer (which may use the
+/// parser) and kept here so the modal does not re-export every frame.
+#[derive(Clone, Debug)]
+pub struct QrRequest {
+    pub profile_id: u64,
+    pub title: String,
+    pub uri: String,
 }
 
 /// One queued connection attempt. The sudo password is carried separately from
@@ -86,6 +218,7 @@ impl std::fmt::Debug for AppSettings {
 pub struct ConnectionRequest {
     pub profile: Profile,
     pub mode: ConnectionMode,
+    pub network: NetworkOptions,
     pub sudo_password: Option<String>,
 }
 
@@ -95,6 +228,7 @@ impl std::fmt::Debug for ConnectionRequest {
             .debug_struct("ConnectionRequest")
             .field("profile", &self.profile.name)
             .field("mode", &self.mode)
+            .field("network", &self.network)
             .field(
                 "sudo_password",
                 &self.sudo_password.as_ref().map(|_| Redacted),
@@ -137,10 +271,12 @@ pub enum Protocol {
     Ssh,
     Socks5,
     Http,
+    Slipstream,
+    SlipstreamSsh,
 }
 
 impl Protocol {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Vless,
         Self::Vmess,
         Self::Trojan,
@@ -148,7 +284,14 @@ impl Protocol {
         Self::Ssh,
         Self::Socks5,
         Self::Http,
+        Self::Slipstream,
+        Self::SlipstreamSsh,
     ];
+
+    /// Whether this is a Slipstream (DNS-over-QUIC) protocol.
+    pub const fn is_slipstream(self) -> bool {
+        matches!(self, Self::Slipstream | Self::SlipstreamSsh)
+    }
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -159,6 +302,8 @@ impl Protocol {
             Self::Ssh => "SSH",
             Self::Socks5 => "SOCKS5",
             Self::Http => "HTTP",
+            Self::Slipstream => "SLIPSTREAM",
+            Self::SlipstreamSsh => "SLIPSTREAM + SSH",
         }
     }
 
@@ -166,7 +311,8 @@ impl Protocol {
         match self {
             Self::Vless | Self::Vmess => "ID / UUID",
             Self::Trojan | Self::Shadowsocks | Self::Socks5 | Self::Http => "Password",
-            Self::Ssh => "SSH Password",
+            Self::Ssh | Self::SlipstreamSsh => "SSH Password",
+            Self::Slipstream => "Auth Token",
         }
     }
 
@@ -175,6 +321,7 @@ impl Protocol {
             Self::Ssh => 22,
             Self::Socks5 => 1080,
             Self::Http => 8080,
+            Self::Slipstream | Self::SlipstreamSsh => 53,
             Self::Vless | Self::Vmess | Self::Trojan | Self::Shadowsocks => 443,
         }
     }
@@ -265,7 +412,8 @@ impl ConnectionStatus {
 }
 
 /// How captured traffic leaves the device.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ConnectionMode {
     #[default]
     Proxy,
@@ -277,6 +425,14 @@ impl ConnectionMode {
         match self {
             Self::Proxy => "Proxy Mode",
             Self::Tun => "TUN Mode",
+        }
+    }
+
+    /// Two-to-three character label for tight surfaces such as the rail badge.
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Proxy => "Proxy",
+            Self::Tun => "TUN",
         }
     }
 }
@@ -369,6 +525,56 @@ pub struct Profile {
     #[serde(default)]
     pub alpn: String,
     pub custom_payload: String,
+    /// Multiplex TCP streams over one outbound session (Mux.Cool / sing-mux).
+    #[serde(default)]
+    pub mux_enabled: bool,
+    /// Maximum concurrent multiplexed streams (`1..=128`).
+    #[serde(default = "default_mux_concurrency")]
+    pub mux_concurrency: u16,
+    /// Authoritative Slipstream tunnel domain (`t.example.com`).
+    #[serde(default)]
+    pub slipstream_domain: String,
+    /// Resolver `ip:port` endpoints; empty means dial `address:port` directly.
+    #[serde(default)]
+    pub slipstream_resolvers: Vec<String>,
+    /// `bbr` (default) or `cubic`.
+    #[serde(default = "default_slipstream_congestion")]
+    pub slipstream_congestion: String,
+    /// QUIC keep-alive interval in milliseconds (`100..=10000`).
+    #[serde(default = "default_slipstream_keep_alive")]
+    pub slipstream_keep_alive_ms: u64,
+    /// Send DNS-framed packets straight to `address:port` instead of a resolver.
+    #[serde(default)]
+    pub slipstream_authoritative: bool,
+    /// Optional PEM certificate or SPKI pin for the QUIC TLS handshake.
+    #[serde(default)]
+    pub slipstream_cert_pin: String,
+}
+
+/// Default Slipstream congestion controller.
+pub const DEFAULT_SLIPSTREAM_CONGESTION: &str = "bbr";
+/// Default Slipstream QUIC keep-alive in milliseconds.
+pub const DEFAULT_SLIPSTREAM_KEEP_ALIVE_MS: u64 = 400;
+/// Lowest accepted Slipstream keep-alive.
+pub const MIN_SLIPSTREAM_KEEP_ALIVE_MS: u64 = 100;
+/// Highest accepted Slipstream keep-alive.
+pub const MAX_SLIPSTREAM_KEEP_ALIVE_MS: u64 = 10_000;
+
+fn default_slipstream_congestion() -> String {
+    String::from(DEFAULT_SLIPSTREAM_CONGESTION)
+}
+
+fn default_slipstream_keep_alive() -> u64 {
+    DEFAULT_SLIPSTREAM_KEEP_ALIVE_MS
+}
+
+/// Default concurrent streams for a mux session.
+pub const DEFAULT_MUX_CONCURRENCY: u16 = 8;
+/// Largest accepted mux concurrency.
+pub const MAX_MUX_CONCURRENCY: u16 = 128;
+
+fn default_mux_concurrency() -> u16 {
+    DEFAULT_MUX_CONCURRENCY
 }
 
 impl std::fmt::Debug for Profile {
@@ -398,6 +604,14 @@ impl std::fmt::Debug for Profile {
             .field("flow", &self.flow)
             .field("alpn", &self.alpn)
             .field("custom_payload", &self.custom_payload)
+            .field("mux_enabled", &self.mux_enabled)
+            .field("mux_concurrency", &self.mux_concurrency)
+            .field("slipstream_domain", &self.slipstream_domain)
+            .field("slipstream_resolvers", &self.slipstream_resolvers)
+            .field("slipstream_congestion", &self.slipstream_congestion)
+            .field("slipstream_keep_alive_ms", &self.slipstream_keep_alive_ms)
+            .field("slipstream_authoritative", &self.slipstream_authoritative)
+            .field("slipstream_cert_pin", &self.slipstream_cert_pin)
             .finish()
     }
 }
@@ -434,6 +648,14 @@ impl Profile {
             flow: String::new(),
             alpn: String::new(),
             custom_payload: String::new(),
+            mux_enabled: false,
+            mux_concurrency: DEFAULT_MUX_CONCURRENCY,
+            slipstream_domain: String::new(),
+            slipstream_resolvers: Vec::new(),
+            slipstream_congestion: default_slipstream_congestion(),
+            slipstream_keep_alive_ms: DEFAULT_SLIPSTREAM_KEEP_ALIVE_MS,
+            slipstream_authoritative: false,
+            slipstream_cert_pin: String::new(),
         }
     }
 
@@ -451,6 +673,24 @@ impl Profile {
         }
         if self.ssh_password.is_empty() {
             self.ssh_password = self.credential.clone();
+        }
+    }
+
+    /// Effective SSH login name, honoring the legacy `username` fallback.
+    pub fn ssh_login_name(&self) -> &str {
+        if self.ssh_username.trim().is_empty() {
+            self.username.trim()
+        } else {
+            self.ssh_username.trim()
+        }
+    }
+
+    /// Effective SSH password, honoring the legacy `credential` fallback.
+    pub fn ssh_auth_password(&self) -> &str {
+        if self.ssh_password.is_empty() {
+            self.credential.as_str()
+        } else {
+            self.ssh_password.as_str()
         }
     }
 
@@ -572,12 +812,13 @@ impl ProfileEditor {
     }
 }
 
-/// One endpoint passed to the engine for a real TCP handshake probe.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// One profile passed to the engine for an end-to-end delay probe. The profile
+/// travels with the request because the probe builds that profile's real
+/// outbound connector instead of measuring a bare TCP handshake.
+#[derive(Clone, Debug)]
 pub struct ProbeTarget {
     pub profile_id: u64,
-    pub host: String,
-    pub port: u16,
+    pub profile: Profile,
 }
 
 /// Which latency action produced a result.
@@ -599,6 +840,8 @@ pub enum ProbeRequest {
         batch: u64,
         target: String,
         mode: HostCheckMode,
+        /// Loopback listener port used when `mode` is `ActiveProxy`.
+        proxy_port: u16,
     },
     CancelProfileProbes,
 }
@@ -623,7 +866,7 @@ impl ProbeOutcome {
         match self {
             Self::Latency(milliseconds) => format!("{milliseconds} ms"),
             Self::Timeout => String::from("timeout"),
-            Self::Unreachable(_) => String::from("unreachable"),
+            Self::Unreachable(_) => String::from("error"),
         }
     }
 }
@@ -734,6 +977,57 @@ impl PayloadOptions {
     }
 }
 
+/// Visible log levels and the text filter for the Logs page. Debug is off by
+/// default so the info view stays actionable; every other level is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogFilters {
+    pub info: bool,
+    pub success: bool,
+    pub warn: bool,
+    pub error: bool,
+    pub debug: bool,
+}
+
+impl Default for LogFilters {
+    fn default() -> Self {
+        Self {
+            info: true,
+            success: true,
+            warn: true,
+            error: true,
+            debug: false,
+        }
+    }
+}
+
+impl LogFilters {
+    pub fn allows(self, level: LogLevel) -> bool {
+        match level {
+            LogLevel::Info => self.info,
+            LogLevel::Success => self.success,
+            LogLevel::Warn => self.warn,
+            LogLevel::Error => self.error,
+            LogLevel::Debug => self.debug,
+        }
+    }
+
+    /// Toggle one level; a click on an enabled chip disables it.
+    pub fn toggle(&mut self, level: LogLevel) {
+        let slot = match level {
+            LogLevel::Info => &mut self.info,
+            LogLevel::Success => &mut self.success,
+            LogLevel::Warn => &mut self.warn,
+            LogLevel::Error => &mut self.error,
+            LogLevel::Debug => &mut self.debug,
+        };
+        *slot = !*slot;
+    }
+
+    pub fn is_on(self, level: LogLevel) -> bool {
+        self.allows(level)
+    }
+}
+
 /// One line in the terminal log.
 #[derive(Clone, Debug)]
 pub struct LogEntry {
@@ -791,8 +1085,11 @@ pub struct AppState {
     pub download_kbps: f32,
     pub logs: VecDeque<LogEntry>,
     pub auto_scroll: bool,
+    pub log_filters: LogFilters,
+    pub log_search: String,
     pub editor: Option<ProfileEditor>,
     pub delete_confirm: Option<u64>,
+    pub qr_request: Option<QrRequest>,
     pub ping: PingState,
     pub ping_all: PingAllState,
     pub profile_search: String,
@@ -800,6 +1097,8 @@ pub struct AppState {
     pub host_check: HostCheckForm,
     pub payload: PayloadOptions,
     pub toast: Option<Toast>,
+    /// Set by the app shell when a platform tray icon is actually present.
+    pub tray_available: bool,
     pub clipboard_import_pending: bool,
     pub clipboard_requested_at: Option<Instant>,
     pub settings: AppSettings,
@@ -821,11 +1120,12 @@ pub struct AppState {
 
 impl AppState {
     pub fn new() -> Self {
-        let profiles = starter_profiles();
+        // A first run starts empty: the UI shows onboarding actions instead of
+        // invented `netrust.dev` demo endpoints.
         let mut state = Self {
             page: Page::Home,
-            selected_profile_id: profiles.first().map(|profile| profile.id),
-            profiles,
+            selected_profile_id: None,
+            profiles: Vec::new(),
             status: ConnectionStatus::Disconnected,
             mode: ConnectionMode::Proxy,
             system_proxy: false,
@@ -836,8 +1136,11 @@ impl AppState {
             download_kbps: 0.0,
             logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
             auto_scroll: true,
+            log_filters: LogFilters::default(),
+            log_search: String::new(),
             editor: None,
             delete_confirm: None,
+            qr_request: None,
             ping: PingState::default(),
             ping_all: PingAllState::default(),
             profile_search: String::new(),
@@ -845,13 +1148,14 @@ impl AppState {
             host_check: HostCheckForm::default(),
             payload: PayloadOptions::default(),
             toast: None,
+            tray_available: false,
             clipboard_import_pending: false,
             clipboard_requested_at: None,
             settings: AppSettings::default(),
             sudo_password_draft: String::new(),
             sudo_prompt: None,
             profile_revision: 0,
-            next_profile_id: 5,
+            next_profile_id: 1,
             next_probe_batch: 0,
             pending_probe: None,
             ping_batch: None,
@@ -876,7 +1180,7 @@ impl AppState {
         state
     }
 
-    /// Replace the starter profiles with the persisted list at startup.
+    /// Replace the in-memory list with the persisted profiles at startup.
     pub fn restore_profiles(&mut self, profiles: Vec<Profile>) {
         self.next_profile_id = profiles
             .iter()
@@ -896,13 +1200,96 @@ impl AppState {
         self.bump_profile_revision();
     }
 
+    /// Whether a log line passes the level toggles and the text filter. The
+    /// search is case-insensitive and matches the message, level, and target
+    /// so a domain or module name is enough to narrow the view.
+    pub fn log_is_visible(&self, entry: &LogEntry) -> bool {
+        if !self.log_filters.allows(entry.level) {
+            return false;
+        }
+        let needle = self.log_search.trim().to_ascii_lowercase();
+        if needle.is_empty() {
+            return true;
+        }
+        entry.message.to_ascii_lowercase().contains(&needle)
+            || entry.target.to_ascii_lowercase().contains(&needle)
+            || entry.level.label().to_ascii_lowercase().contains(&needle)
+    }
+
+    /// Number of log lines that currently pass the filters.
+    pub fn visible_log_count(&self) -> usize {
+        self.logs
+            .iter()
+            .filter(|entry| self.log_is_visible(entry))
+            .count()
+    }
+
+    /// Set the loopback listener port. Invalid values are rejected so the UI can
+    /// explain the accepted range instead of silently clamping.
+    pub fn set_local_socks_port(&mut self, port: u16) -> Result<(), String> {
+        if !(MIN_LOCAL_PORT..=u16::MAX).contains(&port) {
+            return Err(format!("Port must be between {MIN_LOCAL_PORT} and 65535"));
+        }
+        self.settings.local_socks_port = port;
+        Ok(())
+    }
+
+    /// Set the TUN DNS server, accepting only an IPv4 address.
+    pub fn set_tun_dns_server(&mut self, value: &str) -> Result<(), String> {
+        let address = value
+            .trim()
+            .parse::<std::net::Ipv4Addr>()
+            .map_err(|_| String::from("Enter a valid IPv4 DNS server, for example 1.1.1.1"))?;
+        self.settings.tun_dns_server = address.to_string();
+        Ok(())
+    }
+
+    /// Store a generated payload on the selected profile. Returns the profile
+    /// name so the UI can confirm which endpoint was updated.
+    pub fn apply_custom_payload(&mut self, payload: String) -> Result<String, String> {
+        let Some(id) = self.selected_profile_id else {
+            return Err(String::from("Select a profile before applying a payload"));
+        };
+        let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) else {
+            return Err(String::from("The selected profile no longer exists"));
+        };
+        profile.custom_payload = payload;
+        let name = profile.name.clone();
+        self.bump_profile_revision();
+        Ok(name)
+    }
+
+    pub fn set_bypass_lan(&mut self, enabled: bool) {
+        self.settings.bypass_lan = enabled;
+    }
+
+    pub fn set_block_ipv6_in_tun(&mut self, enabled: bool) {
+        self.settings.block_ipv6_in_tun = enabled;
+    }
+
+    pub fn set_minimize_to_tray(&mut self, enabled: bool) {
+        self.settings.minimize_to_tray_on_close = enabled;
+    }
+
+    /// The profile that the running connection was started with.
+    pub fn active_profile_id(&self) -> Option<u64> {
+        if self.status == ConnectionStatus::Disconnected {
+            None
+        } else {
+            self.selected_profile_id
+        }
+    }
+
     /// Apply settings loaded from disk, normalizing contradictory state.
     pub fn apply_settings(&mut self, mut settings: AppSettings) {
+        settings.normalize();
         if !settings.save_sudo_password {
             settings.saved_sudo_password.clear();
         }
         self.system_proxy = settings.auto_set_system_proxy;
         self.sudo_password_draft = settings.saved_sudo_password.clone();
+        // Reopen in the routing mode used during the last session.
+        self.mode = settings.connection_mode;
         self.settings = settings;
     }
 
@@ -1084,12 +1471,32 @@ impl AppState {
         }
     }
 
+    /// Open the QR export modal for a profile, replacing any previous one.
+    pub fn show_qr(&mut self, profile_id: u64, title: String, uri: String) {
+        self.qr_request = Some(QrRequest {
+            profile_id,
+            title,
+            uri,
+        });
+    }
+
+    pub fn close_qr(&mut self) {
+        self.qr_request = None;
+    }
+
     pub fn delete_profile(&mut self, id: u64) {
         let Some(index) = self.profiles.iter().position(|profile| profile.id == id) else {
             return;
         };
         let removed = self.profiles.remove(index);
         self.bump_profile_revision();
+        if self
+            .qr_request
+            .as_ref()
+            .is_some_and(|qr| qr.profile_id == id)
+        {
+            self.qr_request = None;
+        }
         self.ping_all.results.remove(&id);
         if self.selected_profile_id == Some(id) && self.status != ConnectionStatus::Disconnected {
             self.stop_connection();
@@ -1120,6 +1527,7 @@ impl AppState {
         let mut request = ConnectionRequest {
             profile,
             mode: self.mode,
+            network: NetworkOptions::from_settings(&self.settings),
             sudo_password: None,
         };
         if request.mode == ConnectionMode::Tun && crate::core::tun_mode::sudo_required() {
@@ -1180,6 +1588,33 @@ impl AppState {
         }
     }
 
+    /// Queue the automatic startup connection when the preference is on and a
+    /// valid profile is selected.
+    ///
+    /// Returns true when a connection was queued. In TUN mode on a non-root
+    /// Linux process this opens the normal sudo prompt instead, which is the
+    /// honest equivalent of "trigger the connection". Nothing is dialed here:
+    /// the engine receives the request through the usual pending-command path.
+    pub fn auto_connect_on_startup(&mut self) -> bool {
+        if !self.settings.auto_connect_on_startup {
+            return false;
+        }
+        let Some(id) = self.selected_profile_id else {
+            return false;
+        };
+        if !self.profiles.iter().any(|profile| profile.id == id) {
+            return false;
+        }
+        if self.status != ConnectionStatus::Disconnected || self.pending_connect.is_some() {
+            return false;
+        }
+        // Honor the persisted mode even if settings were applied without the
+        // setter (for example a future migration path).
+        self.mode = self.settings.connection_mode;
+        self.start_connection();
+        self.pending_connect.is_some() || self.sudo_prompt.is_some()
+    }
+
     pub fn set_mode(&mut self, mode: ConnectionMode) {
         if self.mode == mode {
             return;
@@ -1199,6 +1634,7 @@ impl AppState {
             return;
         }
         self.mode = mode;
+        self.settings.connection_mode = mode;
         self.push_log(
             LogLevel::Info,
             "NETWORK",
@@ -1217,7 +1653,8 @@ impl AppState {
                 LogLevel::Info,
                 "SYSTEM",
                 format!(
-                    "System proxy enabled; HTTP/SOCKS5 127.0.0.1:{SOCKS5_PORT} will be used while connected"
+                    "System proxy enabled; HTTP/SOCKS5 127.0.0.1:{} will be used while connected",
+                    self.settings.listener_port()
                 ),
             );
         } else {
@@ -1296,8 +1733,7 @@ impl AppState {
             kind: ProbeKind::Single,
             targets: vec![ProbeTarget {
                 profile_id: profile.id,
-                host: profile.address.clone(),
-                port: profile.port,
+                profile: profile.clone(),
             }],
         });
         self.push_log(
@@ -1330,8 +1766,7 @@ impl AppState {
             .iter()
             .map(|profile| ProbeTarget {
                 profile_id: profile.id,
-                host: profile.address.clone(),
-                port: profile.port,
+                profile: profile.clone(),
             })
             .collect();
         self.ping_all = PingAllState {
@@ -1387,6 +1822,7 @@ impl AppState {
             batch,
             target,
             mode: self.host_check.mode,
+            proxy_port: self.settings.listener_port(),
         });
         self.push_log(
             LogLevel::Info,
@@ -1731,44 +2167,6 @@ impl Default for AppState {
     }
 }
 
-fn starter_profiles() -> Vec<Profile> {
-    let mut tokyo = Profile::new(
-        1,
-        Protocol::Vless,
-        "Tokyo Edge",
-        "jp-tokyo.netrust.dev",
-        443,
-    );
-    tokyo.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
-    tokyo.transport = Transport::Tcp;
-    tokyo.security = Security::Reality;
-    tokyo.sni = String::from("www.microsoft.com");
-    tokyo.fingerprint = String::from("chrome");
-    tokyo.reality_public_key = String::from("Z84J2yJ7mS8f3Yw0K5xV9nQ1pR6tU2aB4cD7eF0gH3k");
-    tokyo.reality_short_id = String::from("6ba7b810");
-
-    let mut frankfurt = Profile::new(
-        2,
-        Protocol::Vmess,
-        "Frankfurt Core",
-        "de-fra.netrust.dev",
-        443,
-    );
-    frankfurt.credential = String::from("4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42");
-    frankfurt.transport = Transport::Ws;
-    frankfurt.security = Security::Tls;
-    frankfurt.sni = String::from("de-fra.netrust.dev");
-    frankfurt.fingerprint = String::from("firefox");
-
-    let mut bastion = Profile::new(3, Protocol::Ssh, "Bastion SSH", "bastion.netrust.dev", 22);
-    bastion.credential = String::from("netrust");
-
-    let mut local = Profile::new(4, Protocol::Socks5, "Local SOCKS", "127.0.0.1", 1080);
-    local.credential = String::new();
-
-    vec![tokyo, frankfurt, bastion, local]
-}
-
 fn clock_now() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1884,6 +2282,108 @@ mod tests {
     }
 
     #[test]
+    fn auto_connect_uses_the_restored_tun_mode_without_dialing() {
+        let mut state = AppState::new();
+        let mut profile = Profile::new(1, Protocol::Vless, "Test", "example.com", 443);
+        profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        state.profiles.push(profile);
+        state.selected_profile_id = Some(1);
+        state.settings.connection_mode = ConnectionMode::Tun;
+        state.settings.auto_connect_on_startup = true;
+
+        assert!(
+            state.auto_connect_on_startup(),
+            "the startup preference should queue a connection"
+        );
+        // TUN mode on a non-root Linux process first needs sudo, so the
+        // connection may be represented by the prompt instead of a queued
+        // engine command. Either way the restored mode must be preserved.
+        let queued_mode = state
+            .take_pending_connection()
+            .map(|request| request.mode)
+            .or_else(|| state.sudo_prompt.as_ref().map(|prompt| prompt.request.mode));
+        assert_eq!(
+            queued_mode,
+            Some(ConnectionMode::Tun),
+            "auto-connect must reuse the restored routing mode"
+        );
+
+        // With the preference off, nothing is queued.
+        let mut idle = AppState::new();
+        idle.profiles
+            .push(Profile::new(2, Protocol::Vless, "T", "example.com", 443));
+        idle.selected_profile_id = Some(2);
+        assert!(!idle.auto_connect_on_startup());
+        assert!(idle.take_pending_connection().is_none());
+    }
+
+    #[test]
+    fn switching_mode_persists_in_settings_state() {
+        let mut state = AppState::new();
+        assert_eq!(state.mode, ConnectionMode::Proxy);
+        state.set_mode(ConnectionMode::Tun);
+        assert_eq!(state.mode, ConnectionMode::Tun);
+        assert_eq!(state.settings.connection_mode, ConnectionMode::Tun);
+    }
+
+    #[test]
+    fn debug_logs_are_hidden_until_enabled_and_search_filters_lines() {
+        let mut state = AppState::new();
+        state.logs.clear();
+        state.push_log(LogLevel::Info, "CORE", "connected to edge.example.com");
+        state.push_log(LogLevel::Debug, "PROXY", "udp associate opened");
+        state.push_log(LogLevel::Warn, "TUN", "route already exists");
+
+        assert_eq!(state.visible_log_count(), 2, "debug is off by default");
+        state.log_filters.toggle(LogLevel::Debug);
+        assert_eq!(state.visible_log_count(), 3);
+
+        state.log_search = String::from("edge.example.com");
+        let visible: Vec<&LogEntry> = state
+            .logs
+            .iter()
+            .filter(|entry| state.log_is_visible(entry))
+            .collect();
+        assert_eq!(visible.len(), 1);
+        assert!(visible[0].message.contains("edge.example.com"));
+
+        state.log_search = String::from("tun");
+        assert_eq!(
+            state.visible_log_count(),
+            1,
+            "the target column is searchable"
+        );
+    }
+
+    #[test]
+    fn mux_defaults_are_off_with_eight_streams_and_legacy_json_still_loads() {
+        let profile = Profile::new(1, Protocol::Vless, "T", "example.com", 443);
+        assert!(!profile.mux_enabled);
+        assert_eq!(profile.mux_concurrency, DEFAULT_MUX_CONCURRENCY);
+
+        // A profiles.json written before mux existed must keep loading.
+        let legacy = serde_json::json!({
+            "id": 7,
+            "name": "Legacy",
+            "protocol": "Vless",
+            "address": "example.com",
+            "port": 443,
+            "credential": "id",
+            "transport": "Tcp",
+            "security": "Tls",
+            "sni": "",
+            "fingerprint": "",
+            "reality_public_key": "",
+            "reality_short_id": "",
+            "custom_payload": ""
+        });
+        let parsed: Profile =
+            serde_json::from_value(legacy).expect("legacy profile JSON must deserialize");
+        assert!(!parsed.mux_enabled);
+        assert_eq!(parsed.mux_concurrency, DEFAULT_MUX_CONCURRENCY);
+    }
+
+    #[test]
     fn profile_revision_tracks_list_mutations() {
         let mut state = AppState::new();
         let before = state.profile_revision();
@@ -1896,6 +2396,10 @@ mod tests {
     #[test]
     fn rejected_sudo_password_clears_settings_and_reopens_prompt() {
         let mut state = AppState::new();
+        let mut profile = Profile::new(1, Protocol::Vless, "Test", "example.com", 443);
+        profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        state.profiles.push(profile);
+        state.selected_profile_id = Some(1);
         state.set_mode(ConnectionMode::Tun);
         state.start_connection();
         let mut prompt = state
@@ -1957,7 +2461,14 @@ mod tests {
     #[test]
     fn pending_connection_captures_the_selected_mode() {
         let mut state = AppState::new();
-        assert!(state.selected_profile_cloned().is_some());
+        assert!(
+            state.selected_profile_cloned().is_none(),
+            "a first run must not invent demo profiles"
+        );
+        let mut profile = Profile::new(1, Protocol::Vless, "Test", "example.com", 443);
+        profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        state.profiles.push(profile);
+        state.selected_profile_id = Some(1);
         state.set_mode(ConnectionMode::Tun);
         state.store_sudo_password(String::from("test-password"));
         state.start_connection();

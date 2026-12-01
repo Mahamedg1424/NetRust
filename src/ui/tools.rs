@@ -8,10 +8,21 @@ use crate::models::{AppState, HostCheckMode, HostCheckResult};
 use crate::ui::{
     ACCENT, ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, BORDER, CARD_ALT, COPY, CYAN, FAINT, GLOBE,
     GREEN, MAGNIFYING_GLASS, MUTED, RED, SHIELD_CHECK, TERMINAL, TERMINAL_WINDOW, TEXT, WRENCH,
-    card, chip, field_label, icon_text, page_heading_with_icon, secondary_button, text_input,
+    card, chip, field_label, icon_text, page_heading_with_icon, text_input,
 };
 
 pub fn show(ui: &mut Ui, state: &mut AppState) {
+    egui::ScrollArea::vertical()
+        .id_salt("tools_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            show_inner(ui, state);
+            ui.add_space(12.0);
+        });
+}
+
+fn show_inner(ui: &mut Ui, state: &mut AppState) {
     page_heading_with_icon(
         ui,
         WRENCH,
@@ -190,20 +201,41 @@ fn result_panel(ui: &mut Ui, result: &HostCheckResult) {
                     .size(10.0)
                     .color(FAINT),
             );
-            ui.add_space(9.0);
-            field_label(ui, "RESPONSE HEADERS");
-            ui.add_space(2.0);
+            ui.add_space(8.0);
+            field_label(ui, "RESPONSE");
+            ui.add_space(3.0);
+
+            // Full status line plus every header, wrapped and scrollable, so a
+            // long `set-cookie` or `content-security-policy` is never clipped.
+            let mut raw = format!("HTTP {} {}\n", result.status, result.status_text);
             for (name, value) in &result.headers {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(format!("{name}:"))
-                            .monospace()
-                            .size(10.0)
-                            .color(CYAN),
-                    );
-                    ui.label(RichText::new(value).monospace().size(10.0).color(MUTED));
-                });
+                raw.push_str(name);
+                raw.push_str(": ");
+                raw.push_str(value);
+                raw.push('\n');
             }
+            Frame::new()
+                .fill(TERMINAL)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt("host_check_response")
+                        .auto_shrink([false, false])
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            ui.set_min_height(150.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(raw).monospace().size(10.5).color(GREEN),
+                                )
+                                .selectable(true)
+                                .wrap(),
+                            );
+                        });
+                });
         });
 }
 
@@ -238,19 +270,17 @@ fn payload_card(ui: &mut Ui, state: &mut AppState) {
         text_input(ui, &mut state.payload.host, "example.com");
         ui.add_space(8.0);
         field_label(ui, "HEADERS");
-        ui.horizontal(|ui| {
-            let width = (ui.available_width() - 8.0) * 0.5;
-            ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.checkbox(&mut state.payload.keep_alive, "Keep-Alive");
-                ui.checkbox(&mut state.payload.forward_host, "Forward Host");
-            });
-            ui.add_space(8.0);
-            ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
-                ui.checkbox(&mut state.payload.online_host, "Online Host");
-                ui.checkbox(&mut state.payload.split, "Split");
-            });
+        // A real two-column grid keeps the four checkboxes aligned row by row
+        // instead of relying on two independent top-down stacks.
+        ui.columns(2, |columns| {
+            columns[0].spacing_mut().item_spacing.y = 8.0;
+            columns[1].spacing_mut().item_spacing.y = 8.0;
+            columns[0].checkbox(&mut state.payload.keep_alive, "Keep-Alive");
+            columns[1].checkbox(&mut state.payload.online_host, "Online Host");
+            columns[0].checkbox(&mut state.payload.forward_host, "Forward Host");
+            columns[1].checkbox(&mut state.payload.split, "Split");
         });
-        ui.add_space(9.0);
+        ui.add_space(10.0);
 
         let preview = state.payload.generate();
         Frame::new()
@@ -271,12 +301,47 @@ fn payload_card(ui: &mut Ui, state: &mut AppState) {
                     .wrap(),
                 );
             });
-        ui.add_space(9.0);
+        ui.add_space(10.0);
         let mut copy = false;
+        let mut apply = false;
+        // Two half-width actions keep the narrow column from overflowing.
+        let width = (ui.available_width() - 8.0) * 0.5;
         ui.horizontal(|ui| {
-            if secondary_button(ui, icon_text(COPY, "Copy Payload")).clicked() {
+            let copy_response = ui.add_sized(
+                vec2(width, 32.0),
+                egui::Button::new(
+                    RichText::new(icon_text(COPY, "Copy Payload"))
+                        .size(11.0)
+                        .color(TEXT),
+                )
+                .fill(CARD_ALT)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(7)),
+            );
+            if copy_response.clicked() {
                 copy = true;
             }
+            let apply_response = ui.add_sized(
+                vec2(width, 32.0),
+                egui::Button::new(
+                    RichText::new(icon_text(WRENCH, "Apply"))
+                        .size(11.0)
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(ACCENT)
+                .stroke(Stroke::new(1.0, ACCENT_BRIGHT))
+                .corner_radius(CornerRadius::same(7)),
+            );
+            if apply_response
+                .on_hover_text("Write this payload into the selected profile")
+                .clicked()
+            {
+                apply = true;
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format!("{} chars", preview.chars().count()))
                     .size(10.0)
@@ -300,6 +365,18 @@ fn payload_card(ui: &mut Ui, state: &mut AppState) {
                 crate::models::ToastKind::Success,
                 "Payload copied to clipboard",
             );
+        }
+        if apply {
+            match state.apply_custom_payload(preview.clone()) {
+                Ok(name) => {
+                    crate::ui::persist_profiles(state);
+                    state.notify(
+                        crate::models::ToastKind::Success,
+                        format!("Payload applied to {name}"),
+                    );
+                }
+                Err(error) => state.notify(crate::models::ToastKind::Warning, error),
+            }
         }
     });
 }

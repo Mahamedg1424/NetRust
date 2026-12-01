@@ -1,41 +1,247 @@
-//! Settings page and the centered sudo authentication modal.
+//! Settings page: network, DNS, TUN privileges, and local storage cards,
+//! plus the centered sudo authentication modal.
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Frame, Id, Layout, Margin, Order, Pos2, RichText,
-    Sense, Stroke, Ui, vec2,
+    ScrollArea, Sense, Stroke, Ui, vec2,
 };
 
-use crate::models::{AppState, ToastKind};
+use crate::models::{AppState, MIN_LOCAL_PORT, ToastKind};
 use crate::ui::{
-    ACCENT_BRIGHT, BORDER, CARD, CHECK, CYAN, FAINT, GEAR, GREEN, MUTED, RED, SHIELD_CHECK, TEXT,
-    TRASH, X, card, chip, field_label, icon_text, page_heading_with_icon, persist_settings,
-    primary_button, secondary_button, secret_input,
+    ACCENT_BRIGHT, AMBER, BORDER, CARD, CHECK, CYAN, FAINT, GEAR, GLOBE, GREEN, MAGNIFYING_GLASS,
+    MUTED, RED, SHIELD_CHECK, TEXT, TRASH, X, card, chip, field_label, icon_text,
+    page_heading_with_icon, persist_settings, primary_button, secondary_button, secret_input,
+    text_input,
 };
+
+/// Quick-pick resolvers offered next to the TUN DNS field.
+const DNS_PRESETS: [&str; 3] = ["1.1.1.1", "8.8.8.8", "9.9.9.9"];
 
 pub fn show(ui: &mut Ui, state: &mut AppState) {
     page_heading_with_icon(
         ui,
         GEAR,
         "Settings",
-        "Manage the privilege prompt and the local configuration file.",
+        "Network, DNS, privilege, and storage configuration.",
     );
-    ui.add_space(18.0);
-    card(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(SHIELD_CHECK).size(11.0).color(ACCENT_BRIGHT));
-            field_label(ui, "TUN PRIVILEGE & SUDO SETTINGS");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if state.saved_sudo_password().is_some() {
-                    chip(ui, "Saved", GREEN);
-                } else {
-                    chip(ui, "Not saved", FAINT);
-                }
-            });
+    ui.add_space(14.0);
+
+    ScrollArea::vertical()
+        .id_salt("settings_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            network_card(ui, state);
+            ui.add_space(14.0);
+            dns_card(ui, state);
+            ui.add_space(14.0);
+            sudo_card(ui, state);
+            ui.add_space(14.0);
+            behavior_card(ui, state);
+            ui.add_space(14.0);
+            storage_card(ui);
+            ui.add_space(18.0);
         });
-        ui.add_space(4.0);
+}
+
+fn card_header(ui: &mut Ui, icon: &str, title: &str, badge: Option<(&str, Color32)>) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(icon).size(11.0).color(ACCENT_BRIGHT));
+        field_label(ui, title);
+        if let Some((text, color)) = badge {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                chip(ui, text, color);
+            });
+        }
+    });
+    ui.add_space(3.0);
+}
+
+fn network_card(ui: &mut Ui, state: &mut AppState) {
+    card(ui, |ui| {
+        card_header(
+            ui,
+            GLOBE,
+            "NETWORK & PORTS",
+            Some(("APPLIES ON NEXT START", FAINT)),
+        );
+        ui.label(
+            RichText::new("Local listener")
+                .size(15.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.label(
+            RichText::new(
+                "One loopback port serves both the SOCKS5 and the HTTP proxy. Values outside 1024-65535 are rejected.",
+            )
+            .size(11.0)
+            .color(MUTED),
+        );
+        ui.add_space(10.0);
+
+        ui.horizontal(|ui| {
+            field_label(ui, "SOCKS5 / HTTP PORT");
+            ui.add_space(8.0);
+            let mut port = state.settings.local_socks_port;
+            let response = ui.add(
+                egui::DragValue::new(&mut port)
+                    .range(MIN_LOCAL_PORT..=u16::MAX)
+                    .speed(1.0)
+                    .fixed_decimals(0),
+            );
+            if response.changed() && state.set_local_socks_port(port).is_ok() {
+                persist_settings(state);
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("127.0.0.1:{}", state.settings.listener_port()))
+                    .monospace()
+                    .size(10.5)
+                    .color(CYAN),
+            );
+        });
+
+        ui.add_space(12.0);
+        let mut bypass_lan = state.settings.bypass_lan;
+        if ui
+            .checkbox(
+                &mut bypass_lan,
+                "Bypass LAN ranges (10/8, 172.16/12, 192.168/16)",
+            )
+            .changed()
+        {
+            state.set_bypass_lan(bypass_lan);
+            persist_settings(state);
+        }
+        ui.label(
+            RichText::new("Off sends private-range traffic through the tunnel as well.")
+                .size(10.0)
+                .color(FAINT),
+        );
+
+        ui.add_space(8.0);
+        let mut block_ipv6 = state.settings.block_ipv6_in_tun;
+        if ui
+            .checkbox(
+                &mut block_ipv6,
+                "Block IPv6 leaks in TUN mode (::/1 and 8000::/1)",
+            )
+            .changed()
+        {
+            state.set_block_ipv6_in_tun(block_ipv6);
+            persist_settings(state);
+        }
+        ui.label(
+            RichText::new("Keeps dual-stack hosts from routing around the tunnel.")
+                .size(10.0)
+                .color(FAINT),
+        );
+    });
+}
+
+fn dns_card(ui: &mut Ui, state: &mut AppState) {
+    card(ui, |ui| {
+        card_header(ui, MAGNIFYING_GLASS, "DNS CONFIGURATION", None);
+        ui.label(
+            RichText::new("TUN DNS server")
+                .size(15.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.label(
+            RichText::new(
+                "Handed to the OS resolver while TUN mode is active. Queries travel through the tunnel, so no lookup leaks around it.",
+            )
+            .size(11.0)
+            .color(MUTED),
+        );
+        ui.add_space(10.0);
+
+        let draft_id = Id::unique("settings_dns_draft");
+        let mut draft = ui
+            .data_mut(|data| data.get_temp::<String>(draft_id))
+            .unwrap_or_else(|| state.settings.tun_dns_server.clone());
+        ui.horizontal(|ui| {
+            field_label(ui, "DNS SERVER");
+            ui.add_space(8.0);
+            let response = ui
+                .allocate_ui_with_layout(
+                    vec2(190.0, 32.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| text_input(ui, &mut draft, "1.1.1.1"),
+                )
+                .inner;
+            // Enter only commits while the field itself has focus.
+            let commit =
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if secondary_button(ui, icon_text(CHECK, "Apply")).clicked() || commit {
+                match state.set_tun_dns_server(&draft) {
+                    Ok(()) => {
+                        draft = state.settings.tun_dns_server.clone();
+                        if persist_settings(state) {
+                            state.notify(ToastKind::Success, "TUN DNS server saved");
+                        }
+                    }
+                    Err(error) => state.notify(ToastKind::Warning, error),
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            field_label(ui, "PRESETS");
+            ui.add_space(8.0);
+            for preset in DNS_PRESETS {
+                let selected = state.settings.tun_dns_server == preset;
+                let color = if selected { ACCENT_BRIGHT } else { MUTED };
+                let button = ui.add(
+                    egui::Button::new(RichText::new(preset).monospace().size(10.5).color(color))
+                        .fill(if selected {
+                            ACCENT_BRIGHT.gamma_multiply(0.14)
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if selected {
+                                ACCENT_BRIGHT.gamma_multiply(0.4)
+                            } else {
+                                BORDER
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(vec2(76.0, 26.0)),
+                );
+                if button.clicked() && state.set_tun_dns_server(preset).is_ok() {
+                    draft = preset.to_owned();
+                    if persist_settings(state) {
+                        state.notify(ToastKind::Success, "TUN DNS server saved");
+                    }
+                }
+            }
+        });
+        ui.data_mut(|data| data.insert_temp(draft_id, draft));
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!("Active server: {}", state.settings.tun_dns_server))
+                .monospace()
+                .size(10.0)
+                .color(CYAN),
+        );
+    });
+}
+
+fn sudo_card(ui: &mut Ui, state: &mut AppState) {
+    card(ui, |ui| {
+        let badge = if state.saved_sudo_password().is_some() {
+            Some(("SAVED", GREEN))
+        } else {
+            Some(("NOT SAVED", FAINT))
+        };
+        card_header(ui, SHIELD_CHECK, "TUN PRIVILEGES & SUDO", badge);
         ui.label(
             RichText::new("Administrator access for TUN mode")
-                .size(18.0)
+                .size(15.0)
                 .strong()
                 .color(TEXT),
         );
@@ -43,10 +249,10 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
             RichText::new(
                 "TUN setup runs in a separate privileged worker. Pressing START prompts for sudo on Linux unless a password is saved here.",
             )
-            .size(11.5)
+            .size(11.0)
             .color(MUTED),
         );
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
         let mut save_enabled = state.settings.save_sudo_password;
         if ui
@@ -69,9 +275,9 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
             ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "The password is sent to sudo on stdin and stored only in settings.json.",
+                    "The password is sent to sudo on stdin and stored only in the user-only settings.json.",
                 )
-                .size(10.5)
+                .size(10.0)
                 .color(FAINT),
             );
             ui.add_space(8.0);
@@ -100,9 +306,9 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
         } else {
             ui.label(
                 RichText::new(
-                    "Password saving is off. TUN mode will ask for the sudo password each time.",
+                    "Password saving is off. TUN mode asks for the sudo password each time and never passes it in argv.",
                 )
-                .size(11.0)
+                .size(10.5)
                 .color(MUTED),
             );
             ui.add_space(8.0);
@@ -114,32 +320,119 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
             }
         }
     });
+}
 
-    ui.add_space(16.0);
+fn behavior_card(ui: &mut Ui, state: &mut AppState) {
     card(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(GEAR).size(11.0).color(ACCENT_BRIGHT));
-            field_label(ui, "LOCAL STORAGE");
-        });
-        ui.add_space(4.0);
+        card_header(
+            ui,
+            GEAR,
+            "APP BEHAVIOR",
+            Some((
+                if state.tray_available {
+                    "TRAY ACTIVE"
+                } else {
+                    "NO TRAY"
+                },
+                if state.tray_available { GREEN } else { FAINT },
+            )),
+        );
         ui.label(
-            RichText::new("Settings file")
-                .size(13.0)
+            RichText::new("Closing the window")
+                .size(15.0)
                 .strong()
                 .color(TEXT),
         );
-        let path = crate::storage::settings_path()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|error| error);
-        ui.label(RichText::new(path).monospace().size(10.5).color(CYAN));
-        ui.add_space(5.0);
+        let mut minimize = state.settings.minimize_to_tray_on_close;
+        if ui
+            .checkbox(&mut minimize, "Minimize to tray when closing")
+            .changed()
+        {
+            state.set_minimize_to_tray(minimize);
+            persist_settings(state);
+        }
         ui.label(
-            RichText::new(
-                "On Unix the file is mode 0600 and its directory is mode 0700. The password is never written to logs.",
-            )
-            .size(10.5)
+            RichText::new(if state.tray_available {
+                "On: closing hides the window and keeps an active tunnel running. Choose Quit in the tray menu to exit completely."
+            } else {
+                "No system tray was detected, so closing the window exits and stops the tunnel. The preference is kept for the next session."
+            })
+            .size(10.0)
             .color(FAINT),
         );
+
+        ui.add_space(10.0);
+        let mut auto_connect = state.settings.auto_connect_on_startup;
+        if ui
+            .checkbox(
+                &mut auto_connect,
+                "Auto-connect to last active profile on startup",
+            )
+            .changed()
+        {
+            state.settings.auto_connect_on_startup = auto_connect;
+            persist_settings(state);
+        }
+        ui.label(
+            RichText::new(format!(
+                "Uses the restored {} routing mode and the last selected profile. Nothing is dialed until the app has loaded.",
+                state.settings.connection_mode.label()
+            ))
+            .size(10.0)
+            .color(FAINT),
+        );
+    });
+}
+
+fn storage_card(ui: &mut Ui) {
+    card(ui, |ui| {
+        card_header(ui, GEAR, "LOCAL STORAGE", Some(("0600 / 0700", GREEN)));
+        ui.label(
+            RichText::new("Configuration files")
+                .size(15.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.add_space(8.0);
+        let config_dir = crate::storage::config_dir()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|error| error);
+        let settings_path = crate::storage::settings_path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|error| error);
+        let profiles_path = crate::storage::profiles_path()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|error| error);
+        for (label, value) in [
+            ("DIRECTORY", config_dir),
+            ("SETTINGS", settings_path),
+            ("PROFILES", profiles_path),
+        ] {
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(84.0, 18.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| field_label(ui, label),
+                );
+                ui.label(RichText::new(value).monospace().size(10.0).color(CYAN));
+            });
+        }
+        ui.add_space(8.0);
+        Frame::new()
+            .fill(AMBER.gamma_multiply(0.06))
+            .stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.24)))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    RichText::new(
+                        "On Unix both files are mode 0600 inside a 0700 directory. Credentials stay in profiles.json; the sudo password stays in settings.json and is never logged.",
+                    )
+                    .size(10.0)
+                    .color(MUTED),
+                );
+            });
     });
 }
 
