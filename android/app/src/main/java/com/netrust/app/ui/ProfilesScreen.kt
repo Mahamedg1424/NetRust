@@ -63,7 +63,13 @@ fun ProfilesScreen() {
     }
 
     fun importFromClipboard() {
-        val text = clipboard.getText()?.text?.trim().orEmpty()
+        val text = try {
+            clipboard.getText()?.text?.trim().orEmpty()
+        } catch (error: Throwable) {
+            message = "Could not read the clipboard: ${describeThrowable(error)}"
+            messageIsError = true
+            return
+        }
         if (text.isEmpty()) {
             message = "Clipboard is empty."
             messageIsError = true
@@ -86,8 +92,8 @@ fun ProfilesScreen() {
                 refresh()
                 message = "Imported ${profile.name}."
                 messageIsError = false
-            } catch (error: Exception) {
-                message = error.message ?: "Could not parse that profile URI."
+            } catch (error: Throwable) {
+                message = describeThrowable(error)
                 messageIsError = true
             } finally {
                 busy = false
@@ -109,8 +115,8 @@ fun ProfilesScreen() {
                 refresh()
                 message = "${profile.name}: $latency ms."
                 messageIsError = false
-            } catch (error: Exception) {
-                message = error.message ?: "Latency test failed."
+            } catch (error: Throwable) {
+                message = describeThrowable(error)
                 messageIsError = true
             } finally {
                 busy = false

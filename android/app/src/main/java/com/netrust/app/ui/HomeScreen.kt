@@ -165,8 +165,8 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
                             ProfileStore.setLatency(context, profile.id, latency.toInt())
                             selected = ProfileStore.selected(context)
                             pingResult = "Latency: $latency ms"
-                        } catch (error: Exception) {
-                            pingResult = error.message ?: "Latency test failed."
+                        } catch (error: Throwable) {
+                            pingResult = describeThrowable(error)
                         } finally {
                             pinging = false
                         }

@@ -351,7 +351,8 @@ adds no dependency to the core or desktop crates. Exported surface:
   is running, otherwise it measures the profile directly.
 - Flat error enum `FfiError` (`InvalidProfile`, `InvalidRouting`, `InvalidArgument`,
   `AlreadyRunning`, `Engine`, `Tun`, `Timeout`, `Unsupported`, `Probe`). Messages never include
-  profile URIs, UUIDs, keys, or passwords.
+  profile URIs, UUIDs, keys, or passwords. Parsing runs inside `catch_unwind`, so malformed
+  clipboard input becomes `InvalidProfile` rather than unwinding through the JNI frame.
 
 Concurrency contract: `NetRustEngine` is `Send + Sync`; start and stop serialize on a lifecycle
 mutex, and at most one `Session` exists. A session owns the event-pump thread, the TUN watcher
@@ -396,10 +397,14 @@ call layer.
   Routing offers the default outbound strategy, one-click Fix Gemini / Google (Force IPv4) and
   Bypass Private IPs (Direct), IPv6/QUIC toggles, and per-rule enable/delete. Profiles include
   credentials, so they stay in app-private SharedPreferences JSON and are never logged.
-- `android/build-rust.sh` runs `cargo ndk -t arm64-v8a -t x86_64 -o app/src/main/jniLibs build
-  --release -p netrust-ffi` and generates the Kotlin bindings into
-  `app/src/main/java/uniffi/netrust_ffi`. jniLibs and generated bindings are not committed;
-  `./gradlew assembleDebug` builds the APK after the script (see the README for prerequisites).
+- `android/build-rust.sh` runs `cargo ndk --link-libcxx-shared -t arm64-v8a -t x86_64
+  -o app/src/main/jniLibs build --release -p netrust-ffi`, verifies both
+  `libnetrust_ffi.so` and `libc++_shared.so` per ABI, and generates the Kotlin bindings into
+  `app/src/main/java/uniffi/netrust_ffi`. BoringSSL (via meow-transport's reality TLS) needs
+  the NDK C++ runtime, so the shared runtime must ship next to the bridge or JNA's first
+  native call fails with `dlopen`/`UnsatisfiedLinkError`. jniLibs and generated bindings are
+  not committed; `./gradlew assembleDebug` builds the APK after the script (see the README for
+  prerequisites).
 
 ## 4. Shared Data Model
 

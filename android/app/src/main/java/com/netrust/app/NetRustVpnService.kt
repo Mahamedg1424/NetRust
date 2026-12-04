@@ -16,6 +16,7 @@ import com.netrust.app.ui.EngineHolder
 import com.netrust.app.ui.NetRustState
 import com.netrust.app.ui.ProfileStore
 import com.netrust.app.ui.RoutingStore
+import com.netrust.app.ui.describeThrowable
 import com.netrust.app.ui.humanRate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -148,15 +149,28 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 return@launch
             }
 
+            val engine = try {
+                EngineHolder.engine()
+            } catch (error: Throwable) {
+                descriptor.close()
+                fail(describeThrowable(error))
+                return@launch
+            }
             val fd = descriptor.detachFd()
-            val engine = EngineHolder.engine()
             try {
-                engine.startVpn(profileJson, routingJson, fd, "1.1.1.1", ipv6LeakBlock, blockQuicUdp)
+                engine.startVpn(
+                    profileJson,
+                    routingJson,
+                    fd,
+                    "1.1.1.1",
+                    ipv6LeakBlock,
+                    blockQuicUdp,
+                )
             } catch (error: FfiException) {
                 fail(error.message ?: "The engine could not start the tunnel.")
                 return@launch
-            } catch (error: Exception) {
-                fail(error.message ?: "The bridge failed to start the tunnel.")
+            } catch (error: Throwable) {
+                fail(describeThrowable(error))
                 return@launch
             }
             // A stop request may have landed while the engine was starting.

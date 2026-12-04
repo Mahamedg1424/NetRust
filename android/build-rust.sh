@@ -17,8 +17,24 @@ fi
 
 cd "$ROOT"
 
-# 1. Build release Android native libraries (stripped/optimized for APK size)
-cargo ndk -t arm64-v8a -t x86_64 -o "$JNI_DIR" build --release -p netrust-ffi
+# 1. Build release Android native libraries (stripped/optimized for APK size).
+#
+# BoringSSL (pulled in by meow-transport's reality TLS) is built against the
+# NDK's shared C++ runtime. `--link-libcxx-shared` also copies the matching
+# `libc++_shared.so` into every ABI directory; without it `dlopen` fails with
+# "library libc++_shared.so not found" the first time JNA loads the bridge.
+cargo ndk --link-libcxx-shared -t arm64-v8a -t x86_64 -o "$JNI_DIR" build --release -p netrust-ffi
+
+for abi in arm64-v8a x86_64; do
+    if [[ ! -f "$JNI_DIR/$abi/libnetrust_ffi.so" ]]; then
+        echo "error: cargo-ndk did not produce $JNI_DIR/$abi/libnetrust_ffi.so" >&2
+        exit 1
+    fi
+    if [[ ! -f "$JNI_DIR/$abi/libc++_shared.so" ]]; then
+        echo "error: cargo-ndk did not bundle libc++_shared.so for $abi (requires cargo-ndk >= 4.1)" >&2
+        exit 1
+    fi
+done
 
 # 2. Build unstripped debug host cdylib to extract UniFFI metadata cleanly
 cargo build -p netrust-ffi --lib

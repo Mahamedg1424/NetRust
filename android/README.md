@@ -16,7 +16,7 @@ bridged by `crates/netrust-ffi` through UniFFI.
 ## Build
 
 1. Install the Android SDK (platform 35, build-tools 35) and NDK r26+.
-2. Install the Rust targets and helper:
+2. Install the Rust targets and helper (cargo-ndk 4.1+ is required):
    `rustup target add aarch64-linux-android x86_64-linux-android && cargo install cargo-ndk`
 3. Export `ANDROID_NDK_HOME` and `ANDROID_HOME`.
 4. Build the bridge and bindings: `./android/build-rust.sh`
@@ -26,6 +26,12 @@ bridged by `crates/netrust-ffi` through UniFFI.
 `minSdk` is 26 and `targetSdk` is 35. The app uses Compose, Material 3,
 lifecycle/coroutines, and JNA (required by the generated UniFFI bindings); no networking,
 DI, or image libraries are bundled.
+
+BoringSSL (used by meow-transport's reality TLS) is linked against the NDK's
+shared C++ runtime. `build-rust.sh` passes `--link-libcxx-shared`, so
+`libc++_shared.so` is copied next to `libnetrust_ffi.so` for every ABI. Keep the
+two files together: omitting `libc++_shared.so` makes `System.loadLibrary` /
+JNA fail at the first engine call with a `dlopen failed` `UnsatisfiedLinkError`.
 
 ## Runtime notes
 

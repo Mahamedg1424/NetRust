@@ -616,7 +616,20 @@ fn free_loopback_port() -> Result<u16, FfiError> {
 }
 
 /// Decode a profile from a supported URI or from profile JSON.
+///
+/// The parser is fuzzed and defensive, but a malformed clipboard value must
+/// never unwind through the JNI frame. Catch a panic here and turn it into a
+/// regular [`FfiError`] instead of letting JNA observe an aborted native call.
 fn parse_profile(input: &str) -> Result<Profile, FfiError> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parse_profile_inner(input))) {
+        Ok(result) => result,
+        Err(_) => Err(FfiError::InvalidProfile {
+            message: String::from("the profile parser panicked on malformed input"),
+        }),
+    }
+}
+
+fn parse_profile_inner(input: &str) -> Result<Profile, FfiError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(FfiError::InvalidProfile {
@@ -788,6 +801,26 @@ mod tests {
             .parse_profile_uri(String::from("not a profile"))
             .expect_err("garbage must be rejected");
         assert!(error.to_string().contains("invalid profile"));
+    }
+
+    #[test]
+    fn parse_profile_uri_never_panics_on_hostile_inputs() {
+        let engine = engine();
+        for input in [
+            "",
+            "vless://",
+            "vless://%ZZ@host:443",
+            "ss://@@@",
+            "vmess://not-base64",
+            "slipstream://host:53",
+            "trojan://host:0",
+            "http://[::1",
+            "{\"port\":",
+            "not a profile",
+        ] {
+            // Any Err/Ok is fine; the call must simply return.
+            let _ = engine.parse_profile_uri(String::from(input));
+        }
     }
 
     #[test]

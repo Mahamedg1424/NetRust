@@ -2,6 +2,7 @@ package com.netrust.app.ui
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,6 +51,19 @@ object NetRustState {
     }
 }
 
+/** Turn any throwable (including JNA [Error]s) into one readable line. */
+fun describeThrowable(error: Throwable): String {
+    val parts = generateSequence(error) { it.cause }
+        .take(4)
+        .map { cause ->
+            val message = cause.message?.trim().orEmpty()
+            if (message.isEmpty()) cause.javaClass.name else "${cause.javaClass.name}: $message"
+        }
+        .distinct()
+        .toList()
+    return parts.joinToString(" <- ")
+}
+
 /**
  * Owns the single [NetRustEngine] of this process.
  *
@@ -59,8 +73,13 @@ object NetRustState {
  * engine still runs and only the UI state/logs are updated.
  */
 object EngineHolder {
+    private const val TAG = "NetRustEngine"
+
     @Volatile
     private var instance: NetRustEngine? = null
+
+    @Volatile
+    private var loadFailure: Throwable? = null
 
     private object ForwardingHost : AndroidVpnHost {
         @Volatile
@@ -85,7 +104,30 @@ object EngineHolder {
     fun engine(): NetRustEngine {
         instance?.let { return it }
         return synchronized(this) {
-            instance ?: NetRustEngine(ForwardingHost).also { instance = it }
+            instance?.let { return it }
+            loadFailure?.let { failure ->
+                throw IllegalStateException(
+                    "NetRust native engine unavailable: ${describeThrowable(failure)}",
+                    failure,
+                )
+            }
+            try {
+                // `netrust_ffi` depends on the NDK C++ runtime because of
+                // BoringSSL. Preload it so a missing/mismatched library fails
+                // with a clear message instead of a bare dlopen error.
+                try {
+                    System.loadLibrary("c++_shared")
+                } catch (error: Throwable) {
+                    Log.w(TAG, "libc++_shared.so preload failed: ${describeThrowable(error)}")
+                }
+                System.loadLibrary("netrust_ffi")
+                NetRustEngine(ForwardingHost).also { instance = it }
+            } catch (error: Throwable) {
+                loadFailure = error
+                val detail = "NetRust native engine unavailable: ${describeThrowable(error)}"
+                Log.e(TAG, detail, error)
+                throw IllegalStateException(detail, error)
+            }
         }
     }
 
