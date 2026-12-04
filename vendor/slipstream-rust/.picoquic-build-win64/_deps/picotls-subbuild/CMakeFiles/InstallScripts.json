@@ -1,7 +1,0 @@
-{
-	"InstallScripts" : 
-	[
-		"/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/cmake_install.cmake"
-	],
-	"Parallel" : false
-}
