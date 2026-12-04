@@ -12,6 +12,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Remove local host Cargo config
+        run: rm -f .cargo/config.toml
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
