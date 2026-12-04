@@ -18,11 +18,12 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android NDK and Build Tools
-        run: sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+        run: |
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          export PATH="$PATH:$ANDROID_HOME/cmdline-tools/latest/bin"
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Set up Rust and Android targets
         uses: dtolnay/rust-toolchain@stable
@@ -35,6 +36,7 @@ jobs:
       - name: Build Rust FFI and Kotlin bindings
         working-directory: android
         run: |
+          export ANDROID_HOME=/usr/local/lib/android/sdk
           export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018
           chmod +x build-rust.sh
           ./build-rust.sh
@@ -42,6 +44,7 @@ jobs:
       - name: Build Debug APK
         working-directory: android
         run: |
+          export ANDROID_HOME=/usr/local/lib/android/sdk
           chmod +x gradlew
           ./gradlew assembleDebug
 
