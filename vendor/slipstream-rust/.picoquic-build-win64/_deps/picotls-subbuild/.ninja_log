@@ -1,0 +1,21 @@
+# ninja log v7
+3	107	1796171572748771274	picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-mkdir	c36bca8cafa4390f
+3	107	1796171572748771274	/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-mkdir	c36bca8cafa4390f
+107	7786	1796171580442872315	picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-download	b1c567aa388720ab
+107	7786	1796171580442872315	/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-download	b1c567aa388720ab
+7786	7901	1796171580447872381	picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-update	db28b51f9d270a71
+7786	7901	1796171580447872381	/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-update	db28b51f9d270a71
+7901	7980	1796171580638874889	picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-patch	a08c2a56130cdfb1
+7901	7980	1796171580638874889	/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-patch	a08c2a56130cdfb1
+7981	8007	1796171580667875270	picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-configure	1948ecea909c2c35
+7981	8007	1796171580667875270	/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-configure	1948ecea909c2c35
+8007	8072	1796171580729876084	picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-build	da3619ba214aee68
+8007	8072	1796171580729876084	/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-build	da3619ba214aee68
+8072	8135	1796171580794876938	picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-install	8872e90e369cb8e1
+8072	8135	1796171580794876938	/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-install	8872e90e369cb8e1
+8135	8206	1796171580864877857	picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-test	9cb5c27beb6b3d0e
+8135	8206	1796171580864877857	/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-test	9cb5c27beb6b3d0e
+8206	8273	1796171580929878711	CMakeFiles/picotls-populate-complete	3954eb8135dde98
+8206	8273	1796171580929878711	picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-done	3954eb8135dde98
+8206	8273	1796171580929878711	/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/CMakeFiles/picotls-populate-complete	3954eb8135dde98
+8206	8273	1796171580929878711	/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-done	3954eb8135dde98

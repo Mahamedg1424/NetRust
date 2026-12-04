@@ -1,0 +1,46 @@
+{
+	"sources" : 
+	[
+		{
+			"file" : "/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/CMakeFiles/picotls-populate"
+		},
+		{
+			"file" : "/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/CMakeFiles/picotls-populate.rule"
+		},
+		{
+			"file" : "/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/CMakeFiles/picotls-populate-complete.rule"
+		},
+		{
+			"file" : "/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-build.rule"
+		},
+		{
+			"file" : "/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-configure.rule"
+		},
+		{
+			"file" : "/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-download.rule"
+		},
+		{
+			"file" : "/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-install.rule"
+		},
+		{
+			"file" : "/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-mkdir.rule"
+		},
+		{
+			"file" : "/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-patch.rule"
+		},
+		{
+			"file" : "/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-test.rule"
+		},
+		{
+			"file" : "/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-update.rule"
+		}
+	],
+	"target" : 
+	{
+		"labels" : 
+		[
+			"picotls-populate"
+		],
+		"name" : "picotls-populate"
+	}
+}

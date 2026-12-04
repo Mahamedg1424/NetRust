@@ -1,0 +1,8 @@
+{
+	"InstallScripts" : 
+	[
+		"/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build-win64/cmake_install.cmake",
+		"/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build-win64/_deps/picotls-build/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

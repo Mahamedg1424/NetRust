@@ -1,0 +1,14 @@
+# Target labels
+ picotls-populate
+# Source files and their labels
+/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/CMakeFiles/picotls-populate
+/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/CMakeFiles/picotls-populate.rule
+/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/CMakeFiles/picotls-populate-complete.rule
+/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-build.rule
+/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-configure.rule
+/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-download.rule
+/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-install.rule
+/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-mkdir.rule
+/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-patch.rule
+/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-test.rule
+/home/mahamedyousef/Downloads/netrust/vendor/slipstream-rust/.picoquic-build/_deps/picotls-subbuild/picotls-populate-prefix/src/picotls-populate-stamp/picotls-populate-update.rule
