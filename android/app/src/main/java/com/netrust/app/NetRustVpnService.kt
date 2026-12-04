@@ -124,7 +124,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     ) {
         connectJob?.cancel()
         connectJob = scope.launch {
-            val builder = VpnService.Builder()
+            val builder = this@NetRustVpnService.Builder()
                 .setSession("NetRust")
                 .setMtu(1500)
                 .addAddress("10.0.0.2", 32)
