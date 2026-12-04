@@ -240,7 +240,6 @@ object ProfileStore {
     }
 
     @Synchronized
-    @Synchronized
     fun addAll(context: Context, profileJsons: List<String>): List<SavedProfile> {
         if (profileJsons.isEmpty()) return emptyList()
         val existing = all(context)
