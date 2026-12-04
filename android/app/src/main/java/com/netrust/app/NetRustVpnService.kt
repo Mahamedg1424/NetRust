@@ -16,6 +16,7 @@ import com.netrust.app.ui.EngineHolder
 import com.netrust.app.ui.NetRustState
 import com.netrust.app.ui.ProfileStore
 import com.netrust.app.ui.RoutingStore
+import com.netrust.app.ui.SettingsStore
 import com.netrust.app.ui.describeThrowable
 import com.netrust.app.ui.humanRate
 import kotlinx.coroutines.CoroutineScope
@@ -24,7 +25,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -35,7 +35,7 @@ import uniffi.netrust_ffi.FfiException
  * Foreground VPN service and the Android side of the engine bridge.
  *
  * The service owns the `VpnService.Builder` lifecycle, passes the detached TUN
- * descriptor to [uniffi.netrust_ffi.NetRustEngine.startVpn], and exposes
+ * descriptor to [uniffi.netrust_ffi.NetRustEngine.startVpnWithMtu], and exposes
  * `VpnService.protect` through [protectFd] so the engine's outbound sockets
  * bypass the tunnel.
  */
@@ -73,6 +73,18 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var connectJob: Job? = null
+    private var reconnectJob: Job? = null
+
+    @Volatile
+    private var stopping = false
+    @Volatile
+    private var autoReconnect = true
+    private var reconnectAttempts = 0
+
+    private var lastProfileJson = ""
+    private var lastRoutingJson = ""
+    private var lastIpv6Block = true
+    private var lastBlockQuic = false
 
     private var lastUp = 0L
     private var lastDown = 0L
@@ -87,6 +99,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        stopping = false
         if (intent?.action == ACTION_STOP) {
             stopVpn()
             return Service.START_NOT_STICKY
@@ -111,6 +124,11 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             ?: routing.blockIpv6
         val blockQuicUdp = extras?.getBooleanExtra(EXTRA_BLOCK_QUIC, routing.blockQuic)
             ?: routing.blockQuic
+        lastProfileJson = profileJson
+        lastRoutingJson = routingJson
+        lastIpv6Block = ipv6LeakBlock
+        lastBlockQuic = blockQuicUdp
+        reconnectAttempts = 0
         NetRustState.stats(0uL, 0uL, "connecting")
         connect(profileJson, routingJson, ipv6LeakBlock, blockQuicUdp)
         return Service.START_STICKY
@@ -125,13 +143,19 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     ) {
         connectJob?.cancel()
         connectJob = scope.launch {
+            val settings = SettingsStore.load(this@NetRustVpnService)
+            autoReconnect = settings.autoReconnect
             val builder = this@NetRustVpnService.Builder()
                 .setSession("NetRust")
-                .setMtu(1500)
+                .setMtu(settings.mtu)
                 .addAddress("10.0.0.2", 32)
                 .addRoute("0.0.0.0", 0)
-                .addDnsServer("1.1.1.1")
+                .addDnsServer(settings.dnsServer)
                 .addDisallowedApplication(packageName)
+            // Bypass the configured apps; uninstalled entries are harmless.
+            settings.bypassPackages.forEach { pkg ->
+                runCatching { builder.addDisallowedApplication(pkg) }
+            }
             // A has-IPv6-address route carries v6; a bare ::/0 route blackholes
             // it so a dual-stack app cannot leak around the tunnel.
             if (!ipv6LeakBlock) {
@@ -158,11 +182,12 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             }
             val fd = descriptor.detachFd()
             try {
-                engine.startVpn(
+                engine.startVpnWithMtu(
                     profileJson,
                     routingJson,
                     fd,
-                    "1.1.1.1",
+                    settings.dnsServer,
+                    settings.mtu.toUShort(),
                     ipv6LeakBlock,
                     blockQuicUdp,
                 )
@@ -174,9 +199,15 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 return@launch
             }
             // A stop request may have landed while the engine was starting.
-            ensureActive()
+            // Stop the engine before returning so a canceled connect cannot
+            // leave a live TUN descriptor behind.
+            if (!isActive) {
+                runCatching { engine.stopVpn() }
+                return@launch
+            }
 
             isRunning = true
+            reconnectAttempts = 0
             NetRustState.stats(0uL, 0uL, "connected")
             lastNotificationAt = 0L
             updateNotification(0L, 0L)
@@ -184,6 +215,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     }
 
     private fun stopVpn() {
+        stopping = true
+        reconnectJob?.cancel()
         connectJob?.cancel()
         isRunning = false
         scope.launch {
@@ -197,7 +230,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     }
 
     private fun fail(message: String) {
+        stopping = true
+        reconnectJob?.cancel()
         isRunning = false
+        reconnectAttempts = 0
         NetRustState.log("error", "VPN", message)
         NetRustState.stats(0uL, 0uL, "error")
         updateNotification(0L, 0L, message)
@@ -213,6 +249,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     }
 
     override fun onRevoke() {
+        stopping = true
+        reconnectJob?.cancel()
         isRunning = false
         NetRustState.log("warn", "VPN", "Another VPN app replaced NetRust's tunnel.")
         scope.launch {
@@ -227,6 +265,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
     override fun onDestroy() {
         EngineHolder.detach(this)
+        stopping = true
+        reconnectJob?.cancel()
         connectJob?.cancel()
         scope.cancel()
         isRunning = false
@@ -248,17 +288,41 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         when (state) {
             "connected" -> {
                 isRunning = true
+                reconnectAttempts = 0
                 updateNotification(bytesUp.toLong(), bytesDown.toLong())
             }
             "error" -> {
                 isRunning = false
-                updateNotification(0L, 0L, "The tunnel stopped unexpectedly")
-                scope.launch {
-                    delay(1500)
-                    NetRustState.reset()
-                    withContext(Dispatchers.Main) {
-                        stopForeground(Service.STOP_FOREGROUND_REMOVE)
-                        stopSelf()
+                // Stop the launch coroutine before it can report "connected"
+                // after the engine has already failed.
+                connectJob?.cancel()
+                if (autoReconnect && !stopping && reconnectAttempts < 5 &&
+                    lastProfileJson.isNotBlank() && reconnectJob?.isActive != true
+                ) {
+                    reconnectAttempts += 1
+                    NetRustState.log(
+                        "warn",
+                        "VPN",
+                        "Engine stopped; reconnect attempt $reconnectAttempts/5.",
+                    )
+                    NetRustState.stats(0uL, 0uL, "connecting")
+                    updateNotification(0L, 0L, "Reconnecting…")
+                    reconnectJob = scope.launch {
+                        EngineHolder.active()?.stopVpn()
+                        delay((reconnectAttempts * 1500L).coerceAtMost(5000L))
+                        if (!stopping) {
+                            connect(lastProfileJson, lastRoutingJson, lastIpv6Block, lastBlockQuic)
+                        }
+                    }
+                } else {
+                    updateNotification(0L, 0L, "The tunnel stopped unexpectedly")
+                    scope.launch {
+                        delay(1500)
+                        NetRustState.reset()
+                        withContext(Dispatchers.Main) {
+                            stopForeground(Service.STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                        }
                     }
                 }
             }

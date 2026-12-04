@@ -1,9 +1,9 @@
 package com.netrust.app.ui
 
+import android.util.Base64
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,18 +15,25 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,6 +45,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -45,7 +54,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
-/** Profiles tab: import from the clipboard, select, ping, delete. */
+private val PROFILE_SCHEMES = listOf(
+    "vless://", "vmess://", "trojan://", "ss://", "socks5://", "slipstream://",
+)
+
+/** Profiles tab: batch import, select, ping, edit, and delete. */
 @Composable
 fun ProfilesScreen() {
     val context = LocalContext.current
@@ -56,56 +69,87 @@ fun ProfilesScreen() {
     var message by remember { mutableStateOf<String?>(null) }
     var messageIsError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+    var showBatch by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf<SavedProfile?>(null) }
 
     fun refresh() {
         profiles = ProfileStore.all(context)
         selectedId = ProfileStore.selected(context)?.id
     }
 
-    fun importFromClipboard() {
-        val text = try {
-            clipboard.getText()?.text?.trim().orEmpty()
-        } catch (error: Throwable) {
-            message = "Could not read the clipboard: ${describeThrowable(error)}"
-            messageIsError = true
-            return
-        }
-        if (text.isEmpty()) {
-            message = "Clipboard is empty."
-            messageIsError = true
-            return
-        }
-        if (text.startsWith("meow://", ignoreCase = true)) {
-            message = "meow:// is the transport library, not a profile URI. " +
-                "Use vless://, ss://, trojan://, or slipstream://."
-            messageIsError = true
+    fun report(text: String, error: Boolean) {
+        message = text
+        messageIsError = error
+    }
+
+    fun importText(raw: String) {
+        if (raw.isBlank()) {
+            report("Nothing to import.", true)
             return
         }
         if (busy) return
         busy = true
         scope.launch {
             try {
-                val json = withContext(Dispatchers.IO) {
-                    EngineHolder.engine().parseProfileUri(text)
+                val decoded = decodeSubscription(raw)
+                val lines = decoded.split(Regex("\\r?\\n"))
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("//") }
+                val invalid = mutableListOf<String>()
+                val parsed = withContext(Dispatchers.IO) {
+                    val engine = EngineHolder.engine()
+                    val result = mutableListOf<String>()
+                    for ((index, line) in lines.withIndex()) {
+                        if (line.startsWith("meow://", ignoreCase = true)) {
+                            invalid += "line ${index + 1}: meow:// is the transport library, not a profile URI"
+                        } else if (PROFILE_SCHEMES.none { line.startsWith(it, ignoreCase = true) } &&
+                            !line.startsWith("{")
+                        ) {
+                            invalid += "line ${index + 1}: unsupported scheme"
+                        } else {
+                            try {
+                                result += engine.parseProfileUri(line)
+                            } catch (error: Throwable) {
+                                invalid += error.message ?: "invalid profile"
+                            }
+                        }
+                    }
+                    result
                 }
-                val profile = ProfileStore.add(context, json)
+                val added = ProfileStore.addAll(context, parsed)
                 refresh()
-                message = "Imported ${profile.name}."
-                messageIsError = false
+                val invalidNote = if (invalid.isEmpty()) "" else " (${invalid.size} invalid)"
+                report("Imported ${added.size} profile${if (added.size == 1) "" else "s"}$invalidNote.", false)
+                if (invalid.isNotEmpty() && added.isEmpty()) {
+                    report(invalid.first(), true)
+                }
+                showBatch = false
             } catch (error: Throwable) {
-                message = describeThrowable(error)
-                messageIsError = true
+                report(describeThrowable(error), true)
             } finally {
                 busy = false
             }
         }
     }
 
+    fun importFromClipboard() {
+        val text = try {
+            clipboard.getText()?.text?.trim().orEmpty()
+        } catch (error: Throwable) {
+            report("Could not read the clipboard: ${describeThrowable(error)}", true)
+            return
+        }
+        if (text.isEmpty()) {
+            report("Clipboard is empty.", true)
+            return
+        }
+        importText(text)
+    }
+
     fun testLatency(profile: SavedProfile) {
         if (busy) return
         busy = true
-        message = "Testing ${profile.name}…"
-        messageIsError = false
+        report("Testing ${profile.name}…", false)
         scope.launch {
             try {
                 val latency = withContext(Dispatchers.IO) {
@@ -113,11 +157,29 @@ fun ProfilesScreen() {
                 }
                 ProfileStore.setLatency(context, profile.id, latency.toInt())
                 refresh()
-                message = "${profile.name}: $latency ms."
-                messageIsError = false
+                report("${profile.name}: $latency ms.", false)
             } catch (error: Throwable) {
-                message = describeThrowable(error)
-                messageIsError = true
+                report(describeThrowable(error), true)
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun saveEdit(profile: SavedProfile, name: String, json: String) {
+        if (busy) return
+        busy = true
+        editing = null
+        scope.launch {
+            try {
+                val normalized = withContext(Dispatchers.IO) {
+                    EngineHolder.engine().parseProfileUri(json)
+                }
+                ProfileStore.update(context, profile.id, name.trim().ifEmpty { profile.name }, normalized)
+                refresh()
+                report("Updated ${name.trim().ifEmpty { profile.name }}.", false)
+            } catch (error: Throwable) {
+                report("Could not update profile: ${describeThrowable(error)}", true)
             } finally {
                 busy = false
             }
@@ -133,20 +195,24 @@ fun ProfilesScreen() {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Profiles", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                Text("Saved on this device only", fontSize = 12.sp, color = NetRustMuted)
+                Text("Batch import and edit on device", fontSize = 12.sp, color = NetRustMuted)
             }
+            OutlinedButton(onClick = { showBatch = true }, enabled = !busy) {
+                Text("Paste")
+            }
+            Spacer(Modifier.width(8.dp))
             Button(
                 onClick = { importFromClipboard() },
                 enabled = !busy,
                 colors = ButtonDefaults.buttonColors(containerColor = NetRustBlue),
             ) {
                 Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(4.dp))
                 Text("Import")
             }
         }
         Text(
-            text = "Clipboard: vless://, ss://, trojan://, slipstream://, vmess://, socks5://",
+            text = "Clipboard or Base64 subscription: ${PROFILE_SCHEMES.joinToString(" ")}",
             fontSize = 11.sp,
             color = NetRustMuted,
             modifier = Modifier.padding(top = 8.dp),
@@ -186,11 +252,11 @@ fun ProfilesScreen() {
                             refresh()
                         },
                         onPing = { testLatency(profile) },
+                        onEdit = { editing = profile },
                         onDelete = {
                             ProfileStore.remove(context, profile.id)
                             refresh()
-                            message = "Removed ${profile.name}."
-                            messageIsError = false
+                            report("Removed ${profile.name}.", false)
                         },
                     )
                 }
@@ -198,6 +264,74 @@ fun ProfilesScreen() {
         }
         Spacer(Modifier.height(12.dp))
     }
+
+    if (showBatch) {
+        BatchImportDialog(
+            initialText = "",
+            busy = busy,
+            onDismiss = { showBatch = false },
+            onImport = { importText(it) },
+        )
+    }
+    editing?.let { profile ->
+        ProfileEditDialog(
+            profile = profile,
+            onDismiss = { editing = null },
+            onSave = { name, json -> saveEdit(profile, name, json) },
+        )
+    }
+}
+
+/** Base64 subscriptions are decoded transparently; ordinary links pass through. */
+private fun decodeSubscription(raw: String): String {
+    val text = raw.trim()
+    if (PROFILE_SCHEMES.any { text.contains(it, ignoreCase = true) }) return text
+    val compact = text.filterNot { it.isWhitespace() }
+    val decoded = runCatching {
+        String(Base64.decode(compact, Base64.DEFAULT), Charsets.UTF_8)
+    }.recoverCatching {
+        String(Base64.decode(compact, Base64.URL_SAFE), Charsets.UTF_8)
+    }.getOrNull()
+    return if (decoded != null && decoded.contains("://")) decoded else text
+}
+
+@Composable
+private fun BatchImportDialog(
+    initialText: String,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onImport: (String) -> Unit,
+) {
+    var text by remember { mutableStateOf(initialText) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Paste / Batch Import") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    "Paste share links (one per line) or a Base64 subscription. Invalid lines are skipped.",
+                    fontSize = 12.sp,
+                    color = NetRustMuted,
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    modifier = Modifier.fillMaxWidth().height(180.dp),
+                    textStyle = MaterialTheme.typography.bodySmall,
+                    placeholder = { Text("vless://…\nss://…") },
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onImport(text) }, enabled = !busy && text.isNotBlank()) {
+                Text("Import")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
 }
 
 @Composable
@@ -213,7 +347,7 @@ private fun EmptyProfiles() {
         ) {
             Text("No profiles yet", fontSize = 16.sp, fontWeight = FontWeight.Medium)
             Text(
-                text = "Copy a share link, then tap Import.",
+                text = "Copy a share link or paste a batch, then import.",
                 fontSize = 12.sp,
                 color = NetRustMuted,
             )
@@ -228,6 +362,7 @@ private fun ProfileCard(
     busy: Boolean,
     onSelect: () -> Unit,
     onPing: () -> Unit,
+    onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
     Surface(
@@ -237,7 +372,7 @@ private fun ProfileCard(
         modifier = Modifier.fillMaxWidth().clickable(onClick = onSelect),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
@@ -262,7 +397,7 @@ private fun ProfileCard(
                     }
                 }
                 Text(
-                    text = profileSubtitle(profile),
+                    text = ltr(profileSubtitle(profile)),
                     fontSize = 11.sp,
                     color = NetRustMuted,
                     maxLines = 1,
@@ -271,6 +406,9 @@ private fun ProfileCard(
             LatencyBadge(profile.latencyMs)
             IconButton(onClick = onPing, enabled = !busy) {
                 Icon(Icons.Default.Refresh, contentDescription = "Test latency", tint = NetRustMuted)
+            }
+            IconButton(onClick = onEdit, enabled = !busy) {
+                Icon(Icons.Default.Edit, contentDescription = "Edit ${profile.name}", tint = NetRustMuted)
             }
             IconButton(onClick = onDelete, enabled = !busy) {
                 Icon(
@@ -284,6 +422,105 @@ private fun ProfileCard(
 }
 
 @Composable
+private fun ProfileEditDialog(
+    profile: SavedProfile,
+    onDismiss: () -> Unit,
+    onSave: (String, String) -> Unit,
+) {
+    val original = remember(profile.id) { runCatching { JSONObject(profile.json) }.getOrElse { JSONObject() } }
+    var name by remember { mutableStateOf(profile.name) }
+    var address by remember { mutableStateOf(original.optString("address")) }
+    var port by remember { mutableStateOf(original.optInt("port", 0).takeIf { it > 0 }?.toString().orEmpty()) }
+    var credential by remember { mutableStateOf(original.optString("credential")) }
+    var sni by remember { mutableStateOf(original.optString("sni")) }
+    var host by remember { mutableStateOf(original.optString("host")) }
+    var path by remember { mutableStateOf(original.optString("path")) }
+    var rawMode by remember { mutableStateOf(false) }
+    var raw by remember { mutableStateOf(prettyJson(original)) }
+    var localError by remember { mutableStateOf<String?>(null) }
+
+    fun buildJson(): String? {
+        if (rawMode) {
+            runCatching { JSONObject(raw) }.onFailure {
+                localError = "Raw JSON is not valid: ${it.message}"
+                return null
+            }
+            return raw
+        }
+        val portValue = port.toIntOrNull()
+        if (address.isNotBlank() && (portValue == null || portValue !in 1..65535)) {
+            localError = "Port must be between 1 and 65535."
+            return null
+        }
+        val edited = JSONObject(original.toString())
+            .put("name", name.trim().ifEmpty { profile.name })
+        if (address.isNotBlank()) edited.put("address", address.trim())
+        if (portValue != null) edited.put("port", portValue)
+        edited.put("credential", credential.trim())
+        if (sni.isNotBlank()) edited.put("sni", sni.trim())
+        if (host.isNotBlank()) edited.put("host", host.trim())
+        if (path.isNotBlank()) edited.put("path", path.trim())
+        localError = null
+        return edited.toString()
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Edit profile") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { rawMode = false }) { Text("Fields") }
+                    TextButton(onClick = { rawMode = true }) { Text("Raw JSON") }
+                }
+                if (rawMode) {
+                    OutlinedTextField(
+                        value = raw,
+                        onValueChange = { raw = it },
+                        modifier = Modifier.fillMaxWidth().height(240.dp),
+                        textStyle = MaterialTheme.typography.bodySmall,
+                    )
+                } else {
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name") }, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = address, onValueChange = { address = it }, label = { Text("Address") }, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = port,
+                        onValueChange = { port = it.filter(Char::isDigit).take(5) },
+                        label = { Text("Port") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = credential,
+                        onValueChange = { credential = it },
+                        label = { Text("UUID / Password") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(value = sni, onValueChange = { sni = it }, label = { Text("SNI") }, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Host / WS host") }, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = path, onValueChange = { path = it }, label = { Text("Path") }, modifier = Modifier.fillMaxWidth())
+                }
+                localError?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val json = buildJson() ?: return@TextButton
+                onSave(name, json)
+            }) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+private fun prettyJson(value: JSONObject): String = runCatching { value.toString(2) }.getOrDefault(value.toString())
+
+@Composable
 private fun LatencyBadge(latencyMs: Int?) {
     val tint = when {
         latencyMs == null -> NetRustMuted
@@ -293,7 +530,7 @@ private fun LatencyBadge(latencyMs: Int?) {
     }
     Surface(color = tint.copy(alpha = 0.14f), shape = RoundedCornerShape(50)) {
         Text(
-            text = latencyMs?.let { "$it ms" } ?: "—",
+            text = ltr(latencyMs?.let { "$it ms" } ?: "—"),
             fontSize = 10.sp,
             fontWeight = FontWeight.Medium,
             color = tint,

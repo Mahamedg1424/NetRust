@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -84,7 +85,7 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
             color = statusColor(snapshot),
         )
         Text(
-            text = statusHint(snapshot),
+            text = ltr(statusHint(snapshot)),
             fontSize = 12.sp,
             color = NetRustMuted,
             textAlign = TextAlign.Center,
@@ -188,7 +189,7 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
         }
         pingResult?.let {
             Text(
-                text = it,
+                text = ltr(it),
                 fontSize = 12.sp,
                 color = NetRustMuted,
                 modifier = Modifier.padding(top = 8.dp),
@@ -210,7 +211,7 @@ private fun Header(snapshot: VpnSnapshot) {
             shape = RoundedCornerShape(50),
         ) {
             Text(
-                text = snapshot.state.uppercase(),
+                text = ltr(snapshot.state.uppercase()),
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 1.sp,
@@ -263,7 +264,12 @@ private fun GlowPower(snapshot: VpnSnapshot, onToggle: () -> Unit) {
             contentAlignment = Alignment.Center,
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("⏻", fontSize = 44.sp, color = accent)
+                Icon(
+                    imageVector = Icons.Default.PowerSettingsNew,
+                    contentDescription = if (snapshot.connected) "Disconnect" else "Connect",
+                    tint = accent,
+                    modifier = Modifier.size(46.dp),
+                )
                 Text(
                     text = if (snapshot.connected || snapshot.busy) "TAP TO STOP" else "TAP TO CONNECT",
                     fontSize = 9.sp,
@@ -285,14 +291,14 @@ private fun StatsRow(snapshot: VpnSnapshot) {
             modifier = Modifier.weight(1f),
             label = "UPLOAD",
             arrow = "↑",
-            value = humanBytes(snapshot.bytesUp),
+            value = ltr(humanBytes(snapshot.bytesUp)),
             accent = NetRustBlue,
         )
         StatCard(
             modifier = Modifier.weight(1f),
             label = "DOWNLOAD",
             arrow = "↓",
-            value = humanBytes(snapshot.bytesDown),
+            value = ltr(humanBytes(snapshot.bytesDown)),
             accent = NetRustOrange,
         )
     }

@@ -16,7 +16,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -24,6 +26,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -34,6 +37,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -69,6 +74,7 @@ fun RoutingScreen() {
     var settings by remember { mutableStateOf(RoutingStore.load(context)) }
     var message by remember { mutableStateOf<String?>(null) }
     var defaultExpanded by remember { mutableStateOf(false) }
+    var editingRule by remember { mutableStateOf<RouteRule?>(null) }
 
     fun persist(next: RoutingSettings) {
         settings = next
@@ -76,7 +82,12 @@ fun RoutingScreen() {
     }
 
     fun addGeminiPreset() {
-        val array = JSONArray(EngineHolder.engine().defaultGeminiIpv4RulesJson())
+        val array = try {
+            JSONArray(EngineHolder.engine().defaultGeminiIpv4RulesJson())
+        } catch (error: Throwable) {
+            message = describeThrowable(error)
+            return
+        }
         val policy = settings.policy
         val existing = policy.rules.map { it.pattern }.toSet()
         var nextId = policy.nextRuleId()
@@ -286,6 +297,20 @@ fun RoutingScreen() {
                 }
                 TextButton(
                     onClick = {
+                        editingRule = RouteRule(
+                            id = settings.policy.nextRuleId(),
+                            enabled = true,
+                            name = "",
+                            matchType = "domain_suffix",
+                            pattern = "",
+                            action = "proxy_auto",
+                        )
+                    },
+                ) {
+                    Text("Add rule")
+                }
+                TextButton(
+                    onClick = {
                         if (settings.policy.rules.isNotEmpty()) {
                             persist(
                                 settings.copy(
@@ -319,6 +344,7 @@ fun RoutingScreen() {
             RuleCard(
                 rule = rule,
                 onToggle = { enabled -> updateRule(rule.copy(enabled = enabled)) },
+                onEdit = { editingRule = rule },
                 onDelete = {
                     persist(
                         settings.copy(
@@ -332,6 +358,18 @@ fun RoutingScreen() {
         }
 
         item { Spacer(Modifier.height(12.dp)) }
+    }
+
+    editingRule?.let { rule ->
+        RuleEditorDialog(
+            rule = rule,
+            onDismiss = { editingRule = null },
+            onSave = { edited ->
+                updateRule(edited)
+                editingRule = null
+                message = "Saved rule ${edited.name.ifBlank { edited.pattern }}."
+            },
+        )
     }
 }
 
@@ -367,6 +405,7 @@ private fun ToggleRow(
 private fun RuleCard(
     rule: RouteRule,
     onToggle: (Boolean) -> Unit,
+    onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val accent = when (rule.action) {
@@ -399,10 +438,15 @@ private fun RuleCard(
                     maxLines = 1,
                 )
                 Text(
-                    text = "${matchLabel(rule.matchType)} · ${rule.pattern}",
-                    fontSize = 11.sp,
+                    text = ltr(rule.pattern),
+                    fontSize = 12.sp,
+                    color = NetRustBlue,
+                    maxLines = 2,
+                )
+                Text(
+                    text = matchLabel(rule.matchType),
+                    fontSize = 10.sp,
                     color = NetRustMuted,
-                    maxLines = 1,
                 )
             }
             Surface(color = accent.copy(alpha = 0.14f), shape = RoundedCornerShape(50)) {
@@ -414,9 +458,101 @@ private fun RuleCard(
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                 )
             }
+            IconButton(onClick = onEdit) {
+                Icon(Icons.Default.Edit, contentDescription = "Edit rule", tint = NetRustMuted)
+            }
             IconButton(onClick = onDelete) {
                 Icon(Icons.Default.Delete, contentDescription = "Delete rule", tint = NetRustMuted)
             }
         }
     }
+}
+
+
+@Composable
+private fun RuleEditorDialog(
+    rule: RouteRule,
+    onDismiss: () -> Unit,
+    onSave: (RouteRule) -> Unit,
+) {
+    var name by remember { mutableStateOf(rule.name) }
+    var matchType by remember { mutableStateOf(rule.matchType) }
+    var pattern by remember { mutableStateOf(rule.pattern) }
+    var action by remember { mutableStateOf(rule.action) }
+    var matchExpanded by remember { mutableStateOf(false) }
+    var actionExpanded by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (rule.name.isBlank() && rule.pattern.isBlank()) "Add routing rule" else "Edit routing rule") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Name") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        OutlinedButton(onClick = { matchExpanded = true }, modifier = Modifier.fillMaxWidth()) {
+                            Text(matchLabel(matchType))
+                        }
+                        DropdownMenu(expanded = matchExpanded, onDismissRequest = { matchExpanded = false }) {
+                            listOf("domain_suffix", "domain_exact", "domain_keyword", "ip_cidr").forEach { type ->
+                                DropdownMenuItem(
+                                    text = { Text(matchLabel(type)) },
+                                    onClick = {
+                                        matchType = type
+                                        matchExpanded = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Box(Modifier.weight(1f)) {
+                        OutlinedButton(onClick = { actionExpanded = true }, modifier = Modifier.fillMaxWidth()) {
+                            Text(actionLabel(action))
+                        }
+                        DropdownMenu(expanded = actionExpanded, onDismissRequest = { actionExpanded = false }) {
+                            OUTBOUND_ACTIONS.forEach { candidate ->
+                                DropdownMenuItem(
+                                    text = { Text(actionLabel(candidate)) },
+                                    onClick = {
+                                        action = candidate
+                                        actionExpanded = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = pattern,
+                    onValueChange = { pattern = it },
+                    label = { Text(if (matchType == "ip_cidr") "IP / CIDR" else "Pattern") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                if (pattern.isBlank()) {
+                    error = "A pattern is required."
+                    return@TextButton
+                }
+                onSave(rule.copy(name = name.trim(), matchType = matchType, pattern = pattern.trim(), action = action))
+            }) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
 }

@@ -18,8 +18,7 @@ use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, Instant};
 
 use netrust_core::core::socket_protect::SocketProtector;
-use netrust_core::core::tun_mode::LogSink;
-use netrust_core::core::tun_mode::TunOptions;
+use netrust_core::core::tun_mode::{LogSink, TUN_MTU, TunOptions};
 use netrust_core::core::xray_engine::{EngineEvent, EngineHandle, probe_profile_latency};
 use netrust_core::install_socket_protector;
 use netrust_core::models::{
@@ -194,6 +193,10 @@ impl NetRustEngine {
     ///
     /// Returns once the engine reports `Connected` and the TUN bridge is
     /// attached. Android-only.
+    ///
+    /// This keeps the original 6-argument FFI signature. Hosts whose interface
+    /// MTU differs from the engine default should call
+    /// [`Self::start_vpn_with_mtu`] instead.
     pub fn start_vpn(
         &self,
         profile_uri_or_json: String,
@@ -203,6 +206,38 @@ impl NetRustEngine {
         ipv6_leak_block: bool,
         block_quic_udp: bool,
     ) -> Result<(), FfiError> {
+        self.start_vpn_with_mtu(
+            profile_uri_or_json,
+            routing_json,
+            tun_fd,
+            dns_server,
+            TUN_MTU,
+            ipv6_leak_block,
+            block_quic_udp,
+        )
+    }
+
+    /// Same as [`Self::start_vpn`], with an explicit `VpnService.Builder`
+    /// MTU (1280–1500) so the TUN buffer, tun2proxy, and Android interface
+    /// agree on the packet size.
+    // UniFFI exposes a flat argument list; keeping the Builder values explicit
+    // is worth the extra parameter at this single boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_vpn_with_mtu(
+        &self,
+        profile_uri_or_json: String,
+        routing_json: String,
+        tun_fd: i32,
+        dns_server: String,
+        mtu: u16,
+        ipv6_leak_block: bool,
+        block_quic_udp: bool,
+    ) -> Result<(), FfiError> {
+        if !(1280..=1500).contains(&mtu) {
+            return Err(FfiError::InvalidArgument {
+                message: format!("mtu must be between 1280 and 1500, got {mtu}"),
+            });
+        }
         if tun_fd < 0 {
             return Err(FfiError::InvalidArgument {
                 message: format!("tun_fd must be a VpnService descriptor, got {tun_fd}"),
@@ -237,6 +272,7 @@ impl NetRustEngine {
             routing,
             tun_fd,
             dns,
+            mtu,
             ipv6_leak_block,
             block_quic_udp,
         )
@@ -294,12 +330,13 @@ impl NetRustEngine {
 
     /// Measure the profile's steady-state tunnel RTT in milliseconds.
     ///
-    /// Uses the running listener when a session is active and a temporary
-    /// connector otherwise.
+    /// Probes the profile through a temporary connector, even while a TUN
+    /// session is active. The listener CONNECT path depends on a second
+    /// loopback connection and reports the listener's HTTP error (for example
+    /// `502`) instead of the profile's real RTT on Android, so it is never used
+    /// for Android latency checks.
     pub fn test_profile_ping(&self, profile_json: String) -> Result<u32, FfiError> {
         let profile = parse_profile(&profile_json)?;
-        let active = self.active_port.load(Ordering::Acquire);
-        let via_listener = u16::try_from(active).ok().filter(|port| *port != 0);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -308,9 +345,7 @@ impl NetRustEngine {
                 message: format!("failed to create the probe runtime: {error}"),
             })?;
         runtime.block_on(async {
-            match tokio::time::timeout(PING_TIMEOUT, probe_profile_latency(&profile, via_listener))
-                .await
-            {
+            match tokio::time::timeout(PING_TIMEOUT, probe_profile_latency(&profile, None)).await {
                 Ok(Ok(milliseconds)) => Ok(milliseconds),
                 Ok(Err(message)) => Err(FfiError::Probe { message }),
                 Err(_) => Err(FfiError::Timeout {
@@ -334,12 +369,14 @@ impl NetRustEngine {
 
 impl NetRustEngine {
     /// Platform check, engine startup, event pump, and TUN attach.
+    #[allow(clippy::too_many_arguments)]
     fn begin_session(
         &self,
         profile: Profile,
         routing: RoutingPolicy,
         tun_fd: TunDescriptor,
         dns: Ipv4Addr,
+        mtu: u16,
         ipv6_leak_block: bool,
         block_quic_udp: bool,
     ) -> Result<(), FfiError> {
@@ -416,6 +453,7 @@ impl NetRustEngine {
         let tun_fd = std::os::fd::IntoRawFd::into_raw_fd(tun_fd);
         let tun_task = match runtime.block_on(attach_tun(
             tun_fd,
+            mtu,
             options,
             log_sink,
             Arc::clone(&self.host),
@@ -551,12 +589,13 @@ fn forward_event(host: &Arc<dyn AndroidVpnHost>, event: EngineEvent, state: &str
 #[cfg(target_os = "android")]
 async fn attach_tun(
     fd: i32,
+    mtu: u16,
     options: TunOptions,
     logs: LogSink,
     host: Arc<dyn AndroidVpnHost>,
     stop: oneshot::Receiver<()>,
 ) -> Result<TaskJoinHandle<()>, String> {
-    let tun = netrust_core::core::tun_mode::start_with_fd(fd, options, logs).await?;
+    let tun = netrust_core::core::tun_mode::start_with_fd(fd, mtu, options, logs).await?;
     let task = tokio::spawn(async move {
         let mut failure = tun.failure_receiver();
         tokio::select! {
@@ -575,6 +614,7 @@ async fn attach_tun(
 #[cfg(not(target_os = "android"))]
 async fn attach_tun(
     _fd: i32,
+    _mtu: u16,
     _options: TunOptions,
     _logs: LogSink,
     _host: Arc<dyn AndroidVpnHost>,
@@ -871,8 +911,33 @@ mod tests {
     fn start_vpn_rejects_a_detached_descriptor() {
         let engine = engine();
         let error = engine
-            .start_vpn(socks_uri(), String::new(), -1, String::new(), false, false)
+            .start_vpn_with_mtu(
+                socks_uri(),
+                String::new(),
+                -1,
+                String::new(),
+                1500,
+                false,
+                false,
+            )
             .expect_err("negative fd must be rejected");
+        assert!(matches!(error, FfiError::InvalidArgument { .. }));
+    }
+
+    #[test]
+    fn start_vpn_rejects_an_out_of_range_mtu() {
+        let engine = engine();
+        let error = engine
+            .start_vpn_with_mtu(
+                socks_uri(),
+                String::new(),
+                7,
+                String::from("1.1.1.1"),
+                900,
+                false,
+                false,
+            )
+            .expect_err("MTU below 1280 must be rejected");
         assert!(matches!(error, FfiError::InvalidArgument { .. }));
     }
 
@@ -883,11 +948,12 @@ mod tests {
         }
         let engine = engine();
         let error = engine
-            .start_vpn(
+            .start_vpn_with_mtu(
                 socks_uri(),
                 String::new(),
                 7,
                 String::from("1.1.1.1"),
+                1500,
                 false,
                 false,
             )

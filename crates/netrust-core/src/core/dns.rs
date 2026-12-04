@@ -1,0 +1,326 @@
+//! Outbound name resolution that works while a mobile VPN owns the default route.
+//!
+//! Android has no `/etc/resolv.conf`, and `getaddrinfo` inside an app whose
+//! traffic is captured by `VpnService` can block or disappear into the TUN.
+//! Server hostnames therefore fall back to a small DNS client that talks
+//! directly to public resolvers over a protected UDP socket; `VpnService.protect`
+//! keeps those datagrams on the physical network.
+//!
+//! The client intentionally supports only the records a dial needs (A/AAAA)
+//! and no recursive CNAME following: resolvers return the address records in
+//! the same response, and a name with no address record is not dialable.
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::time::Duration;
+
+use tokio::net::UdpSocket;
+use tokio::time::timeout;
+
+use crate::core::socket_protect;
+
+const DNS_PORT: u16 = 53;
+const DNS_TIMEOUT: Duration = Duration::from_secs(2);
+const SYSTEM_TIMEOUT: Duration = Duration::from_millis(750);
+const DNS_SERVERS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
+
+static NEXT_ID: AtomicU16 = AtomicU16::new(1);
+
+/// Resolve a dial target to one or more socket addresses.
+///
+/// Literal addresses are returned without touching the network. On Android the
+/// explicit resolvers are tried first because the platform resolver has no
+/// usable configuration inside a VPN app; elsewhere the system resolver is
+/// preferred and the explicit client is only a fallback.
+pub(crate) async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    if let Ok(address) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(address, port)]);
+    }
+
+    let mut addresses = Vec::new();
+    #[cfg(not(target_os = "android"))]
+    if let Ok(Ok(found)) = timeout(SYSTEM_TIMEOUT, tokio::net::lookup_host((host, port))).await {
+        addresses.extend(found);
+    }
+
+    if addresses.is_empty() || cfg!(target_os = "android") {
+        match explicit_lookup(host, port).await {
+            Ok(found) if !found.is_empty() => {
+                addresses = found;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                if addresses.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "cannot resolve {host} through the fallback DNS resolvers: {error}"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    if addresses.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{host} resolved to no addresses"),
+        ));
+    }
+    Ok(addresses)
+}
+
+/// Query the explicit public resolvers over protected UDP sockets.
+async fn explicit_lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    let name = host.trim_end_matches('.');
+    let mut addresses = Vec::new();
+    for server in DNS_SERVERS {
+        let ipv4 = query(server, name, 1).await;
+        if let Ok(found) = ipv4 {
+            addresses.extend(found.into_iter().map(|ip| SocketAddr::new(ip, port)));
+        }
+        let ipv6 = query(server, name, 28).await;
+        if let Ok(found) = ipv6 {
+            addresses.extend(found.into_iter().map(|ip| SocketAddr::new(ip, port)));
+        }
+        if !addresses.is_empty() {
+            break;
+        }
+    }
+    addresses.sort_unstable();
+    addresses.dedup();
+    Ok(addresses)
+}
+
+/// Send one DNS question and decode the address records in the response.
+async fn query(server: Ipv4Addr, name: &str, qtype: u16) -> io::Result<Vec<IpAddr>> {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let request = build_query(id, name, qtype)?;
+
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+    // Resolve before the socket can inherit the VPN route. Protection must
+    // happen before the first datagram leaves the descriptor.
+    socket_protect::guard_socket(&socket)?;
+
+    let exchange = async {
+        socket.send_to(&request, (server, DNS_PORT)).await?;
+        let mut response = [0u8; 2048];
+        let (length, _) = socket.recv_from(&mut response).await?;
+        parse_response(&response[..length], id, qtype)
+    };
+    timeout(DNS_TIMEOUT, exchange)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS query timed out"))?
+}
+
+fn build_query(id: u16, name: &str, qtype: u16) -> io::Result<Vec<u8>> {
+    let mut packet = Vec::with_capacity(64);
+    packet.extend_from_slice(&id.to_be_bytes());
+    // Standard query, recursion desired.
+    packet.extend_from_slice(&[0x01, 0x00]);
+    packet.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    packet.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
+    packet.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+    packet.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+
+    let trimmed = name.trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "DNS name is empty or too long",
+        ));
+    }
+    for label in trimmed.split('.') {
+        let length = u8::try_from(label.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "DNS label is too long"))?;
+        if length == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DNS name contains an empty label",
+            ));
+        }
+        packet.push(length);
+        packet.extend_from_slice(label.as_bytes());
+    }
+    packet.push(0);
+    packet.extend_from_slice(&qtype.to_be_bytes());
+    packet.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN
+    Ok(packet)
+}
+
+fn parse_response(packet: &[u8], id: u16, qtype: u16) -> io::Result<Vec<IpAddr>> {
+    if packet.len() < 12 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DNS response is truncated",
+        ));
+    }
+    let received_id = u16::from_be_bytes([packet[0], packet[1]]);
+    if received_id != id {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DNS response transaction ID does not match the query",
+        ));
+    }
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    if flags & 0x8000 == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "DNS packet is not a response",
+        ));
+    }
+    let rcode = flags & 0x000f;
+    if rcode != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("DNS resolver returned response code {rcode}"),
+        ));
+    }
+
+    let questions = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    let answers = usize::from(u16::from_be_bytes([packet[6], packet[7]]));
+    let mut offset = 12;
+    for _ in 0..questions {
+        skip_name(packet, &mut offset)?;
+        offset = offset
+            .checked_add(4)
+            .filter(|end| *end <= packet.len())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "DNS question is truncated")
+            })?;
+    }
+
+    let mut addresses = Vec::new();
+    for _ in 0..answers {
+        skip_name(packet, &mut offset)?;
+        if offset + 10 > packet.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DNS answer is truncated",
+            ));
+        }
+        let record_type = u16::from_be_bytes([packet[offset], packet[offset + 1]]);
+        let data_len = usize::from(u16::from_be_bytes([packet[offset + 8], packet[offset + 9]]));
+        offset += 10;
+        let end = offset
+            .checked_add(data_len)
+            .filter(|end| *end <= packet.len());
+        let Some(end) = end else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DNS record data is truncated",
+            ));
+        };
+        if record_type == qtype {
+            match (qtype, data_len) {
+                (1, 4) => addresses.push(IpAddr::V4(Ipv4Addr::new(
+                    packet[offset],
+                    packet[offset + 1],
+                    packet[offset + 2],
+                    packet[offset + 3],
+                ))),
+                (28, 16) => {
+                    let mut octets = [0u8; 16];
+                    octets.copy_from_slice(&packet[offset..end]);
+                    addresses.push(IpAddr::V6(Ipv6Addr::from(octets)));
+                }
+                _ => {}
+            }
+        }
+        offset = end;
+    }
+    Ok(addresses)
+}
+
+fn skip_name(packet: &[u8], offset: &mut usize) -> io::Result<()> {
+    loop {
+        let length = *packet
+            .get(*offset)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "DNS name is truncated"))?
+            as usize;
+        if length == 0 {
+            *offset += 1;
+            return Ok(());
+        }
+        if length & 0xc0 == 0xc0 {
+            *offset = offset
+                .checked_add(2)
+                .filter(|end| *end <= packet.len())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "DNS compression pointer is truncated",
+                    )
+                })?;
+            return Ok(());
+        }
+        if length & 0xc0 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DNS name uses an unsupported label type",
+            ));
+        }
+        *offset = offset
+            .checked_add(1 + length)
+            .filter(|end| *end <= packet.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "DNS label is truncated"))?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_encodes_the_dns_header_and_question() {
+        let packet = build_query(0x1234, "example.com", 1).expect("query");
+        assert_eq!(&packet[..2], &[0x12, 0x34]);
+        assert_eq!(&packet[4..6], &[0, 1]);
+        assert_eq!(&packet[12..25], b"\x07example\x03com\x00");
+        assert_eq!(&packet[25..27], &[0, 1]);
+    }
+
+    #[test]
+    fn response_parser_reads_ipv4_answers() {
+        let mut packet = vec![
+            0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 7, b'e', b'x', b'a', b'm', b'p', b'l',
+            b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1,
+        ];
+        // Answer name pointer to offset 12, type A, class IN, TTL 60, 4 bytes.
+        packet.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34]);
+        let addresses = parse_response(&packet, 0x1234, 1).expect("response");
+        assert_eq!(addresses, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    }
+
+    #[test]
+    fn response_parser_reads_ipv6_answers() {
+        let mut packet = vec![
+            0xab, 0xcd, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0, 6, b'g', b'o', b'o', b'g', b'l', b'e',
+            3, b'c', b'o', b'm', 0, 0, 28, 0, 1,
+        ];
+        packet.extend_from_slice(&[
+            0xc0, 0x0c, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16, 0x26, 0x06, 0x47, 0x00, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0x68,
+        ]);
+        let addresses = parse_response(&packet, 0xabcd, 28).expect("response");
+        assert_eq!(
+            addresses,
+            vec![IpAddr::V6(Ipv6Addr::new(
+                0x2606, 0x4700, 0, 0, 0, 0, 0, 0x68
+            ))]
+        );
+    }
+
+    #[test]
+    fn response_parser_rejects_mismatched_ids_and_errors() {
+        let packet = [
+            0x00, 0x01, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1,
+        ];
+        assert!(parse_response(&packet, 0x0002, 1).is_err());
+        let mut failed = packet;
+        failed[3] = 3;
+        assert!(parse_response(&failed, 0x0001, 1).is_err());
+    }
+}

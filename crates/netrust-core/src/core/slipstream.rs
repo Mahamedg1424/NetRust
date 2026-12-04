@@ -1968,6 +1968,13 @@ fn tls_client_config(config: &SlipstreamConfig) -> Result<rustls::ClientConfig, 
             for cert in native.certs {
                 let _ = roots.add(cert);
             }
+            // Android has no OpenSSL-style trust directory, so
+            // `load_native_certs` yields nothing and every QUIC handshake
+            // fails. The bundled Mozilla roots are the platform's fallback;
+            // on a desktop they fill the same gap when the store is empty.
+            if roots.is_empty() || cfg!(target_os = "android") {
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            }
             builder.with_root_certificates(roots).with_no_client_auth()
         }
     };

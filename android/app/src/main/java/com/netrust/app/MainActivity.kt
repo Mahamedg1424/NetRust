@@ -18,6 +18,7 @@ import com.netrust.app.ui.NetRustApp
 import com.netrust.app.ui.NetRustState
 import com.netrust.app.ui.NetRustTheme
 import com.netrust.app.ui.ProfileStore
+import com.netrust.app.ui.SettingsStore
 import com.netrust.app.ui.VpnSnapshot
 
 /**
@@ -41,6 +42,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        SettingsStore.load(this)
         enableEdgeToEdge()
         requestNotificationPermission()
         setContent {

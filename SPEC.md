@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; six UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; Slipstream (DNS-framed QUIC + TLS) and Slipstream + SSH chaining are wired into the engine and covered by loopback tests; the separate SSH tunnel page remains a stub; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline. |
-| Spec version | 0.14 |
+| Spec version | 0.15 |
 | Application version | 0.27.0 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
@@ -60,7 +60,7 @@ cryptography through Rust crates, and the TUN driver (for example Wintun on Wind
 - Loopback-only listeners by default and no credential leakage in logs.
 - Deterministic start/stop/rollback behavior for every managed resource.
 - Build and test on Linux and Windows from the same source tree; keep the Android bridge testable on a host Linux build.
-- A native Android shell (foreground `VpnService`, Quick Settings tile, three-tab Compose UI) driven by the same engine over UniFFI.
+- A native Android shell (foreground `VpnService`, Quick Settings tile, five-tab Compose UI) driven by the same engine over UniFFI.
 
 ### 1.5 Non-goals for the first release
 
@@ -269,6 +269,7 @@ netrust/                       Cargo workspace, resolver = "2"
 |   |       `-- core/
 |   |           |-- mod.rs           engine supervisor and module exports
 |   |           |-- socket_protect.rs outbound SocketProtector hook (VpnService.protect)
+|   |           |-- dns.rs           protected A/AAAA resolver with Android fallback
 |   |           |-- instance.rs      single-instance guard and wake-up channel
 |   |           |-- proxy_server.rs  local mixed SOCKS5/HTTP ingress and relays
 |   |           |-- ssh_tunnel.rs    async SSH session and direct-tcpip channels
@@ -343,12 +344,12 @@ adds no dependency to the core or desktop crates. Exported surface:
   Android can call `VpnService.protect` on engine-created sockets. A rejected descriptor fails
   closed. Because the protector is process-wide, an app must keep exactly one engine.
 - Object `NetRustEngine`: `new(host)`, `start_vpn(profile_uri_or_json, routing_json, tun_fd,
-  dns_server, ipv6_leak_block, block_quic_udp)`, `stop_vpn()`,
+  dns_server, mtu, ipv6_leak_block, block_quic_udp)`, `stop_vpn()`,
   `parse_profile_uri(uri) -> json`, `test_profile_ping(profile_json) -> u32`, and
   `default_gemini_ipv4_rules_json()`. `start_vpn` accepts a share URI or already-normalized
   profile JSON; empty routing JSON means the default policy; rule patterns are validated
-  against the core limits. `test_profile_ping` prefers the active local listener when a session
-  is running, otherwise it measures the profile directly.
+  against the core limits. `test_profile_ping` measures the profile directly through the
+  protected connector, because Android's local listener answers HTTP `CONNECT` with 502.
 - Flat error enum `FfiError` (`InvalidProfile`, `InvalidRouting`, `InvalidArgument`,
   `AlreadyRunning`, `Engine`, `Tun`, `Timeout`, `Unsupported`, `Probe`). Messages never include
   profile URIs, UUIDs, keys, or passwords. Parsing runs inside `catch_unwind`, so malformed
@@ -363,9 +364,18 @@ safe. `start_vpn` returns `Unsupported` on non-Android hosts; the host test suit
 covers normalization, routing validation, protector installation, idempotent stop, and argument
 rejection without a real `VpnService`.
 
-The TUN descriptor is passed to `tun_mode::start_with_fd`, which takes ownership and closes it
-on stop; hosts must pass `ParcelFileDescriptor.detachFd()` and must not close the descriptor
-themselves. Bindings are generated from the compiled cdylib with the `cli` feature:
+The TUN descriptor is passed to `tun_mode::start_with_fd(fd, mtu, options, logs)`, which takes
+ownership and closes it on stop; hosts must pass `ParcelFileDescriptor.detachFd()` and must not
+close the descriptor themselves. The MTU must match `VpnService.Builder.setMtu`, so the
+Android interface, `tun` device buffer, and tun2proxy all agree (1280–1500).
+
+Android has no usable system resolver inside the engine process, so `core::dns::resolve` sends
+protected A/AAAA queries to `1.1.1.1` and `8.8.8.8` over the installed `SocketProtector`, with
+literal and non-Android system-lookup fast paths. Every core TCP/UDP dial guards its descriptor
+before `connect`; tun2proxy and the proxy server only dial loopback, so Android's
+`VpnService.protect` is sufficient for all outbound engine traffic. The `tun` crate's Android
+backend always constructs raw-IP devices with `packet_information(false)`, matching the
+VpnService descriptor. Bindings are generated from the compiled cdylib with the `cli` feature:
 `cargo run -p netrust-ffi --features cli --bin uniffi-bindgen -- generate --library <lib.so>
 --language kotlin --no-format --out-dir <dir>`. `xray_engine::probe_profile_latency` is the host-facing wrapper over the engine's own RTT probe.
 
@@ -374,26 +384,33 @@ themselves. Bindings are generated from the compiled cdylib with the `cli` featu
 A Gradle Kotlin DSL project with `minSdk = 26`, `targetSdk = 35`, Compose and Material 3 (no
 networking, DI, image, or analytics libraries). Package `com.netrust.app`. The checked-in Gradle
 8.10.2 wrapper plus AGP 8.7.3/Kotlin 2.0.21 build the APK; JNA (`net.java.dev.jna:jna:5.14.0@aar`)
-is the only extra runtime dependency because UniFFI's Kotlin bindings use JNA as their native
-call layer.
+is the only non-Compose runtime dependency because UniFFI's Kotlin bindings use JNA as their
+native call layer.
 
 - `NetRustVpnService` is a foreground `VpnService`. It builds `VpnService.Builder` with
-  `10.0.0.2/32`, `0.0.0.0/0`, DNS `1.1.1.1`, MTU 1500, and
-  `addDisallowedApplication(packageName)` so its own sockets never enter the tunnel. When IPv6
-  leak blocking is disabled it adds `fd00::2/64`; it always adds a `::/0` route so a
-  dual-stack app cannot bypass the tunnel over IPv6. It detaches the descriptor into
-  `startVpn`, implements `AndroidVpnHost.protectFd` as `VpnService.protect`, forwards logs and
-  stats to the UI state, shows a live speed notification with a Disconnect action, and handles
-  `onRevoke`. `MainActivity` requests VPN consent, notification permission, and deduplicated
-  start/stop intents.
+  `10.0.0.2/32`, `0.0.0.0/0`, the persisted DNS/MTU (default `1.1.1.1`/1500), and
+  `addDisallowedApplication(packageName)` so its own sockets never enter the tunnel. Persisted
+  bypass apps are added as additional disallowed packages. The selected MTU is passed to
+  `startVpnWithMtu`, so the `tun` device buffer, tun2proxy MTU, and Android interface agree.
+  The original six-argument `startVpn` remains a compatibility wrapper that uses the engine
+  default MTU. When IPv6 leak blocking is disabled it adds `fd00::2/64`; it always adds a
+  `::/0` route so a dual-stack app cannot bypass the tunnel over IPv6. It detaches the
+  descriptor into `startVpnWithMtu`, implements `AndroidVpnHost.protectFd` as
+  `VpnService.protect`, forwards logs and stats to the UI state, shows a live speed
+  notification with a Disconnect action, and handles `onRevoke`. `MainActivity` requests VPN consent, notification permission, and the start/stop
+  intents. The service applies `SettingsStore` (DNS, MTU, bypass apps, auto-reconnect) on start.
 - `NetRustTileService` toggles the same service from Quick Settings. If consent is still
   missing it surfaces the prepared intent (API 34 `PendingIntent` overload, older deprecated
   intent overload below that).
-- Compose UI: Home has the glowing circular power control, upload/download counters, active
+- Compose UI: five tabs (Home, Profiles, Routing, Logs, Settings). Profiles supports single or
+  Base64 subscription import, batch parsing, and a field/raw-JSON edit dialog. Routing exposes
+  each rule's pattern and add/edit/delete controls. Logs filters engine events by level and can
+  copy or clear them. Settings persists DNS, MTU (1280–1500), per-app bypass, log level, and
+  auto-reconnect. Home has the glowing circular power control, upload/download counters, active
   profile selector, and a ping test; Profiles imports from the clipboard (`vless://`, `ss://`,
   `trojan://`, `slipstream://`, and the other core parser schemes), lists latency badges, and
-  supports select/delete; `meow://` is called out explicitly as the transport library rather
-  than a profile URI;
+  supports select/delete. `meow://` is rejected with guidance because it is the transport
+  library, not a core profile URI.
   Routing offers the default outbound strategy, one-click Fix Gemini / Google (Force IPv4) and
   Bypass Private IPs (Direct), IPv6/QUIC toggles, and per-rule enable/delete. Profiles include
   credentials, so they stay in app-private SharedPreferences JSON and are never logged.

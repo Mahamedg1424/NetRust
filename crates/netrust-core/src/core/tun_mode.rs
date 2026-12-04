@@ -233,12 +233,13 @@ async fn resolve_host_ipv4(host: &str, port: u16) -> Result<Ipv4Addr, String> {
     }
     let addresses = tokio::time::timeout(
         Duration::from_secs(15),
-        tokio::net::lookup_host((host, port)),
+        crate::core::dns::resolve(host, port),
     )
     .await
     .map_err(|_| format!("timed out resolving the tunnel server {host}"))?
     .map_err(|error| format!("cannot resolve tunnel server {host}: {error}"))?;
     addresses
+        .into_iter()
         .filter_map(|address| match address.ip() {
             IpAddr::V4(address) => Some(address),
             IpAddr::V6(_) => None,
@@ -1796,7 +1797,7 @@ pub async fn start(
             options.dns_server
         ),
     );
-    run_bridge(device, options, Some(routes), logs).await
+    run_bridge(device, TUN_MTU, options, Some(routes), logs).await
 }
 
 /// Start tun2proxy over an already-created device and own the bridge task.
@@ -1839,6 +1840,7 @@ fn bridge_args(options: &TunOptions) -> Result<Args, String> {
 
 async fn run_bridge(
     device: tun::AsyncDevice,
+    mtu: u16,
     options: TunOptions,
     routes: Option<RouteGuard>,
     logs: LogSink,
@@ -1856,7 +1858,7 @@ async fn run_bridge(
     let (failure_tx, failure) = tokio::sync::watch::channel(None);
     let task_failure = failure_tx.clone();
     let task = tokio::spawn(async move {
-        let message = match tun2proxy::run(device, TUN_MTU, args, task_cancel).await {
+        let message = match tun2proxy::run(device, mtu, args, task_cancel).await {
             Ok(_) => String::from("tun2proxy TUN bridge stopped unexpectedly."),
             Err(error) => format!("tun2proxy TUN bridge stopped with an error: {error}"),
         };
@@ -1923,6 +1925,7 @@ async fn run_bridge(
 #[cfg(target_os = "android")]
 pub async fn start_with_fd(
     fd: std::os::fd::RawFd,
+    mtu: u16,
     options: TunOptions,
     logs: LogSink,
 ) -> Result<TunRuntime, String> {
@@ -1931,21 +1934,29 @@ pub async fn start_with_fd(
             "VpnService returned an invalid TUN descriptor ({fd})"
         ));
     }
+    if !(1280..=1500).contains(&mtu) {
+        return Err(format!(
+            "the VpnService MTU must be between 1280 and 1500, got {mtu}"
+        ));
+    }
     emit(
         &logs,
         LogLevel::Info,
         format!("Attaching to the externally owned TUN descriptor {fd}."),
     );
+    // VpnService descriptors carry raw IP packets with no Linux PI header.
+    // The `tun` crate's Android backend always constructs the device with
+    // `packet_information = false`, so no explicit flag exists here.
     let mut configuration = tun::Configuration::default();
-    configuration.raw_fd(fd).mtu(TUN_MTU).layer(tun::Layer::L3);
+    configuration.raw_fd(fd).mtu(mtu).layer(tun::Layer::L3);
     let device = tun::create_as_async(&configuration)
         .map_err(|error| tun_failure("cannot attach to the VpnService TUN descriptor", &error))?;
     emit(
         &logs,
         LogLevel::Success,
-        "VpnService TUN descriptor is ready.",
+        format!("VpnService TUN descriptor is ready ({mtu} MTU)."),
     );
-    run_bridge(device, options, None, logs).await
+    run_bridge(device, mtu, options, None, logs).await
 }
 
 fn emit(logs: &LogSink, level: LogLevel, message: impl Into<String>) {

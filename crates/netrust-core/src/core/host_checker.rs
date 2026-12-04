@@ -15,6 +15,7 @@ use tokio::net::{TcpSocket, TcpStream};
 use tokio::time::timeout;
 use url::Url;
 
+use crate::core::dns;
 use crate::core::socket_protect;
 use crate::models::{HostCheckMode, HostCheckResult};
 
@@ -160,11 +161,10 @@ async fn connect_tcp(host: &str, port: u16, deadline: Instant) -> Result<TcpStre
         vec![SocketAddr::new(address, port)]
     } else {
         let budget = remaining(deadline)?;
-        timeout(budget, tokio::net::lookup_host((host, port)))
+        timeout(budget, dns::resolve(host, port))
             .await
             .map_err(|_| ProbeError::Timeout)?
             .map_err(|error| ProbeError::Failed(format!("DNS lookup failed: {error}")))?
-            .collect()
     };
     if addresses.is_empty() {
         return Err(ProbeError::Failed(format!("no addresses for {host}")));

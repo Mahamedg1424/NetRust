@@ -36,6 +36,7 @@ use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::timeout;
 
+use crate::core::dns;
 use crate::core::host_checker;
 use crate::core::proxy_server;
 use crate::core::slipstream;
@@ -235,7 +236,7 @@ async fn pin_to_family(target: &Target, family: AddressFamily) -> Result<Target,
             ),
         ));
     }
-    let addresses = tokio::net::lookup_host((target.host.as_str(), target.port))
+    let addresses = dns::resolve(target.host.as_str(), target.port)
         .await
         .map_err(|error| {
             ConnectError::new(
@@ -2092,7 +2093,7 @@ impl PhysicalDialer {
 #[async_trait]
 impl TcpDialer for PhysicalDialer {
     async fn dial(&self, host: &str, port: u16, internal: bool) -> io::Result<Box<dyn Stream>> {
-        let addresses = tokio::net::lookup_host((host, port)).await?;
+        let addresses = dns::resolve(host, port).await?;
         let mut last_error = None;
         for address in addresses {
             if self.binds_ipv4() && !address.is_ipv4() {
@@ -2141,9 +2142,7 @@ impl TcpDialer for PhysicalDialer {
     ) -> io::Result<Arc<dyn ProxyPacketConn>> {
         let candidates = match remote {
             UdpTarget::Addr(address) => vec![address],
-            UdpTarget::Name { host, port } => tokio::net::lookup_host((host.as_str(), port))
-                .await?
-                .collect(),
+            UdpTarget::Name { host, port } => dns::resolve(host.as_str(), port).await?,
         };
         let mut last_error = None;
         for remote in candidates {
@@ -2351,7 +2350,7 @@ async fn connect_tcp(host: &str, port: u16, bind_ip: Option<Ipv4Addr>) -> io::Re
     if bind_ip.is_none() && !socket_protect::protection_enabled() {
         return TcpStream::connect((host, port)).await;
     }
-    let addresses = tokio::net::lookup_host((host, port)).await?;
+    let addresses = dns::resolve(host, port).await?;
     let mut last_error = None;
     for address in addresses {
         if bind_ip.is_some() && !address.is_ipv4() {
@@ -2438,7 +2437,7 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
     let remote = match target.host.parse::<IpAddr>() {
         Ok(address) => SocketAddr::new(address, target.port),
         Err(_) => {
-            let addresses = tokio::net::lookup_host((target.host.as_str(), target.port))
+            let addresses = dns::resolve(target.host.as_str(), target.port)
                 .await
                 .map_err(|error| {
                     ConnectError::new(
@@ -3246,7 +3245,7 @@ async fn resolve_socks_udp_endpoint(
     }
     let addresses = timeout(
         CONNECT_TIMEOUT,
-        tokio::net::lookup_host((bound.host.as_str(), bound.port)),
+        dns::resolve(bound.host.as_str(), bound.port),
     )
     .await
     .map_err(|_| ConnectError::new("socks5 udp reply", "relay name lookup timed out"))?

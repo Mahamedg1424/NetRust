@@ -1,0 +1,276 @@
+package com.netrust.app.ui
+
+import android.content.Intent
+import android.content.pm.PackageManager
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+private val LOG_LEVELS = listOf("debug", "info", "warn", "error")
+
+/** Settings tab: TUN parameters, split tunneling, logging, reconnect. */
+@Composable
+fun SettingsScreen() {
+    val context = LocalContext.current
+    val initial = remember { SettingsStore.load(context) }
+    var dns by remember { mutableStateOf(initial.dnsServer) }
+    var mtu by remember { mutableStateOf(initial.mtu.toString()) }
+    var bypass by remember { mutableStateOf(initial.bypassPackages) }
+    var logLevel by remember { mutableStateOf(initial.logLevel) }
+    var autoReconnect by remember { mutableStateOf(initial.autoReconnect) }
+    var logExpanded by remember { mutableStateOf(false) }
+    var showApps by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<String?>(null) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    fun save() {
+        val mtuValue = mtu.toIntOrNull()
+        if (mtuValue == null || mtuValue !in SettingsStore.MIN_MTU..SettingsStore.MAX_MTU) {
+            error = "MTU must be between ${SettingsStore.MIN_MTU} and ${SettingsStore.MAX_MTU}."
+            return
+        }
+        if (!isDnsLiteral(dns.trim())) {
+            error = "DNS must be an IPv4 address, for example 1.1.1.1."
+            return
+        }
+        error = null
+        SettingsStore.save(
+            context,
+            AppSettings(
+                dnsServer = dns.trim(),
+                mtu = mtuValue,
+                bypassPackages = bypass,
+                logLevel = logLevel,
+                autoReconnect = autoReconnect,
+            ),
+        )
+        message = "Saved. Restart the tunnel to apply MTU, DNS, and bypass apps."
+    }
+
+    Column(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp).verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Spacer(Modifier.height(8.dp))
+        Text("Settings", fontSize = 26.sp, fontWeight = FontWeight.Bold)
+        Text("Applied to the Android TUN interface and this app", fontSize = 12.sp, color = NetRustMuted)
+
+        message?.let {
+            Surface(color = NetRustBlue.copy(alpha = 0.12f), shape = RoundedCornerShape(12.dp)) {
+                Text(it, fontSize = 12.sp, color = NetRustBlue, modifier = Modifier.padding(12.dp))
+            }
+        }
+        error?.let {
+            Surface(
+                color = MaterialTheme.colorScheme.error.copy(alpha = 0.12f),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Text(it, fontSize = 12.sp, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
+            }
+        }
+
+        Surface(color = NetRustSurface, shape = RoundedCornerShape(18.dp)) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("TUN INTERFACE", fontSize = 10.sp, letterSpacing = 1.2.sp, color = NetRustMuted)
+                OutlinedTextField(
+                    value = dns,
+                    onValueChange = { dns = it },
+                    label = { Text("DNS server") },
+                    singleLine = true,
+                    supportingText = { Text("Default ${SettingsStore.DEFAULT_DNS}", fontSize = 10.sp) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = mtu,
+                    onValueChange = { mtu = it.filter(Char::isDigit).take(4) },
+                    label = { Text("MTU") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    supportingText = { Text("${SettingsStore.MIN_MTU}–${SettingsStore.MAX_MTU}; default 1500", fontSize = 10.sp) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+
+        Surface(color = NetRustSurface, shape = RoundedCornerShape(18.dp)) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("BEHAVIOR", fontSize = 10.sp, letterSpacing = 1.2.sp, color = NetRustMuted)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Engine log level", fontSize = 14.sp)
+                        Text("Minimum level shown in the Logs tab", fontSize = 11.sp, color = NetRustMuted)
+                    }
+                    Box {
+                        OutlinedButton(onClick = { logExpanded = true }) {
+                            Text(logLevel.uppercase())
+                        }
+                        DropdownMenu(expanded = logExpanded, onDismissRequest = { logExpanded = false }) {
+                            LOG_LEVELS.forEach { level ->
+                                DropdownMenuItem(
+                                    text = { Text(level.uppercase()) },
+                                    onClick = {
+                                        logLevel = level
+                                        logExpanded = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Auto-reconnect", fontSize = 14.sp)
+                        Text("Re-establish the tunnel after an engine error", fontSize = 11.sp, color = NetRustMuted)
+                    }
+                    Switch(
+                        checked = autoReconnect,
+                        onCheckedChange = { autoReconnect = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                            checkedTrackColor = NetRustBlue,
+                            uncheckedTrackColor = NetRustSurfaceHigh,
+                            uncheckedBorderColor = MaterialTheme.colorScheme.outline,
+                        ),
+                    )
+                }
+            }
+        }
+
+        Surface(color = NetRustSurface, shape = RoundedCornerShape(18.dp)) {
+            Row(
+                modifier = Modifier.padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("Per-app split tunneling", fontSize = 14.sp)
+                    Text(
+                        "${bypass.size} app${if (bypass.size == 1) "" else "s"} bypass the VPN",
+                        fontSize = 11.sp,
+                        color = NetRustMuted,
+                    )
+                }
+                OutlinedButton(onClick = { showApps = true }) { Text("Choose apps") }
+            }
+        }
+
+        Button(
+            onClick = { save() },
+            modifier = Modifier.fillMaxWidth(),
+            colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = NetRustBlue),
+        ) {
+            Text("Save settings")
+        }
+        Spacer(Modifier.height(12.dp))
+    }
+
+    if (showApps) {
+        BypassAppsDialog(
+            selected = bypass,
+            onDismiss = { showApps = false },
+            onApply = {
+                bypass = it
+                showApps = false
+                message = "Bypass list updated; save to persist it."
+            },
+        )
+    }
+}
+
+/** Core's TUN DNS interceptor is IPv4-only, so accept literal IPv4 here. */
+private fun isDnsLiteral(value: String): Boolean {
+    if (value.contains(':')) return false
+    val parts = value.split('.')
+    return parts.size == 4 && parts.all { part ->
+        part.isNotEmpty() && part.all(Char::isDigit) && (part.toIntOrNull() ?: -1) in 0..255
+    }
+}
+
+@Composable
+private fun BypassAppsDialog(
+    selected: Set<String>,
+    onDismiss: () -> Unit,
+    onApply: (Set<String>) -> Unit,
+) {
+    val context = LocalContext.current
+    val apps = remember {
+        val manager = context.packageManager
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        manager.queryIntentActivities(intent, PackageManager.MATCH_ALL)
+            .mapNotNull { it.activityInfo?.applicationInfo }
+            .filter { it.packageName != context.packageName }
+            .distinctBy { it.packageName }
+            .map { info -> info.packageName to runCatching { manager.getApplicationLabel(info).toString() }.getOrDefault(info.packageName) }
+            .sortedBy { it.second.lowercase() }
+    }
+    var checked by remember { mutableStateOf(selected) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Bypass apps") },
+        text = {
+            if (apps.isEmpty()) {
+                Text("No launchable apps found.", fontSize = 12.sp, color = NetRustMuted)
+            } else {
+                LazyColumn(modifier = Modifier.height(360.dp)) {
+                    items(apps, key = { it.first }) { (packageName, label) ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(
+                                checked = packageName in checked,
+                                onCheckedChange = { isChecked ->
+                                    checked = if (isChecked) checked + packageName else checked - packageName
+                                },
+                            )
+                            Text(label, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onApply(checked) }) { Text("Apply") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}

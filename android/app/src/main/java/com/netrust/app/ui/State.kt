@@ -32,6 +32,14 @@ object NetRustState {
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
 
+    @Volatile
+    private var minimumLogRank = 0
+
+    /** Apply the Settings tab's minimum level to the in-memory log stream. */
+    fun setLogLevel(level: String) {
+        minimumLogRank = logRank(level)
+    }
+
     fun stats(bytesUp: ULong, bytesDown: ULong, state: String) {
         _snapshot.value = VpnSnapshot(
             state = state,
@@ -41,15 +49,31 @@ object NetRustState {
     }
 
     fun log(level: String, tag: String, message: String) {
+        if (logRank(level) < minimumLogRank) return
         // Messages come from netrust-core, which never logs credentials.
         val line = "${level.uppercase(Locale.US)} $tag: $message"
         _logs.update { previous -> (previous + line).takeLast(150) }
+    }
+
+    fun clearLogs() {
+        _logs.value = emptyList()
     }
 
     fun reset() {
         _snapshot.value = VpnSnapshot()
     }
 }
+
+internal fun logRank(level: String): Int = when (level.lowercase(Locale.US)) {
+    "debug" -> 0
+    "info" -> 1
+    "warn", "warning" -> 2
+    "error" -> 3
+    else -> 1
+}
+
+/** Force LTR runs for URIs, endpoints, counters, and English status text. */
+fun ltr(value: String): String = "\u202A$value\u202C"
 
 /** Turn any throwable (including JNA [Error]s) into one readable line. */
 fun describeThrowable(error: Throwable): String {
@@ -216,6 +240,34 @@ object ProfileStore {
     }
 
     @Synchronized
+    @Synchronized
+    fun addAll(context: Context, profileJsons: List<String>): List<SavedProfile> {
+        if (profileJsons.isEmpty()) return emptyList()
+        val existing = all(context)
+        val base = maxOf(System.currentTimeMillis(), (existing.maxOfOrNull { it.id } ?: 0L) + 1L)
+        val added = profileJsons.mapIndexed { index, profileJson ->
+            val parsed = JSONObject(profileJson)
+            val name = parsed.optString("name").trim().ifEmpty {
+                parsed.optString("address").ifEmpty { "Imported profile" }
+            }
+            SavedProfile(id = base + index, name = name, json = profileJson)
+        }
+        write(context, existing + added)
+        added.lastOrNull()?.let { select(context, it.id) }
+        return added
+    }
+
+    @Synchronized
+    fun update(context: Context, id: Long, name: String, profileJson: String) {
+        write(
+            context,
+            all(context).map {
+                if (it.id == id) it.copy(name = name, json = profileJson, latencyMs = null) else it
+            },
+        )
+    }
+
+    @Synchronized
     fun remove(context: Context, id: Long) {
         write(context, all(context).filterNot { it.id == id })
         if (prefs(context).getLong(KEY_SELECTED, -1L) == id) {
@@ -303,6 +355,59 @@ data class RoutingPolicy(
                 )
             }.getOrDefault(RoutingPolicy())
         }
+    }
+}
+
+/**
+ * Settings applied when the service builds the Android TUN interface.
+ *
+ * The MTU and DNS server are consumed by `VpnService.Builder`; the engine's TUN
+ * attachment receives the already-built descriptor, so these cannot live in
+ * the FFI call. Log level filters the in-memory stream and auto-reconnect is
+ * consumed by [com.netrust.app.NetRustVpnService].
+ */
+data class AppSettings(
+    val dnsServer: String = "1.1.1.1",
+    val mtu: Int = 1500,
+    val bypassPackages: Set<String> = emptySet(),
+    val logLevel: String = "info",
+    val autoReconnect: Boolean = true,
+)
+
+object SettingsStore {
+    private const val PREFS = "netrust_settings"
+    private const val KEY_DNS = "dns_server"
+    private const val KEY_MTU = "mtu"
+    private const val KEY_BYPASS = "bypass_packages"
+    private const val KEY_LOG_LEVEL = "log_level"
+    private const val KEY_AUTO_RECONNECT = "auto_reconnect"
+    const val DEFAULT_DNS = "1.1.1.1"
+    const val DEFAULT_MTU = 1500
+    const val MIN_MTU = 1280
+    const val MAX_MTU = 1500
+
+    fun load(context: Context): AppSettings {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return AppSettings(
+            dnsServer = prefs.getString(KEY_DNS, DEFAULT_DNS)
+                ?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_DNS,
+            mtu = prefs.getInt(KEY_MTU, DEFAULT_MTU).coerceIn(MIN_MTU, MAX_MTU),
+            bypassPackages = prefs.getStringSet(KEY_BYPASS, emptySet()).orEmpty(),
+            logLevel = prefs.getString(KEY_LOG_LEVEL, "info") ?: "info",
+            autoReconnect = prefs.getBoolean(KEY_AUTO_RECONNECT, true),
+        ).also { NetRustState.setLogLevel(it.logLevel) }
+    }
+
+    fun save(context: Context, settings: AppSettings) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_DNS, settings.dnsServer.trim().ifEmpty { DEFAULT_DNS })
+            .putInt(KEY_MTU, settings.mtu.coerceIn(MIN_MTU, MAX_MTU))
+            .putStringSet(KEY_BYPASS, settings.bypassPackages)
+            .putString(KEY_LOG_LEVEL, settings.logLevel)
+            .putBoolean(KEY_AUTO_RECONNECT, settings.autoReconnect)
+            .apply()
+        NetRustState.setLogLevel(settings.logLevel)
     }
 }
 

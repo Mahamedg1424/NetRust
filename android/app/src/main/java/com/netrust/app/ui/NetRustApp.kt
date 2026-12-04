@@ -5,7 +5,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.List
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
@@ -26,10 +28,12 @@ private data class Tab(val label: String, val icon: androidx.compose.ui.graphics
 private val tabs = listOf(
     Tab("Home", Icons.Default.Home),
     Tab("Profiles", Icons.Default.List),
-    Tab("Routing", Icons.Default.Settings),
+    Tab("Routing", Icons.Default.Build),
+    Tab("Logs", Icons.Default.Info),
+    Tab("Settings", Icons.Default.Settings),
 )
 
-/** App shell: three tabs over the dark NetRust theme. */
+/** App shell: five tabs over the dark NetRust theme. */
 @Composable
 fun NetRustApp(snapshot: VpnSnapshot, onToggle: () -> Unit) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
@@ -58,7 +62,9 @@ fun NetRustApp(snapshot: VpnSnapshot, onToggle: () -> Unit) {
             when (selectedTab) {
                 0 -> HomeScreen(snapshot = snapshot, onToggle = onToggle)
                 1 -> ProfilesScreen()
-                else -> RoutingScreen()
+                2 -> RoutingScreen()
+                3 -> LogsScreen()
+                else -> SettingsScreen()
             }
         }
     }
