@@ -1,0 +1,873 @@
+//! UniFFI bridge between the native NetRust engine and Android hosts.
+//!
+//! The Android application owns the `VpnService` lifecycle: it establishes the
+//! TUN descriptor, then hands ownership of that descriptor to [`NetRustEngine`]
+//! together with a host callback object. Every outbound socket the engine dials
+//! is reported through `VpnService.protect(fd)` so VPN recursion is impossible,
+//! and all engine events are forwarded to the host as plain strings and
+//! counters. No Android, JNI, or Kotlin type is referenced from Rust, which
+//! keeps this crate testable on the host.
+//!
+//! This crate is intentionally a thin adapter: protocol parsing, routing, TUN
+//! bridging, and logging semantics live in `netrust-core`.
+
+use std::net::{Ipv4Addr, TcpListener};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle as ThreadJoinHandle;
+use std::time::{Duration, Instant};
+
+use netrust_core::core::socket_protect::SocketProtector;
+use netrust_core::core::tun_mode::LogSink;
+use netrust_core::core::tun_mode::TunOptions;
+use netrust_core::core::xray_engine::{EngineEvent, EngineHandle, probe_profile_latency};
+use netrust_core::install_socket_protector;
+use netrust_core::models::{
+    ConnectionMode, DEFAULT_TUN_DNS, LogLevel, MAX_ROUTING_RULES, NetworkOptions, Profile,
+    RouteAction, RoutingPolicy, RoutingRule, validate_rule_pattern,
+};
+use netrust_core::parser;
+use tokio::runtime::Runtime;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle as TaskJoinHandle;
+
+uniffi::setup_scaffolding!();
+
+/// How long `start_vpn` waits for the engine to report `Connected`.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+/// How long the latency probe may take end to end.
+const PING_TIMEOUT: Duration = Duration::from_secs(20);
+/// Cadence at which the event pump drains the engine channel.
+const EVENT_POLL: Duration = Duration::from_millis(80);
+/// Upper bound for tearing the TUN bridge down during `stop_vpn`.
+const TUN_STOP_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Callbacks implemented by the Android host.
+///
+/// Methods are invoked from NetRust worker threads, never from the UI thread,
+/// so implementations must be thread-safe and must not block for long. The
+/// engine never passes credentials, profile URIs, or keys to this interface.
+#[uniffi::export(callback_interface)]
+pub trait AndroidVpnHost: Send + Sync {
+    /// Protect one engine-created socket from the VPN using
+    /// `VpnService.protect(fd)`. Returning `false` fails the dial closed.
+    fn protect_fd(&self, fd: i32) -> bool;
+
+    /// One log line. `level` is `debug`, `info`, `success`, `warn`, or `error`.
+    fn on_log(&self, level: String, tag: String, message: String);
+
+    /// Live counters and connection state. `state` is `connecting`,
+    /// `connected`, `disconnected`, or `error`.
+    fn on_stats(&self, bytes_up: u64, bytes_down: u64, state: String);
+}
+
+/// Errors surfaced to Kotlin as a single `FfiException` with a readable message.
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+#[uniffi(flat_error)]
+pub enum FfiError {
+    /// The input was neither a supported profile URI nor profile JSON.
+    #[error("invalid profile: {message}")]
+    InvalidProfile {
+        /// Human-readable detail; never contains credentials.
+        message: String,
+    },
+    /// The routing policy JSON could not be decoded or a rule is malformed.
+    #[error("invalid routing policy: {message}")]
+    InvalidRouting {
+        /// Human-readable detail.
+        message: String,
+    },
+    /// A scalar argument is out of range.
+    #[error("invalid argument: {message}")]
+    InvalidArgument {
+        /// Human-readable detail.
+        message: String,
+    },
+    /// A session is already active; call `stop_vpn` first.
+    #[error("the VPN bridge is already running")]
+    AlreadyRunning,
+    /// The engine rejected or failed the connection.
+    #[error("engine error: {message}")]
+    Engine {
+        /// Human-readable detail.
+        message: String,
+    },
+    /// The TUN bridge could not attach to the VpnService descriptor.
+    #[error("TUN bridge error: {message}")]
+    Tun {
+        /// Human-readable detail.
+        message: String,
+    },
+    /// A bounded wait expired.
+    #[error("timed out: {message}")]
+    Timeout {
+        /// Human-readable detail.
+        message: String,
+    },
+    /// The operation needs the Android target build.
+    #[error("unsupported platform: {message}")]
+    Unsupported {
+        /// Human-readable detail.
+        message: String,
+    },
+    /// The latency probe failed.
+    #[error("latency probe failed: {message}")]
+    Probe {
+        /// Human-readable detail.
+        message: String,
+    },
+}
+
+/// Adapts the UniFFI callback object to the engine's process-wide protector.
+struct HostProtector(Arc<dyn AndroidVpnHost>);
+
+impl SocketProtector for HostProtector {
+    fn protect_fd(&self, fd: i32) -> bool {
+        self.0.protect_fd(fd)
+    }
+}
+
+/// Thread-safe controller for one Android VPN session.
+#[derive(uniffi::Object)]
+pub struct NetRustEngine {
+    host: Arc<dyn AndroidVpnHost>,
+    session: Mutex<Option<Session>>,
+    /// Serializes start/stop so the Android service cannot race itself.
+    lifecycle: Mutex<()>,
+    /// Loopback port of the active mixed listener, `0` while stopped.
+    active_port: AtomicU32,
+}
+
+/// Resources owned by one running VPN session.
+/// Owned Android TUN descriptor; the bridge takes it over before any fallible work.
+#[cfg(target_os = "android")]
+type TunDescriptor = std::os::fd::OwnedFd;
+#[cfg(not(target_os = "android"))]
+type TunDescriptor = i32;
+
+struct Session {
+    pump_stop: Arc<AtomicBool>,
+    pump: Option<ThreadJoinHandle<()>>,
+    tun_stop: Option<oneshot::Sender<()>>,
+    tun_task: Option<TaskJoinHandle<()>>,
+    runtime: Option<Runtime>,
+}
+
+#[uniffi::export]
+impl NetRustEngine {
+    /// Build a controller and install `host` as the process-wide socket
+    /// protector.
+    ///
+    /// Android hosts must create exactly one engine per process: the core
+    /// installs one protector and the first engine wins. Later instances log a
+    /// warning through their own `on_log` and keep working without
+    /// `VpnService.protect`.
+    #[uniffi::constructor]
+    pub fn new(host: Box<dyn AndroidVpnHost>) -> Arc<Self> {
+        let host: Arc<dyn AndroidVpnHost> = Arc::from(host);
+        if !install_socket_protector(Arc::new(HostProtector(Arc::clone(&host)))) {
+            host.on_log(
+                String::from("warn"),
+                String::from("CORE"),
+                String::from(
+                    "A socket protector is already installed; VpnService.protect will not be used for new sockets.",
+                ),
+            );
+        }
+        Arc::new(Self {
+            host,
+            session: Mutex::new(None),
+            lifecycle: Mutex::new(()),
+            active_port: AtomicU32::new(0),
+        })
+    }
+
+    /// Establish the outbound profile, then attach the VpnService TUN
+    /// descriptor to the engine.
+    ///
+    /// `tun_fd` must come from `ParcelFileDescriptor.detachFd()`; ownership
+    /// transfers to the bridge. `profile_uri_or_json` accepts any URI supported
+    /// by [`netrust_core::parser`] or a normalized profile JSON object.
+    /// `routing_json` is `{"default_action": ..., "rules": [...]}` and may be
+    /// empty for an all-proxy policy. `dns_server` is the IPv4 resolver the
+    /// host put into the `VpnService.Builder` (empty means `1.1.1.1`).
+    ///
+    /// Returns once the engine reports `Connected` and the TUN bridge is
+    /// attached. Android-only.
+    pub fn start_vpn(
+        &self,
+        profile_uri_or_json: String,
+        routing_json: String,
+        tun_fd: i32,
+        dns_server: String,
+        ipv6_leak_block: bool,
+        block_quic_udp: bool,
+    ) -> Result<(), FfiError> {
+        if tun_fd < 0 {
+            return Err(FfiError::InvalidArgument {
+                message: format!("tun_fd must be a VpnService descriptor, got {tun_fd}"),
+            });
+        }
+        // SAFETY: `detachFd()` transfers the descriptor to the caller exactly
+        // once. Wrap it immediately so every later error closes it instead of
+        // leaking a kernel handle when the Android service retries.
+        #[cfg(target_os = "android")]
+        let tun_fd: TunDescriptor = unsafe { std::os::fd::FromRawFd::from_raw_fd(tun_fd) };
+        #[cfg(not(target_os = "android"))]
+        let tun_fd: TunDescriptor = tun_fd;
+
+        let profile = parse_profile(&profile_uri_or_json)?;
+        let routing = parse_routing(&routing_json)?;
+        let dns = parse_dns(&dns_server)?;
+
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some()
+        {
+            return Err(FfiError::AlreadyRunning);
+        }
+        self.begin_session(
+            profile,
+            routing,
+            tun_fd,
+            dns,
+            ipv6_leak_block,
+            block_quic_udp,
+        )
+    }
+
+    /// Stop the TUN bridge and the engine, then report `disconnected`.
+    ///
+    /// Idempotent: calling it with no active session is a no-op.
+    pub fn stop_vpn(&self) {
+        let _lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        self.active_port.store(0, Ordering::Release);
+        let Some(mut session) = session else {
+            return;
+        };
+
+        self.host.on_log(
+            String::from("info"),
+            String::from("CORE"),
+            String::from("Stopping the NetRust VPN bridge."),
+        );
+        if let Some(runtime) = session.runtime.take() {
+            runtime.block_on(async {
+                if let Some(stop) = session.tun_stop.take() {
+                    let _ = stop.send(());
+                }
+                if let Some(task) = session.tun_task.take() {
+                    let _ = tokio::time::timeout(TUN_STOP_TIMEOUT, task).await;
+                }
+            });
+        }
+        session.pump_stop.store(true, Ordering::Release);
+        if let Some(pump) = session.pump.take() {
+            let _ = pump.join();
+        }
+        self.host.on_stats(0, 0, String::from("disconnected"));
+    }
+
+    /// Normalize a profile URI (or pass through profile JSON) as JSON.
+    ///
+    /// The returned JSON contains credentials; hosts must not log it.
+    pub fn parse_profile_uri(&self, uri: String) -> Result<String, FfiError> {
+        let profile = parse_profile(&uri)?;
+        serde_json::to_string(&profile).map_err(|error| FfiError::InvalidProfile {
+            message: format!("could not encode the normalized profile: {error}"),
+        })
+    }
+
+    /// Measure the profile's steady-state tunnel RTT in milliseconds.
+    ///
+    /// Uses the running listener when a session is active and a temporary
+    /// connector otherwise.
+    pub fn test_profile_ping(&self, profile_json: String) -> Result<u32, FfiError> {
+        let profile = parse_profile(&profile_json)?;
+        let active = self.active_port.load(Ordering::Acquire);
+        let via_listener = u16::try_from(active).ok().filter(|port| *port != 0);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .map_err(|error| FfiError::Engine {
+                message: format!("failed to create the probe runtime: {error}"),
+            })?;
+        runtime.block_on(async {
+            match tokio::time::timeout(PING_TIMEOUT, probe_profile_latency(&profile, via_listener))
+                .await
+            {
+                Ok(Ok(milliseconds)) => Ok(milliseconds),
+                Ok(Err(message)) => Err(FfiError::Probe { message }),
+                Err(_) => Err(FfiError::Timeout {
+                    message: format!(
+                        "the latency probe did not finish within {} seconds",
+                        PING_TIMEOUT.as_secs()
+                    ),
+                }),
+            }
+        })
+    }
+
+    /// Routing rules that force Google/Gemini via IPv4 while everything else
+    /// follows the default action. Returns a JSON rule array; wrap it as
+    /// `{"rules": [...]}` for `start_vpn`.
+    pub fn default_gemini_ipv4_rules_json(&self) -> String {
+        serde_json::to_string(&RoutingRule::google_gemini_ipv4_rules(1))
+            .unwrap_or_else(|_| String::from("[]"))
+    }
+}
+
+impl NetRustEngine {
+    /// Platform check, engine startup, event pump, and TUN attach.
+    fn begin_session(
+        &self,
+        profile: Profile,
+        routing: RoutingPolicy,
+        tun_fd: TunDescriptor,
+        dns: Ipv4Addr,
+        ipv6_leak_block: bool,
+        block_quic_udp: bool,
+    ) -> Result<(), FfiError> {
+        // A VpnService descriptor exists only on Android; the check is a
+        // constant so the whole flow still type-checks and tests on the host.
+        if !cfg!(target_os = "android") {
+            let _ = tun_fd;
+            return Err(FfiError::Unsupported {
+                message: String::from(
+                    "attaching a VpnService TUN descriptor requires an Android build",
+                ),
+            });
+        }
+
+        let local_port = free_loopback_port()?;
+        let mut engine = EngineHandle::spawn();
+        let network = NetworkOptions {
+            local_port,
+            tun_dns: dns,
+            bypass_lan: true,
+            block_ipv6_in_tun: ipv6_leak_block,
+            block_quic: block_quic_udp,
+        };
+        if !engine.connect(profile, ConnectionMode::Proxy, network, routing, None) {
+            engine.shutdown();
+            return Err(FfiError::Engine {
+                message: String::from("the engine rejected the profile before dialing"),
+            });
+        }
+        let engine = await_connected(engine, &self.host)?;
+
+        let pump_stop = Arc::new(AtomicBool::new(false));
+        let pump_host = Arc::clone(&self.host);
+        let pump_flag = Arc::clone(&pump_stop);
+        let pump = std::thread::Builder::new()
+            .name(String::from("netrust-ffi-events"))
+            .spawn(move || pump_events(engine, pump_host, pump_flag))
+            .map_err(|error| FfiError::Engine {
+                message: format!("failed to spawn the engine event pump: {error}"),
+            })?;
+
+        let options = TunOptions {
+            socks_port: local_port,
+            dns_server: dns,
+            bypass_lan: true,
+            block_ipv6: ipv6_leak_block,
+            block_quic: block_quic_udp,
+        };
+        let log_host = Arc::clone(&self.host);
+        let log_sink: LogSink = Arc::new(move |level, message| {
+            log_host.on_log(
+                log_level_label(level).to_owned(),
+                String::from("TUN"),
+                message,
+            );
+        });
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                pump_stop.store(true, Ordering::Release);
+                let _ = pump.join();
+                return Err(FfiError::Engine {
+                    message: format!("failed to create the TUN runtime: {error}"),
+                });
+            }
+        };
+        let (tun_stop, tun_stop_rx) = oneshot::channel();
+        // Hand the descriptor to the core, which closes it on every error path.
+        #[cfg(target_os = "android")]
+        let tun_fd = std::os::fd::IntoRawFd::into_raw_fd(tun_fd);
+        let tun_task = match runtime.block_on(attach_tun(
+            tun_fd,
+            options,
+            log_sink,
+            Arc::clone(&self.host),
+            tun_stop_rx,
+        )) {
+            Ok(task) => task,
+            Err(message) => {
+                pump_stop.store(true, Ordering::Release);
+                let _ = pump.join();
+                return Err(FfiError::Tun { message });
+            }
+        };
+
+        *self
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Session {
+            pump_stop,
+            pump: Some(pump),
+            tun_stop: Some(tun_stop),
+            tun_task: Some(tun_task),
+            runtime: Some(runtime),
+        });
+        self.active_port
+            .store(u32::from(local_port), Ordering::Release);
+        self.host.on_log(
+            String::from("info"),
+            String::from("CORE"),
+            format!("VpnService descriptor attached; mixed listener on 127.0.0.1:{local_port}."),
+        );
+        self.host.on_stats(0, 0, String::from("connected"));
+        Ok(())
+    }
+}
+
+impl Drop for NetRustEngine {
+    /// Best-effort teardown. Hosts should call `stop_vpn` for ordered shutdown;
+    /// dropping the object only signals workers and releases the resources.
+    fn drop(&mut self) {
+        let session = self
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let Some(mut session) = session else {
+            return;
+        };
+        session.pump_stop.store(true, Ordering::Release);
+        if let Some(stop) = session.tun_stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+/// Wait for the first terminal startup event.
+fn await_connected(
+    mut engine: EngineHandle,
+    host: &Arc<dyn AndroidVpnHost>,
+) -> Result<EngineHandle, FfiError> {
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    loop {
+        while let Some(event) = engine.try_event() {
+            match event {
+                EngineEvent::Connected => return Ok(engine),
+                EngineEvent::Failed(message) => {
+                    engine.shutdown();
+                    return Err(FfiError::Engine { message });
+                }
+                event => forward_event(host, event, "connecting"),
+            }
+        }
+        if Instant::now() >= deadline {
+            engine.shutdown();
+            return Err(FfiError::Timeout {
+                message: format!(
+                    "the engine did not connect within {} seconds",
+                    CONNECT_TIMEOUT.as_secs()
+                ),
+            });
+        }
+        std::thread::sleep(EVENT_POLL);
+    }
+}
+
+/// Drain engine events for the lifetime of the session, then shut the engine
+/// down. Runs on its own thread so it never blocks a host callback.
+fn pump_events(mut engine: EngineHandle, host: Arc<dyn AndroidVpnHost>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Acquire) {
+        while let Some(event) = engine.try_event() {
+            forward_event(&host, event, "connected");
+        }
+        std::thread::sleep(EVENT_POLL);
+    }
+    engine.shutdown();
+}
+
+/// Translate one engine event into the Android callback surface.
+fn forward_event(host: &Arc<dyn AndroidVpnHost>, event: EngineEvent, state: &str) {
+    match event {
+        EngineEvent::Connecting => host.on_stats(0, 0, String::from("connecting")),
+        EngineEvent::Connected => host.on_stats(0, 0, String::from("connected")),
+        EngineEvent::Disconnected => host.on_stats(0, 0, String::from("disconnected")),
+        EngineEvent::Log {
+            level,
+            target,
+            message,
+        } => host.on_log(
+            log_level_label(level).to_owned(),
+            target.to_owned(),
+            message,
+        ),
+        EngineEvent::Traffic {
+            uploaded,
+            downloaded,
+            ..
+        } => host.on_stats(uploaded, downloaded, state.to_owned()),
+        EngineEvent::Failed(message) => {
+            host.on_log(String::from("error"), String::from("CORE"), message);
+            host.on_stats(0, 0, String::from("error"));
+        }
+        EngineEvent::SudoAuthFailed => host.on_log(
+            String::from("error"),
+            String::from("SUDO"),
+            String::from(
+                "The engine requested sudo credentials; the Android bridge never supplies them.",
+            ),
+        ),
+        _ => {}
+    }
+}
+
+/// Attach the VpnService descriptor and watch the bridge for late failures.
+#[cfg(target_os = "android")]
+async fn attach_tun(
+    fd: i32,
+    options: TunOptions,
+    logs: LogSink,
+    host: Arc<dyn AndroidVpnHost>,
+    stop: oneshot::Receiver<()>,
+) -> Result<TaskJoinHandle<()>, String> {
+    let tun = netrust_core::core::tun_mode::start_with_fd(fd, options, logs).await?;
+    let task = tokio::spawn(async move {
+        let mut failure = tun.failure_receiver();
+        tokio::select! {
+            _ = stop => {}
+            message = wait_for_bridge_failure(&mut failure) => {
+                host.on_log(String::from("error"), String::from("TUN"), message);
+                host.on_stats(0, 0, String::from("error"));
+            }
+        }
+        tun.stop().await;
+    });
+    Ok(task)
+}
+
+/// Host builds cannot own a VpnService descriptor.
+#[cfg(not(target_os = "android"))]
+async fn attach_tun(
+    _fd: i32,
+    _options: TunOptions,
+    _logs: LogSink,
+    _host: Arc<dyn AndroidVpnHost>,
+    _stop: oneshot::Receiver<()>,
+) -> Result<TaskJoinHandle<()>, String> {
+    Err(String::from(
+        "attaching a VpnService TUN descriptor is only supported on Android",
+    ))
+}
+
+/// Resolve once the tun2proxy bridge reports that it exited after startup.
+#[cfg(target_os = "android")]
+async fn wait_for_bridge_failure(
+    failure: &mut tokio::sync::watch::Receiver<Option<String>>,
+) -> String {
+    loop {
+        if let Some(message) = failure.borrow().as_ref() {
+            return message.clone();
+        }
+        if failure.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Bind a loopback socket on port 0 to reserve a candidate listener port.
+fn free_loopback_port() -> Result<u16, FfiError> {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|error| FfiError::Engine {
+        message: format!("no loopback port is available for the engine: {error}"),
+    })?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| FfiError::Engine {
+            message: format!("could not read the loopback port: {error}"),
+        })?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+/// Decode a profile from a supported URI or from profile JSON.
+fn parse_profile(input: &str) -> Result<Profile, FfiError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(FfiError::InvalidProfile {
+            message: String::from("no profile URI or profile JSON was provided"),
+        });
+    }
+    if trimmed.starts_with('{') {
+        return serde_json::from_str(trimmed).map_err(|error| FfiError::InvalidProfile {
+            message: format!("profile JSON is invalid: {error}"),
+        });
+    }
+    match parser::parse_uri(trimmed) {
+        Ok(profile) => Ok(profile),
+        Err(uri_error) => {
+            serde_json::from_str(trimmed).map_err(|_json_error| FfiError::InvalidProfile {
+                message: format!("not a supported profile URI: {uri_error}"),
+            })
+        }
+    }
+}
+
+/// Routing policy wire format accepted from the Android UI.
+#[derive(serde::Deserialize)]
+struct RoutingJson {
+    #[serde(default)]
+    default_action: RouteAction,
+    #[serde(default)]
+    rules: Vec<RoutingRule>,
+}
+
+/// Decode and validate the routing JSON; an empty string is the default policy.
+fn parse_routing(input: &str) -> Result<RoutingPolicy, FfiError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(RoutingPolicy::default());
+    }
+    let parsed: RoutingJson =
+        serde_json::from_str(trimmed).map_err(|error| FfiError::InvalidRouting {
+            message: format!("routing JSON is invalid: {error}"),
+        })?;
+    if parsed.rules.len() > MAX_ROUTING_RULES {
+        return Err(FfiError::InvalidRouting {
+            message: format!(
+                "routing policy has {} rules; the limit is {MAX_ROUTING_RULES}",
+                parsed.rules.len()
+            ),
+        });
+    }
+    let mut rules = Vec::with_capacity(parsed.rules.len());
+    for (index, mut rule) in parsed.rules.into_iter().enumerate() {
+        rule.pattern = rule.pattern.trim().to_owned();
+        validate_rule_pattern(rule.match_type, &rule.pattern).map_err(|error| {
+            FfiError::InvalidRouting {
+                message: format!("rule {} is invalid: {error}", index + 1),
+            }
+        })?;
+        rule.name = rule.name.trim().to_owned();
+        if rule.name.is_empty() {
+            rule.name = rule.pattern.clone();
+        }
+        rules.push(rule);
+    }
+    Ok(RoutingPolicy {
+        default_action: parsed.default_action,
+        rules,
+    })
+}
+
+/// Parse the builder DNS as IPv4; empty means the documented default.
+fn parse_dns(input: &str) -> Result<Ipv4Addr, FfiError> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_TUN_DNS.parse().unwrap_or(Ipv4Addr::new(1, 1, 1, 1)));
+    }
+    trimmed.parse().map_err(|_| FfiError::InvalidArgument {
+        message: format!("dns_server must be an IPv4 address, got {trimmed:?}"),
+    })
+}
+
+/// Stable lowercase level string for the Android log surface.
+const fn log_level_label(level: LogLevel) -> &'static str {
+    match level {
+        LogLevel::Debug => "debug",
+        LogLevel::Info => "info",
+        LogLevel::Success => "success",
+        LogLevel::Warn => "warn",
+        LogLevel::Error => "error",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netrust_core::models::{Protocol, RuleMatchType};
+
+    #[derive(Default)]
+    struct FakeHost {
+        logs: Mutex<Vec<(String, String, String)>>,
+        stats: Mutex<Vec<(u64, u64, String)>>,
+    }
+
+    impl AndroidVpnHost for FakeHost {
+        fn protect_fd(&self, _fd: i32) -> bool {
+            true
+        }
+
+        fn on_log(&self, level: String, tag: String, message: String) {
+            self.logs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((level, tag, message));
+        }
+
+        fn on_stats(&self, bytes_up: u64, bytes_down: u64, state: String) {
+            self.stats
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((bytes_up, bytes_down, state));
+        }
+    }
+
+    fn engine() -> Arc<NetRustEngine> {
+        NetRustEngine::new(Box::new(FakeHost::default()))
+    }
+
+    fn socks_uri() -> String {
+        String::from("socks://127.0.0.1:1080")
+    }
+
+    #[test]
+    fn engine_installs_the_socket_protector() {
+        let _engine = engine();
+        assert!(netrust_core::socket_protector().is_some());
+    }
+
+    #[test]
+    fn parse_profile_uri_normalizes_uri_to_json() {
+        let engine = engine();
+        let json = engine
+            .parse_profile_uri(socks_uri())
+            .expect("valid profile URI");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("profile JSON");
+        assert_eq!(value["address"], "127.0.0.1");
+        assert_eq!(value["port"], 1080);
+        assert!(json.contains("\"protocol\""));
+    }
+
+    #[test]
+    fn parse_profile_uri_accepts_profile_json() {
+        let engine = engine();
+        let profile = Profile::new(
+            7,
+            Protocol::Socks5,
+            String::from("json profile"),
+            String::from("127.0.0.1"),
+            1080,
+        );
+        let input = serde_json::to_string(&profile).expect("profile JSON");
+        let normalized = engine.parse_profile_uri(input).expect("profile JSON");
+        let decoded: Profile = serde_json::from_str(&normalized).expect("normalized JSON");
+        assert_eq!(decoded.id, 7);
+        assert_eq!(decoded.address, "127.0.0.1");
+    }
+
+    #[test]
+    fn parse_profile_uri_rejects_garbage() {
+        let engine = engine();
+        let error = engine
+            .parse_profile_uri(String::from("not a profile"))
+            .expect_err("garbage must be rejected");
+        assert!(error.to_string().contains("invalid profile"));
+    }
+
+    #[test]
+    fn routing_json_is_validated_and_normalized() {
+        let policy = parse_routing("").expect("empty routing JSON");
+        assert_eq!(policy.default_action, RouteAction::ProxyAuto);
+        assert!(policy.rules.is_empty());
+
+        let policy = parse_routing(
+            r#"{"rules":[{"id":1,"enabled":true,"name":"","match_type":"domain_suffix","pattern":" example.com ","action":"proxy_ipv4_only"}]}"#,
+        )
+        .expect("valid rule");
+        assert_eq!(policy.default_action, RouteAction::ProxyAuto);
+        assert_eq!(policy.rules[0].pattern, "example.com");
+        assert_eq!(policy.rules[0].name, "example.com");
+        assert_eq!(policy.rules[0].action, RouteAction::ProxyIpv4Only);
+
+        assert!(parse_routing(r#"{"rules":[{"pattern":""}]}"#).is_err());
+        assert!(parse_routing("{").is_err());
+    }
+
+    #[test]
+    fn gemini_rules_are_a_valid_routing_json_fragment() {
+        let engine = engine();
+        let rules = engine.default_gemini_ipv4_rules_json();
+        assert!(rules.starts_with('['));
+        let policy = parse_routing(&format!(r#"{{"rules":{rules}}}"#)).expect("gemini rules");
+        assert!(!policy.rules.is_empty());
+        assert!(policy.rules.iter().all(|rule| {
+            rule.action == RouteAction::ProxyIpv4Only
+                && matches!(
+                    rule.match_type,
+                    RuleMatchType::DomainSuffix
+                        | RuleMatchType::DomainExact
+                        | RuleMatchType::DomainKeyword
+                )
+        }));
+    }
+
+    #[test]
+    fn stop_vpn_is_idempotent() {
+        let engine = engine();
+        engine.stop_vpn();
+        engine.stop_vpn();
+    }
+
+    #[test]
+    fn start_vpn_rejects_a_detached_descriptor() {
+        let engine = engine();
+        let error = engine
+            .start_vpn(socks_uri(), String::new(), -1, String::new(), false, false)
+            .expect_err("negative fd must be rejected");
+        assert!(matches!(error, FfiError::InvalidArgument { .. }));
+    }
+
+    #[test]
+    fn start_vpn_reports_the_platform_boundary_on_host() {
+        if cfg!(target_os = "android") {
+            return;
+        }
+        let engine = engine();
+        let error = engine
+            .start_vpn(
+                socks_uri(),
+                String::new(),
+                7,
+                String::from("1.1.1.1"),
+                false,
+                false,
+            )
+            .expect_err("host builds cannot attach a VpnService descriptor");
+        assert!(matches!(error, FfiError::Unsupported { .. }));
+    }
+
+    #[test]
+    fn ping_rejects_invalid_profile_json() {
+        let engine = engine();
+        let error = engine
+            .test_profile_ping(String::from("{\"address\":"))
+            .expect_err("malformed JSON must be rejected");
+        assert!(matches!(error, FfiError::InvalidProfile { .. }));
+    }
+}

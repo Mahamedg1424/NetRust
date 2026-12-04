@@ -1,0 +1,7 @@
+.gradle/
+local.properties
+**/build/
+app/src/main/jniLibs/
+app/src/main/java/uniffi/netrust_ffi/
+.idea/
+*.iml

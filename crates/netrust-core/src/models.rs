@@ -1,0 +1,4224 @@
+//! Shared profile types, connection snapshots, and UI state.
+//!
+//! This is the dependency boundary of the application: `ui`, `parser`, and
+//! `core` may depend on `models`; `models` must not depend on any of them.
+//! The UI queues connect/disconnect requests here and applies engine events
+//! through the small transition methods on [`AppState`].
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const SOCKS5_PORT: u16 = 10808;
+/// AEAD Shadowsocks methods the native adapter is allowed to use. Stream
+/// ciphers (for example `rc4-md5`) and SIP003 plugins are out of scope.
+pub const SHADOWSOCKS_METHODS: [&str; 7] = [
+    "aes-128-gcm",
+    "aes-256-gcm",
+    "chacha20-ietf-poly1305",
+    "xchacha20-ietf-poly1305",
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-chacha20-poly1305",
+];
+
+/// Whether `method` is an AEAD cipher this client supports.
+pub fn is_supported_shadowsocks_method(method: &str) -> bool {
+    let method = method.trim().to_ascii_lowercase();
+    SHADOWSOCKS_METHODS.contains(&method.as_str())
+}
+/// Lowest loopback listener port the settings page accepts.
+pub const MIN_LOCAL_PORT: u16 = 1024;
+/// Default TUN DNS server handed to the OS resolver while TUN is active.
+pub const DEFAULT_TUN_DNS: &str = "1.1.1.1";
+/// Maximum in-flight steady-state RTT probes for one Test All batch.
+///
+/// Four keeps a group finishing in a couple of waves while limiting how much
+/// simultaneous handshaking can inflate each other's measured latency.
+pub const PROBE_CONCURRENCY: usize = 4;
+pub const MAX_LOG_ENTRIES: usize = 1_000;
+/// Longest message kept in one log entry. Longer lines are truncated with an
+/// ellipsis so 1,000 buffered lines stay inside the memory budget.
+pub const MAX_LOG_MESSAGE_CHARS: usize = 2_000;
+/// Relaxed VLESS/VMess id limit. Standard UUIDs are accepted separately.
+pub const MAX_CONNECTION_ID_BYTES: usize = 30;
+
+/// Top-level navigation destination.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    #[default]
+    Home,
+    Profiles,
+    Routing,
+    Tools,
+    Logs,
+    Settings,
+}
+
+impl Page {
+    pub const ALL: [Self; 6] = [
+        Self::Home,
+        Self::Profiles,
+        Self::Routing,
+        Self::Tools,
+        Self::Logs,
+        Self::Settings,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::Profiles => "Profiles",
+            Self::Routing => "Routing",
+            Self::Tools => "Tools",
+            Self::Logs => "Logs",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+/// Placeholder used by manual `Debug` implementations for secret fields.
+struct Redacted;
+
+impl std::fmt::Debug for Redacted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("<redacted>")
+    }
+}
+
+/// Persisted application settings. The sudo password is only used when TUN
+/// mode runs from a non-root GUI process on Linux.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct AppSettings {
+    pub save_sudo_password: bool,
+    pub saved_sudo_password: String,
+    /// Apply the local HTTP/SOCKS listeners as the desktop proxy while a
+    /// Proxy-mode connection is active.
+    pub auto_set_system_proxy: bool,
+    /// Loopback port for the mixed SOCKS5/HTTP listener (`10808` by default).
+    pub local_socks_port: u16,
+    /// DNS server handed to the OS resolver while TUN mode is active.
+    pub tun_dns_server: String,
+    /// Keep the private-range LAN bypass routes while TUN mode is active.
+    pub bypass_lan: bool,
+    /// Blackhole IPv6 into the TUN device while TUN mode is active.
+    pub block_ipv6_in_tun: bool,
+    /// Drop UDP port 443 (QUIC/HTTP3) while the outbound is TCP-based, so the
+    /// browser falls back to TLS/TCP instead of reporting
+    /// `ERR_QUIC_PROTOCOL_ERROR`.
+    pub block_quic_udp: bool,
+    /// Hide the window to the tray instead of quitting when it is closed.
+    pub minimize_to_tray_on_close: bool,
+    /// Routing mode restored on startup and persisted on every switch.
+    pub connection_mode: ConnectionMode,
+    /// Connect to the last selected profile as soon as the app starts.
+    pub auto_connect_on_startup: bool,
+    /// Ordered outbound rules. The engine walks the list top to bottom and the
+    /// first enabled match wins; `default_route_action` handles the rest.
+    #[serde(default)]
+    pub routing_rules: Vec<RoutingRule>,
+    /// Action applied to destinations no rule matched.
+    #[serde(default)]
+    pub default_route_action: RouteAction,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            save_sudo_password: false,
+            saved_sudo_password: String::new(),
+            auto_set_system_proxy: false,
+            local_socks_port: SOCKS5_PORT,
+            tun_dns_server: String::from(DEFAULT_TUN_DNS),
+            bypass_lan: true,
+            block_ipv6_in_tun: true,
+            block_quic_udp: true,
+            minimize_to_tray_on_close: true,
+            connection_mode: ConnectionMode::Proxy,
+            auto_connect_on_startup: false,
+            routing_rules: Vec::new(),
+            default_route_action: RouteAction::ProxyAuto,
+        }
+    }
+}
+
+impl AppSettings {
+    /// Replace invalid persisted values with their defaults. Settings files
+    /// written by an older build, hand-edited files, and negative tests all go
+    /// through this path, so the engine never sees an unusable port or host.
+    pub fn normalize(&mut self) {
+        if !(MIN_LOCAL_PORT..=u16::MAX).contains(&self.local_socks_port) {
+            self.local_socks_port = SOCKS5_PORT;
+        }
+        let dns = self.tun_dns_server.trim();
+        match dns.parse::<std::net::Ipv4Addr>() {
+            Ok(address) => self.tun_dns_server = address.to_string(),
+            Err(_) => self.tun_dns_server = String::from(DEFAULT_TUN_DNS),
+        }
+        self.normalize_routing_rules();
+    }
+
+    /// Drop rules that could never match safely and cap the list length.
+    ///
+    /// A hand-edited file or a downgraded build can contain a blank pattern or
+    /// a malformed CIDR; keeping those would spend work on every connection and
+    /// hide the typo behind a rule that silently never fires.
+    fn normalize_routing_rules(&mut self) {
+        if self.routing_rules.len() > MAX_ROUTING_RULES {
+            self.routing_rules.truncate(MAX_ROUTING_RULES);
+        }
+        for rule in &mut self.routing_rules {
+            rule.pattern = rule.pattern.trim().to_owned();
+            rule.name = rule.name.trim().to_owned();
+            if rule.name.is_empty() {
+                rule.name = rule.pattern.clone();
+            }
+            if rule.name.chars().count() > MAX_ROUTING_RULE_NAME_CHARS {
+                rule.name = rule
+                    .name
+                    .chars()
+                    .take(MAX_ROUTING_RULE_NAME_CHARS)
+                    .collect();
+            }
+        }
+        self.routing_rules
+            .retain(|rule| validate_rule_pattern(rule.match_type, &rule.pattern).is_ok());
+    }
+
+    /// The validated listener port, even if the field was never normalized.
+    pub fn listener_port(&self) -> u16 {
+        if (MIN_LOCAL_PORT..=u16::MAX).contains(&self.local_socks_port) {
+            self.local_socks_port
+        } else {
+            SOCKS5_PORT
+        }
+    }
+
+    /// The validated TUN DNS server, even if the field was never normalized.
+    pub fn tun_dns(&self) -> std::net::Ipv4Addr {
+        self.tun_dns_server
+            .trim()
+            .parse::<std::net::Ipv4Addr>()
+            .unwrap_or_else(|_| {
+                DEFAULT_TUN_DNS
+                    .parse::<std::net::Ipv4Addr>()
+                    .expect("default TUN DNS is a valid IPv4 address")
+            })
+    }
+}
+
+impl std::fmt::Debug for AppSettings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AppSettings")
+            .field("save_sudo_password", &self.save_sudo_password)
+            .field("saved_sudo_password", &Redacted)
+            .field("auto_set_system_proxy", &self.auto_set_system_proxy)
+            .field("local_socks_port", &self.local_socks_port)
+            .field("tun_dns_server", &self.tun_dns_server)
+            .field("bypass_lan", &self.bypass_lan)
+            .field("block_ipv6_in_tun", &self.block_ipv6_in_tun)
+            .field("block_quic_udp", &self.block_quic_udp)
+            .field("minimize_to_tray_on_close", &self.minimize_to_tray_on_close)
+            .field("connection_mode", &self.connection_mode)
+            .field("auto_connect_on_startup", &self.auto_connect_on_startup)
+            .field("routing_rules", &self.routing_rules.len())
+            .field("default_route_action", &self.default_route_action)
+            .finish()
+    }
+}
+
+/// Network choices snapshotted for one connection attempt. The engine never
+/// reads settings itself, so a running route keeps the values it started with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetworkOptions {
+    pub local_port: u16,
+    pub tun_dns: std::net::Ipv4Addr,
+    pub bypass_lan: bool,
+    pub block_ipv6_in_tun: bool,
+    /// Drop UDP port 443 while TUN runs over a TCP-only outbound.
+    pub block_quic: bool,
+}
+
+impl NetworkOptions {
+    pub fn from_settings(settings: &AppSettings) -> Self {
+        Self {
+            local_port: settings.listener_port(),
+            tun_dns: settings.tun_dns(),
+            bypass_lan: settings.bypass_lan,
+            block_ipv6_in_tun: settings.block_ipv6_in_tun,
+            block_quic: settings.block_quic_udp,
+        }
+    }
+}
+
+impl Default for NetworkOptions {
+    fn default() -> Self {
+        Self::from_settings(&AppSettings::default())
+    }
+}
+
+/// An open QR export modal. The URI is built by the UI layer (which may use the
+/// parser) and kept here so the modal does not re-export every frame.
+#[derive(Clone, Debug)]
+pub struct QrRequest {
+    pub profile_id: u64,
+    pub title: String,
+    pub uri: String,
+}
+
+/// One queued connection attempt. The sudo password is carried separately from
+/// the profile and is never written to the log.
+#[derive(Clone)]
+pub struct ConnectionRequest {
+    pub profile: Profile,
+    pub mode: ConnectionMode,
+    pub network: NetworkOptions,
+    /// Routing rules captured when the attempt was queued, so editing the list
+    /// while connected cannot change the policy of a live tunnel.
+    pub routing: RoutingPolicy,
+    pub sudo_password: Option<String>,
+}
+
+impl std::fmt::Debug for ConnectionRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ConnectionRequest")
+            .field("profile", &self.profile.name)
+            .field("mode", &self.mode)
+            .field("network", &self.network)
+            .field("routing", &self.routing.rules.len())
+            .field(
+                "sudo_password",
+                &self.sudo_password.as_ref().map(|_| Redacted),
+            )
+            .finish()
+    }
+}
+
+/// Draft state for the routing rule add/edit modal.
+#[derive(Clone, Debug)]
+pub struct RoutingRuleEditor {
+    /// Rule being edited; `None` while adding a new one.
+    pub editing_id: Option<u64>,
+    pub enabled: bool,
+    pub name: String,
+    pub match_type: RuleMatchType,
+    pub pattern: String,
+    pub action: RouteAction,
+    pub error: Option<String>,
+    pub focus_requested: bool,
+}
+
+impl RoutingRuleEditor {
+    /// A new rule. The action defaults to the family fix most users need.
+    pub fn adding() -> Self {
+        Self {
+            editing_id: None,
+            enabled: true,
+            name: String::new(),
+            match_type: RuleMatchType::DomainSuffix,
+            pattern: String::new(),
+            action: RouteAction::ProxyIpv4Only,
+            error: None,
+            focus_requested: false,
+        }
+    }
+
+    pub fn editing(rule: &RoutingRule) -> Self {
+        Self {
+            editing_id: Some(rule.id),
+            enabled: rule.enabled,
+            name: rule.name.clone(),
+            match_type: rule.match_type,
+            pattern: rule.pattern.clone(),
+            action: rule.action,
+            error: None,
+            focus_requested: false,
+        }
+    }
+
+    pub fn is_new(&self) -> bool {
+        self.editing_id.is_none()
+    }
+
+    /// Validate the draft and produce the rule to store. `fallback_id` is used
+    /// for a new rule; an edited rule keeps its own id.
+    pub fn into_rule(self, fallback_id: u64) -> Result<RoutingRule, String> {
+        validate_rule_pattern(self.match_type, &self.pattern)?;
+        let pattern = self.pattern.trim().to_owned();
+        let name = self.name.trim();
+        let name = if name.is_empty() {
+            pattern.clone()
+        } else {
+            name.chars().take(MAX_ROUTING_RULE_NAME_CHARS).collect()
+        };
+        Ok(RoutingRule {
+            id: self.editing_id.unwrap_or(fallback_id),
+            enabled: self.enabled,
+            name,
+            match_type: self.match_type,
+            pattern,
+            action: self.action,
+        })
+    }
+}
+
+/// State for the centered sudo authentication prompt.
+#[derive(Clone)]
+pub struct SudoPrompt {
+    pub request: ConnectionRequest,
+    pub password: String,
+    pub remember: bool,
+    pub error: Option<String>,
+    pub focus_requested: bool,
+}
+
+impl std::fmt::Debug for SudoPrompt {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SudoPrompt")
+            .field("request", &self.request)
+            .field("password", &Redacted)
+            .field("remember", &self.remember)
+            .field("error", &self.error)
+            .field("focus_requested", &self.focus_requested)
+            .finish()
+    }
+}
+
+/// Protocols recognised by the profile editor and URI importer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Protocol {
+    #[default]
+    Vless,
+    Vmess,
+    Trojan,
+    Shadowsocks,
+    Ssh,
+    Socks5,
+    Http,
+    Slipstream,
+    SlipstreamSsh,
+}
+
+impl Protocol {
+    pub const ALL: [Self; 9] = [
+        Self::Vless,
+        Self::Vmess,
+        Self::Trojan,
+        Self::Shadowsocks,
+        Self::Ssh,
+        Self::Socks5,
+        Self::Http,
+        Self::Slipstream,
+        Self::SlipstreamSsh,
+    ];
+
+    /// Whether this is a Slipstream (DNS-over-QUIC) protocol.
+    pub const fn is_slipstream(self) -> bool {
+        matches!(self, Self::Slipstream | Self::SlipstreamSsh)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Vless => "VLESS",
+            Self::Vmess => "VMESS",
+            Self::Trojan => "TROJAN",
+            Self::Shadowsocks => "SHADOWSOCKS",
+            Self::Ssh => "SSH",
+            Self::Socks5 => "SOCKS5",
+            Self::Http => "HTTP",
+            Self::Slipstream => "SLIPSTREAM",
+            Self::SlipstreamSsh => "SLIPSTREAM + SSH",
+        }
+    }
+
+    pub const fn credential_label(self) -> &'static str {
+        match self {
+            Self::Vless | Self::Vmess => "ID / UUID",
+            Self::Trojan | Self::Shadowsocks | Self::Socks5 | Self::Http => "Password",
+            Self::Ssh | Self::SlipstreamSsh => "SSH Password",
+            Self::Slipstream => "Auth Token",
+        }
+    }
+
+    pub const fn default_port(self) -> u16 {
+        match self {
+            Self::Ssh => 22,
+            Self::Socks5 => 1080,
+            Self::Http => 8080,
+            Self::Slipstream | Self::SlipstreamSsh => 53,
+            Self::Vless | Self::Vmess | Self::Trojan | Self::Shadowsocks => 443,
+        }
+    }
+}
+
+/// Stream transport used by a proxy profile.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Transport {
+    #[default]
+    Tcp,
+    Ws,
+    Grpc,
+    Http2,
+    /// DNS-over-QUIC transport used by the Slipstream protocols. It is not
+    /// offered in the transport selector for the other protocols.
+    #[serde(rename = "quic")]
+    Quic,
+}
+
+impl Transport {
+    pub const ALL: [Self; 4] = [Self::Tcp, Self::Ws, Self::Grpc, Self::Http2];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Ws => "ws",
+            Self::Grpc => "grpc",
+            Self::Http2 => "h2",
+            Self::Quic => "quic",
+        }
+    }
+
+    pub const fn display(self) -> &'static str {
+        match self {
+            Self::Tcp => "TCP",
+            Self::Ws => "WS",
+            Self::Grpc => "GRPC",
+            Self::Http2 => "HTTP2",
+            Self::Quic => "QUIC",
+        }
+    }
+
+    /// Transport caption for the Slipstream editor: `quic` or `quic + ssh`.
+    pub const fn slipstream_caption(ssh: bool) -> &'static str {
+        if ssh { "quic + ssh" } else { "quic" }
+    }
+}
+
+/// Transport security layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Security {
+    #[default]
+    None,
+    Tls,
+    Reality,
+}
+
+impl Security {
+    pub const ALL: [Self; 3] = [Self::None, Self::Tls, Self::Reality];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Tls => "tls",
+            Self::Reality => "reality",
+        }
+    }
+
+    pub const fn display(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::Tls => "TLS",
+            Self::Reality => "REALITY",
+        }
+    }
+}
+
+/// High-level connection state shown in the title bar and dashboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ConnectionStatus {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+}
+
+impl ConnectionStatus {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Disconnected => "Disconnected",
+            Self::Connecting => "Connecting",
+            Self::Connected => "Connected",
+        }
+    }
+
+    pub const fn is_connected(self) -> bool {
+        matches!(self, Self::Connected)
+    }
+}
+
+/// How captured traffic leaves the device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectionMode {
+    #[default]
+    Proxy,
+    Tun,
+}
+
+impl ConnectionMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Proxy => "Proxy Mode",
+            Self::Tun => "TUN Mode",
+        }
+    }
+
+    /// Two-to-three character label for tight surfaces such as the rail badge.
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Proxy => "Proxy",
+            Self::Tun => "TUN",
+        }
+    }
+}
+
+/// How one routing rule matches the destination the client asked for.
+///
+/// Matching always runs against the requested host (the SOCKS5 address type may
+/// be a name) and never against a resolved address, so a rule keeps working
+/// when DNS answers change.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleMatchType {
+    /// `google.com` also matches `gemini.google.com`, but not `notgoogle.com`.
+    #[default]
+    DomainSuffix,
+    /// The host must be exactly the pattern (`gemini.google.com`).
+    DomainExact,
+    /// The host contains the pattern as a substring (`google`).
+    DomainKeyword,
+    /// The host must be a literal IP inside the pattern (`10.0.0.0/8`).
+    IpCidr,
+}
+
+impl RuleMatchType {
+    pub const ALL: [Self; 4] = [
+        Self::DomainSuffix,
+        Self::DomainExact,
+        Self::DomainKeyword,
+        Self::IpCidr,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DomainSuffix => "Domain suffix",
+            Self::DomainExact => "Domain exact",
+            Self::DomainKeyword => "Domain keyword",
+            Self::IpCidr => "IP / CIDR",
+        }
+    }
+
+    /// Example shown as the pattern field's hint.
+    pub const fn placeholder(self) -> &'static str {
+        match self {
+            Self::DomainSuffix => "google.com",
+            Self::DomainExact => "gemini.google.com",
+            Self::DomainKeyword => "google",
+            Self::IpCidr => "192.168.0.0/16",
+        }
+    }
+}
+
+/// What the engine does with a destination that matched a rule.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteAction {
+    /// Tunnel both address families, exactly like a build without rules.
+    #[default]
+    ProxyAuto,
+    /// Tunnel over IPv4 only: only `A` answers are used and IPv6 literals are
+    /// rejected so the client falls back to IPv4 immediately.
+    ProxyIpv4Only,
+    /// Tunnel over IPv6 only: only `AAAA` answers are used and IPv4 literals
+    /// are rejected.
+    ProxyIpv6Only,
+    /// Dial the destination directly, bypassing the tunnel.
+    Direct,
+    /// Reject the connection before any socket is opened.
+    Block,
+}
+
+impl RouteAction {
+    pub const ALL: [Self; 5] = [
+        Self::ProxyAuto,
+        Self::ProxyIpv4Only,
+        Self::ProxyIpv6Only,
+        Self::Direct,
+        Self::Block,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ProxyAuto => "Proxy (auto)",
+            Self::ProxyIpv4Only => "Proxy (IPv4 only)",
+            Self::ProxyIpv6Only => "Proxy (IPv6 only)",
+            Self::Direct => "Direct",
+            Self::Block => "Block",
+        }
+    }
+
+    /// Two-to-six character label for compact badges.
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::ProxyAuto => "AUTO",
+            Self::ProxyIpv4Only => "IPv4",
+            Self::ProxyIpv6Only => "IPv6",
+            Self::Direct => "DIRECT",
+            Self::Block => "BLOCK",
+        }
+    }
+
+    /// One-line explanation shared by the UI and the settings page.
+    pub const fn detail(self) -> &'static str {
+        match self {
+            Self::ProxyAuto => "Tunnel both address families with the selected profile.",
+            Self::ProxyIpv4Only => {
+                "Tunnel over IPv4 only; AAAA answers are skipped and IPv6 literals are refused."
+            }
+            Self::ProxyIpv6Only => {
+                "Tunnel over IPv6 only; A answers are skipped and IPv4 literals are refused."
+            }
+            Self::Direct => "Dial the destination directly, bypassing the tunnel.",
+            Self::Block => "Reject the connection immediately and log it.",
+        }
+    }
+}
+
+/// One ordered outbound rule. The engine evaluates the list top to bottom and
+/// the first enabled match wins.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct RoutingRule {
+    pub id: u64,
+    pub enabled: bool,
+    /// User-facing label; falls back to the pattern when blank.
+    pub name: String,
+    pub match_type: RuleMatchType,
+    pub pattern: String,
+    pub action: RouteAction,
+}
+
+impl Default for RoutingRule {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            enabled: true,
+            name: String::new(),
+            match_type: RuleMatchType::DomainSuffix,
+            pattern: String::new(),
+            action: RouteAction::ProxyAuto,
+        }
+    }
+}
+
+impl RoutingRule {
+    /// Whether this enabled rule applies to `host`.
+    pub fn matches(&self, host: &str) -> bool {
+        self.enabled && Self::pattern_matches(self.match_type, &self.pattern, host)
+    }
+
+    /// Pure matcher, independent of the rule's `enabled` flag.
+    pub fn pattern_matches(match_type: RuleMatchType, pattern: &str, host: &str) -> bool {
+        let pattern = pattern.trim();
+        let host = trim_fqdn_dot(host.trim());
+        if pattern.is_empty() || host.is_empty() {
+            return false;
+        }
+        match match_type {
+            RuleMatchType::DomainSuffix => {
+                let suffix = pattern
+                    .strip_prefix("*.")
+                    .or_else(|| pattern.strip_prefix('.'))
+                    .unwrap_or(pattern);
+                let suffix = trim_fqdn_dot(suffix);
+                domain_suffix_matches(host, suffix)
+            }
+            RuleMatchType::DomainExact => host.eq_ignore_ascii_case(trim_fqdn_dot(pattern)),
+            RuleMatchType::DomainKeyword => contains_ascii_case_insensitive(host, pattern),
+            RuleMatchType::IpCidr => match parse_ip_cidr(pattern) {
+                Some((prefix, bits)) => host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|address| ip_in_prefix(prefix, bits, address)),
+                None => false,
+            },
+        }
+    }
+
+    /// One-click preset: every Google AI endpoint leaves over IPv4 only.
+    ///
+    /// Gemini, AI Studio, and the Generative Language API answer on both
+    /// families, but their IPv6 exits are frequently rejected or blackholed, so
+    /// the tunnel must never pick an AAAA path for them.
+    pub fn google_gemini_ipv4_rules(start_id: u64) -> Vec<Self> {
+        GOOGLE_IPV4_PRESET_DOMAINS
+            .iter()
+            .enumerate()
+            .map(|(offset, domain)| Self {
+                id: start_id.saturating_add(offset as u64),
+                enabled: true,
+                name: format!("Google AI · {domain}"),
+                match_type: RuleMatchType::DomainSuffix,
+                pattern: String::from(*domain),
+                action: RouteAction::ProxyIpv4Only,
+            })
+            .collect()
+    }
+
+    /// One-click preset: private, loopback, and link-local destinations bypass
+    /// the tunnel.
+    pub fn private_direct_rules(start_id: u64) -> Vec<Self> {
+        PRIVATE_DIRECT_PRESET_CIDRS
+            .iter()
+            .enumerate()
+            .map(|(offset, cidr)| Self {
+                id: start_id.saturating_add(offset as u64),
+                enabled: true,
+                name: format!("Private network · {cidr}"),
+                match_type: RuleMatchType::IpCidr,
+                pattern: String::from(*cidr),
+                action: RouteAction::Direct,
+            })
+            .collect()
+    }
+}
+
+/// Domains covered by [`RoutingRule::google_gemini_ipv4_rules`].
+pub const GOOGLE_IPV4_PRESET_DOMAINS: [&str; 6] = [
+    "gemini.google.com",
+    "aistudio.google.com",
+    "generativelanguage.googleapis.com",
+    "bard.google.com",
+    "accounts.google.com",
+    "google.com",
+];
+
+/// Ranges covered by [`RoutingRule::private_direct_rules`].
+pub const PRIVATE_DIRECT_PRESET_CIDRS: [&str; 8] = [
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+];
+
+/// Longest rule name kept in settings.
+pub const MAX_ROUTING_RULE_NAME_CHARS: usize = 64;
+/// Upper bound on persisted rules, so one hand-edited file cannot slow every
+/// connection attempt down.
+pub const MAX_ROUTING_RULES: usize = 256;
+
+/// Validates a rule pattern for its match type. `Err` carries a message that is
+/// safe to show next to a form field.
+pub fn validate_rule_pattern(match_type: RuleMatchType, pattern: &str) -> Result<(), String> {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return Err(String::from("Pattern cannot be empty"));
+    }
+    if pattern.len() > 255 {
+        return Err(String::from("Pattern is longer than 255 bytes"));
+    }
+    let has_control = pattern
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control());
+    if has_control {
+        return Err(String::from(
+            "Pattern cannot contain spaces or control characters",
+        ));
+    }
+    match match_type {
+        RuleMatchType::IpCidr => {
+            if parse_ip_cidr(pattern).is_none() {
+                return Err(String::from(
+                    "Enter an IP address or CIDR block, for example 192.168.0.0/16 or fd00::/8",
+                ));
+            }
+            Ok(())
+        }
+        _ => {
+            if pattern.contains(['/', '\\']) {
+                return Err(String::from(
+                    "A domain pattern cannot contain path separators",
+                ));
+            }
+            let host = pattern
+                .strip_prefix("*.")
+                .or_else(|| pattern.strip_prefix('.'))
+                .unwrap_or(pattern);
+            if host.is_empty() {
+                return Err(String::from("Pattern has no domain after the wildcard"));
+            }
+            if !host.is_ascii() {
+                return Err(String::from(
+                    "Use an ASCII or punycode domain, for example xn--abc.example",
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// The ordered rule list plus the fallback action, snapshotted into one
+/// connection attempt so a running route keeps the policy it started with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RoutingPolicy {
+    pub default_action: RouteAction,
+    pub rules: Vec<RoutingRule>,
+}
+
+impl RoutingPolicy {
+    pub fn from_settings(settings: &AppSettings) -> Self {
+        Self {
+            default_action: settings.default_route_action,
+            rules: settings.routing_rules.clone(),
+        }
+    }
+
+    /// True when no destination can leave the plain dual-stack proxy path, so
+    /// the engine can skip the routing layer entirely.
+    pub fn is_passthrough(&self) -> bool {
+        self.default_action == RouteAction::ProxyAuto && !self.rules.iter().any(|rule| rule.enabled)
+    }
+
+    /// First enabled rule that matches `host`.
+    pub fn rule_for(&self, host: &str) -> Option<(usize, &RoutingRule)> {
+        self.rules
+            .iter()
+            .enumerate()
+            .find(|(_, rule)| rule.matches(host))
+    }
+
+    /// Effective action for `host`: the first match, else the default. The
+    /// index identifies the winning rule for logging.
+    pub fn action_for(&self, host: &str) -> (RouteAction, Option<usize>) {
+        match self.rule_for(host) {
+            Some((index, rule)) => (rule.action, Some(index)),
+            None => (self.default_action, None),
+        }
+    }
+}
+
+/// Case-insensitive suffix match on a domain-label boundary.
+fn domain_suffix_matches(host: &str, suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return false;
+    }
+    if host.len() == suffix.len() {
+        return host.eq_ignore_ascii_case(suffix);
+    }
+    if host.len() < suffix.len() + 1 {
+        return false;
+    }
+    // `host` is ASCII for every real target, so the split is a char boundary.
+    let (head, tail) = host.split_at(host.len() - suffix.len());
+    head.ends_with('.') && tail.eq_ignore_ascii_case(suffix)
+}
+
+/// Drop one trailing root dot so `google.com.` and `google.com` match alike.
+fn trim_fqdn_dot(value: &str) -> &str {
+    value.strip_suffix('.').unwrap_or(value)
+}
+
+/// Parse `addr` or `addr/prefix-len`.
+fn parse_ip_cidr(pattern: &str) -> Option<(std::net::IpAddr, u8)> {
+    let (address, prefix) = match pattern.split_once('/') {
+        Some((address, prefix)) => (address, Some(prefix.trim())),
+        None => (pattern, None),
+    };
+    let address: std::net::IpAddr = address.trim().parse().ok()?;
+    let max = match address {
+        std::net::IpAddr::V4(_) => 32,
+        std::net::IpAddr::V6(_) => 128,
+    };
+    let bits = match prefix {
+        Some(prefix) => prefix.parse::<u8>().ok().filter(|bits| *bits <= max)?,
+        None => max,
+    };
+    Some((address, bits))
+}
+
+fn ip_in_prefix(network: std::net::IpAddr, bits: u8, address: std::net::IpAddr) -> bool {
+    match (network, address) {
+        (std::net::IpAddr::V4(network), std::net::IpAddr::V4(address)) => {
+            let mask = if bits == 0 {
+                0
+            } else {
+                u32::MAX << (32 - u32::from(bits))
+            };
+            (u32::from(network) & mask) == (u32::from(address) & mask)
+        }
+        (std::net::IpAddr::V6(network), std::net::IpAddr::V6(address)) => {
+            let mask = if bits == 0 {
+                0
+            } else {
+                u128::MAX << (128 - u32::from(bits))
+            };
+            (u128::from(network) & mask) == (u128::from(address) & mask)
+        }
+        _ => false,
+    }
+}
+
+/// Route used by the Host Checker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostCheckMode {
+    #[default]
+    Direct,
+    ActiveProxy,
+}
+
+impl HostCheckMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Direct => "Direct",
+            Self::ActiveProxy => "Active Proxy",
+        }
+    }
+}
+
+/// Severity used by the terminal log view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LogLevel {
+    #[default]
+    Info,
+    Success,
+    Warn,
+    Error,
+    Debug,
+}
+
+impl LogLevel {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Info => "INFO",
+            Self::Success => "OK",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+            Self::Debug => "DEBUG",
+        }
+    }
+}
+
+/// A saved connection profile.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Profile {
+    pub id: u64,
+    pub name: String,
+    /// Optional server group/folder. `None` (and an empty string) means the
+    /// profile is ungrouped and shown under [`DEFAULT_PROFILE_GROUP`]. Older
+    /// `profiles.json` files have no such key and deserialize to `None`.
+    #[serde(default)]
+    pub group: Option<String>,
+    pub protocol: Protocol,
+    pub address: String,
+    pub port: u16,
+    /// Legacy saved credential: VLESS/VMess id, Trojan/proxy password, or the SSH
+    /// password on profiles created before `ssh_password` existed.
+    /// Persisted in `profiles.json` so saved profiles reconnect after restart.
+    #[serde(default)]
+    pub credential: String,
+    /// Legacy SSH login name, kept for profiles created before `ssh_username`.
+    #[serde(default)]
+    pub username: String,
+    /// SSH login name. Empty on profiles created before SSH auth fields existed,
+    /// where `username` is still the fallback.
+    #[serde(default)]
+    pub ssh_username: String,
+    /// SSH password. Empty when private-key authentication is used.
+    #[serde(default)]
+    pub ssh_password: String,
+    /// Path to an OpenSSH/PEM private key. Empty when password auth is used.
+    #[serde(default)]
+    pub ssh_private_key_path: String,
+    /// Optional passphrase for `ssh_private_key_path`.
+    #[serde(default)]
+    pub ssh_key_passphrase: String,
+    pub transport: Transport,
+    pub security: Security,
+    /// Skip TLS certificate and hostname verification for self-signed or
+    /// custom-SNI endpoints. Persisted with the profile.
+    #[serde(default)]
+    pub allow_insecure: bool,
+    pub sni: String,
+    pub fingerprint: String,
+    pub reality_public_key: String,
+    pub reality_short_id: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub host: String,
+    /// Explicit HTTP/2 `:authority` for the gRPC transport (`authority=` in a
+    /// VLESS URI). Empty means "derive it from `sni`, then `address`"; editors
+    /// that do not expose gRPC authority leave it empty.
+    #[serde(default)]
+    pub grpc_authority: String,
+    /// Xray gRPC mode: empty/`gun` uses `/Tun`, `multi` uses `/TunMulti`.
+    #[serde(default)]
+    pub grpc_mode: String,
+    #[serde(default)]
+    pub flow: String,
+    #[serde(default)]
+    pub alpn: String,
+    pub custom_payload: String,
+    /// Multiplex TCP streams over one outbound session (Mux.Cool / sing-mux).
+    #[serde(default)]
+    pub mux_enabled: bool,
+    /// Maximum concurrent multiplexed streams (`1..=128`).
+    #[serde(default = "default_mux_concurrency")]
+    pub mux_concurrency: u16,
+    /// Authoritative Slipstream tunnel domain (`t.example.com`).
+    #[serde(default)]
+    pub slipstream_domain: String,
+    /// Resolver `ip:port` endpoints; empty means dial `address:port` directly.
+    #[serde(default)]
+    pub slipstream_resolvers: Vec<String>,
+    /// `bbr` (default) or `cubic`.
+    #[serde(default = "default_slipstream_congestion")]
+    pub slipstream_congestion: String,
+    /// QUIC keep-alive interval in milliseconds (`100..=10000`).
+    #[serde(default = "default_slipstream_keep_alive")]
+    pub slipstream_keep_alive_ms: u64,
+    /// Send DNS-framed packets straight to `address:port` instead of a resolver.
+    #[serde(default)]
+    pub slipstream_authoritative: bool,
+    /// Optional PEM certificate or SPKI pin for the QUIC TLS handshake.
+    #[serde(default)]
+    pub slipstream_cert_pin: String,
+    /// Optional upstream SOCKS5 username used inside the QUIC stream.
+    #[serde(default)]
+    pub slipstream_socks_username: String,
+    /// Optional upstream SOCKS5 password used inside the QUIC stream.
+    #[serde(default)]
+    pub slipstream_socks_password: String,
+    /// Disable UDP segmentation offload for the QUIC socket (`-gso`).
+    #[serde(default = "default_slipstream_disable_gso")]
+    pub slipstream_disable_gso: bool,
+}
+
+/// Group shown for profiles that are not assigned to a named group.
+pub const DEFAULT_PROFILE_GROUP: &str = "Default";
+
+/// Default Slipstream congestion controller.
+pub const DEFAULT_SLIPSTREAM_CONGESTION: &str = "bbr";
+/// Default Slipstream QUIC keep-alive in milliseconds.
+pub const DEFAULT_SLIPSTREAM_KEEP_ALIVE_MS: u64 = 400;
+/// Lowest accepted Slipstream keep-alive.
+pub const MIN_SLIPSTREAM_KEEP_ALIVE_MS: u64 = 100;
+/// Highest accepted Slipstream keep-alive.
+pub const MAX_SLIPSTREAM_KEEP_ALIVE_MS: u64 = 10_000;
+
+fn default_slipstream_congestion() -> String {
+    String::from(DEFAULT_SLIPSTREAM_CONGESTION)
+}
+
+fn default_slipstream_keep_alive() -> u64 {
+    DEFAULT_SLIPSTREAM_KEEP_ALIVE_MS
+}
+
+fn default_slipstream_disable_gso() -> bool {
+    true
+}
+
+/// Default concurrent streams for a mux session.
+pub const DEFAULT_MUX_CONCURRENCY: u16 = 8;
+/// Largest accepted mux concurrency.
+pub const MAX_MUX_CONCURRENCY: u16 = 128;
+
+fn default_mux_concurrency() -> u16 {
+    DEFAULT_MUX_CONCURRENCY
+}
+
+impl std::fmt::Debug for Profile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Profile")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("group", &self.group)
+            .field("protocol", &self.protocol)
+            .field("address", &self.address)
+            .field("port", &self.port)
+            .field("credential", &Redacted)
+            .field("username", &self.username)
+            .field("ssh_username", &self.ssh_username)
+            .field("ssh_password", &Redacted)
+            .field("ssh_private_key_path", &self.ssh_private_key_path)
+            .field("ssh_key_passphrase", &Redacted)
+            .field("transport", &self.transport)
+            .field("security", &self.security)
+            .field("allow_insecure", &self.allow_insecure)
+            .field("sni", &self.sni)
+            .field("fingerprint", &self.fingerprint)
+            .field("reality_public_key", &self.reality_public_key)
+            .field("reality_short_id", &self.reality_short_id)
+            .field("path", &self.path)
+            .field("host", &self.host)
+            .field("flow", &self.flow)
+            .field("alpn", &self.alpn)
+            .field("custom_payload", &self.custom_payload)
+            .field("mux_enabled", &self.mux_enabled)
+            .field("mux_concurrency", &self.mux_concurrency)
+            .field("slipstream_domain", &self.slipstream_domain)
+            .field("slipstream_resolvers", &self.slipstream_resolvers)
+            .field("slipstream_congestion", &self.slipstream_congestion)
+            .field("slipstream_keep_alive_ms", &self.slipstream_keep_alive_ms)
+            .field("slipstream_authoritative", &self.slipstream_authoritative)
+            .field("slipstream_cert_pin", &self.slipstream_cert_pin)
+            .field("slipstream_socks_username", &self.slipstream_socks_username)
+            .field("slipstream_socks_password", &Redacted)
+            .field("slipstream_disable_gso", &self.slipstream_disable_gso)
+            .finish()
+    }
+}
+
+impl Profile {
+    pub fn new(
+        id: u64,
+        protocol: Protocol,
+        name: impl Into<String>,
+        address: impl Into<String>,
+        port: u16,
+    ) -> Self {
+        let mut profile = Self {
+            id,
+            name: name.into(),
+            group: None,
+            protocol,
+            address: address.into(),
+            port,
+            credential: String::new(),
+            username: String::new(),
+            ssh_username: String::new(),
+            ssh_password: String::new(),
+            ssh_private_key_path: String::new(),
+            ssh_key_passphrase: String::new(),
+            transport: Transport::Tcp,
+            security: Security::None,
+            allow_insecure: false,
+            sni: String::new(),
+            fingerprint: String::new(),
+            reality_public_key: String::new(),
+            reality_short_id: String::new(),
+            path: String::new(),
+            host: String::new(),
+            grpc_authority: String::new(),
+            grpc_mode: String::new(),
+            flow: String::new(),
+            alpn: String::new(),
+            custom_payload: String::new(),
+            mux_enabled: false,
+            mux_concurrency: DEFAULT_MUX_CONCURRENCY,
+            slipstream_domain: String::new(),
+            slipstream_resolvers: Vec::new(),
+            slipstream_congestion: default_slipstream_congestion(),
+            slipstream_keep_alive_ms: DEFAULT_SLIPSTREAM_KEEP_ALIVE_MS,
+            slipstream_authoritative: false,
+            slipstream_cert_pin: String::new(),
+            slipstream_socks_username: String::new(),
+            slipstream_socks_password: String::new(),
+            slipstream_disable_gso: true,
+        };
+        profile.normalize_slipstream();
+        profile
+    }
+
+    /// Copy the pre-SSH-fields auth columns into the SSH-specific fields.
+    ///
+    /// Older `profiles.json` files stored an SSH password in `credential` and
+    /// the login name in `username`. Keeping the fallback here means editing a
+    /// saved profile shows the real values without rewriting the file on load.
+    /// Slipstream is DNS-over-QUIC: the transport is always `quic`, the outer
+    /// security layer is owned by the QUIC handshake (`none` in the model), and
+    /// the certificate check defaults to insecure because the tunnel is
+    /// self-signed. Legacy rows saved as `tcp`/`tls` converge here.
+    pub fn normalize_slipstream(&mut self) {
+        if !self.protocol.is_slipstream() {
+            return;
+        }
+        self.transport = Transport::Quic;
+        self.security = Security::None;
+        self.allow_insecure = true;
+    }
+
+    pub fn migrate_legacy_ssh_auth(&mut self) {
+        if self.protocol != Protocol::Ssh {
+            return;
+        }
+        if self.ssh_username.trim().is_empty() {
+            self.ssh_username = self.username.clone();
+        }
+        if self.ssh_password.is_empty() {
+            self.ssh_password = self.credential.clone();
+        }
+    }
+
+    /// Effective SSH login name, honoring the legacy `username` fallback.
+    pub fn ssh_login_name(&self) -> &str {
+        if self.ssh_username.trim().is_empty() {
+            self.username.trim()
+        } else {
+            self.ssh_username.trim()
+        }
+    }
+
+    /// Effective SSH password, honoring the legacy `credential` fallback.
+    pub fn ssh_auth_password(&self) -> &str {
+        if self.ssh_password.is_empty() {
+            self.credential.as_str()
+        } else {
+            self.ssh_password.as_str()
+        }
+    }
+
+    /// Group this profile is listed under, using [`DEFAULT_PROFILE_GROUP`] when
+    /// it is ungrouped or the stored name is blank.
+    pub fn group_name(&self) -> &str {
+        self.group
+            .as_deref()
+            .map(str::trim)
+            .filter(|group| !group.is_empty())
+            .unwrap_or(DEFAULT_PROFILE_GROUP)
+    }
+
+    /// Move the profile into `group`. Blank names and the default group name
+    /// both store `None`, so an ungrouped profile is represented exactly once.
+    pub fn set_group(&mut self, group: &str) {
+        let trimmed = group.trim();
+        self.group = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_PROFILE_GROUP) {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+    }
+
+    pub fn endpoint(&self) -> String {
+        if self.address.contains(':') && !self.address.starts_with('[') {
+            format!("[{}]:{}", self.address, self.port)
+        } else {
+            format!("{}:{}", self.address, self.port)
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "{} | {} | {}",
+            self.transport.display(),
+            self.security.display(),
+            self.protocol.label()
+        )
+    }
+}
+
+/// Normalize a VLESS/VMess connection id.
+///
+/// Any non-empty value up to 30 bytes is accepted, matching the relaxed
+/// importer/editor policy. Canonical 32- or 36-character UUIDs are also
+/// accepted even though their textual form is longer than the relaxed limit.
+pub fn normalize_connection_id(protocol: Protocol, raw: &str) -> Result<String, String> {
+    if !matches!(protocol, Protocol::Vless | Protocol::Vmess) {
+        return Ok(raw.trim().to_owned());
+    }
+    let id = raw.trim();
+    if id.is_empty() {
+        return Err(format!("{} ID is required", protocol.label()));
+    }
+    if id.len() > MAX_CONNECTION_ID_BYTES && standard_uuid_bytes(id).is_none() {
+        return Err(format!(
+            "{} ID must be {MAX_CONNECTION_ID_BYTES} bytes or less",
+            protocol.label()
+        ));
+    }
+    Ok(id.to_owned())
+}
+
+/// Normalize a VLESS XTLS flow value.
+///
+/// `none` is the standard VLESS flow and is stored as an empty string so
+/// imported `flow=none` links behave exactly like links without a flow.
+pub fn normalize_vless_flow(raw: &str) -> String {
+    let flow = raw.trim();
+    if flow.is_empty() || flow.eq_ignore_ascii_case("none") {
+        String::new()
+    } else {
+        flow.to_owned()
+    }
+}
+
+/// Parse a canonical 32-hex-digit or 36-character UUID into its 16 bytes.
+pub fn standard_uuid_bytes(raw: &str) -> Option<[u8; 16]> {
+    let raw = raw.trim();
+    let compact: String = match raw.len() {
+        32 => raw.to_owned(),
+        36 => {
+            let bytes = raw.as_bytes();
+            for index in [8, 13, 18, 23] {
+                if bytes.get(index) != Some(&b'-') {
+                    return None;
+                }
+            }
+            raw.chars().filter(|character| *character != '-').collect()
+        }
+        _ => return None,
+    };
+    if compact.len() != 32 || !compact.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        let offset = index * 2;
+        *byte = u8::from_str_radix(&compact[offset..offset + 2], 16).ok()?;
+    }
+    Some(bytes)
+}
+
+/// Editable draft backing the profile modal.
+#[derive(Clone, Debug)]
+pub struct ProfileEditor {
+    pub profile: Profile,
+    /// Group name draft; empty means the default group.
+    pub group: String,
+    pub is_new: bool,
+    pub error: Option<String>,
+    pub show_secret: bool,
+    pub show_ssh_password: bool,
+    pub show_ssh_passphrase: bool,
+}
+
+impl ProfileEditor {
+    pub fn new(id: u64) -> Self {
+        let mut profile = Profile::new(id, Protocol::Vless, "", "", Protocol::Vless.default_port());
+        profile.name = String::from("New Profile");
+        Self {
+            group: String::new(),
+            profile,
+            is_new: true,
+            error: None,
+            show_secret: false,
+            show_ssh_password: false,
+            show_ssh_passphrase: false,
+        }
+    }
+
+    pub fn existing(mut profile: Profile) -> Self {
+        profile.migrate_legacy_ssh_auth();
+        let group = profile.group.clone().unwrap_or_default();
+        Self {
+            group,
+            profile,
+            is_new: false,
+            error: None,
+            show_secret: false,
+            show_ssh_password: false,
+            show_ssh_passphrase: false,
+        }
+    }
+}
+
+/// One profile passed to the engine for a steady-state RTT probe. The profile
+/// travels with the request because a disconnected profile needs its real
+/// outbound connector; a profile that is already the active route instead
+/// carries its loopback listener port so the engine reuses that tunnel.
+#[derive(Clone, Debug)]
+pub struct ProbeTarget {
+    pub profile_id: u64,
+    pub profile: Profile,
+    /// Live loopback listener port when this profile is the connected route.
+    /// Probing through it skips a duplicate engine and a second handshake.
+    pub via_listener: Option<u16>,
+}
+
+/// Which latency action produced a result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeKind {
+    Single,
+    All,
+}
+
+/// Probe work queued from the UI to the engine.
+#[derive(Clone, Debug)]
+pub enum ProbeRequest {
+    Profiles {
+        batch: u64,
+        kind: ProbeKind,
+        targets: Vec<ProbeTarget>,
+    },
+    HostCheck {
+        batch: u64,
+        target: String,
+        mode: HostCheckMode,
+        /// Loopback listener port used when `mode` is `ActiveProxy`.
+        proxy_port: u16,
+    },
+    CancelProfileProbes,
+    CancelHostCheck,
+}
+
+/// Steady-state tunnel RTT result returned by the engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    Latency(u32),
+    Timeout,
+    Unreachable(String),
+}
+
+impl ProbeOutcome {
+    pub const fn latency(&self) -> Option<u32> {
+        match self {
+            Self::Latency(milliseconds) => Some(*milliseconds),
+            Self::Timeout | Self::Unreachable(_) => None,
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Latency(milliseconds) => format!("{milliseconds} ms"),
+            Self::Timeout => String::from("timeout"),
+            Self::Unreachable(_) => String::from("error"),
+        }
+    }
+}
+
+/// Steady-state tunnel RTT lifecycle for the selected profile.
+#[derive(Clone, Debug, Default)]
+pub struct PingState {
+    pub in_progress: bool,
+    pub result: Option<ProbeOutcome>,
+    pub profile_id: Option<u64>,
+}
+
+/// Concurrent latency probe state for the whole saved profile list.
+#[derive(Clone, Debug, Default)]
+pub struct PingAllState {
+    pub in_progress: bool,
+    pub results: BTreeMap<u64, ProbeOutcome>,
+}
+
+/// Result rendered by the Host Checker.
+#[derive(Clone, Debug)]
+pub struct HostCheckResult {
+    pub target: String,
+    pub mode: HostCheckMode,
+    pub status: u16,
+    pub status_text: String,
+    pub elapsed_ms: u32,
+    pub headers: Vec<(String, String)>,
+}
+
+/// Host Checker form and its last result.
+#[derive(Clone, Debug)]
+pub struct HostCheckForm {
+    pub target: String,
+    pub mode: HostCheckMode,
+    pub checking: bool,
+    pub result: Option<HostCheckResult>,
+    pub error: Option<String>,
+}
+
+impl Default for HostCheckForm {
+    fn default() -> Self {
+        Self {
+            target: String::from("https://www.cloudflare.com/cdn-cgi/trace"),
+            mode: HostCheckMode::Direct,
+            checking: false,
+            result: None,
+            error: None,
+        }
+    }
+}
+
+/// Options for the NetMod-compatible custom HTTP payload generator.
+#[derive(Clone, Debug)]
+pub struct PayloadOptions {
+    pub host: String,
+    pub keep_alive: bool,
+    pub online_host: bool,
+    pub forward_host: bool,
+    pub split: bool,
+}
+
+impl Default for PayloadOptions {
+    fn default() -> Self {
+        Self {
+            host: String::from("example.com"),
+            keep_alive: true,
+            online_host: true,
+            forward_host: false,
+            split: false,
+        }
+    }
+}
+
+impl PayloadOptions {
+    pub fn generate(&self) -> String {
+        let raw_host = self.host.trim();
+        let host = if raw_host.is_empty() {
+            "[host]"
+        } else {
+            raw_host
+        };
+        let mut out = String::from("CONNECT [host_port] [protocol][crlf]");
+        out.push_str("Host: ");
+        out.push_str(host);
+        out.push_str("[crlf]");
+        if self.online_host {
+            out.push_str("X-Online-Host: ");
+            out.push_str(host);
+            out.push_str("[crlf]");
+        }
+        if self.forward_host {
+            out.push_str("X-Forward-Host: ");
+            out.push_str(host);
+            out.push_str("[crlf]");
+        }
+        if self.keep_alive {
+            out.push_str("Connection: Keep-Alive[crlf]");
+        }
+        out.push_str("[crlf]");
+        if self.split {
+            out.push_str("[split]CONNECT [host_port] [protocol][crlf]");
+            out.push_str("Host: ");
+            out.push_str(host);
+            out.push_str("[crlf][crlf]");
+        }
+        out
+    }
+}
+
+/// Visible log levels and the text filter for the Logs page. Debug is off by
+/// default so the info view stays actionable; every other level is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogFilters {
+    pub info: bool,
+    pub success: bool,
+    pub warn: bool,
+    pub error: bool,
+    pub debug: bool,
+}
+
+impl Default for LogFilters {
+    fn default() -> Self {
+        Self {
+            info: true,
+            success: true,
+            warn: true,
+            error: true,
+            debug: false,
+        }
+    }
+}
+
+impl LogFilters {
+    pub fn allows(self, level: LogLevel) -> bool {
+        match level {
+            LogLevel::Info => self.info,
+            LogLevel::Success => self.success,
+            LogLevel::Warn => self.warn,
+            LogLevel::Error => self.error,
+            LogLevel::Debug => self.debug,
+        }
+    }
+
+    /// Toggle one level; a click on an enabled chip disables it.
+    pub fn toggle(&mut self, level: LogLevel) {
+        let slot = match level {
+            LogLevel::Info => &mut self.info,
+            LogLevel::Success => &mut self.success,
+            LogLevel::Warn => &mut self.warn,
+            LogLevel::Error => &mut self.error,
+            LogLevel::Debug => &mut self.debug,
+        };
+        *slot = !*slot;
+    }
+
+    pub fn is_on(self, level: LogLevel) -> bool {
+        self.allows(level)
+    }
+}
+
+/// One line in the terminal log.
+#[derive(Clone, Debug)]
+pub struct LogEntry {
+    pub time: String,
+    pub level: LogLevel,
+    /// Already bracketed for display, e.g. `[CORE]`.
+    pub target: String,
+    pub message: String,
+}
+
+impl LogEntry {
+    pub fn write_formatted(&self, out: &mut String) {
+        let _ = write!(
+            out,
+            "{} {:<5} {} {}",
+            self.time,
+            self.level.label(),
+            self.target,
+            self.message
+        );
+    }
+}
+
+/// Visual tone for transient notifications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct Toast {
+    pub kind: ToastKind,
+    pub message: String,
+    pub until: Instant,
+}
+
+/// All state owned by the UI thread. The background engine publishes status,
+/// log, and traffic deltas that the UI applies to this shape.
+/// Draft state for the multi-line "Import Profiles" modal.
+#[derive(Clone, Debug, Default)]
+pub struct BulkImportForm {
+    pub open: bool,
+    /// Group applied to every imported profile; empty means ungrouped.
+    pub group: String,
+    pub text: String,
+    /// One-line result of the last import, e.g. `Imported 3 server(s)`.
+    pub summary: Option<String>,
+    /// Per-line errors from the last import (`line 4: unknown scheme`).
+    pub errors: Vec<String>,
+}
+
+/// Counts from one bulk import, used for the summary line and the toast.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BulkImportSummary {
+    pub imported: usize,
+    pub failed: usize,
+    pub skipped: usize,
+}
+
+pub struct AppState {
+    pub page: Page,
+    pub profiles: Vec<Profile>,
+    pub selected_profile_id: Option<u64>,
+    pub status: ConnectionStatus,
+    pub mode: ConnectionMode,
+    /// Persisted preference; the desktop proxy is applied only while a Proxy-mode
+    /// connection is active.
+    pub system_proxy: bool,
+    pub connected_since: Option<Instant>,
+    pub session_uploaded: u64,
+    pub session_downloaded: u64,
+    pub upload_kbps: f32,
+    pub download_kbps: f32,
+    pub logs: VecDeque<LogEntry>,
+    pub auto_scroll: bool,
+    pub log_filters: LogFilters,
+    pub log_search: String,
+    pub editor: Option<ProfileEditor>,
+    pub delete_confirm: Option<u64>,
+    pub qr_request: Option<QrRequest>,
+    pub ping: PingState,
+    pub ping_all: PingAllState,
+    pub profile_search: String,
+    /// Multi-line bulk import modal and its last result.
+    pub import: BulkImportForm,
+    /// Groups the user collapsed in the profile list.
+    pub collapsed_groups: BTreeSet<String>,
+    /// Group name pending a delete confirmation.
+    pub group_delete_confirm: Option<String>,
+    /// `(from, to)` draft of a group rename.
+    pub group_rename: Option<(String, String)>,
+    pub traffic_history: VecDeque<(f64, f64)>,
+    pub host_check: HostCheckForm,
+    pub payload: PayloadOptions,
+    pub toast: Option<Toast>,
+    /// Set by the app shell when a platform tray icon is actually present.
+    pub tray_available: bool,
+    pub clipboard_import_pending: bool,
+    pub clipboard_requested_at: Option<Instant>,
+    pub settings: AppSettings,
+    pub sudo_password_draft: String,
+    pub sudo_prompt: Option<SudoPrompt>,
+    /// Add/edit modal for one outbound routing rule.
+    pub routing_editor: Option<RoutingRuleEditor>,
+    /// Rule id waiting for a delete confirmation.
+    pub routing_delete_confirm: Option<u64>,
+    profile_revision: u64,
+    next_profile_id: u64,
+    next_probe_batch: u64,
+    pending_probe: Option<ProbeRequest>,
+    ping_batch: Option<u64>,
+    ping_all_batch: Option<u64>,
+    host_check_batch: Option<u64>,
+    pending_connect: Option<ConnectionRequest>,
+    last_auth_request: Option<ConnectionRequest>,
+    pending_disconnect: bool,
+    /// Profile whose tunnel the engine is actually serving. Captured when the
+    /// connect request is queued, so selecting another row afterwards cannot
+    /// move the ACTIVE badge or the Disconnect affordance onto that row.
+    running_profile_id: Option<u64>,
+    /// Loopback port the running route actually bound. The settings value can
+    /// change while connected (it applies on the next start), so probes must
+    /// use the port of the live listener, not the current form value.
+    running_local_port: Option<u16>,
+    last_traffic_at: Option<Instant>,
+    traffic_history_at: Option<Instant>,
+}
+
+/// Case-insensitive ASCII substring test that never allocates.
+///
+/// The log viewer evaluates the filter for every buffered line on every frame,
+/// so lowercasing each message would allocate thousands of short-lived strings
+/// per second while a search term is typed. A byte-window comparison returns
+/// the same result (`to_ascii_lowercase` is ASCII-only to begin with) for free.
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    needle.len() <= haystack.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+impl AppState {
+    pub fn new() -> Self {
+        // A first run starts empty: the UI shows onboarding actions instead of
+        // invented `netrust.dev` demo endpoints.
+        let mut state = Self {
+            page: Page::Home,
+            selected_profile_id: None,
+            profiles: Vec::new(),
+            status: ConnectionStatus::Disconnected,
+            mode: ConnectionMode::Proxy,
+            system_proxy: false,
+            connected_since: None,
+            session_uploaded: 0,
+            session_downloaded: 0,
+            upload_kbps: 0.0,
+            download_kbps: 0.0,
+            logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
+            auto_scroll: true,
+            log_filters: LogFilters::default(),
+            log_search: String::new(),
+            editor: None,
+            delete_confirm: None,
+            qr_request: None,
+            ping: PingState::default(),
+            ping_all: PingAllState::default(),
+            profile_search: String::new(),
+            import: BulkImportForm::default(),
+            collapsed_groups: BTreeSet::new(),
+            group_delete_confirm: None,
+            group_rename: None,
+            traffic_history: std::iter::repeat_n((0.0, 0.0), 60).collect(),
+            host_check: HostCheckForm::default(),
+            payload: PayloadOptions::default(),
+            toast: None,
+            tray_available: false,
+            clipboard_import_pending: false,
+            clipboard_requested_at: None,
+            settings: AppSettings::default(),
+            sudo_password_draft: String::new(),
+            sudo_prompt: None,
+            routing_editor: None,
+            routing_delete_confirm: None,
+            profile_revision: 0,
+            next_profile_id: 1,
+            next_probe_batch: 0,
+            pending_probe: None,
+            ping_batch: None,
+            ping_all_batch: None,
+            host_check_batch: None,
+            pending_connect: None,
+            last_auth_request: None,
+            pending_disconnect: false,
+            running_profile_id: None,
+            running_local_port: None,
+            last_traffic_at: None,
+            traffic_history_at: None,
+        };
+        state.push_log(
+            LogLevel::Info,
+            "CORE",
+            format!("netrust {APP_VERSION} native engine ready"),
+        );
+        state.push_log(
+            LogLevel::Debug,
+            "UI",
+            "Select a profile and press START to open a tunnel",
+        );
+        state
+    }
+
+    /// Replace the in-memory list with the persisted profiles at startup.
+    pub fn restore_profiles(&mut self, profiles: Vec<Profile>) {
+        self.next_profile_id = profiles
+            .iter()
+            .map(|profile| profile.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        self.selected_profile_id = profiles.first().map(|profile| profile.id);
+        self.profiles = profiles;
+        self.ping = PingState::default();
+        self.ping_all = PingAllState::default();
+        self.pending_probe = None;
+        self.ping_batch = None;
+        self.ping_all_batch = None;
+        self.host_check_batch = None;
+        self.running_profile_id = None;
+        self.profile_search.clear();
+        self.bump_profile_revision();
+    }
+
+    /// Whether a log line passes the level toggles and the text filter. The
+    /// search is case-insensitive and matches the message, level, and target
+    /// so a domain or module name is enough to narrow the view.
+    pub fn log_is_visible(&self, entry: &LogEntry) -> bool {
+        if !self.log_filters.allows(entry.level) {
+            return false;
+        }
+        let needle = self.log_search.trim();
+        if needle.is_empty() {
+            return true;
+        }
+        contains_ascii_case_insensitive(&entry.message, needle)
+            || contains_ascii_case_insensitive(&entry.target, needle)
+            || contains_ascii_case_insensitive(entry.level.label(), needle)
+    }
+
+    /// Number of log lines that currently pass the filters.
+    pub fn visible_log_count(&self) -> usize {
+        self.logs
+            .iter()
+            .filter(|entry| self.log_is_visible(entry))
+            .count()
+    }
+
+    /// Set the loopback listener port. Invalid values are rejected so the UI can
+    /// explain the accepted range instead of silently clamping.
+    pub fn set_local_socks_port(&mut self, port: u16) -> Result<(), String> {
+        if !(MIN_LOCAL_PORT..=u16::MAX).contains(&port) {
+            return Err(format!("Port must be between {MIN_LOCAL_PORT} and 65535"));
+        }
+        self.settings.local_socks_port = port;
+        Ok(())
+    }
+
+    /// Set the TUN DNS server, accepting only an IPv4 address.
+    pub fn set_tun_dns_server(&mut self, value: &str) -> Result<(), String> {
+        let address = value
+            .trim()
+            .parse::<std::net::Ipv4Addr>()
+            .map_err(|_| String::from("Enter a valid IPv4 DNS server, for example 1.1.1.1"))?;
+        self.settings.tun_dns_server = address.to_string();
+        Ok(())
+    }
+
+    /// Next free routing rule id.
+    pub fn next_routing_rule_id(&self) -> u64 {
+        self.settings
+            .routing_rules
+            .iter()
+            .map(|rule| rule.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    /// Insert a new rule or replace the stored rule with the same id.
+    pub fn save_routing_rule(&mut self, rule: RoutingRule) {
+        match self
+            .settings
+            .routing_rules
+            .iter_mut()
+            .find(|existing| existing.id == rule.id)
+        {
+            Some(existing) => *existing = rule,
+            None => self.settings.routing_rules.push(rule),
+        }
+    }
+
+    /// Remove one rule and return it so the caller can name it in a toast.
+    pub fn remove_routing_rule(&mut self, id: u64) -> Option<RoutingRule> {
+        let index = self
+            .settings
+            .routing_rules
+            .iter()
+            .position(|rule| rule.id == id)?;
+        let rule = self.settings.routing_rules.remove(index);
+        self.push_log(
+            LogLevel::Info,
+            "ROUTING",
+            format!("Removed rule {} ({})", rule.name, rule.pattern),
+        );
+        Some(rule)
+    }
+
+    /// Move a rule up (`-1`) or down (`+1`) in the evaluation order.
+    pub fn move_routing_rule(&mut self, index: usize, delta: isize) {
+        let len = self.settings.routing_rules.len();
+        let Some(target) = (index as isize).checked_add(delta) else {
+            return;
+        };
+        if index >= len || target < 0 || target >= len as isize {
+            return;
+        }
+        self.settings.routing_rules.swap(index, target as usize);
+    }
+
+    /// Toggle one rule without opening the editor.
+    pub fn set_routing_rule_enabled(&mut self, id: u64, enabled: bool) {
+        if let Some(rule) = self
+            .settings
+            .routing_rules
+            .iter_mut()
+            .find(|rule| rule.id == id)
+        {
+            rule.enabled = enabled;
+        }
+    }
+
+    /// Merge one preset into the saved list.
+    ///
+    /// A preset owns its `(match_type, pattern)` pairs: pressing the button a
+    /// second time replaces those entries instead of appending duplicates, and
+    /// every unrelated rule keeps its position.
+    pub fn apply_routing_preset(&mut self, rules: Vec<RoutingRule>, label: &str) -> usize {
+        if rules.is_empty() {
+            return 0;
+        }
+        let previous_len = self.settings.routing_rules.len();
+        self.settings.routing_rules.retain(|existing| {
+            !rules.iter().any(|preset| {
+                preset.match_type == existing.match_type
+                    && preset.pattern.eq_ignore_ascii_case(&existing.pattern)
+            })
+        });
+        let replaced = previous_len.saturating_sub(self.settings.routing_rules.len());
+        let added = rules.len();
+        self.settings.routing_rules.extend(rules);
+        self.settings.normalize_routing_rules();
+        self.notify(ToastKind::Success, format!("{label}: {added} rules"));
+        self.push_log(
+            LogLevel::Info,
+            "ROUTING",
+            format!("Preset \"{label}\": {added} rules, {replaced} replaced."),
+        );
+        added
+    }
+
+    /// One-click preset: Google and Gemini endpoints leave over IPv4 only.
+    pub fn apply_google_gemini_preset(&mut self) -> usize {
+        let rules = RoutingRule::google_gemini_ipv4_rules(self.next_routing_rule_id());
+        self.apply_routing_preset(rules, "Google & Gemini → Proxy (IPv4 only)")
+    }
+
+    /// One-click preset: loopback, private, and link-local destinations bypass
+    /// the tunnel.
+    pub fn apply_private_direct_preset(&mut self) -> usize {
+        let rules = RoutingRule::private_direct_rules(self.next_routing_rule_id());
+        self.apply_routing_preset(rules, "Local & private IPs → Direct")
+    }
+
+    /// Store a generated payload on the selected profile. Returns the profile
+    /// name so the UI can confirm which endpoint was updated.
+    pub fn apply_custom_payload(&mut self, payload: String) -> Result<String, String> {
+        let Some(id) = self.selected_profile_id else {
+            return Err(String::from("Select a profile before applying a payload"));
+        };
+        let Some(profile) = self.profiles.iter_mut().find(|profile| profile.id == id) else {
+            return Err(String::from("The selected profile no longer exists"));
+        };
+        profile.custom_payload = payload;
+        let name = profile.name.clone();
+        self.bump_profile_revision();
+        Ok(name)
+    }
+
+    pub fn set_bypass_lan(&mut self, enabled: bool) {
+        self.settings.bypass_lan = enabled;
+    }
+
+    pub fn set_block_ipv6_in_tun(&mut self, enabled: bool) {
+        self.settings.block_ipv6_in_tun = enabled;
+    }
+
+    pub fn set_block_quic_udp(&mut self, enabled: bool) {
+        self.settings.block_quic_udp = enabled;
+    }
+
+    pub fn set_minimize_to_tray(&mut self, enabled: bool) {
+        self.settings.minimize_to_tray_on_close = enabled;
+    }
+
+    /// The profile that the running connection was started with.
+    ///
+    /// This is deliberately independent of the selection: selecting another
+    /// row while a tunnel is up must not move `ACTIVE` or the Disconnect
+    /// button onto a profile that is not being served.
+    pub fn active_profile_id(&self) -> Option<u64> {
+        if self.status == ConnectionStatus::Disconnected {
+            None
+        } else {
+            self.running_profile_id
+        }
+    }
+
+    /// Loopback port of the live route when `profile_id` owns it.
+    ///
+    /// Only a fully connected route has a served listener, so a connecting
+    /// route never routes a probe at a port that is not accepting yet.
+    fn probe_listener_port(&self, profile_id: u64) -> Option<u16> {
+        if self.status == ConnectionStatus::Connected && self.running_profile_id == Some(profile_id)
+        {
+            self.running_local_port
+        } else {
+            None
+        }
+    }
+
+    /// Apply settings loaded from disk, normalizing contradictory state.
+    pub fn apply_settings(&mut self, mut settings: AppSettings) {
+        settings.normalize();
+        // The saved sudo password belongs to the Linux privileged worker.
+        // Windows elevates the process at launch and never replays a
+        // password, so a settings.json copied from a Linux machine must not
+        // keep the secret alive in memory there.
+        if !cfg!(target_os = "linux") {
+            settings.save_sudo_password = false;
+            settings.saved_sudo_password.clear();
+        } else if !settings.save_sudo_password {
+            settings.saved_sudo_password.clear();
+        }
+        self.system_proxy = settings.auto_set_system_proxy;
+        self.sudo_password_draft = settings.saved_sudo_password.clone();
+        // Reopen in the routing mode used during the last session.
+        self.mode = settings.connection_mode;
+        self.settings = settings;
+    }
+
+    /// The saved password, only while the save toggle is enabled.
+    pub fn saved_sudo_password(&self) -> Option<&str> {
+        if self.settings.save_sudo_password && !self.settings.saved_sudo_password.is_empty() {
+            Some(self.settings.saved_sudo_password.as_str())
+        } else {
+            None
+        }
+    }
+
+    pub fn set_save_sudo_password(&mut self, enabled: bool) {
+        self.settings.save_sudo_password = enabled;
+        if !enabled {
+            self.settings.saved_sudo_password.clear();
+            self.sudo_password_draft.clear();
+        }
+    }
+
+    pub fn clear_saved_sudo_password(&mut self) {
+        self.settings.save_sudo_password = false;
+        self.settings.saved_sudo_password.clear();
+        self.sudo_password_draft.clear();
+    }
+
+    /// Store a password in memory after the Settings page is saved.
+    pub fn store_sudo_password(&mut self, password: String) {
+        self.settings.save_sudo_password = true;
+        self.settings.saved_sudo_password = password.clone();
+        self.sudo_password_draft = password;
+    }
+
+    pub fn cancel_sudo_prompt(&mut self) {
+        self.sudo_prompt = None;
+    }
+
+    /// Validate the modal input and queue an authenticated TUN attempt.
+    pub fn begin_sudo_connection(&mut self, prompt: SudoPrompt) -> Result<bool, String> {
+        if prompt.password.is_empty() {
+            return Err(String::from("Enter your sudo password"));
+        }
+        if prompt.password.contains('\n') || prompt.password.contains('\r') {
+            return Err(String::from("Password cannot contain a newline"));
+        }
+        let SudoPrompt {
+            request,
+            password,
+            remember,
+            ..
+        } = prompt;
+        let mut request = request;
+        request.sudo_password = Some(password.clone());
+        self.last_auth_request = Some(request.clone());
+        if remember {
+            self.settings.save_sudo_password = true;
+            self.settings.saved_sudo_password = password.clone();
+            self.sudo_password_draft = password;
+        }
+        self.begin_connection(request);
+        Ok(remember)
+    }
+
+    /// sudo rejected the password. Clear the persisted value, notify, and
+    /// reopen the modal for the same profile and mode.
+    pub fn handle_sudo_auth_failed(&mut self) {
+        let retry = self.last_auth_request.take();
+        self.mark_disconnected();
+        self.settings.save_sudo_password = false;
+        self.settings.saved_sudo_password.clear();
+        self.sudo_password_draft.clear();
+        self.push_log(
+            LogLevel::Error,
+            "SUDO",
+            "sudo rejected the password; saved credentials were cleared.",
+        );
+        self.notify(ToastKind::Error, "Incorrect sudo password");
+        if let Some(mut request) = retry {
+            request.sudo_password = None;
+            if self.sudo_prompt.is_none() {
+                self.sudo_prompt = Some(SudoPrompt {
+                    request,
+                    password: String::new(),
+                    remember: false,
+                    error: Some(String::from("Incorrect sudo password. Try again.")),
+                    focus_requested: false,
+                });
+            }
+        }
+    }
+
+    fn begin_connection(&mut self, request: ConnectionRequest) {
+        let profile = request.profile.clone();
+        self.status = ConnectionStatus::Connecting;
+        self.connected_since = None;
+        self.session_uploaded = 0;
+        self.session_downloaded = 0;
+        self.upload_kbps = 0.0;
+        self.download_kbps = 0.0;
+        self.pending_disconnect = false;
+        self.running_profile_id = Some(profile.id);
+        self.running_local_port = Some(request.network.local_port);
+        self.pending_connect = Some(request);
+        self.push_log(
+            LogLevel::Info,
+            "CORE",
+            format!(
+                "Dialing {} over {} ({})",
+                profile.endpoint(),
+                profile.transport.display(),
+                profile.protocol.label()
+            ),
+        );
+        self.push_log(
+            LogLevel::Debug,
+            "CORE",
+            format!("Security layer: {}", profile.security.display()),
+        );
+    }
+
+    pub fn selected_profile(&self) -> Option<&Profile> {
+        let id = self.selected_profile_id?;
+        self.profiles.iter().find(|profile| profile.id == id)
+    }
+
+    pub fn selected_profile_cloned(&self) -> Option<Profile> {
+        self.selected_profile().cloned()
+    }
+
+    pub fn select_profile(&mut self, id: u64) {
+        if self.selected_profile_id == Some(id) {
+            return;
+        }
+        if self.profiles.iter().any(|profile| profile.id == id) {
+            self.selected_profile_id = Some(id);
+            // Moving away from a row aborts its in-flight single probe instead
+            // of leaving the engine to finish a measurement the UI will drop.
+            if self.ping.in_progress && self.ping.profile_id != Some(id) {
+                self.ping_batch = None;
+                self.pending_probe = Some(ProbeRequest::CancelProfileProbes);
+                self.push_log(
+                    LogLevel::Info,
+                    "PING",
+                    "Cancelling the previous profile ping",
+                );
+            }
+            if self.ping.profile_id != Some(id) {
+                self.ping = PingState::default();
+            }
+        }
+    }
+
+    /// Monotonic change counter for the profile list and its searchable
+    /// fields. The UI uses it to cache filtered rows without borrowing the
+    /// state across the row callbacks.
+    pub fn profile_revision(&self) -> u64 {
+        self.profile_revision
+    }
+
+    fn bump_profile_revision(&mut self) {
+        self.profile_revision = self.profile_revision.wrapping_add(1);
+    }
+
+    pub fn allocate_profile_id(&mut self) -> u64 {
+        let id = self.next_profile_id;
+        self.next_profile_id = self.next_profile_id.saturating_add(1);
+        id
+    }
+
+    pub fn save_profile(&mut self, profile: Profile, is_new: bool) {
+        if is_new {
+            self.selected_profile_id = Some(profile.id);
+            self.push_log(
+                LogLevel::Success,
+                "PROFILES",
+                format!("Added profile {} ({})", profile.name, profile.endpoint()),
+            );
+            self.profiles.push(profile);
+            self.bump_profile_revision();
+        } else if let Some(existing) = self
+            .profiles
+            .iter_mut()
+            .find(|existing| existing.id == profile.id)
+        {
+            *existing = profile.clone();
+            self.bump_profile_revision();
+            self.push_log(
+                LogLevel::Info,
+                "PROFILES",
+                format!("Saved profile {} ({})", profile.name, profile.endpoint()),
+            );
+        }
+    }
+
+    /// Open the QR export modal for a profile, replacing any previous one.
+    pub fn show_qr(&mut self, profile_id: u64, title: String, uri: String) {
+        self.qr_request = Some(QrRequest {
+            profile_id,
+            title,
+            uri,
+        });
+    }
+
+    pub fn close_qr(&mut self) {
+        self.qr_request = None;
+    }
+
+    pub fn delete_profile(&mut self, id: u64) {
+        let Some(index) = self.profiles.iter().position(|profile| profile.id == id) else {
+            return;
+        };
+        let removed = self.profiles.remove(index);
+        self.bump_profile_revision();
+        if self
+            .qr_request
+            .as_ref()
+            .is_some_and(|qr| qr.profile_id == id)
+        {
+            self.qr_request = None;
+        }
+        self.ping_all.results.remove(&id);
+        // Stop the tunnel when the deleted profile is the one being served, even
+        // if the user selected a different row in the meantime; otherwise the
+        // engine would keep relaying traffic for a profile that no longer exists.
+        if self.running_profile_id == Some(id) {
+            if self.status != ConnectionStatus::Disconnected {
+                self.stop_connection();
+            }
+            self.running_profile_id = None;
+        }
+        if self.selected_profile_id == Some(id) {
+            self.selected_profile_id = self.profiles.first().map(|profile| profile.id);
+            self.ping = PingState::default();
+        }
+        self.push_log(
+            LogLevel::Warn,
+            "PROFILES",
+            format!("Deleted profile {} ({})", removed.name, removed.endpoint()),
+        );
+    }
+
+    pub fn start_connection(&mut self) {
+        if self.sudo_prompt.is_some() {
+            return;
+        }
+        let Some(profile) = self.selected_profile_cloned() else {
+            self.notify(ToastKind::Warning, "Select a profile before connecting");
+            self.push_log(LogLevel::Warn, "CORE", "No profile selected");
+            return;
+        };
+        if self.status != ConnectionStatus::Disconnected {
+            return;
+        }
+        let mut request = ConnectionRequest {
+            profile,
+            mode: self.mode,
+            network: NetworkOptions::from_settings(&self.settings),
+            routing: RoutingPolicy::from_settings(&self.settings),
+            sudo_password: None,
+        };
+        if request.mode == ConnectionMode::Tun && crate::core::tun_mode::sudo_required() {
+            if let Some(password) = self.saved_sudo_password().map(str::to_owned) {
+                request.sudo_password = Some(password);
+                self.last_auth_request = Some(request.clone());
+                self.push_log(
+                    LogLevel::Info,
+                    "SUDO",
+                    "Using the saved sudo password for TUN mode.",
+                );
+            } else {
+                self.sudo_prompt = Some(SudoPrompt {
+                    request,
+                    password: String::new(),
+                    remember: self.settings.save_sudo_password,
+                    error: None,
+                    focus_requested: false,
+                });
+                self.push_log(
+                    LogLevel::Info,
+                    "SUDO",
+                    "Administrator authentication required for TUN mode.",
+                );
+                return;
+            }
+        }
+        self.begin_connection(request);
+    }
+
+    pub fn stop_connection(&mut self) {
+        if self.status == ConnectionStatus::Disconnected {
+            return;
+        }
+        self.pending_connect = None;
+        self.last_auth_request = None;
+        self.pending_disconnect = true;
+        match self.status {
+            ConnectionStatus::Disconnected => {}
+            ConnectionStatus::Connecting => {
+                self.push_log(LogLevel::Warn, "CORE", "Cancelling the connection attempt");
+            }
+            ConnectionStatus::Connected => {
+                self.push_log(
+                    LogLevel::Info,
+                    "CORE",
+                    "Closing the tunnel; session totals retained",
+                );
+            }
+        }
+    }
+
+    pub fn toggle_connection(&mut self) {
+        if self.status == ConnectionStatus::Disconnected {
+            self.start_connection();
+        } else {
+            self.stop_connection();
+        }
+    }
+
+    /// Queue the automatic startup connection when the preference is on and a
+    /// valid profile is selected.
+    ///
+    /// Returns true when a connection was queued. In TUN mode on a non-root
+    /// Linux process this opens the normal sudo prompt instead, which is the
+    /// honest equivalent of "trigger the connection". Nothing is dialed here:
+    /// the engine receives the request through the usual pending-command path.
+    pub fn auto_connect_on_startup(&mut self) -> bool {
+        if !self.settings.auto_connect_on_startup {
+            return false;
+        }
+        let Some(id) = self.selected_profile_id else {
+            return false;
+        };
+        if !self.profiles.iter().any(|profile| profile.id == id) {
+            return false;
+        }
+        if self.status != ConnectionStatus::Disconnected || self.pending_connect.is_some() {
+            return false;
+        }
+        // Honor the persisted mode even if settings were applied without the
+        // setter (for example a future migration path).
+        self.mode = self.settings.connection_mode;
+        self.start_connection();
+        self.pending_connect.is_some() || self.sudo_prompt.is_some()
+    }
+
+    pub fn set_mode(&mut self, mode: ConnectionMode) {
+        if self.mode == mode {
+            return;
+        }
+        if self.sudo_prompt.is_some() {
+            self.notify(
+                ToastKind::Warning,
+                "Finish the sudo prompt before changing mode",
+            );
+            return;
+        }
+        if self.status != ConnectionStatus::Disconnected {
+            self.notify(
+                ToastKind::Warning,
+                "Stop the connection before changing mode",
+            );
+            return;
+        }
+        self.mode = mode;
+        self.settings.connection_mode = mode;
+        self.push_log(
+            LogLevel::Info,
+            "NETWORK",
+            format!("Traffic mode set to {}", mode.label()),
+        );
+    }
+
+    pub fn set_system_proxy(&mut self, enabled: bool) {
+        if self.system_proxy == enabled {
+            return;
+        }
+        self.system_proxy = enabled;
+        self.settings.auto_set_system_proxy = enabled;
+        if enabled {
+            self.push_log(
+                LogLevel::Info,
+                "SYSTEM",
+                format!(
+                    "System proxy enabled; HTTP/SOCKS5 127.0.0.1:{} will be used while connected",
+                    self.settings.listener_port()
+                ),
+            );
+        } else {
+            self.push_log(LogLevel::Info, "SYSTEM", "System proxy disabled");
+        }
+    }
+
+    pub fn request_clipboard_import(&mut self) {
+        self.clipboard_import_pending = true;
+        self.clipboard_requested_at = Some(Instant::now());
+        self.push_log(
+            LogLevel::Debug,
+            "PROFILES",
+            "Reading profile URI from clipboard",
+        );
+    }
+
+    /// Import every server in a pasted block, one URI per line.
+    ///
+    /// Valid lines are added to `group` (blank means ungrouped) and each bad
+    /// line is reported with its line number without discarding the rest. The
+    /// result is mirrored into [`BulkImportForm`] for the modal's summary.
+    pub fn import_profiles(&mut self, text: &str, group: &str) -> BulkImportSummary {
+        let report = crate::parser::parse_profiles(text);
+        let mut imported = Vec::with_capacity(report.profiles.len());
+        for mut profile in report.profiles {
+            profile.id = self.allocate_profile_id();
+            profile.set_group(group);
+            imported.push(profile);
+        }
+        let summary = BulkImportSummary {
+            imported: imported.len(),
+            failed: report.errors.len(),
+            skipped: report.skipped,
+        };
+        let group_name = {
+            let trimmed = group.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_PROFILE_GROUP) {
+                String::from(DEFAULT_PROFILE_GROUP)
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        if let Some(first) = imported.first() {
+            self.selected_profile_id = Some(first.id);
+        }
+        if !imported.is_empty() {
+            self.profiles.extend(imported);
+            self.bump_profile_revision();
+        }
+        if summary.imported > 0 {
+            self.push_log(
+                LogLevel::Success,
+                "PROFILES",
+                format!(
+                    "Imported {} server(s) into group {group_name}",
+                    summary.imported
+                ),
+            );
+        }
+        // Report the first few bad lines and summarize the rest so one huge
+        // paste cannot flood the log ring.
+        const MAX_REPORTED_ERRORS: usize = 10;
+        for error in report.errors.iter().take(MAX_REPORTED_ERRORS) {
+            self.push_log(LogLevel::Error, "PROFILES", error.describe());
+        }
+        if report.errors.len() > MAX_REPORTED_ERRORS {
+            self.push_log(
+                LogLevel::Error,
+                "PROFILES",
+                format!(
+                    "{} more line(s) failed to parse",
+                    report.errors.len() - MAX_REPORTED_ERRORS
+                ),
+            );
+        }
+        let mut summary_text = format!("Imported {} server(s)", summary.imported);
+        if summary.failed > 0 {
+            let _ = write!(summary_text, "; {} line(s) failed", summary.failed);
+        }
+        if summary.imported > 0 {
+            self.notify(ToastKind::Success, summary_text.clone());
+        } else if summary.failed > 0 {
+            self.notify(ToastKind::Error, String::from("No valid server URI found"));
+        }
+        self.import.summary = Some(summary_text);
+        self.import.errors = report.errors.iter().map(|e| e.describe()).collect();
+        summary
+    }
+
+    /// Import a clipboard block into the group currently selected in the
+    /// import form. Returns whether anything was added.
+    pub fn complete_clipboard_import(&mut self, text: &str) -> bool {
+        self.clipboard_import_pending = false;
+        self.clipboard_requested_at = None;
+        let group = self.import.group.clone();
+        let summary = self.import_profiles(text, &group);
+        summary.imported > 0
+    }
+
+    pub fn open_bulk_import(&mut self) {
+        self.import.open = true;
+        self.import.summary = None;
+        self.import.errors.clear();
+    }
+
+    pub fn close_bulk_import(&mut self) {
+        self.import.open = false;
+        // Cancelling or dismissing the modal discards the draft, so reopening
+        // it never shows a stale paste or a previous per-line error list.
+        self.import.text.clear();
+        self.import.group.clear();
+        self.import.summary = None;
+        self.import.errors.clear();
+    }
+
+    /// Number of saved profiles inside `group`.
+    pub fn profiles_in_group(&self, group: &str) -> usize {
+        self.profiles
+            .iter()
+            .filter(|profile| profile.group_name() == group)
+            .count()
+    }
+
+    /// Rename `from` to `to` for every profile in that group.
+    pub fn rename_group(&mut self, from: &str, to: &str) {
+        let mut moved = 0usize;
+        for profile in self.profiles.iter_mut() {
+            if profile.group_name() == from {
+                profile.set_group(to);
+                moved += 1;
+            }
+        }
+        if moved == 0 {
+            return;
+        }
+        self.bump_profile_revision();
+        let mut target = Profile::new(0, Protocol::Vless, "", "", 1);
+        target.set_group(to);
+        self.push_log(
+            LogLevel::Info,
+            "PROFILES",
+            format!(
+                "Renamed group {from} to {} ({moved} profile(s))",
+                target.group_name()
+            ),
+        );
+    }
+
+    /// Delete every profile in `group`.
+    pub fn delete_group(&mut self, group: &str) {
+        let removed_ids: Vec<u64> = self
+            .profiles
+            .iter()
+            .filter(|profile| profile.group_name() == group)
+            .map(|profile| profile.id)
+            .collect();
+        if removed_ids.is_empty() {
+            return;
+        }
+        self.profiles
+            .retain(|profile| profile.group_name() != group);
+        self.bump_profile_revision();
+        if let Some(qr) = self.qr_request.as_ref()
+            && removed_ids.contains(&qr.profile_id)
+        {
+            self.qr_request = None;
+        }
+        for id in &removed_ids {
+            self.ping_all.results.remove(id);
+        }
+        // Only the profile the engine is actually serving may stop the tunnel.
+        // Deleting the selected row is not enough: the running route can be a
+        // different profile, and stopping it there would kill an unrelated
+        // VPN session. Conversely, a running profile in this group must be
+        // stopped even when another row is selected, or the engine would keep
+        // relaying traffic for a profile that no longer exists.
+        if self
+            .running_profile_id
+            .is_some_and(|id| removed_ids.contains(&id))
+        {
+            if self.status != ConnectionStatus::Disconnected {
+                self.stop_connection();
+            }
+            self.running_profile_id = None;
+        }
+        if self
+            .selected_profile_id
+            .is_some_and(|id| removed_ids.contains(&id))
+        {
+            self.selected_profile_id = self.profiles.first().map(|profile| profile.id);
+            self.ping = PingState::default();
+        }
+        self.push_log(
+            LogLevel::Warn,
+            "PROFILES",
+            format!("Deleted group {group} ({} profile(s))", removed_ids.len()),
+        );
+        self.notify(
+            ToastKind::Success,
+            format!("Deleted {} profile(s)", removed_ids.len()),
+        );
+    }
+
+    pub fn start_ping(&mut self) {
+        let Some(profile) = self.selected_profile_cloned() else {
+            self.notify(ToastKind::Warning, "Select a profile to ping");
+            return;
+        };
+        if self.ping.in_progress {
+            return;
+        }
+        if self.ping_all.in_progress {
+            self.notify(
+                ToastKind::Warning,
+                "Cancel the running Test All before pinging one profile",
+            );
+            return;
+        }
+        let batch = self.allocate_probe_batch();
+        self.ping = PingState {
+            in_progress: true,
+            result: None,
+            profile_id: Some(profile.id),
+        };
+        self.ping_batch = Some(batch);
+        self.pending_probe = Some(ProbeRequest::Profiles {
+            batch,
+            kind: ProbeKind::Single,
+            targets: vec![ProbeTarget {
+                profile_id: profile.id,
+                profile: profile.clone(),
+                via_listener: self.probe_listener_port(profile.id),
+            }],
+        });
+        self.push_log(
+            LogLevel::Info,
+            "PING",
+            format!("Measuring steady-state RTT to {}", profile.endpoint()),
+        );
+    }
+
+    /// Probe every saved endpoint concurrently. The engine bounds the fan-out
+    /// to [`PROBE_CONCURRENCY`] in-flight RTT probes and cancels the previous
+    /// batch.
+    pub fn start_ping_all(&mut self) {
+        let targets = self
+            .profiles
+            .iter()
+            .map(|profile| ProbeTarget {
+                profile_id: profile.id,
+                profile: profile.clone(),
+                via_listener: self.probe_listener_port(profile.id),
+            })
+            .collect();
+        self.start_profile_probes(targets, String::from("saved endpoints"));
+    }
+
+    /// Ping every saved profile in `group`, sharing the ping-all result map.
+    pub fn start_ping_group(&mut self, group: &str) {
+        let targets = self
+            .profiles
+            .iter()
+            .filter(|profile| profile.group_name() == group)
+            .map(|profile| ProbeTarget {
+                profile_id: profile.id,
+                profile: profile.clone(),
+                via_listener: self.probe_listener_port(profile.id),
+            })
+            .collect::<Vec<_>>();
+        if targets.is_empty() {
+            self.notify(
+                ToastKind::Warning,
+                format!("Group {group} has no saved profiles"),
+            );
+            return;
+        }
+        self.start_profile_probes(targets, format!("profiles in group {group}"));
+    }
+
+    fn start_profile_probes(&mut self, targets: Vec<ProbeTarget>, subject: String) {
+        if self.ping_all.in_progress {
+            return;
+        }
+        if self.ping.in_progress {
+            self.notify(
+                ToastKind::Warning,
+                "Wait for the selected profile ping to finish",
+            );
+            return;
+        }
+        if targets.is_empty() {
+            self.notify(ToastKind::Warning, "Add a profile before testing");
+            return;
+        }
+        let batch = self.allocate_probe_batch();
+        let count = targets.len();
+        self.ping_all = PingAllState {
+            in_progress: true,
+            results: BTreeMap::new(),
+        };
+        self.ping_all_batch = Some(batch);
+        self.pending_probe = Some(ProbeRequest::Profiles {
+            batch,
+            kind: ProbeKind::All,
+            targets,
+        });
+        self.push_log(
+            LogLevel::Info,
+            "PING",
+            format!(
+                "Measuring steady-state RTT for {count} {subject} with up to {PROBE_CONCURRENCY} concurrent probes"
+            ),
+        );
+    }
+
+    pub fn cancel_profile_probes(&mut self) {
+        if !self.ping.in_progress && !self.ping_all.in_progress {
+            return;
+        }
+        self.ping.in_progress = false;
+        self.ping_batch = None;
+        self.ping_all.in_progress = false;
+        self.ping_all_batch = None;
+        self.pending_probe = Some(ProbeRequest::CancelProfileProbes);
+        self.push_log(LogLevel::Info, "PING", "Cancelling latency probes");
+    }
+
+    pub fn start_host_check(&mut self) {
+        if self.host_check.checking {
+            return;
+        }
+        let target = self.host_check.target.trim().to_string();
+        if target.is_empty() {
+            self.host_check.error = Some(String::from("Enter a URL or SNI host first"));
+            self.notify(ToastKind::Warning, "Enter a URL or SNI host first");
+            return;
+        }
+        let batch = self.allocate_probe_batch();
+        self.host_check.target = target.clone();
+        self.host_check.error = None;
+        self.host_check.result = None;
+        self.host_check.checking = true;
+        self.host_check_batch = Some(batch);
+        self.pending_probe = Some(ProbeRequest::HostCheck {
+            batch,
+            target,
+            mode: self.host_check.mode,
+            proxy_port: self.settings.listener_port(),
+        });
+        self.push_log(
+            LogLevel::Info,
+            "CHECK",
+            format!(
+                "Running a HEAD host check via {}",
+                self.host_check.mode.label()
+            ),
+        );
+    }
+
+    /// Cancel a running host check. The engine aborts the batch and any
+    /// in-flight connection; a late completion is ignored by its batch id.
+    pub fn cancel_host_check(&mut self) {
+        if !self.host_check.checking {
+            return;
+        }
+        self.host_check.checking = false;
+        self.host_check_batch = None;
+        self.pending_probe = Some(ProbeRequest::CancelHostCheck);
+        self.push_log(LogLevel::Info, "CHECK", "Cancelling the host check");
+    }
+
+    pub fn take_pending_probe(&mut self) -> Option<ProbeRequest> {
+        self.pending_probe.take()
+    }
+
+    pub fn fail_probe_request(&mut self, request: &ProbeRequest) {
+        match request {
+            ProbeRequest::Profiles {
+                batch,
+                kind: ProbeKind::Single,
+                ..
+            } if self.ping_batch == Some(*batch) => {
+                self.ping.in_progress = false;
+                self.ping.result = Some(ProbeOutcome::Unreachable(String::from(
+                    "engine command queue is full",
+                )));
+                self.ping_batch = None;
+                self.push_log(
+                    LogLevel::Error,
+                    "PING",
+                    "Probe was not dispatched: engine command queue is full",
+                );
+            }
+            ProbeRequest::Profiles {
+                batch,
+                kind: ProbeKind::All,
+                ..
+            } if self.ping_all_batch == Some(*batch) => {
+                self.ping_all.in_progress = false;
+                self.ping_all_batch = None;
+                self.push_log(
+                    LogLevel::Error,
+                    "PING",
+                    "Test All was not dispatched: engine command queue is full",
+                );
+            }
+            ProbeRequest::HostCheck { batch, .. } if self.host_check_batch == Some(*batch) => {
+                self.host_check.checking = false;
+                self.host_check_batch = None;
+                self.host_check.error = Some(String::from("engine command queue is full"));
+                self.push_log(
+                    LogLevel::Error,
+                    "CHECK",
+                    "Host check was not dispatched: engine command queue is full",
+                );
+            }
+            ProbeRequest::CancelProfileProbes
+            | ProbeRequest::CancelHostCheck
+            | ProbeRequest::Profiles { .. }
+            | ProbeRequest::HostCheck { .. } => {}
+        }
+    }
+
+    pub fn apply_probe_result(&mut self, batch: u64, profile_id: u64, outcome: ProbeOutcome) {
+        if self.ping_batch == Some(batch) && self.ping.profile_id == Some(profile_id) {
+            let level = if outcome.latency().is_some() {
+                LogLevel::Success
+            } else {
+                LogLevel::Warn
+            };
+            self.ping.result = Some(outcome.clone());
+            self.ping.in_progress = false;
+            self.ping_batch = None;
+            let name = self
+                .profiles
+                .iter()
+                .find(|profile| profile.id == profile_id)
+                .map(|profile| profile.name.clone())
+                .unwrap_or_else(|| format!("profile {profile_id}"));
+            self.push_log(level, "PING", format!("{}: {}", name, outcome.summary()));
+        }
+        if self.ping_all_batch == Some(batch) {
+            self.ping_all.results.insert(profile_id, outcome);
+        }
+    }
+
+    pub fn apply_probe_finished(
+        &mut self,
+        batch: u64,
+        kind: ProbeKind,
+        total: usize,
+        completed: usize,
+        failed: usize,
+        cancelled: bool,
+    ) {
+        match kind {
+            ProbeKind::Single if self.ping_batch == Some(batch) => {
+                if failed > 0 && self.ping.result.is_none() {
+                    self.ping.result =
+                        Some(ProbeOutcome::Unreachable(String::from("probe task failed")));
+                }
+                self.ping.in_progress = false;
+                self.ping_batch = None;
+            }
+            ProbeKind::All if self.ping_all_batch == Some(batch) => {
+                self.ping_all.in_progress = false;
+                self.ping_all_batch = None;
+                let (level, message) = if cancelled {
+                    (
+                        LogLevel::Warn,
+                        format!("Test All cancelled after {completed} of {total} probes"),
+                    )
+                } else if failed == 0 {
+                    (
+                        LogLevel::Success,
+                        format!("Test All finished: {completed} of {total} endpoints reachable"),
+                    )
+                } else {
+                    (
+                        LogLevel::Warn,
+                        format!(
+                            "Test All finished: {completed} of {total} probed, {failed} unreachable or timed out"
+                        ),
+                    )
+                };
+                self.push_log(level, "PING", message);
+            }
+            ProbeKind::Single | ProbeKind::All => {}
+        }
+    }
+
+    pub fn apply_host_check(&mut self, batch: u64, result: Result<HostCheckResult, String>) {
+        if self.host_check_batch != Some(batch) {
+            return;
+        }
+        self.host_check.checking = false;
+        self.host_check_batch = None;
+        match result {
+            Ok(result) => {
+                self.push_log(
+                    LogLevel::Success,
+                    "CHECK",
+                    format!(
+                        "Host check via {} returned {} in {} ms",
+                        result.mode.label(),
+                        result.status_text,
+                        result.elapsed_ms
+                    ),
+                );
+                self.host_check.result = Some(result);
+            }
+            Err(error) => {
+                self.push_log(
+                    LogLevel::Warn,
+                    "CHECK",
+                    format!("Host check failed: {error}"),
+                );
+                self.host_check.error = Some(error);
+            }
+        }
+    }
+
+    fn allocate_probe_batch(&mut self) -> u64 {
+        self.next_probe_batch = self.next_probe_batch.wrapping_add(1);
+        if self.next_probe_batch == 0 {
+            self.next_probe_batch = 1;
+        }
+        self.next_probe_batch
+    }
+
+    pub fn push_log(&mut self, level: LogLevel, target: &'static str, message: impl Into<String>) {
+        if self.logs.len() >= MAX_LOG_ENTRIES {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(LogEntry {
+            time: clock_now(),
+            level,
+            target: format!("[{target}]"),
+            message: bounded_log_message(message.into()),
+        });
+    }
+
+    pub fn notify(&mut self, kind: ToastKind, message: impl Into<String>) {
+        self.toast = Some(Toast {
+            kind,
+            message: message.into(),
+            until: Instant::now() + Duration::from_secs(3),
+        });
+    }
+
+    pub fn session_duration(&self) -> Duration {
+        self.connected_since
+            .map(|started| started.elapsed())
+            .unwrap_or_default()
+    }
+
+    /// Whether a spinner or timeout animation is active and needs repaint.
+    /// Static states such as "connected" or an open sudo prompt are scheduled
+    /// separately by the UI.
+    pub fn is_busy(&self) -> bool {
+        self.ping.in_progress
+            || self.ping_all.in_progress
+            || self.host_check.checking
+            || self.clipboard_import_pending
+    }
+
+    pub fn clipboard_text(&self) -> String {
+        let mut text = String::with_capacity(self.logs.len() * 96);
+        for entry in &self.logs {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            entry.write_formatted(&mut text);
+        }
+        text
+    }
+
+    pub fn tick(&mut self) {
+        let now = Instant::now();
+
+        if self.status == ConnectionStatus::Connected {
+            let stale = self
+                .last_traffic_at
+                .is_none_or(|last| now.saturating_duration_since(last) > Duration::from_secs(2));
+            if stale {
+                self.upload_kbps = 0.0;
+                self.download_kbps = 0.0;
+            }
+        } else {
+            self.upload_kbps = 0.0;
+            self.download_kbps = 0.0;
+        }
+
+        self.sample_traffic_history(now);
+
+        if self.clipboard_import_pending
+            && self.clipboard_requested_at.is_some_and(|requested| {
+                now.saturating_duration_since(requested) > Duration::from_secs(2)
+            })
+        {
+            self.clipboard_import_pending = false;
+            self.clipboard_requested_at = None;
+            self.push_log(LogLevel::Warn, "PROFILES", "Clipboard did not contain text");
+            self.notify(ToastKind::Warning, "Clipboard is empty or unavailable");
+        }
+
+        if self.toast.as_ref().is_some_and(|toast| now >= toast.until) {
+            self.toast = None;
+        }
+    }
+
+    pub fn take_pending_connection(&mut self) -> Option<ConnectionRequest> {
+        self.pending_connect.take()
+    }
+
+    pub fn take_pending_disconnect(&mut self) -> bool {
+        let pending = self.pending_disconnect;
+        self.pending_disconnect = false;
+        pending
+    }
+
+    pub fn mark_connected(&mut self) {
+        self.status = ConnectionStatus::Connected;
+        self.connected_since = Some(Instant::now());
+        self.last_traffic_at = Some(Instant::now());
+        self.upload_kbps = 0.0;
+        self.download_kbps = 0.0;
+        self.last_auth_request = None;
+        self.traffic_history.clear();
+        self.traffic_history
+            .extend(std::iter::repeat_n((0.0, 0.0), 60));
+        self.traffic_history_at = None;
+    }
+
+    pub fn mark_disconnected(&mut self) {
+        self.status = ConnectionStatus::Disconnected;
+        self.running_profile_id = None;
+        self.running_local_port = None;
+        self.connected_since = None;
+        self.last_traffic_at = None;
+        self.upload_kbps = 0.0;
+        self.download_kbps = 0.0;
+        self.last_auth_request = None;
+    }
+
+    pub fn mark_failed(&mut self, message: String) {
+        self.mark_disconnected();
+        self.push_log(LogLevel::Error, "CORE", message.clone());
+        self.notify(ToastKind::Error, message);
+    }
+
+    pub fn apply_traffic(
+        &mut self,
+        uploaded: u64,
+        downloaded: u64,
+        upload_kbps: f32,
+        download_kbps: f32,
+    ) {
+        if self.status != ConnectionStatus::Connected {
+            return;
+        }
+        self.session_uploaded = self.session_uploaded.saturating_add(uploaded);
+        self.session_downloaded = self.session_downloaded.saturating_add(downloaded);
+        self.upload_kbps = upload_kbps.max(0.0);
+        self.download_kbps = download_kbps.max(0.0);
+        self.last_traffic_at = Some(Instant::now());
+    }
+
+    fn sample_traffic_history(&mut self, now: Instant) {
+        let Some(last) = self.traffic_history_at else {
+            self.traffic_history_at = Some(now);
+            return;
+        };
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed < Duration::from_secs(1) {
+            return;
+        }
+        let steps = (elapsed.as_secs() as usize).clamp(1, 60);
+        let live = (self.status == ConnectionStatus::Connected).then(|| {
+            (
+                f64::from(self.download_kbps) * 1024.0,
+                f64::from(self.upload_kbps) * 1024.0,
+            )
+        });
+        for _ in 0..steps {
+            let sample = if let Some(live) = live {
+                live
+            } else {
+                let (last_download, last_upload) =
+                    self.traffic_history.back().copied().unwrap_or((0.0, 0.0));
+                (decay_bps(last_download), decay_bps(last_upload))
+            };
+            if self.traffic_history.len() >= 60 {
+                self.traffic_history.pop_front();
+            }
+            self.traffic_history.push_back(sample);
+        }
+        self.traffic_history_at = Some(now);
+    }
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Cap one log line so a hostile peer cannot grow the 1,000-entry ring without
+/// bound (for example a proxy returning a 16 KiB status line).
+fn bounded_log_message(mut message: String) -> String {
+    if let Some((index, _)) = message.char_indices().nth(MAX_LOG_MESSAGE_CHARS) {
+        message.truncate(index);
+        message.push('…');
+    }
+    message
+}
+
+fn clock_now() -> String {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let hours = (seconds / 3_600) % 24;
+    let minutes = (seconds / 60) % 60;
+    let seconds = seconds % 60;
+    format!("{hours:02}:{minutes:02}:{seconds:02}")
+}
+
+/// Drop chart values toward zero after the tunnel stops, without snapping the
+/// entire history to an empty graph in one frame.
+fn decay_bps(value: f64) -> f64 {
+    let next = (value * 0.55).max(0.0);
+    if next < 512.0 { 0.0 } else { next }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_names_default_and_normalize() {
+        let mut profile = Profile::new(3, Protocol::Vless, "A", "example.com", 443);
+        assert!(profile.group.is_none());
+        assert_eq!(profile.group_name(), DEFAULT_PROFILE_GROUP);
+
+        profile.set_group("  Work  ");
+        assert_eq!(profile.group.as_deref(), Some("Work"));
+        assert_eq!(profile.group_name(), "Work");
+
+        // The default group name is stored as "ungrouped" so it renders once.
+        profile.set_group(" default ");
+        assert!(profile.group.is_none());
+        profile.set_group("   ");
+        assert!(profile.group.is_none());
+    }
+
+    #[test]
+    fn bulk_import_counts_lines_and_applies_the_group() {
+        let mut state = AppState::new();
+        let summary = state.import_profiles(
+            "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@one.example.com:443#One\nbogus\nss://chacha20-ietf-poly1305:secret@two.example.com:443#Two\n",
+            "Work",
+        );
+        assert_eq!(summary.imported, 2);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.skipped, 0);
+        assert_eq!(state.profiles.len(), 2);
+        assert_eq!(state.profiles_in_group("Work"), 2);
+        assert_eq!(state.profiles_in_group(DEFAULT_PROFILE_GROUP), 0);
+        assert!(
+            state
+                .import
+                .summary
+                .as_deref()
+                .is_some_and(|line| line.contains("Imported 2 server(s)")
+                    && line.contains("1 line(s) failed")),
+            "{:?}",
+            state.import.summary
+        );
+        assert_eq!(state.import.errors.len(), 1);
+        assert!(
+            state.import.errors[0].starts_with("line 2:"),
+            "{:?}",
+            state.import.errors
+        );
+        // A blank group imports ungrouped.
+        let summary = state.import_profiles(
+            "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@three.example.com:443#Three",
+            "",
+        );
+        assert_eq!(summary.imported, 1);
+        assert_eq!(state.profiles_in_group(DEFAULT_PROFILE_GROUP), 1);
+    }
+
+    #[test]
+    fn cancelling_bulk_import_discards_the_stale_draft() {
+        let mut state = AppState::new();
+        state.open_bulk_import();
+        state.import.text = String::from("vless://paste");
+        state.import.group = String::from("Work");
+        state.import.summary = Some(String::from("Imported 1 server(s)"));
+        state.import.errors.push(String::from("line 2: bogus"));
+
+        state.close_bulk_import();
+
+        assert!(!state.import.open);
+        assert!(state.import.text.is_empty(), "the paste must not survive");
+        assert!(state.import.group.is_empty());
+        assert!(state.import.summary.is_none());
+        assert!(state.import.errors.is_empty());
+
+        // Reopening therefore starts from a clean modal.
+        state.open_bulk_import();
+        assert!(state.import.text.is_empty());
+        assert!(state.import.summary.is_none());
+        assert!(state.import.errors.is_empty());
+    }
+
+    #[test]
+    fn renaming_and_deleting_a_group_moves_then_removes_its_profiles() {
+        let mut state = AppState::new();
+        state.import_profiles(
+            "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@one.example.com:443#One",
+            "Work",
+        );
+        state.import_profiles(
+            "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@two.example.com:443#Two",
+            "Home",
+        );
+        state.rename_group("Work", "Office");
+        assert_eq!(state.profiles_in_group("Work"), 0);
+        assert_eq!(state.profiles_in_group("Office"), 1);
+        assert_eq!(state.profiles_in_group("Home"), 1);
+
+        state.delete_group("Office");
+        assert_eq!(state.profiles.len(), 1);
+        assert_eq!(state.profiles_in_group("Office"), 0);
+        assert_eq!(state.profiles[0].group_name(), "Home");
+    }
+
+    #[test]
+    fn deleting_a_group_stops_the_running_profile_even_if_another_row_is_selected() {
+        let mut state = AppState::new();
+        for (id, group) in [(1, "Work"), (2, "Home")] {
+            let mut profile =
+                Profile::new(id, Protocol::Vless, format!("P{id}"), "example.com", 443);
+            profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+            profile.set_group(group);
+            state.profiles.push(profile);
+        }
+        state.selected_profile_id = Some(1);
+        state.start_connection();
+        state.mark_connected();
+        // The user selects the other group while the tunnel still serves P1.
+        state.select_profile(2);
+
+        state.delete_group("Work");
+        assert!(
+            state.take_pending_disconnect(),
+            "deleting the served profile's group must stop the tunnel"
+        );
+        assert_eq!(state.active_profile_id(), None);
+    }
+
+    #[test]
+    fn deleting_an_unrelated_group_keeps_the_running_tunnel() {
+        let mut state = AppState::new();
+        for (id, group) in [(1, "Work"), (2, "Home")] {
+            let mut profile =
+                Profile::new(id, Protocol::Vless, format!("P{id}"), "example.com", 443);
+            profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+            profile.set_group(group);
+            state.profiles.push(profile);
+        }
+        state.selected_profile_id = Some(2);
+        state.start_connection();
+        state.mark_connected();
+        // Selecting the doomed group's row is not the same as serving it.
+        state.select_profile(1);
+
+        state.delete_group("Work");
+        assert!(
+            !state.take_pending_disconnect(),
+            "an unrelated group must never stop the active tunnel"
+        );
+        assert_eq!(state.active_profile_id(), Some(2));
+        assert_eq!(state.selected_profile_id, Some(2));
+    }
+
+    #[test]
+    fn legacy_profile_json_without_allow_insecure_deserializes() {
+        let legacy = Profile::new(7, Protocol::Vless, "Legacy", "legacy.example.com", 443);
+        let mut value = serde_json::to_value(&legacy).expect("profile should serialize");
+        let object = value
+            .as_object_mut()
+            .expect("profile JSON must be an object");
+        for field in [
+            "allow_insecure",
+            "ssh_username",
+            "ssh_password",
+            "ssh_private_key_path",
+            "ssh_key_passphrase",
+        ] {
+            object.remove(field);
+        }
+
+        let parsed: Profile =
+            serde_json::from_value(value).expect("legacy profile JSON should deserialize");
+        assert!(!parsed.allow_insecure);
+        assert_eq!(parsed.ssh_username, "");
+        assert_eq!(parsed.ssh_password, "");
+        assert_eq!(parsed.ssh_private_key_path, "");
+        assert_eq!(parsed.ssh_key_passphrase, "");
+        assert_eq!(parsed.id, legacy.id);
+        assert_eq!(parsed.address, legacy.address);
+    }
+
+    #[test]
+    fn legacy_ssh_credentials_migrate_to_ssh_fields() {
+        let mut profile = Profile::new(8, Protocol::Ssh, "Legacy SSH", "ssh.example.com", 22);
+        profile.username = String::from("deploy");
+        profile.credential = String::from("secret");
+
+        profile.migrate_legacy_ssh_auth();
+
+        assert_eq!(profile.ssh_username, "deploy");
+        assert_eq!(profile.ssh_password, "secret");
+    }
+
+    #[test]
+    fn vless_none_flow_normalizes_to_empty() {
+        assert_eq!(normalize_vless_flow("none"), "");
+        assert_eq!(normalize_vless_flow("NONE"), "");
+        assert_eq!(normalize_vless_flow("  NoNe  "), "");
+        assert_eq!(normalize_vless_flow(""), "");
+        assert_eq!(normalize_vless_flow("xtls-rprx-vision"), "xtls-rprx-vision");
+    }
+
+    #[test]
+    fn clipboard_import_trims_and_accepts_relaxed_id() {
+        let mut state = AppState::new();
+        let before = state.profiles.len();
+        let uri = "  \n vless://test@www.nagwa.com:443?alpn=http%2F1.1&host=www.nagwa.com.khartoshking.dpdns.org&path=%2Fasta&security=tls&sni=www.nagwa.com.khartoshking.dpdns.org&type=ws#Clipboard  \n";
+
+        assert!(state.complete_clipboard_import(uri));
+        assert_eq!(state.profiles.len(), before + 1);
+        let imported = &state.profiles[before];
+        assert_eq!(imported.credential, "test");
+        assert_eq!(imported.path, "/asta");
+        assert_eq!(imported.alpn, "http/1.1");
+        assert_eq!(imported.name, "Clipboard");
+    }
+
+    #[test]
+    fn cancelling_a_host_check_requests_engine_cancel_and_ignores_late_results() {
+        let mut state = AppState::new();
+        state.host_check.target = String::from("https://example.com");
+        state.start_host_check();
+        assert!(state.host_check.checking);
+        assert!(matches!(
+            state.take_pending_probe(),
+            Some(ProbeRequest::HostCheck { .. })
+        ));
+
+        state.cancel_host_check();
+        assert!(!state.host_check.checking);
+        assert!(matches!(
+            state.take_pending_probe(),
+            Some(ProbeRequest::CancelHostCheck)
+        ));
+        // The engine may still deliver the completed (or aborted) batch; it
+        // must not repaint a result for a check the user cancelled.
+        state.apply_host_check(4242, Err(String::from("stale result")));
+        assert!(state.host_check.error.is_none());
+        assert!(state.host_check.result.is_none());
+
+        // With nothing running, cancelling is a no-op and queues no command.
+        state.cancel_host_check();
+        assert!(state.take_pending_probe().is_none());
+    }
+
+    #[test]
+    fn log_messages_are_capped_to_the_entry_budget() {
+        assert_eq!(bounded_log_message(String::from("short")), "short");
+        let long = "x".repeat(MAX_LOG_MESSAGE_CHARS + 50);
+        let capped = bounded_log_message(long);
+        assert_eq!(capped.chars().count(), MAX_LOG_MESSAGE_CHARS + 1);
+        assert!(capped.ends_with('…'));
+
+        let mut state = AppState::new();
+        state.push_log(
+            LogLevel::Info,
+            "CORE",
+            "y".repeat(MAX_LOG_MESSAGE_CHARS * 4),
+        );
+        let last = state.logs.back().expect("log entry");
+        assert!(last.message.chars().count() <= MAX_LOG_MESSAGE_CHARS + 1);
+    }
+
+    #[test]
+    fn log_ring_keeps_the_newest_entries_at_the_cap() {
+        let mut state = AppState::new();
+        for index in 0..MAX_LOG_ENTRIES + 25 {
+            state.push_log(LogLevel::Info, "TEST", format!("line {index}"));
+        }
+        assert_eq!(state.logs.len(), MAX_LOG_ENTRIES);
+        assert_eq!(
+            state.logs.front().map(|entry| entry.message.as_str()),
+            Some("line 25")
+        );
+        assert_eq!(
+            state.logs.back().map(|entry| entry.message.as_str()),
+            Some("line 1024")
+        );
+    }
+
+    #[test]
+    fn clipboard_copy_has_no_trailing_newline_and_uses_the_ring_order() {
+        let mut state = AppState::new();
+        state.push_log(LogLevel::Info, "TEST", "first");
+        state.push_log(LogLevel::Info, "TEST", "second");
+        let text = state.clipboard_text();
+        assert!(text.ends_with("second"));
+        assert!(!text.ends_with('\n'));
+        assert!(text.contains("first"));
+    }
+
+    #[test]
+    fn auto_connect_uses_the_restored_tun_mode_without_dialing() {
+        let mut state = AppState::new();
+        let mut profile = Profile::new(1, Protocol::Vless, "Test", "example.com", 443);
+        profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        state.profiles.push(profile);
+        state.selected_profile_id = Some(1);
+        state.settings.connection_mode = ConnectionMode::Tun;
+        state.settings.auto_connect_on_startup = true;
+
+        assert!(
+            state.auto_connect_on_startup(),
+            "the startup preference should queue a connection"
+        );
+        // TUN mode on a non-root Linux process first needs sudo, so the
+        // connection may be represented by the prompt instead of a queued
+        // engine command. Either way the restored mode must be preserved.
+        let queued_mode = state
+            .take_pending_connection()
+            .map(|request| request.mode)
+            .or_else(|| state.sudo_prompt.as_ref().map(|prompt| prompt.request.mode));
+        assert_eq!(
+            queued_mode,
+            Some(ConnectionMode::Tun),
+            "auto-connect must reuse the restored routing mode"
+        );
+
+        // With the preference off, nothing is queued.
+        let mut idle = AppState::new();
+        idle.profiles
+            .push(Profile::new(2, Protocol::Vless, "T", "example.com", 443));
+        idle.selected_profile_id = Some(2);
+        assert!(!idle.auto_connect_on_startup());
+        assert!(idle.take_pending_connection().is_none());
+    }
+
+    #[test]
+    fn switching_mode_persists_in_settings_state() {
+        let mut state = AppState::new();
+        assert_eq!(state.mode, ConnectionMode::Proxy);
+        state.set_mode(ConnectionMode::Tun);
+        assert_eq!(state.mode, ConnectionMode::Tun);
+        assert_eq!(state.settings.connection_mode, ConnectionMode::Tun);
+    }
+
+    #[test]
+    fn debug_logs_are_hidden_until_enabled_and_search_filters_lines() {
+        let mut state = AppState::new();
+        state.logs.clear();
+        state.push_log(LogLevel::Info, "CORE", "connected to edge.example.com");
+        state.push_log(LogLevel::Debug, "PROXY", "udp associate opened");
+        state.push_log(LogLevel::Warn, "TUN", "route already exists");
+
+        assert_eq!(state.visible_log_count(), 2, "debug is off by default");
+        state.log_filters.toggle(LogLevel::Debug);
+        assert_eq!(state.visible_log_count(), 3);
+
+        state.log_search = String::from("edge.example.com");
+        let visible: Vec<&LogEntry> = state
+            .logs
+            .iter()
+            .filter(|entry| state.log_is_visible(entry))
+            .collect();
+        assert_eq!(visible.len(), 1);
+        assert!(visible[0].message.contains("edge.example.com"));
+
+        state.log_search = String::from("tun");
+        assert_eq!(
+            state.visible_log_count(),
+            1,
+            "the target column is searchable"
+        );
+    }
+
+    #[test]
+    fn log_search_matches_case_insensitively_without_allocating() {
+        assert!(contains_ascii_case_insensitive("Connected to Edge", "edge"));
+        assert!(contains_ascii_case_insensitive("Connected to Edge", "EDGE"));
+        assert!(contains_ascii_case_insensitive("abc", "abc"));
+        assert!(contains_ascii_case_insensitive("anything", ""));
+        assert!(!contains_ascii_case_insensitive("short", "a longer needle"));
+        assert!(!contains_ascii_case_insensitive("", "x"));
+        assert!(!contains_ascii_case_insensitive("abc", "abcd"));
+    }
+
+    #[test]
+    fn active_badge_stays_with_the_running_tunnel_when_selection_moves() {
+        let mut state = AppState::new();
+        for id in 1..=2 {
+            let mut profile =
+                Profile::new(id, Protocol::Vless, format!("P{id}"), "example.com", 443);
+            profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+            state.profiles.push(profile);
+        }
+        state.selected_profile_id = Some(1);
+        state.start_connection();
+        assert_eq!(state.active_profile_id(), Some(1));
+
+        // Selecting another row used to move ACTIVE and the Disconnect button
+        // onto a profile the engine never dialled.
+        state.select_profile(2);
+        assert_eq!(state.selected_profile_id, Some(2));
+        assert_eq!(state.active_profile_id(), Some(1));
+
+        state.mark_disconnected();
+        assert_eq!(state.active_profile_id(), None);
+    }
+
+    #[test]
+    fn deleting_the_running_profile_stops_its_tunnel() {
+        let mut state = AppState::new();
+        for id in 1..=2 {
+            let mut profile =
+                Profile::new(id, Protocol::Vless, format!("P{id}"), "example.com", 443);
+            profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+            state.profiles.push(profile);
+        }
+        state.selected_profile_id = Some(1);
+        state.start_connection();
+        state.mark_connected();
+        state.select_profile(2);
+
+        // The deleted row is not the selected one, yet the engine is still
+        // relaying through it, so the tunnel has to be stopped.
+        state.delete_profile(1);
+        assert!(
+            state.take_pending_disconnect(),
+            "deleting the served profile must stop the tunnel"
+        );
+        assert_eq!(state.active_profile_id(), None);
+        assert!(!state.profiles.iter().any(|profile| profile.id == 1));
+    }
+
+    #[test]
+    fn mux_defaults_are_off_with_eight_streams_and_legacy_json_still_loads() {
+        let profile = Profile::new(1, Protocol::Vless, "T", "example.com", 443);
+        assert!(!profile.mux_enabled);
+        assert_eq!(profile.mux_concurrency, DEFAULT_MUX_CONCURRENCY);
+
+        // A profiles.json written before mux existed must keep loading.
+        let legacy = serde_json::json!({
+            "id": 7,
+            "name": "Legacy",
+            "protocol": "Vless",
+            "address": "example.com",
+            "port": 443,
+            "credential": "id",
+            "transport": "Tcp",
+            "security": "Tls",
+            "sni": "",
+            "fingerprint": "",
+            "reality_public_key": "",
+            "reality_short_id": "",
+            "custom_payload": ""
+        });
+        let parsed: Profile =
+            serde_json::from_value(legacy).expect("legacy profile JSON must deserialize");
+        assert!(!parsed.mux_enabled);
+        assert_eq!(parsed.mux_concurrency, DEFAULT_MUX_CONCURRENCY);
+    }
+
+    #[test]
+    fn profile_revision_tracks_list_mutations() {
+        let mut state = AppState::new();
+        let before = state.profile_revision();
+        assert!(state.complete_clipboard_import(
+            "vless://test@example.com:443?security=tls&type=ws#Revision"
+        ));
+        assert!(state.profile_revision() > before);
+    }
+
+    #[test]
+    fn sudo_secret_only_survives_settings_load_on_linux() {
+        let settings = AppSettings {
+            save_sudo_password: true,
+            saved_sudo_password: String::from("secret"),
+            ..Default::default()
+        };
+        let mut state = AppState::new();
+        state.apply_settings(settings);
+        if cfg!(target_os = "linux") {
+            assert_eq!(state.saved_sudo_password(), Some("secret"));
+            assert_eq!(state.sudo_password_draft, "secret");
+        } else {
+            // A settings.json copied from Linux must not keep a sudo secret
+            // alive on a platform that elevates through UAC instead.
+            assert!(state.saved_sudo_password().is_none());
+            assert!(state.sudo_password_draft.is_empty());
+            assert!(!state.settings.save_sudo_password);
+        }
+    }
+
+    #[test]
+    fn rejected_sudo_password_clears_settings_and_reopens_prompt() {
+        let mut state = AppState::new();
+        let mut profile = Profile::new(1, Protocol::Vless, "Test", "example.com", 443);
+        profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        state.profiles.push(profile);
+        state.selected_profile_id = Some(1);
+        state.set_mode(ConnectionMode::Tun);
+        state.start_connection();
+        let mut prompt = state
+            .sudo_prompt
+            .take()
+            .expect("TUN mode should prompt without a saved password");
+        assert_eq!(prompt.request.mode, ConnectionMode::Tun);
+        prompt.password = String::from("wrong-password");
+        prompt.remember = true;
+        state
+            .begin_sudo_connection(prompt)
+            .expect("a non-empty password should be accepted");
+        assert_eq!(
+            state.saved_sudo_password(),
+            Some("wrong-password"),
+            "remembering the password should update settings"
+        );
+
+        state.handle_sudo_auth_failed();
+        assert_eq!(state.status, ConnectionStatus::Disconnected);
+        assert!(state.saved_sudo_password().is_none());
+        assert!(state.sudo_password_draft.is_empty());
+        assert_eq!(
+            state.toast.as_ref().map(|toast| toast.message.as_str()),
+            Some("Incorrect sudo password")
+        );
+        let prompt = state
+            .sudo_prompt
+            .as_ref()
+            .expect("the authentication prompt should reopen");
+        assert_eq!(prompt.request.mode, ConnectionMode::Tun);
+        assert!(prompt.password.is_empty());
+        assert!(!prompt.remember);
+    }
+
+    #[test]
+    fn traffic_history_fills_elapsed_seconds_and_decays() {
+        let mut state = AppState::new();
+        state.status = ConnectionStatus::Connected;
+        state.download_kbps = 128.0;
+        state.upload_kbps = 64.0;
+        let start = Instant::now();
+        state.traffic_history_at = Some(start);
+        state.sample_traffic_history(start + Duration::from_secs(1));
+        assert_eq!(
+            state.traffic_history.back().copied(),
+            Some((128.0 * 1024.0, 64.0 * 1024.0))
+        );
+
+        state.mark_disconnected();
+        state.traffic_history_at = Some(start + Duration::from_secs(1));
+        state.sample_traffic_history(start + Duration::from_secs(10));
+        let (download, upload) = state.traffic_history.back().copied().unwrap_or_default();
+        assert!(download < 128.0 * 1024.0);
+        assert!(upload < 64.0 * 1024.0);
+        assert_eq!(state.traffic_history.len(), 60);
+    }
+
+    #[test]
+    fn pending_connection_captures_the_selected_mode() {
+        let mut state = AppState::new();
+        assert!(
+            state.selected_profile_cloned().is_none(),
+            "a first run must not invent demo profiles"
+        );
+        let mut profile = Profile::new(1, Protocol::Vless, "Test", "example.com", 443);
+        profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        state.profiles.push(profile);
+        state.selected_profile_id = Some(1);
+        state.set_mode(ConnectionMode::Tun);
+        state.store_sudo_password(String::from("test-password"));
+        state.start_connection();
+
+        let request = state
+            .take_pending_connection()
+            .expect("a connect request should be pending");
+        assert_eq!(request.mode, ConnectionMode::Tun);
+        assert_eq!(request.sudo_password.as_deref(), Some("test-password"));
+    }
+
+    fn probe_targets(request: ProbeRequest) -> Vec<ProbeTarget> {
+        match request {
+            ProbeRequest::Profiles { targets, .. } => targets,
+            other => panic!("expected a profile probe, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn connected_profiles_are_probed_through_the_live_listener() {
+        let mut state = AppState::new();
+        let mut active = Profile::new(1, Protocol::Vless, "Active", "example.com", 443);
+        active.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        let mut idle = Profile::new(2, Protocol::Vless, "Idle", "idle.example.com", 443);
+        idle.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        state.profiles.push(active);
+        state.profiles.push(idle);
+        state.selected_profile_id = Some(1);
+
+        // Disconnected: both probes build their own connector.
+        state.start_ping_all();
+        let targets = probe_targets(state.take_pending_probe().expect("probe queued"));
+        assert!(targets.iter().all(|target| target.via_listener.is_none()));
+        state.cancel_profile_probes();
+        state.take_pending_probe();
+
+        // A live route owns its listener; every other profile still dials.
+        state.status = ConnectionStatus::Connected;
+        state.running_profile_id = Some(1);
+        state.running_local_port = Some(10808);
+        state.start_ping_all();
+        let targets = probe_targets(state.take_pending_probe().expect("probe queued"));
+        let active = targets
+            .iter()
+            .find(|target| target.profile_id == 1)
+            .expect("active profile target");
+        assert_eq!(active.via_listener, Some(10808));
+        let idle = targets
+            .iter()
+            .find(|target| target.profile_id == 2)
+            .expect("idle profile target");
+        assert_eq!(idle.via_listener, None);
+
+        // The single-profile ping uses the same live-listener shortcut.
+        state.cancel_profile_probes();
+        state.take_pending_probe();
+        assert!(!state.ping_all.in_progress);
+        state.ping = PingState::default();
+        state.start_ping();
+        let targets = probe_targets(state.take_pending_probe().expect("probe queued"));
+        assert_eq!(targets[0].via_listener, Some(10808));
+    }
+
+    #[test]
+    fn a_connecting_route_does_not_expose_a_listener_yet() {
+        let mut state = AppState::new();
+        let mut profile = Profile::new(1, Protocol::Vless, "Test", "example.com", 443);
+        profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        state.profiles.push(profile);
+        state.selected_profile_id = Some(1);
+        state.start_connection();
+        state.take_pending_connection();
+        assert_eq!(state.status, ConnectionStatus::Connecting);
+        state.running_local_port = Some(10808);
+
+        state.start_ping();
+        let targets = probe_targets(state.take_pending_probe().expect("probe queued"));
+        assert_eq!(
+            targets[0].via_listener, None,
+            "the listener is not served until the route reports Connected"
+        );
+    }
+
+    #[test]
+    fn selecting_another_profile_cancels_the_single_ping() {
+        let mut state = AppState::new();
+        for id in [1u64, 2] {
+            let mut profile = Profile::new(id, Protocol::Vless, "P", "example.com", 443);
+            profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+            state.profiles.push(profile);
+        }
+        state.selected_profile_id = Some(1);
+        state.start_ping();
+        assert!(state.ping.in_progress);
+        state.take_pending_probe();
+
+        state.select_profile(2);
+        assert!(!state.ping.in_progress);
+        assert_eq!(state.ping.profile_id, None);
+        assert!(matches!(
+            state.take_pending_probe(),
+            Some(ProbeRequest::CancelProfileProbes)
+        ));
+    }
+
+    fn rule(pattern: &str, match_type: RuleMatchType, action: RouteAction) -> RoutingRule {
+        RoutingRule {
+            id: 1,
+            enabled: true,
+            name: String::new(),
+            match_type,
+            pattern: String::from(pattern),
+            action,
+        }
+    }
+
+    #[test]
+    fn suffix_rule_respects_domain_label_boundaries() {
+        let google = rule(
+            "google.com",
+            RuleMatchType::DomainSuffix,
+            RouteAction::ProxyIpv4Only,
+        );
+        assert!(google.matches("google.com"));
+        assert!(google.matches("GEMINI.Google.COM"));
+        assert!(google.matches("google.com."));
+        assert!(!google.matches("notgoogle.com"));
+        assert!(!google.matches("google.com.evil.test"));
+        assert!(!google.matches("googleusercontent.com"));
+
+        // The usual wildcard notation is accepted and keeps the same
+        // label-boundary semantics.
+        let wildcard = rule(
+            "*.google.com",
+            RuleMatchType::DomainSuffix,
+            RouteAction::Direct,
+        );
+        assert!(wildcard.matches("www.google.com"));
+        assert!(wildcard.matches("google.com"));
+        assert!(!wildcard.matches("notgoogle.com"));
+    }
+
+    #[test]
+    fn exact_and_keyword_rules_match_only_what_they_name() {
+        let exact = rule(
+            "gemini.google.com",
+            RuleMatchType::DomainExact,
+            RouteAction::ProxyIpv4Only,
+        );
+        assert!(exact.matches("gemini.google.com"));
+        assert!(!exact.matches("a.gemini.google.com"));
+        assert!(!exact.matches("google.com"));
+
+        let keyword = rule("goog", RuleMatchType::DomainKeyword, RouteAction::Block);
+        assert!(keyword.matches("www.google.com"));
+        assert!(keyword.matches("GOOGLE.co.uk"));
+        assert!(!keyword.matches("example.com"));
+    }
+
+    #[test]
+    fn cidr_rules_match_ipv4_and_ipv6_literals() {
+        let v4 = rule("10.0.0.0/8", RuleMatchType::IpCidr, RouteAction::Direct);
+        assert!(v4.matches("10.1.2.3"));
+        assert!(v4.matches("10.255.255.255"));
+        assert!(!v4.matches("11.0.0.1"));
+        assert!(!v4.matches("example.com"), "a name is not an IP literal");
+
+        let v6 = rule("fd00::/8", RuleMatchType::IpCidr, RouteAction::Direct);
+        assert!(v6.matches("fd12::1"));
+        assert!(!v6.matches("fe80::1"));
+
+        let single = rule("192.168.1.5", RuleMatchType::IpCidr, RouteAction::Direct);
+        assert!(single.matches("192.168.1.5"));
+        assert!(!single.matches("192.168.1.6"));
+
+        let broken = rule("10.0.0.0/33", RuleMatchType::IpCidr, RouteAction::Direct);
+        assert!(!broken.matches("10.0.0.1"), "invalid prefixes never match");
+    }
+
+    #[test]
+    fn policy_takes_the_first_enabled_match_then_the_default() {
+        let google = rule(
+            "google.com",
+            RuleMatchType::DomainSuffix,
+            RouteAction::ProxyIpv4Only,
+        );
+        let mut blocked = rule(
+            "gemini.google.com",
+            RuleMatchType::DomainSuffix,
+            RouteAction::Block,
+        );
+        blocked.id = 2;
+
+        let policy = RoutingPolicy {
+            default_action: RouteAction::ProxyIpv6Only,
+            rules: vec![google.clone(), blocked.clone()],
+        };
+        assert_eq!(
+            policy.action_for("gemini.google.com"),
+            (RouteAction::ProxyIpv4Only, Some(0)),
+            "the first match wins, so order decides between overlapping rules"
+        );
+        assert_eq!(
+            policy.action_for("example.com"),
+            (RouteAction::ProxyIpv6Only, None),
+            "an unmatched host falls back to the default"
+        );
+
+        let reversed = RoutingPolicy {
+            default_action: RouteAction::ProxyIpv6Only,
+            rules: vec![blocked.clone(), google.clone()],
+        };
+        assert_eq!(
+            reversed.action_for("gemini.google.com"),
+            (RouteAction::Block, Some(0))
+        );
+
+        let mut disabled = blocked;
+        disabled.enabled = false;
+        let policy = RoutingPolicy {
+            default_action: RouteAction::ProxyAuto,
+            rules: vec![disabled, google],
+        };
+        assert_eq!(
+            policy.action_for("gemini.google.com"),
+            (RouteAction::ProxyIpv4Only, Some(1)),
+            "a disabled rule is skipped"
+        );
+    }
+
+    #[test]
+    fn google_preset_covers_the_required_domains_with_ipv4_only() {
+        let rules = RoutingRule::google_gemini_ipv4_rules(10);
+        let patterns: Vec<&str> = rules.iter().map(|rule| rule.pattern.as_str()).collect();
+        assert_eq!(
+            patterns,
+            vec![
+                "gemini.google.com",
+                "aistudio.google.com",
+                "generativelanguage.googleapis.com",
+                "bard.google.com",
+                "accounts.google.com",
+                "google.com",
+            ]
+        );
+        assert!(rules.iter().all(|rule| rule.enabled
+            && rule.action == RouteAction::ProxyIpv4Only
+            && rule.match_type == RuleMatchType::DomainSuffix));
+        assert_eq!(rules[0].id, 10);
+        assert_eq!(rules[5].id, 15);
+        assert!(
+            rules
+                .iter()
+                .any(|rule| rule.matches("generativelanguage.googleapis.com")
+                    && rule.name.contains("Google AI"))
+        );
+    }
+
+    #[test]
+    fn private_preset_sends_private_ranges_direct() {
+        let rules = RoutingRule::private_direct_rules(1);
+        assert!(
+            rules.iter().all(|rule| rule.action == RouteAction::Direct
+                && rule.match_type == RuleMatchType::IpCidr)
+        );
+        assert!(rules.iter().any(|rule| rule.matches("192.168.1.20")));
+        assert!(rules.iter().any(|rule| rule.matches("172.20.0.1")));
+        assert!(rules.iter().any(|rule| rule.matches("fd00::5")));
+        assert!(!rules.iter().any(|rule| rule.matches("8.8.8.8")));
+    }
+
+    #[test]
+    fn presets_merge_once_and_keep_user_rules() {
+        let mut state = AppState::new();
+        let custom = rule("203.0.113.0/24", RuleMatchType::IpCidr, RouteAction::Block);
+        let custom_id = custom.id;
+        state.save_routing_rule(custom);
+        assert_eq!(state.apply_google_gemini_preset(), 6);
+        assert_eq!(state.settings.routing_rules.len(), 7);
+        assert_eq!(
+            state.apply_google_gemini_preset(),
+            6,
+            "pressing the preset again must not duplicate its rules"
+        );
+        assert_eq!(state.settings.routing_rules.len(), 7);
+        assert!(
+            state
+                .settings
+                .routing_rules
+                .iter()
+                .any(|rule| rule.id == custom_id && rule.action == RouteAction::Block),
+            "a user rule survives both preset applications"
+        );
+        assert_eq!(state.apply_private_direct_preset(), 8);
+        assert_eq!(state.settings.routing_rules.len(), 15);
+        let ids: BTreeSet<u64> = state
+            .settings
+            .routing_rules
+            .iter()
+            .map(|rule| rule.id)
+            .collect();
+        assert_eq!(ids.len(), 15, "every rule keeps a unique id");
+    }
+
+    #[test]
+    fn routing_page_sits_between_profiles_and_tools() {
+        let position = |page: Page| {
+            Page::ALL
+                .iter()
+                .position(|candidate| *candidate == page)
+                .expect("every page is listed in the rail")
+        };
+        assert_eq!(position(Page::Routing), position(Page::Profiles) + 1);
+        assert_eq!(position(Page::Tools), position(Page::Routing) + 1);
+        assert_eq!(Page::Routing.label(), "Routing");
+        assert_eq!(Page::ALL.len(), 6);
+    }
+
+    #[test]
+    fn rules_can_be_reordered_toggled_and_deleted() {
+        let mut state = AppState::new();
+        state.apply_google_gemini_preset();
+        let first = state.settings.routing_rules[0].id;
+        state.move_routing_rule(0, 1);
+        assert_eq!(state.settings.routing_rules[1].id, first);
+        state.move_routing_rule(1, -1);
+        assert_eq!(state.settings.routing_rules[0].id, first);
+        state.move_routing_rule(0, -1);
+        assert_eq!(
+            state.settings.routing_rules[0].id, first,
+            "top has no way up"
+        );
+
+        state.set_routing_rule_enabled(first, false);
+        assert!(!state.settings.routing_rules[0].enabled);
+        let policy = RoutingPolicy::from_settings(&state.settings);
+        assert_eq!(
+            policy.action_for("gemini.google.com"),
+            (RouteAction::ProxyIpv4Only, Some(5)),
+            "the disabled rule is skipped and the google.com suffix rule takes over"
+        );
+
+        assert!(state.remove_routing_rule(first).is_some());
+        assert_eq!(state.settings.routing_rules.len(), 5);
+        assert!(state.remove_routing_rule(first).is_none());
+    }
+
+    #[test]
+    fn settings_json_without_routing_keys_migrates_to_no_rules() {
+        let settings: AppSettings = serde_json::from_value(serde_json::json!({
+            "save_sudo_password": false,
+            "local_socks_port": 18080,
+            "connection_mode": "tun",
+        }))
+        .expect("a schema 4 file without routing keys must load");
+        assert_eq!(settings.local_socks_port, 18080);
+        assert_eq!(settings.connection_mode, ConnectionMode::Tun);
+        assert!(settings.routing_rules.is_empty());
+        assert_eq!(settings.default_route_action, RouteAction::ProxyAuto);
+        assert!(RoutingPolicy::from_settings(&settings).is_passthrough());
+    }
+
+    #[test]
+    fn normalize_drops_unusable_routing_rules() {
+        let mut settings = AppSettings {
+            routing_rules: vec![
+                RoutingRule {
+                    pattern: String::from("  google.com  "),
+                    name: String::from("   "),
+                    match_type: RuleMatchType::DomainSuffix,
+                    action: RouteAction::ProxyIpv4Only,
+                    ..RoutingRule::default()
+                },
+                RoutingRule {
+                    pattern: String::from("10.0.0.0/99"),
+                    match_type: RuleMatchType::IpCidr,
+                    ..RoutingRule::default()
+                },
+                RoutingRule {
+                    pattern: String::from("   "),
+                    ..RoutingRule::default()
+                },
+                RoutingRule {
+                    pattern: String::from("10.0.0.0/8"),
+                    match_type: RuleMatchType::IpCidr,
+                    action: RouteAction::Direct,
+                    ..RoutingRule::default()
+                },
+            ],
+            ..AppSettings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.routing_rules.len(), 2);
+        assert_eq!(settings.routing_rules[0].pattern, "google.com");
+        assert_eq!(
+            settings.routing_rules[0].name, "google.com",
+            "a blank name falls back to the pattern"
+        );
+        assert_eq!(settings.routing_rules[1].pattern, "10.0.0.0/8");
+    }
+
+    #[test]
+    fn rule_editor_validates_patterns_and_keeps_ids() {
+        let mut editor = RoutingRuleEditor::adding();
+        editor.match_type = RuleMatchType::IpCidr;
+        editor.pattern = String::from("10.0.0.0/33");
+        assert!(editor.clone().into_rule(7).is_err());
+
+        editor.pattern = String::from("10.0.0.0/8");
+        let saved = editor.into_rule(7).expect("a valid CIDR must save");
+        assert_eq!(saved.id, 7);
+        assert_eq!(saved.name, "10.0.0.0/8");
+        assert!(saved.enabled);
+
+        let existing = RoutingRule {
+            id: 42,
+            enabled: false,
+            pattern: String::from("example.com"),
+            ..RoutingRule::default()
+        };
+        let edited = RoutingRuleEditor::editing(&existing)
+            .into_rule(7)
+            .expect("an edit keeps its own id");
+        assert_eq!(edited.id, 42);
+        assert!(!edited.enabled);
+
+        let mut blank = RoutingRuleEditor::adding();
+        blank.pattern = String::from("   ");
+        assert!(blank.into_rule(9).is_err());
+    }
+}

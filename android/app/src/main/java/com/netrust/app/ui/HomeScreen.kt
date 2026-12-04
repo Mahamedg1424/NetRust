@@ -1,0 +1,342 @@
+package com.netrust.app.ui
+
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** Home tab: glowing tunnel switch, live counters, active profile, ping test. */
+@Composable
+fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var profiles by remember { mutableStateOf(ProfileStore.all(context)) }
+    var selected by remember { mutableStateOf(ProfileStore.selected(context)) }
+    var menuExpanded by remember { mutableStateOf(false) }
+    var pinging by remember { mutableStateOf(false) }
+    var pingResult by remember { mutableStateOf<String?>(null) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Spacer(Modifier.height(16.dp))
+        Header(snapshot)
+        Spacer(Modifier.height(20.dp))
+        GlowPower(snapshot = snapshot, onToggle = onToggle)
+        Spacer(Modifier.height(10.dp))
+        Text(
+            text = statusTitle(snapshot),
+            fontSize = 20.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = statusColor(snapshot),
+        )
+        Text(
+            text = statusHint(snapshot),
+            fontSize = 12.sp,
+            color = NetRustMuted,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.padding(top = 4.dp),
+        )
+        Spacer(Modifier.height(24.dp))
+        StatsRow(snapshot)
+        Spacer(Modifier.height(20.dp))
+
+        Surface(color = NetRustSurface, shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = "ACTIVE PROFILE",
+                        fontSize = 10.sp,
+                        letterSpacing = 1.2.sp,
+                        color = NetRustMuted,
+                    )
+                    Text(
+                        text = selected?.name ?: "No profile selected",
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (selected == null) NetRustMuted else MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        text = selected?.latencyMs?.let { "Last latency $it ms" }
+                            ?: "Import a profile on the Profiles tab.",
+                        fontSize = 11.sp,
+                        color = NetRustMuted,
+                    )
+                }
+                Box {
+                    OutlinedButton(
+                        onClick = {
+                            profiles = ProfileStore.all(context)
+                            menuExpanded = true
+                        },
+                        enabled = profiles.isNotEmpty(),
+                    ) {
+                        Text("Change")
+                        Spacer(Modifier.width(2.dp))
+                        Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(18.dp))
+                    }
+                    DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                        profiles.forEach { profile ->
+                            DropdownMenuItem(
+                                text = { Text(profile.name) },
+                                onClick = {
+                                    ProfileStore.select(context, profile.id)
+                                    selected = profile
+                                    pingResult = null
+                                    menuExpanded = false
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+        OutlinedButton(
+            onClick = {
+                val profile = selected
+                if (profile == null) {
+                    pingResult = "Select a profile first."
+                } else {
+                    pinging = true
+                    pingResult = null
+                    scope.launch {
+                        try {
+                            val latency = withContext(Dispatchers.IO) {
+                                EngineHolder.engine().testProfilePing(profile.json)
+                            }
+                            ProfileStore.setLatency(context, profile.id, latency.toInt())
+                            selected = ProfileStore.selected(context)
+                            pingResult = "Latency: $latency ms"
+                        } catch (error: Exception) {
+                            pingResult = error.message ?: "Latency test failed."
+                        } finally {
+                            pinging = false
+                        }
+                    }
+                }
+            },
+            enabled = selected != null && !pinging,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            if (pinging) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = NetRustBlue,
+                )
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(if (pinging) "Testing…" else "Test profile latency")
+        }
+        pingResult?.let {
+            Text(
+                text = it,
+                fontSize = 12.sp,
+                color = NetRustMuted,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+        }
+        Spacer(Modifier.height(24.dp))
+    }
+}
+
+@Composable
+private fun Header(snapshot: VpnSnapshot) {
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("NetRust", fontSize = 26.sp, fontWeight = FontWeight.Bold)
+            Text("Fast, quiet, private", fontSize = 12.sp, color = NetRustMuted)
+        }
+        Surface(
+            color = statusColor(snapshot).copy(alpha = 0.16f),
+            shape = RoundedCornerShape(50),
+        ) {
+            Text(
+                text = snapshot.state.uppercase(),
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 1.sp,
+                color = statusColor(snapshot),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun GlowPower(snapshot: VpnSnapshot, onToggle: () -> Unit) {
+    val transition = rememberInfiniteTransition(label = "glow")
+    val pulse by transition.animateFloat(
+        initialValue = 0.45f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1800, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "glowAlpha",
+    )
+    val active = snapshot.connected || snapshot.busy
+    val accent = statusColor(snapshot)
+
+    Box(modifier = Modifier.size(248.dp), contentAlignment = Alignment.Center) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val radius = size.minDimension / 2f
+            val alpha = if (active) pulse else 0.28f
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(accent.copy(alpha = 0.45f * alpha), Color.Transparent),
+                    center = center,
+                    radius = radius,
+                ),
+                radius = radius,
+            )
+            drawCircle(color = accent.copy(alpha = 0.10f * alpha), radius = radius * 0.76f)
+        }
+        Box(
+            modifier = Modifier
+                .size(148.dp)
+                .clip(CircleShape)
+                .background(
+                    Brush.verticalGradient(
+                        listOf(NetRustSurfaceHigh, NetRustSurface),
+                    ),
+                )
+                .clickable(onClick = onToggle),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("⏻", fontSize = 44.sp, color = accent)
+                Text(
+                    text = if (snapshot.connected || snapshot.busy) "TAP TO STOP" else "TAP TO CONNECT",
+                    fontSize = 9.sp,
+                    letterSpacing = 1.sp,
+                    color = NetRustMuted,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatsRow(snapshot: VpnSnapshot) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        StatCard(
+            modifier = Modifier.weight(1f),
+            label = "UPLOAD",
+            arrow = "↑",
+            value = humanBytes(snapshot.bytesUp),
+            accent = NetRustBlue,
+        )
+        StatCard(
+            modifier = Modifier.weight(1f),
+            label = "DOWNLOAD",
+            arrow = "↓",
+            value = humanBytes(snapshot.bytesDown),
+            accent = NetRustOrange,
+        )
+    }
+}
+
+@Composable
+private fun StatCard(
+    modifier: Modifier,
+    label: String,
+    arrow: String,
+    value: String,
+    accent: Color,
+) {
+    Surface(color = NetRustSurface, shape = RoundedCornerShape(18.dp), modifier = modifier) {
+        Column(Modifier.padding(16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(arrow, fontSize = 15.sp, color = accent, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.width(6.dp))
+                Text(label, fontSize = 10.sp, letterSpacing = 1.2.sp, color = NetRustMuted)
+            }
+            Spacer(Modifier.height(8.dp))
+            Text(value, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+@Composable
+private fun statusColor(snapshot: VpnSnapshot): Color = when {
+    snapshot.connected -> NetRustBlue
+    snapshot.busy -> NetRustOrange
+    snapshot.failed -> MaterialTheme.colorScheme.error
+    else -> NetRustMuted
+}
+
+private fun statusTitle(snapshot: VpnSnapshot): String = when {
+    snapshot.connected -> "Protected"
+    snapshot.busy -> "Connecting…"
+    snapshot.failed -> "Connection error"
+    else -> "Disconnected"
+}
+
+private fun statusHint(snapshot: VpnSnapshot): String = when {
+    snapshot.connected -> "Traffic is routed through the tunnel."
+    snapshot.busy -> "Dialing the server and attaching the TUN device."
+    snapshot.failed -> "Open the notification or retry from here."
+    else -> "Tap the power button to start the tunnel."
+}

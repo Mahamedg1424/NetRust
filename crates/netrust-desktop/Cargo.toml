@@ -1,0 +1,48 @@
+[package]
+name = "netrust-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "NetRust desktop client: eframe/egui UI, tray, and the netrust binary"
+
+[[bin]]
+name = "netrust"
+path = "src/main.rs"
+
+[dependencies]
+netrust-core = { path = "../netrust-core", version = "0.27.0" }
+base64 = { workspace = true }
+# Matrix-only QR encoder for the profile export modal: the matrix is painted
+# directly with egui, so the QR path compiles no image codec. `image` below is
+# used only for the embedded application icon.
+qrcode = { version = "0.14", default-features = false }
+eframe = { version = "0.37", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "clipboard",
+    "x11",
+    "wayland",
+] }
+# Upstream egui-phosphor 0.14 targets egui 0.36. This maintained fork keeps the
+# same `egui_phosphor` API and fonts for egui 0.37.
+egui-phosphor = { version = "0.15", package = "egui-pop-phosphor", features = [
+    "regular",
+] }
+# Decode the embedded `icon.png` for the eframe window icon, the tray bitmap,
+# and the in-app brand texture. PNG is the only codec this app needs.
+image = { version = "0.25", default-features = false, features = ["png"] }
+tokio = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# StatusNotifierItem tray over D-Bus; works on KDE and on GNOME/Wayland with
+# an AppIndicator host extension.
+ksni = { version = "0.2", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+# Native Win32 notification-area icon.
+tray-icon = "0.19"
+
+[build-dependencies]
+# Build-time PNG decode and resize to generate the multi-size Windows .ico.
+image = { version = "0.25", default-features = false, features = ["png"] }

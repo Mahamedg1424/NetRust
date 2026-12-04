@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">NetRust</string>
+    <string name="vpn_channel_name">VPN status</string>
+    <string name="vpn_channel_description">Connection state and live transfer speed</string>
+    <string name="notification_disconnect">Disconnect</string>
+    <string name="no_profile_selected">Import and select a profile before connecting.</string>
+    <string name="vpn_permission_denied">Android VPN permission was denied.</string>
+    <string name="vpn_start_failed">Could not start the VPN service.</string>
+</resources>

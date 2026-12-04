@@ -1,0 +1,93 @@
+[package]
+name = "netrust-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "NetRust engine: protocols, tunneling, routing, and platform networking"
+
+[lib]
+name = "netrust_core"
+
+[dependencies]
+async-trait = "0.1"
+base64 = { workspace = true }
+meow-common = "0.30"
+meow-proxy = { version = "0.30", default-features = false, features = [
+    "vless",
+    "vless-vision",
+    "mux",
+    "ss",
+    "trojan",
+    "vmess",
+] }
+meow-transport = { version = "0.30", default-features = false, features = [
+    "grpc",
+    "h2",
+    "tls",
+    "ws",
+    "reality",
+] }
+percent-encoding = "2.3"
+# Native QUIC + TLS for the Slipstream tunnel. The `ring` crypto provider is
+# shared with `russh`, so the engine keeps a single TLS/QUIC crypto backend.
+quinn = { version = "0.11", default-features = false, features = [
+    "runtime-tokio",
+    "rustls-ring",
+] }
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+] }
+rustls-native-certs = "0.8"
+russh-extra = { version = "0.1", default-features = false, features = [
+    "client",
+    "known-hosts",
+    "tunnel",
+    "ring",
+] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha1 = "0.10"
+sha2 = "0.10"
+tun = { version = "0.8.14", default-features = false, features = ["async"] }
+tun2proxy = { version = "0.8.7", default-features = false }
+tokio = { workspace = true }
+url = "2.5"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinInet",
+    "Win32_Networking_WinSock",
+    "Win32_System_Registry",
+] }
+
+# Real upstream Slipstream engine (picoquic + picotls) for the DNS tunnel, on
+# both supported desktop platforms. Windows links the same engine against a
+# MinGW-built shared OpenSSL; the quinn fallback remains for other targets
+# such as Android.
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+slipstream_upstream = { package = "slipstream-client", path = "../../vendor/slipstream-rust/crates/slipstream-client" }
+slipstream-core = { path = "../../vendor/slipstream-rust/crates/slipstream-core" }
+slipstream-ffi = { path = "../../vendor/slipstream-rust/crates/slipstream-ffi", features = [
+    "picoquic-minimal-build",
+] }
+# Forward the engine's own tracing events (DNS resolver selection, QUIC
+# connection state, per-stream resets) into the profile's UI log sink. Both
+# crates already reach the engine targets through `slipstream-client`.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "registry",
+    "std",
+] }
+
+[dev-dependencies]
+# Local HTTP/2 server used to assert the gRPC outbound request headers without
+# reaching the network.
+h2 = "0.4"
+http = "1"

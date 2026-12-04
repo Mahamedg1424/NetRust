@@ -1,57 +1,26 @@
-[package]
-name = "netrust"
-version = "0.22.0"
+[workspace]
+resolver = "2"
+members = ["crates/netrust-core", "crates/netrust-desktop", "crates/netrust-ffi"]
+# Vendored patches and the MTU-patched QUIC fork are path dependencies, not
+# workspace members: they are built only through the root `[patch]` table.
+exclude = [
+    "crates/quinn-proto",
+    "vendor/slipstream-rust/crates/slipstream-core",
+    "vendor/slipstream-rust/crates/slipstream-ffi",
+    "vendor/slipstream-rust/crates/slipstream-client",
+    "vendor/slipstream-rust/crates/slipstream-dns",
+]
+
+[workspace.package]
+version = "0.27.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Cross-platform desktop network client for Linux and Windows"
 publish = false
 
-[dependencies]
-async-trait = "0.1"
+[workspace.dependencies]
 base64 = "0.22"
-meow-common = "0.30"
-meow-proxy = { version = "0.30", default-features = false, features = [
-    "vless",
-    "vless-vision",
-    "mux",
-    "ss",
-    "trojan",
-    "vmess",
-] }
-meow-transport = { version = "0.30", default-features = false, features = [
-    "grpc",
-    "h2",
-    "tls",
-    "ws",
-    "reality",
-] }
-percent-encoding = "2.3"
-# Matrix-only QR encoder for the profile export modal. No image codec is
-# compiled: the matrix is painted directly with egui.
-qrcode = { version = "0.14", default-features = false }
-russh-extra = { version = "0.1", default-features = false, features = [
-    "client",
-    "known-hosts",
-    "tunnel",
-    "ring",
-] }
-eframe = { version = "0.37", default-features = false, features = [
-    "glow",
-    "default_fonts",
-    "clipboard",
-    "x11",
-    "wayland",
-] }
-# Upstream egui-phosphor 0.14 targets egui 0.36. This maintained fork keeps the
-# same `egui_phosphor` API and fonts for egui 0.37.
-egui-phosphor = { version = "0.15", package = "egui-pop-phosphor", features = [
-    "regular",
-] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha1 = "0.10"
-tun = { version = "0.8.14", default-features = false, features = ["async"] }
-tun2proxy = { version = "0.8.7", default-features = false }
 tokio = { version = "1.54", features = [
     "rt",
     "rt-multi-thread",
@@ -63,30 +32,21 @@ tokio = { version = "1.54", features = [
     "macros",
     "process",
 ] }
-url = "2.5"
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-# StatusNotifierItem tray over D-Bus; works on KDE and on GNOME/Wayland with
-# an AppIndicator host extension.
-ksni = { version = "0.2", default-features = false }
-
-[target.'cfg(windows)'.dependencies]
-# Native Win32 notification-area icon.
-tray-icon = "0.19"
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_NetworkManagement_IpHelper",
-    "Win32_Networking_WinInet",
-    "Win32_System_Registry",
-] }
 
 [patch.crates-io]
+# meow-transport hard-codes the gRPC HTTP/2 request headers and does not send a
+# `user-agent`, so Cloudflare fronts answer 403 to VLESS/Xray gRPC streams. The
+# vendored copy only adds grpc-go's `user-agent` (and its public constant) to the
+# request; everything else is the 0.30.0 release, unmodified.
+meow-transport = { path = "vendor/meow-transport" }
 # ipstack 1.0.1's build script looks for a `wintun` crate that is not in
 # tun2proxy's graph. The vendored copy only drops that example-only copy step.
 ipstack = { path = "vendor/ipstack" }
+# quinn-proto floors QUIC Initial datagrams at 1200 bytes, which cannot fit a
+# 253-byte DNS QNAME. The vendored copy lets a session that explicitly asks for
+# a small `initial_mtu`/`min_mtu` (Slipstream's DNS tunnel) go down to 120 bytes;
+# the default stays 1200 for ordinary QUIC.
+quinn-proto = { path = "crates/quinn-proto" }
 
 [profile.dev]
 debug = 0

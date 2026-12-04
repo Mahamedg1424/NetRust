@@ -1,0 +1,29 @@
+[package]
+name = "netrust-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "UniFFI bridge exposing the NetRust engine to Android hosts"
+
+[lib]
+name = "netrust_ffi"
+# `cdylib` is the JNI-loadable library; `lib` keeps host `cargo test` working.
+crate-type = ["cdylib", "lib"]
+
+[dependencies]
+netrust-core = { path = "../netrust-core" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = "2"
+tokio = { workspace = true }
+uniffi = "0.33"
+
+[features]
+# Enables the `uniffi-bindgen` binary used by android/build-rust.sh.
+cli = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["cli"]
