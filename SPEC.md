@@ -1601,12 +1601,16 @@ Release CI additionally checks dependency advisories and licenses.
 (touching `crates/**`, `vendor/**`, the workspace manifests, or `release_builds/wintun.dll`) and on
 manual dispatch. Both jobs remove the checkout's host-specific `.cargo/config.toml` before building.
 `build-linux` installs `libssl-dev`, `libdbus-1-dev` (the D-Bus backend of the Linux
-`ksni` tray), CMake, libclang, and the X11/Wayland headers, resolves
-`openssl-sys` against the shared system OpenSSL 3 (ahead of BoringSSL's static search path), and
-uploads `netrust-desktop-linux-x86_64` containing `netrust`, `SPEC.md`, and the bundled
-`libssl.so.3`/`libcrypto.so.3` that the `$ORIGIN` runpath loads. `build-windows` builds with the
-MSVC toolchain, installs dynamic OpenSSL from vcpkg, provides MinGW `windres` so the icon and the
-`requireAdministrator` manifest are embedded, and uploads `netrust-desktop-windows-x86_64` with
+`ksni` tray), CMake, libclang, and the X11/Wayland headers. It then creates a shared-only
+OpenSSL link directory and a synthetic prefix (`lib`/`lib64` point at that directory, `include`
+at `/usr/include`) so every `-L` path seen by rustc is free of static archives: `openssl-sys`'
+dynamic `-lssl` finds the system OpenSSL 3 `.so`, while `boring-sys`' static lookup still
+resolves its own `libssl.a`/`libcrypto.a`. The artifact `netrust-desktop-linux-x86_64` contains
+`netrust`, `SPEC.md`, and the bundled `libssl.so.3`/`libcrypto.so.3` that the `$ORIGIN` runpath
+loads. `build-windows` builds with the
+MSVC toolchain, installs dynamic OpenSSL from vcpkg (its `libssl.lib`/`libcrypto.lib` names do not
+collide with BoringSSL's static `ssl.lib`/`crypto.lib`), provides MinGW `windres` so the icon and
+the `requireAdministrator` manifest are embedded, and uploads `netrust-desktop-windows-x86_64` with
 `netrust.exe`, `wintun.dll` (resolved next to the executable by the TUN backend), the OpenSSL
 runtime DLLs, and `SPEC.md`.
 No `unsafe` is allowed without a `// SAFETY:` comment and a safe abstraction at the module

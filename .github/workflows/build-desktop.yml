@@ -63,16 +63,50 @@ jobs:
         with:
           shared-key: desktop-linux
 
-      - name: Build netrust desktop (release)
-        # Rustflags make the linker resolve openssl-sys' `-lssl` against the
-        # shared system OpenSSL before BoringSSL's static library directory.
+      - name: Prepare shared-only OpenSSL link directory
+        # rustc resolves boring-sys' `-l static=ssl` against command-line -L
+        # paths before the crate's own search directories. A link directory
+        # holding only shared-library symlinks therefore keeps the static
+        # lookup on BoringSSL's libssl.a/libcrypto.a, while openssl-sys'
+        # dynamic -lssl resolves to the system OpenSSL 3 .so first.
+        run: |
+          set -euo pipefail
+          link_dir="$GITHUB_WORKSPACE/target/openssl-link"
+          prefix="$GITHUB_WORKSPACE/target/openssl-prefix"
+          mkdir -p "$link_dir" "$prefix"
+          libssl="$(ldconfig -p | awk '/libssl\.so\.3 /{print $NF; exit}')"
+          libcrypto="$(ldconfig -p | awk '/libcrypto\.so\.3 /{print $NF; exit}')"
+          if [ -z "$libssl" ] || [ -z "$libcrypto" ]; then
+            echo "OpenSSL 3 shared libraries were not found" >&2
+            exit 1
+          fi
+          ln -sfn "$libssl" "$link_dir/libssl.so"
+          ln -sfn "$libcrypto" "$link_dir/libcrypto.so"
+          # A synthetic prefix keeps every -L directory added by
+          # slipstream-ffi/openssl-sys free of static archives. Pointing
+          # OPENSSL_ROOT_DIR at the multiarch install instead would add
+          # /usr/lib/x86_64-linux-gnu, whose libssl.a would shadow
+          # BoringSSL's archive during boring-sys' static lookup.
+          ln -sfn /usr/include "$prefix/include"
+          ln -sfn "$link_dir" "$prefix/lib"
+          ln -sfn "$link_dir" "$prefix/lib64"
+          {
+            echo "OPENSSL_ROOT_DIR=$prefix"
+            echo "OPENSSL_INCLUDE_DIR=$prefix/include"
+            echo "OPENSSL_LIB_DIR=$link_dir"
+            echo "OPENSSL_NO_VENDOR=1"
+            echo "OPENSSL_NO_PKG_CONFIG=1"
+          } >> "$GITHUB_ENV"
 
-        # `static=ssl` from boring-sys cannot match a shared .so, so BoringSSL
-        # still resolves from its own search path. `$ORIGIN` lets the bundled
-        # libssl.so.3/libcrypto.so.3 next to the binary satisfy the runtime
-        # dependency on machines that do not ship OpenSSL 3.
+      - name: Build netrust desktop (release)
+        # The shared-only link directory must precede every crate's native
+        # search path: openssl-sys' dynamic -lssl then finds the system
+        # OpenSSL 3 .so, while boring-sys' static -lssl cannot match a .so
+        # and still resolves BoringSSL's own libssl.a. `$ORIGIN` lets the
+        # bundled libssl.so.3/libcrypto.so.3 next to the binary satisfy the
+        # runtime dependency on machines that do not ship OpenSSL 3.
         env:
-          RUSTFLAGS: "-L native=/usr/lib/x86_64-linux-gnu -C link-arg=-Wl,-rpath,$ORIGIN"
+          RUSTFLAGS: "-L native=${{ github.workspace }}/target/openssl-link -C link-arg=-L${{ github.workspace }}/target/openssl-link -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-Wl,-rpath-link,${{ github.workspace }}/target/openssl-link"
         run: cargo build --release -p netrust-desktop --locked
 
       - name: Stage release
@@ -148,9 +182,10 @@ jobs:
           Split-Path -Parent $windresPath | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Install OpenSSL (vcpkg, dynamic)
-        # picoquic and openssl-sys need one shared OpenSSL for the MSVC build:
-        # static OpenSSL would collide with the statically linked BoringSSL,
-        # while the vcpkg import libraries keep the two symbol sets separate.
+        # picoquic and openssl-sys need one shared OpenSSL for the MSVC build.
+        # MSVC keeps the two libraries distinct (openssl-sys links imported
+        # `libssl.lib`/`libcrypto.lib`, boring-sys the static `ssl.lib`/
+        # `crypto.lib`), so OPENSSL_STATIC=0 cannot shadow BoringSSL's names.
         shell: pwsh
         run: |
           $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
