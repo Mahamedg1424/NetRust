@@ -58,7 +58,11 @@ class MainActivity : ComponentActivity() {
 
     private fun toggleVpn(snapshot: VpnSnapshot) {
         when {
-            snapshot.connected || snapshot.busy -> stopTunnel()
+            // Stop whenever the tunnel may be up or still being built.
+            // "reconnecting" and "error" can still own a running engine, so
+            // sending a start there would strand the tunnel instead of ending
+            // it. `isRunning` covers the gap while the service is winding down.
+            snapshot.active || NetRustVpnService.isRunning -> stopTunnel()
             ProfileStore.selected(this) == null -> toast(getString(R.string.no_profile_selected))
             else -> requestVpnConsent()
         }

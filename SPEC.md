@@ -352,14 +352,18 @@ adds no dependency to the core or desktop crates. Exported surface:
   against the core limits. `test_profile_ping` measures the profile directly through the
   protected connector, because Android's local listener answers HTTP `CONNECT` with 502.
 - Flat error enum `FfiError` (`InvalidProfile`, `InvalidRouting`, `InvalidArgument`,
-  `AlreadyRunning`, `Engine`, `Tun`, `Timeout`, `Unsupported`, `Probe`). Messages never include
-  profile URIs, UUIDs, keys, or passwords. Parsing runs inside `catch_unwind`, so malformed
-  clipboard input becomes `InvalidProfile` rather than unwinding through the JNI frame.
+  `AlreadyRunning`, `Cancelled`, `Engine`, `Tun`, `Timeout`, `Unsupported`, `Probe`). Messages
+  never include profile URIs, UUIDs, keys, or passwords. Parsing runs inside `catch_unwind`, so
+  malformed clipboard input becomes `InvalidProfile` rather than unwinding through the JNI frame.
 
-Concurrency contract: `NetRustEngine` is `Send + Sync`; start and stop serialize on a lifecycle
-mutex, and at most one `Session` exists. A session owns the event-pump thread, the TUN watcher
-task, and a dedicated two-worker Tokio runtime for tun2proxy. `stop_vpn` is idempotent, signals
-the pump, waits up to 8 s for the TUN task, and reports `disconnected`. A start that fails
+Concurrency contract: `NetRustEngine` is `Send + Sync`; session publication and removal
+serialize on a lifecycle mutex, and at most one `Session` exists. A session owns the event-pump
+thread, the TUN watcher task, and a dedicated two-worker Tokio runtime for tun2proxy. `stop_vpn`
+is idempotent and publishes its request before taking any lock: the pump is signalled, the TUN
+task gets up to 8 s, and `disconnected` is reported. A start that is still dialing observes the
+same request on every 80 ms event poll, closes its descriptor/listener, and returns `Cancelled`
+instead of publishing a session; `stop_vpn` never waits on that startup, so a hung connect
+cannot keep the Android service from removing its foreground notification. A start that fails
 before the session is published rolls back its listener, task, and descriptor, so a retry is
 safe. `start_vpn` returns `Unsupported` on non-Android hosts; the host test suite therefore
 covers normalization, routing validation, protector installation, idempotent stop, and argument

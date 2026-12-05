@@ -16,11 +16,14 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 
 private data class Tab(val label: String, val icon: androidx.compose.ui.graphics.vector.ImageVector)
 
@@ -37,32 +40,36 @@ private val tabs = listOf(
 fun NetRustApp(snapshot: VpnSnapshot, onToggle: () -> Unit) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        bottomBar = {
-            NavigationBar(containerColor = NetRustSurface) {
-                tabs.forEachIndexed { index, tab ->
-                    NavigationBarItem(
-                        selected = selectedTab == index,
-                        onClick = { selectedTab = index },
-                        icon = { Icon(tab.icon, contentDescription = tab.label) },
-                        label = { Text(tab.label) },
-                    )
+    // The UI is English-only: pin the layout direction so punctuation,
+    // navigation order, and labels never mirror on an Arabic-locale device.
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Scaffold(
+            containerColor = MaterialTheme.colorScheme.background,
+            bottomBar = {
+                NavigationBar(containerColor = NetRustSurface) {
+                    tabs.forEachIndexed { index, tab ->
+                        NavigationBarItem(
+                            selected = selectedTab == index,
+                            onClick = { selectedTab = index },
+                            icon = { Icon(tab.icon, contentDescription = tab.label) },
+                            label = { Text(tab.label) },
+                        )
+                    }
                 }
-            }
-        },
-    ) { innerPadding ->
-        Box(
-            Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
-            when (selectedTab) {
-                0 -> HomeScreen(snapshot = snapshot, onToggle = onToggle)
-                1 -> ProfilesScreen()
-                2 -> RoutingScreen()
-                3 -> LogsScreen()
-                else -> SettingsScreen()
+            },
+        ) { innerPadding ->
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                when (selectedTab) {
+                    0 -> HomeScreen(snapshot = snapshot, onToggle = onToggle)
+                    1 -> ProfilesScreen()
+                    2 -> RoutingScreen()
+                    3 -> LogsScreen()
+                    else -> SettingsScreen()
+                }
             }
         }
     }

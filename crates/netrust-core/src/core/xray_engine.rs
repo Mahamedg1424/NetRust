@@ -30,6 +30,7 @@ use meow_transport::grpc::{GrpcConfig, GrpcLayer};
 use meow_transport::h2::{H2Config, H2Layer};
 use meow_transport::tls::{RealityConfig, TlsConfig, TlsLayer};
 use meow_transport::ws::{WsConfig, WsLayer};
+use percent_encoding::percent_decode_str;
 use sha1::{Digest, Sha1};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
@@ -3083,8 +3084,16 @@ fn parse_alpn(raw: &str) -> Result<Vec<String>, String> {
         .collect()
 }
 
+/// Normalize the HTTP request path for WebSocket-style transports.
+///
+/// Importers are inconsistent: a plain share link carries `path=%2Fasta`,
+/// which the URI query parser already decodes once, while a double-encoded
+/// link (`%252Fasta`) used to leave the literal `%2F` in the stored profile
+/// and made the WebSocket Upgrade request a 404. Decoding again here heals
+/// profiles saved before that fix; well-formed paths pass through unchanged.
 fn normalize_ws_path(raw: &str) -> String {
-    let path = raw.trim();
+    let decoded = percent_decode_str(raw).decode_utf8_lossy();
+    let path = decoded.trim();
     if path.is_empty() {
         String::from("/")
     } else if path.starts_with('/') {
@@ -3473,6 +3482,17 @@ mod tests {
         profile.credential = "a".repeat(31);
         let error = build_connector(&profile, None).err().expect("31-byte id");
         assert!(error.contains("30 bytes or less"));
+    }
+
+    #[test]
+    fn websocket_path_percent_escapes_are_decoded() {
+        // A share link can arrive percent-encoded twice (`%252Fasta`); the
+        // stored profile must still request `/asta`, not the literal `%2Fasta`.
+        assert_eq!(normalize_ws_path("%2Fasta"), "/asta");
+        assert_eq!(normalize_ws_path("%2Fws%3Fed%3D2048"), "/ws?ed=2048");
+        assert_eq!(normalize_ws_path("/asta"), "/asta");
+        assert_eq!(normalize_ws_path("asta"), "/asta");
+        assert_eq!(normalize_ws_path(""), "/");
     }
 
     #[test]

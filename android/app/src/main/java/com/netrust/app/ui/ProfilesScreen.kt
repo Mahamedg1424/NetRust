@@ -51,6 +51,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -375,51 +376,63 @@ private fun ProfileCard(
         border = if (selected) BorderStroke(1.dp, NetRustBlue.copy(alpha = 0.65f)) else null,
         modifier = Modifier.fillMaxWidth().clickable(onClick = onSelect),
     ) {
-        Row(
+        Column(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = profile.name,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                    )
-                    if (selected) {
-                        Spacer(Modifier.width(8.dp))
-                        Surface(color = NetRustBlue, shape = RoundedCornerShape(50)) {
-                            Text(
-                                text = "ACTIVE",
-                                fontSize = 8.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onPrimary,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                            )
-                        }
+            // Identity row: the name keeps the remaining width so the ACTIVE
+            // pill stays on one line, and the subtitle sits directly below it.
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = profile.name,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (selected) {
+                    Spacer(Modifier.width(8.dp))
+                    Surface(color = NetRustBlue, shape = RoundedCornerShape(50)) {
+                        Text(
+                            text = "ACTIVE",
+                            fontSize = 8.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            softWrap = false,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                        )
                     }
                 }
-                Text(
-                    text = ltr(profileSubtitle(profile)),
-                    fontSize = 11.sp,
-                    color = NetRustMuted,
-                    maxLines = 1,
-                )
             }
-            LatencyBadge(profile.latencyMs)
-            IconButton(onClick = onPing, enabled = !busy) {
-                Icon(Icons.Default.Refresh, contentDescription = "Test latency", tint = NetRustMuted)
-            }
-            IconButton(onClick = onEdit, enabled = !busy) {
-                Icon(Icons.Default.Edit, contentDescription = "Edit ${profile.name}", tint = NetRustMuted)
-            }
-            IconButton(onClick = onDelete, enabled = !busy) {
-                Icon(
-                    Icons.Default.Delete,
-                    contentDescription = "Delete ${profile.name}",
-                    tint = NetRustMuted,
-                )
+            Text(
+                text = ltr(profileSubtitle(profile)),
+                fontSize = 11.sp,
+                color = NetRustMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            // Actions row: latency on the left, management icons on the right.
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LatencyBadge(profile.latencyMs)
+                Spacer(Modifier.weight(1f))
+                IconButton(onClick = onPing, enabled = !busy) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Test latency", tint = NetRustMuted)
+                }
+                IconButton(onClick = onEdit, enabled = !busy) {
+                    Icon(Icons.Default.Edit, contentDescription = "Edit ${profile.name}", tint = NetRustMuted)
+                }
+                IconButton(onClick = onDelete, enabled = !busy) {
+                    Icon(
+                        Icons.Default.Delete,
+                        contentDescription = "Delete ${profile.name}",
+                        tint = NetRustMuted,
+                    )
+                }
             }
         }
     }
@@ -474,7 +487,7 @@ private fun ProfileEditDialog(
         title = { Text("Edit profile") },
         text = {
             Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()).imePadding(),
+                modifier = Modifier.verticalScroll(rememberScrollState()).imePadding().padding(top = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {

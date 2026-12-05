@@ -21,6 +21,7 @@ import com.netrust.app.ui.humanRate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -29,6 +30,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.netrust_ffi.AndroidVpnHost
 import uniffi.netrust_ffi.FfiException
 
@@ -55,6 +57,13 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
         private const val MAX_RECONNECT_ATTEMPTS = 5
         private const val MAX_RECONNECT_DELAY_MS = 30_000L
+
+        /**
+         * Upper bound for the engine teardown during a user-visible disconnect.
+         * A stuck native socket must never keep the notification and the system
+         * VPN icon alive; the service always finishes its stop inside this cap.
+         */
+        private const val STOP_TIMEOUT_MS = 2_500L
 
         /** Engine log fragments that mean a retry cannot succeed. */
         private val FATAL_LOG_MARKERS = arrayOf(
@@ -265,20 +274,31 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                         startedHere = true
                         engineStarted = true
                     } catch (error: FfiException) {
+                        // A stop that landed during the dial shows up as a
+                        // cancellation; the stop path already owns the UI.
+                        if (token != sessionToken) return@launch
                         fail(error.message ?: "The engine could not start the tunnel.")
                         return@launch
                     } catch (error: Throwable) {
+                        if (token != sessionToken) return@launch
                         fail(describeThrowable(error))
                         return@launch
                     }
                 }
 
                 // A stop or a newer start may have landed while the engine was
-                // starting. Only tear down the session this attempt owns.
+                // starting. Only tear down the session this attempt owns, but
+                // always do so after a stop: the stop path may already have
+                // returned while this dial was still in flight.
                 if (!isActive) {
-                    engineMutex.withLock {
-                        if (startedHere && token == sessionToken) {
-                            stopEngine()
+                    // The coroutine is cancelled here, so a plain suspension
+                    // would throw before cleanup runs; NonCancellable keeps the
+                    // engine teardown reachable.
+                    withContext(NonCancellable) {
+                        engineMutex.withLock {
+                            if (startedHere && (token == sessionToken || stopping)) {
+                                stopEngine()
+                            }
                         }
                     }
                     return@launch
@@ -300,20 +320,35 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     }
 
     private fun stopVpn() {
+        // Publish the stop before touching the engine: every stale coroutine
+        // observes the new token, and the UI reflects the disconnect
+        // immediately instead of waiting for the tunnel teardown.
         val token = ++sessionToken
         stopping = true
         reconnectJob?.cancel()
         connectJob?.cancel()
         isRunning = false
+        NetRustState.reset()
         scope.launch {
-            engineMutex.withLock {
-                // A newer start may already own the engine; only stop our session.
+            withTimeoutOrNull(STOP_TIMEOUT_MS) {
+                // Signal Rust outside [engineMutex] first. A start that is
+                // already dialing holds that mutex for up to 25 s and cannot be
+                // cancelled cooperatively, but the engine observes this request
+                // within one event poll and tears its half-built session down.
                 if (token == sessionToken) {
-                    stopEngine()
+                    runCatching { EngineHolder.active()?.stopVpn() }
+                }
+                engineMutex.withLock {
+                    // A newer start may already own the engine; only stop the
+                    // session this token belongs to.
+                    if (token == sessionToken) {
+                        stopEngine()
+                    }
                 }
             }
-            if (token != sessionToken) return@launch
-            NetRustState.reset()
+            // The notification and the service always go away, even when the
+            // engine did not acknowledge in time, so Android removes the VPN
+            // key icon without requiring a Force Stop.
             withContext(Dispatchers.Main) {
                 stopForeground(Service.STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -386,6 +421,13 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         scope.cancel()
         isRunning = false
         NetRustState.reset()
+        // `onDestroy` can run before a queued stop reached the engine, or
+        // because the system destroyed the service while a session was still
+        // live. A detached scope keeps this teardown alive after [scope] is
+        // cancelled, and `stopVpn` is idempotent.
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching { EngineHolder.active()?.stopVpn() }
+        }
         super.onDestroy()
     }
 
@@ -403,6 +445,13 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     }
 
     override fun onStats(bytesUp: ULong, bytesDown: ULong, state: String) {
+        // The stop path already told the UI "disconnected". Late callbacks from
+        // the session being torn down must not flip it back to "connected" or
+        // restart the reconnect loop while the service is leaving.
+        if (stopping) {
+            isRunning = false
+            return
+        }
         NetRustState.stats(bytesUp, bytesDown, state)
         when (state) {
             "connected" -> {

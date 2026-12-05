@@ -85,6 +85,12 @@ pub enum FfiError {
     /// A session is already active; call `stop_vpn` first.
     #[error("the VPN bridge is already running")]
     AlreadyRunning,
+    /// A stop request cancelled the startup before it published a session.
+    #[error("cancelled: {message}")]
+    Cancelled {
+        /// Human-readable detail.
+        message: String,
+    },
     /// The engine rejected or failed the connection.
     #[error("engine error: {message}")]
     Engine {
@@ -131,8 +137,16 @@ impl SocketProtector for HostProtector {
 pub struct NetRustEngine {
     host: Arc<dyn AndroidVpnHost>,
     session: Mutex<Option<Session>>,
-    /// Serializes start/stop so the Android service cannot race itself.
+    /// Serializes session publication and removal so start/stop cannot race.
     lifecycle: Mutex<()>,
+    /// Published by [`NetRustEngine::stop_vpn`] before it waits for anything,
+    /// so a startup that is still dialing observes it and tears itself down
+    /// instead of publishing a tunnel the host already stopped.
+    stop_requested: AtomicBool,
+    /// Set while [`NetRustEngine::start_vpn_with_mtu`] is dialing so two starts
+    /// cannot own the engine; a stop publishes `stop_requested` instead of
+    /// waiting on such a startup.
+    starting: AtomicBool,
     /// Loopback port of the active mixed listener, `0` while stopped.
     active_port: AtomicU32,
 }
@@ -150,6 +164,29 @@ struct Session {
     tun_stop: Option<oneshot::Sender<()>>,
     tun_task: Option<TaskJoinHandle<()>>,
     runtime: Option<Runtime>,
+}
+
+impl Session {
+    /// Signal the bridge, bound the TUN teardown, and join the event pump.
+    ///
+    /// The eight-second cap mirrors [`TUN_STOP_TIMEOUT`]: a wedged socket in
+    /// the engine must never keep the Android service from finishing a stop.
+    fn shut_down(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.block_on(async {
+                if let Some(stop) = self.tun_stop.take() {
+                    let _ = stop.send(());
+                }
+                if let Some(task) = self.tun_task.take() {
+                    let _ = tokio::time::timeout(TUN_STOP_TIMEOUT, task).await;
+                }
+            });
+        }
+        self.pump_stop.store(true, Ordering::Release);
+        if let Some(pump) = self.pump.take() {
+            let _ = pump.join();
+        }
+    }
 }
 
 #[uniffi::export]
@@ -177,6 +214,8 @@ impl NetRustEngine {
             host,
             session: Mutex::new(None),
             lifecycle: Mutex::new(()),
+            stop_requested: AtomicBool::new(false),
+            starting: AtomicBool::new(false),
             active_port: AtomicU32::new(0),
         })
     }
@@ -255,10 +294,20 @@ impl NetRustEngine {
         let routing = parse_routing(&routing_json)?;
         let dns = parse_dns(&dns_server)?;
 
-        let _lifecycle = self
-            .lifecycle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A new start supersedes an earlier stop request, but only once it owns
+        // the engine: clearing the flag before winning `starting` would revive a
+        // concurrent startup that a stop already cancelled. `starting` rejects
+        // overlapping starts, so only one dialing attempt owns the engine; a
+        // stop that lands mid-dial is observed by `begin_session` and tears that
+        // attempt down instead of publishing a tunnel the user stopped.
+        if self.starting.swap(true, Ordering::AcqRel) {
+            return Err(FfiError::AlreadyRunning);
+        }
+        // Clears `starting` on every return path below.
+        let _starting = StartingGuard {
+            flag: &self.starting,
+        };
+        self.stop_requested.store(false, Ordering::Release);
         if self
             .session
             .lock()
@@ -280,19 +329,41 @@ impl NetRustEngine {
 
     /// Stop the TUN bridge and the engine, then report `disconnected`.
     ///
+    /// The request is published before waiting for any lock, so a
+    /// [`Self::start_vpn_with_mtu`] that is still dialing aborts and cleans up
+    /// instead of publishing a session after the host already stopped the
+    /// service. This method never waits for such a startup to finish: it
+    /// returns as soon as any already-committed session is torn down.
+    ///
     /// Idempotent: calling it with no active session is a no-op.
     pub fn stop_vpn(&self) {
-        let _lifecycle = self
-            .lifecycle
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let session = self
-            .session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        self.active_port.store(0, Ordering::Release);
+        // Publish the request first: the Android service has already told the
+        // user the tunnel is going away, and a dialing start must lose.
+        self.stop_requested.store(true, Ordering::Release);
+        let session = {
+            let _lifecycle = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A newer start may have cleared the request after this stop was
+            // issued; the stop is then stale and must not remove a fresh
+            // session.
+            if self.stop_requested.load(Ordering::Acquire) {
+                let session = self
+                    .session
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                self.active_port.store(0, Ordering::Release);
+                session
+            } else {
+                None
+            }
+        };
         let Some(mut session) = session else {
+            // A startup that is still dialing observes `stop_requested` and
+            // tears itself down. Waiting for it here would reintroduce the
+            // hanging disconnect this method exists to prevent.
             return;
         };
 
@@ -301,20 +372,7 @@ impl NetRustEngine {
             String::from("CORE"),
             String::from("Stopping the NetRust VPN bridge."),
         );
-        if let Some(runtime) = session.runtime.take() {
-            runtime.block_on(async {
-                if let Some(stop) = session.tun_stop.take() {
-                    let _ = stop.send(());
-                }
-                if let Some(task) = session.tun_task.take() {
-                    let _ = tokio::time::timeout(TUN_STOP_TIMEOUT, task).await;
-                }
-            });
-        }
-        session.pump_stop.store(true, Ordering::Release);
-        if let Some(pump) = session.pump.take() {
-            let _ = pump.join();
-        }
+        session.shut_down();
         self.host.on_stats(0, 0, String::from("disconnected"));
     }
 
@@ -406,7 +464,11 @@ impl NetRustEngine {
                 message: String::from("the engine rejected the profile before dialing"),
             });
         }
-        let engine = await_connected(engine, &self.host)?;
+        let mut engine = await_connected(engine, &self.host, &self.stop_requested)?;
+        if self.stop_requested.load(Ordering::Acquire) {
+            engine.shutdown();
+            return Err(cancelled_startup());
+        }
 
         let pump_stop = Arc::new(AtomicBool::new(false));
         let pump_host = Arc::clone(&self.host);
@@ -417,6 +479,12 @@ impl NetRustEngine {
             .map_err(|error| FfiError::Engine {
                 message: format!("failed to spawn the engine event pump: {error}"),
             })?;
+
+        if self.stop_requested.load(Ordering::Acquire) {
+            pump_stop.store(true, Ordering::Release);
+            let _ = pump.join();
+            return Err(cancelled_startup());
+        }
 
         let options = TunOptions {
             socks_port: local_port,
@@ -467,18 +535,39 @@ impl NetRustEngine {
             }
         };
 
-        *self
-            .session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Session {
+        let mut pending = Some(Session {
             pump_stop,
             pump: Some(pump),
             tun_stop: Some(tun_stop),
             tun_task: Some(tun_task),
             runtime: Some(runtime),
         });
-        self.active_port
-            .store(u32::from(local_port), Ordering::Release);
+        let committed = {
+            let _lifecycle = self
+                .lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if self.stop_requested.load(Ordering::Acquire) {
+                false
+            } else {
+                *self
+                    .session
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = pending.take();
+                self.active_port
+                    .store(u32::from(local_port), Ordering::Release);
+                true
+            }
+        };
+        if !committed {
+            // The host stopped while the descriptor was being attached. Release
+            // everything this attempt built and report cancellation so the
+            // service can finish its stop without an orphaned tunnel.
+            if let Some(mut session) = pending.take() {
+                session.shut_down();
+            }
+            return Err(cancelled_startup());
+        }
         self.host.on_log(
             String::from("info"),
             String::from("CORE"),
@@ -508,13 +597,40 @@ impl Drop for NetRustEngine {
     }
 }
 
+/// Error reported when a stop request won the race against a startup.
+fn cancelled_startup() -> FfiError {
+    FfiError::Cancelled {
+        message: String::from("the VPN start was stopped before it completed"),
+    }
+}
+
+/// Clears [`NetRustEngine::starting`] on every return path.
+struct StartingGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl Drop for StartingGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
 /// Wait for the first terminal startup event.
+///
+/// A stop request cancels the wait even when the engine reports `Connected` on
+/// the same tick: the host already told the user the tunnel is going down, so a
+/// half-built session must not be published.
 fn await_connected(
     mut engine: EngineHandle,
     host: &Arc<dyn AndroidVpnHost>,
+    stop_requested: &AtomicBool,
 ) -> Result<EngineHandle, FfiError> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     loop {
+        if stop_requested.load(Ordering::Acquire) {
+            engine.shutdown();
+            return Err(cancelled_startup());
+        }
         while let Some(event) = engine.try_event() {
             match event {
                 EngineEvent::Connected => return Ok(engine),

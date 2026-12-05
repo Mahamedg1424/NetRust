@@ -235,7 +235,7 @@ private fun GlowPower(snapshot: VpnSnapshot, onToggle: () -> Unit) {
         ),
         label = "glowAlpha",
     )
-    val active = snapshot.connected || snapshot.busy
+    val active = snapshot.active
     val accent = statusColor(snapshot)
 
     Box(modifier = Modifier.size(248.dp), contentAlignment = Alignment.Center) {
@@ -267,12 +267,12 @@ private fun GlowPower(snapshot: VpnSnapshot, onToggle: () -> Unit) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(
                     imageVector = Icons.Default.PowerSettingsNew,
-                    contentDescription = if (snapshot.connected) "Disconnect" else "Connect",
+                    contentDescription = if (active) "Disconnect" else "Connect",
                     tint = accent,
                     modifier = Modifier.size(46.dp),
                 )
                 Text(
-                    text = if (snapshot.connected || snapshot.busy) "TAP TO STOP" else "TAP TO CONNECT",
+                    text = if (active) "TAP TO STOP" else "TAP TO CONNECT",
                     fontSize = 9.sp,
                     letterSpacing = 1.sp,
                     color = NetRustMuted,

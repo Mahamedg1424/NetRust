@@ -177,6 +177,7 @@ fn parse_vless(url: Url) -> Result<Profile, String> {
     profile.reality_public_key = first_query(&query, &["pbk", "publickey", "public_key"]);
     profile.reality_short_id = first_query(&query, &["sid", "shortid", "short_id"]);
     profile.path = first_query(&query, &["path", "servicename"]);
+    normalize_http_path(&mut profile);
     profile.host = host;
     profile.grpc_authority = first_query(&query, &["authority"]);
     profile.grpc_mode = normalize_grpc_mode(&first_query(&query, &["mode"]));
@@ -231,6 +232,7 @@ fn parse_trojan(url: Url) -> Result<Profile, String> {
     profile.reality_public_key = first_query(&query, &["pbk", "publickey", "public_key"]);
     profile.reality_short_id = first_query(&query, &["sid", "shortid", "short_id"]);
     profile.path = first_query(&query, &["path", "servicename"]);
+    normalize_http_path(&mut profile);
     profile.host = host;
     profile.flow = first_query(&query, &["flow"]);
     profile.alpn = first_query(&query, &["alpn"]);
@@ -375,6 +377,7 @@ fn parse_vmess(input: &str) -> Result<Profile, String> {
     profile.reality_short_id = json_string(&value, "sid")
         .unwrap_or_else(|| json_string(&value, "shortId").unwrap_or_default());
     profile.path = json_string(&value, "path").unwrap_or_default();
+    normalize_http_path(&mut profile);
     profile.host = host;
     profile.flow = json_string(&value, "flow").unwrap_or_default();
     profile.alpn = json_string(&value, "alpn").unwrap_or_default();
@@ -515,6 +518,32 @@ fn query_flag(query: &HashMap<String, String>, keys: &[&str]) -> bool {
 
 fn truthy_flag(raw: &str) -> bool {
     matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true")
+}
+
+/// Percent-decode and normalize the HTTP request path of a transport.
+///
+/// Share links are inconsistent: a WebSocket profile can carry `path=%2Fasta`,
+/// and a subscription that was encoded twice carries `%252Fasta`. The URL query
+/// parser decodes the first layer, so decoding the value once more collapses
+/// that extra layer without double-decoding an ordinary path. The result always
+/// starts with `/` unless it is empty, and a decoded query suffix such as
+/// `?ed=2048` is preserved for the Upgrade request.
+///
+/// Only transports that send an HTTP request path are normalized; `grpc` uses
+/// its `serviceName` and `httpupgrade`/`xhttp` are not modeled transports.
+fn normalize_http_path(profile: &mut Profile) {
+    if !matches!(profile.transport, Transport::Ws | Transport::Http2) {
+        return;
+    }
+    let decoded = percent_decode_str(&profile.path).decode_utf8_lossy();
+    let path = decoded.trim();
+    profile.path = if path.is_empty() {
+        String::new()
+    } else if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        format!("/{path}")
+    };
 }
 
 fn transport_from_query(
@@ -1166,6 +1195,36 @@ mod tests {
         assert_eq!(profile.host, "cdn.example.com");
         assert_eq!(profile.path, "/ray");
         assert_eq!(profile.fingerprint, "chrome");
+    }
+
+    #[test]
+    fn parses_ws_percent_encoded_path() {
+        let base = "vless://4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42@example.com:443?encryption=none&security=tls&type=ws";
+
+        let profile =
+            parse_uri(&format!("{base}&path=%2Fasta#Edge")).expect("ws path should parse");
+        assert_eq!(profile.path, "/asta");
+
+        let profile = parse_uri(&format!("{base}&path=%2Fws%3Fed%3D2048#Edge"))
+            .expect("ws path with a decoded query suffix should parse");
+        assert_eq!(profile.path, "/ws?ed=2048");
+
+        // A subscription that was URL-encoded twice still resolves to the same
+        // Upgrade route instead of requesting the literal `%2Fasta` path.
+        let profile =
+            parse_uri(&format!("{base}&path=%252Fasta#Edge")).expect("double-encoded path");
+        assert_eq!(profile.path, "/asta");
+
+        let profile = parse_uri(&format!("{base}&path=asta#Edge")).expect("relative ws path");
+        assert_eq!(profile.path, "/asta");
+    }
+
+    #[test]
+    fn parses_vmess_ws_percent_encoded_path() {
+        let json = r#"{"v":"2","add":"vmess.example.com","port":"443","id":"4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42","net":"ws","path":"%2Fasta"}"#;
+        let encoded = STANDARD.encode(json);
+        let profile = parse_uri(&format!("vmess://{encoded}")).expect("VMess ws path");
+        assert_eq!(profile.path, "/asta");
     }
 
     #[test]

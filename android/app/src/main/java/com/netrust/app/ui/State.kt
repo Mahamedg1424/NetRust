@@ -22,6 +22,14 @@ data class VpnSnapshot(
     val connected: Boolean get() = state == "connected"
     val busy: Boolean get() = state == "connecting"
     val failed: Boolean get() = state == "error"
+
+    /**
+     * True whenever a user tap must ask the service to stop instead of start.
+     *
+     * `reconnecting` and `error` can still own a running engine, so the power
+     * control must not fall through to the start path in those states.
+     */
+    val active: Boolean get() = state != "disconnected"
 }
 
 /** Process-wide observable state. Rust callbacks write; Compose collects. */
