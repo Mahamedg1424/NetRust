@@ -188,22 +188,25 @@ object ProfileStore {
     @Synchronized
     fun all(context: Context): List<SavedProfile> {
         val raw = prefs(context).getString(KEY_PROFILES, null) ?: return emptyList()
-        return runCatching {
-            val array = JSONArray(raw)
-            buildList {
-                for (index in 0 until array.length()) {
-                    val item = array.getJSONObject(index)
-                    add(
-                        SavedProfile(
-                            id = item.getLong("id"),
-                            name = item.optString("name", "Profile"),
-                            json = item.getString("json"),
-                            latencyMs = if (item.has("latency")) item.getInt("latency") else null,
-                        ),
-                    )
-                }
-            }
-        }.getOrDefault(emptyList())
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val profiles = ArrayList<SavedProfile>(array.length())
+        val seenIds = HashSet<Long>()
+        for (index in 0 until array.length()) {
+            val item = array.optJSONObject(index) ?: continue
+            // optString/optLong/optInt coerce or fall back instead of dropping
+            // an otherwise valid entry because of one malformed field.
+            val profileJson = item.optString("json")
+            if (profileJson.isBlank()) continue
+            val profile = SavedProfile(
+                id = item.optLong("id", index + 1L),
+                name = item.optString("name", "Profile").ifBlank { "Profile" },
+                json = profileJson,
+                latencyMs = item.optInt("latency", -1).takeIf { it >= 0 },
+            )
+            // Duplicate ids would crash the keyed profile list; keep the first record.
+            if (seenIds.add(profile.id)) profiles.add(profile)
+        }
+        return profiles
     }
 
     @Synchronized
@@ -228,13 +231,14 @@ object ProfileStore {
             val address = parsed.optString("address")
             if (address.isEmpty()) "Imported profile" else address
         }
+        val profiles = all(context)
         val profile = SavedProfile(
-            id = System.currentTimeMillis(),
+            // Time alone can collide when two imports land in the same millisecond.
+            id = maxOf(System.currentTimeMillis(), (profiles.maxOfOrNull { it.id } ?: 0L) + 1L),
             name = name,
             json = profileJson,
         )
-        val profiles = all(context) + profile
-        write(context, profiles)
+        write(context, profiles + profile)
         select(context, profile.id)
         return profile
     }
@@ -285,8 +289,9 @@ object ProfileStore {
     }
 
     fun selected(context: Context): SavedProfile? {
+        val profiles = all(context)
         val id = prefs(context).getLong(KEY_SELECTED, -1L)
-        return all(context).firstOrNull { it.id == id } ?: all(context).firstOrNull()
+        return profiles.firstOrNull { it.id == id } ?: profiles.firstOrNull()
     }
 
     fun selectedJson(context: Context): String? = selected(context)?.json
@@ -330,29 +335,33 @@ data class RoutingPolicy(
     companion object {
         fun fromJson(raw: String?): RoutingPolicy {
             if (raw.isNullOrBlank()) return RoutingPolicy()
-            return runCatching {
-                val root = JSONObject(raw)
-                val array = root.optJSONArray("rules") ?: JSONArray()
-                val rules = buildList {
-                    for (index in 0 until array.length()) {
-                        val item = array.getJSONObject(index)
-                        add(
-                            RouteRule(
-                                id = item.optLong("id", index + 1L),
-                                enabled = item.optBoolean("enabled", true),
-                                name = item.optString("name"),
-                                matchType = item.optString("match_type", "domain_suffix"),
-                                pattern = item.optString("pattern"),
-                                action = item.optString("action", "proxy_auto"),
-                            ),
-                        )
-                    }
-                }
-                RoutingPolicy(
-                    defaultAction = root.optString("default_action", "proxy_auto"),
-                    rules = rules,
-                )
-            }.getOrDefault(RoutingPolicy())
+            val root = runCatching { JSONObject(raw) }.getOrNull() ?: return RoutingPolicy()
+            val array = root.optJSONArray("rules") ?: JSONArray()
+            val parsed = ArrayList<RouteRule>(array.length())
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val rule = runCatching {
+                    RouteRule(
+                        id = item.optLong("id", index + 1L),
+                        enabled = item.optBoolean("enabled", true),
+                        name = item.optString("name"),
+                        matchType = item.optString("match_type", "domain_suffix"),
+                        pattern = item.optString("pattern"),
+                        action = item.optString("action", "proxy_auto"),
+                    )
+                }.getOrNull() ?: continue
+                parsed.add(rule)
+            }
+            // Duplicate ids would crash the keyed rule list; hand out fresh ones.
+            val usedIds = HashSet<Long>()
+            var nextId = (parsed.maxOfOrNull { it.id } ?: 0L) + 1L
+            val rules = parsed.map { rule ->
+                if (usedIds.add(rule.id)) rule else rule.copy(id = nextId++)
+            }
+            return RoutingPolicy(
+                defaultAction = root.optString("default_action", "proxy_auto"),
+                rules = rules,
+            )
         }
     }
 }

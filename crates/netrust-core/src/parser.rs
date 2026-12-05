@@ -193,6 +193,14 @@ fn parse_trojan(url: Url) -> Result<Profile, String> {
     if credential.is_empty() {
         return Err(String::from("Trojan URI is missing a password"));
     }
+    if url.password().is_some() {
+        // The whole Trojan user info is the password, so a literal ':' is
+        // ambiguous. Silently using only the user name would dial with the
+        // wrong secret; a percent-encoded ':' still parses as the password.
+        return Err(String::from(
+            "Trojan user info contains an unescaped ':' — the whole user info is the password, so percent-encode ':' as %3A",
+        ));
+    }
 
     let port = url_port(&url, 443, "Trojan")?;
     let query = query_map(&url);
@@ -674,7 +682,17 @@ fn parse_shadowsocks_uri(input: &str) -> Result<Profile, String> {
         };
         (method, password)
     } else {
-        let decoded = decode_base64(&userinfo)
+        // SIP002 asks for base64url without padding, but some clients
+        // percent-encode the padding instead (`…%3D`), which URL parsing keeps
+        // literal. Base64 alphabets never contain '%', so this cannot
+        // reinterpret a genuine payload. The legacy body is already decoded
+        // text and must never be percent-decoded a second time.
+        let encoded = if !legacy && userinfo.contains('%') {
+            decode_component(&userinfo, "Shadowsocks credentials")?
+        } else {
+            userinfo.clone()
+        };
+        let decoded = decode_base64(&encoded)
             .map_err(|_| String::from("Shadowsocks credentials are not valid base64"))?;
         let text = String::from_utf8(decoded)
             .map_err(|_| String::from("Shadowsocks credentials are not UTF-8"))?;
@@ -1422,6 +1440,40 @@ mod tests {
         assert_eq!(reparsed.alpn, profile.alpn);
         assert_eq!(reparsed.allow_insecure, profile.allow_insecure);
         assert_eq!(reparsed.name, profile.name);
+    }
+
+    #[test]
+    fn trojan_rejects_ambiguous_user_info() {
+        // The whole Trojan user info is the password, so a literal ':' would
+        // otherwise be misread as a user/password pair.
+        let error = parse_uri("trojan://user:pass@example.com:443")
+            .expect_err("a colon in the Trojan password is ambiguous");
+        assert!(error.contains("percent-encode"), "{error}");
+
+        // A percent-encoded colon keeps the full password.
+        let escaped = parse_uri("trojan://p%3Ass@example.com:443").expect("escaped colon parses");
+        assert_eq!(escaped.protocol, Protocol::Trojan);
+        assert_eq!(escaped.credential, "p:ss");
+    }
+
+    #[test]
+    fn shadowsocks_credentials_accept_percent_encoded_base64_padding() {
+        let encoded = STANDARD
+            .encode(b"aes-256-gcm:s3cret-pass")
+            .replace('=', "%3D");
+        let profile = parse_uri(&format!("ss://{encoded}@example.net:8388#SS"))
+            .expect("percent-encoded padding parses");
+        assert_eq!(profile.protocol, Protocol::Shadowsocks);
+        assert_eq!(profile.username, "aes-256-gcm");
+        assert_eq!(profile.credential, "s3cret-pass");
+
+        // Raw '=' padding keeps working as before.
+        let raw = format!(
+            "ss://{}@example.net:8388#SS",
+            STANDARD.encode(b"aes-256-gcm:s3cret-pass")
+        );
+        let profile = parse_uri(&raw).expect("raw padding parses");
+        assert_eq!(profile.credential, "s3cret-pass");
     }
 
     #[test]

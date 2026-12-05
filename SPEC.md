@@ -326,8 +326,9 @@ tree for prototypes; the layout above is canonical.
 - `install_socket_protector(Arc<dyn SocketProtector>)` lets a host call
   `VpnService.protect(fd)` on engine-created TCP/UDP sockets before they connect. Dials are
   guarded in the direct connector, proxy-control dials, meow transport dialer, host checker,
-  and the Slipstream QUIC socket; a rejected descriptor fails closed instead of looping back
-  into the TUN.
+  the fallback DNS client, and the Slipstream QUIC socket; a rejected descriptor fails closed
+  instead of looping back into the TUN. The SSH outbound is the one exception: `russh-extra`
+  opens its own TCP stream and exposes no connector hook (see the bridge section below).
 - `tun_mode::start_with_fd(fd, options, logs)` (compiled only for `target_os = "android"`)
   attaches tun2proxy to the descriptor from `VpnService.establish()` with no `sudo`, `wintun`,
   or route-table edits. The descriptor is owned by the bridge and closed when it stops.
@@ -372,8 +373,11 @@ Android interface, `tun` device buffer, and tun2proxy all agree (1280–1500).
 Android has no usable system resolver inside the engine process, so `core::dns::resolve` sends
 protected A/AAAA queries to `1.1.1.1` and `8.8.8.8` over the installed `SocketProtector`, with
 literal and non-Android system-lookup fast paths. Every core TCP/UDP dial guards its descriptor
-before `connect`; tun2proxy and the proxy server only dial loopback, so Android's
-`VpnService.protect` is sufficient for all outbound engine traffic. The `tun` crate's Android
+before `connect` except the SSH outbound, whose `russh-extra` client opens its own TCP stream
+without a connector hook; that dial only stays inside the physical network because the Android
+app calls `addDisallowedApplication(packageName)`, so the engine's own sockets never enter its
+own TUN. tun2proxy and the proxy server only dial loopback. Removing the app's self-exclusion
+would therefore break SSH (and only SSH) on Android. The `tun` crate's Android
 backend always constructs raw-IP devices with `packet_information(false)`, matching the
 VpnService descriptor. Bindings are generated from the compiled cdylib with the `cli` feature:
 `cargo run -p netrust-ffi --features cli --bin uniffi-bindgen -- generate --library <lib.so>

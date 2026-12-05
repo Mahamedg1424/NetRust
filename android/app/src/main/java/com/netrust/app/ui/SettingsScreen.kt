@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -40,8 +42,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.util.Locale
 
 private val LOG_LEVELS = listOf("debug", "info", "warn", "error")
 
@@ -85,7 +89,11 @@ fun SettingsScreen() {
     }
 
     Column(
-        modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp).verticalScroll(rememberScrollState()),
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 20.dp)
+            .verticalScroll(rememberScrollState())
+            .imePadding(),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Spacer(Modifier.height(8.dp))
@@ -114,6 +122,7 @@ fun SettingsScreen() {
                     onValueChange = { dns = it },
                     label = { Text("DNS server") },
                     singleLine = true,
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
                     supportingText = { Text("Default ${SettingsStore.DEFAULT_DNS}", fontSize = 10.sp) },
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -123,6 +132,7 @@ fun SettingsScreen() {
                     label = { Text("MTU") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
                     supportingText = { Text("${SettingsStore.MIN_MTU}–${SettingsStore.MAX_MTU}; default 1500", fontSize = 10.sp) },
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -139,12 +149,12 @@ fun SettingsScreen() {
                     }
                     Box {
                         OutlinedButton(onClick = { logExpanded = true }) {
-                            Text(logLevel.uppercase())
+                            Text(logLevel.uppercase(Locale.ROOT))
                         }
                         DropdownMenu(expanded = logExpanded, onDismissRequest = { logExpanded = false }) {
                             LOG_LEVELS.forEach { level ->
                                 DropdownMenuItem(
-                                    text = { Text(level.uppercase()) },
+                                    text = { Text(level.uppercase(Locale.ROOT)) },
                                     onClick = {
                                         logLevel = level
                                         logExpanded = false
@@ -248,7 +258,7 @@ private fun BypassAppsDialog(
             if (apps.isEmpty()) {
                 Text("No launchable apps found.", fontSize = 12.sp, color = NetRustMuted)
             } else {
-                LazyColumn(modifier = Modifier.height(360.dp)) {
+                LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
                     items(apps, key = { it.first }) { (packageName, label) ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),

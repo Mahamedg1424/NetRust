@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 /** Home tab: glowing tunnel switch, live counters, active profile, ping test. */
 @Composable
@@ -211,7 +212,7 @@ private fun Header(snapshot: VpnSnapshot) {
             shape = RoundedCornerShape(50),
         ) {
             Text(
-                text = ltr(snapshot.state.uppercase()),
+                text = ltr(snapshot.state.uppercase(Locale.ROOT)),
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 1.sp,

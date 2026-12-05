@@ -3,7 +3,6 @@ package com.netrust.app.ui
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Home
@@ -56,8 +55,7 @@ fun NetRustApp(snapshot: VpnSnapshot, onToggle: () -> Unit) {
         Box(
             Modifier
                 .fillMaxSize()
-                .padding(innerPadding)
-                .statusBarsPadding(),
+                .padding(innerPadding),
         ) {
             when (selectedTab) {
                 0 -> HomeScreen(snapshot = snapshot, onToggle = onToggle)

@@ -24,6 +24,9 @@ const DNS_PORT: u16 = 53;
 const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 const SYSTEM_TIMEOUT: Duration = Duration::from_millis(750);
 const DNS_SERVERS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
+/// Overall budget for the explicit fallback, so a dead resolver pair cannot
+/// stall a dial for the full per-query timeout four times over.
+const DNS_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 static NEXT_ID: AtomicU16 = AtomicU16::new(1);
 
@@ -76,7 +79,11 @@ pub(crate) async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>
 async fn explicit_lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     let name = host.trim_end_matches('.');
     let mut addresses = Vec::new();
+    let deadline = tokio::time::Instant::now() + DNS_TOTAL_TIMEOUT;
     for server in DNS_SERVERS {
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
         let ipv4 = query(server, name, 1).await;
         if let Ok(found) = ipv4 {
             addresses.extend(found.into_iter().map(|ip| SocketAddr::new(ip, port)));
@@ -96,7 +103,7 @@ async fn explicit_lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
 
 /// Send one DNS question and decode the address records in the response.
 async fn query(server: Ipv4Addr, name: &str, qtype: u16) -> io::Result<Vec<IpAddr>> {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let id = next_id();
     let request = build_query(id, name, qtype)?;
 
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
@@ -107,12 +114,50 @@ async fn query(server: Ipv4Addr, name: &str, qtype: u16) -> io::Result<Vec<IpAdd
     let exchange = async {
         socket.send_to(&request, (server, DNS_PORT)).await?;
         let mut response = [0u8; 2048];
-        let (length, _) = socket.recv_from(&mut response).await?;
-        parse_response(&response[..length], id, qtype)
+        loop {
+            let (length, source) = socket.recv_from(&mut response).await?;
+            // The transaction ID is small and predictable, so the resolver
+            // address is the only trust anchor left: ignore datagrams that do
+            // not come back from the server the question was sent to.
+            if !is_expected_source(server, source) {
+                continue;
+            }
+            return parse_response(&response[..length], id, qtype);
+        }
     };
     timeout(DNS_TIMEOUT, exchange)
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS query timed out"))?
+}
+
+/// Whether a datagram came back from the resolver the question was sent to.
+///
+/// The transaction ID is a small counter, so the peer address is the remaining
+/// trust anchor for an unauthenticated UDP exchange. The socket is bound to
+/// IPv4, so an IPv6 source can only come from the TUN or a hostile local host.
+fn is_expected_source(expected: Ipv4Addr, source: SocketAddr) -> bool {
+    match source.ip() {
+        IpAddr::V4(address) => address == expected && source.port() == DNS_PORT,
+        IpAddr::V6(_) => false,
+    }
+}
+
+/// Produce an unpredictable transaction ID for the next query.
+///
+/// A sequential counter lets an off-path attacker guess the ID and race a
+/// forged answer in; the resolver-address check is the primary defense, and
+/// this removes the guessable half. `RandomState` is seeded from the OS, which
+/// avoids adding an RNG dependency for one 16-bit value per DNS query.
+fn next_id() -> u16 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::OnceLock;
+
+    static SEED: OnceLock<RandomState> = OnceLock::new();
+    let state = SEED.get_or_init(RandomState::new);
+    let mut hasher = state.build_hasher();
+    hasher.write_u16(NEXT_ID.fetch_add(1, Ordering::Relaxed));
+    hasher.finish() as u16
 }
 
 fn build_query(id: u16, name: &str, qtype: u16) -> io::Result<Vec<u8>> {
@@ -133,15 +178,22 @@ fn build_query(id: u16, name: &str, qtype: u16) -> io::Result<Vec<u8>> {
         ));
     }
     for label in trimmed.split('.') {
-        let length = u8::try_from(label.len())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "DNS label is too long"))?;
-        if length == 0 {
+        if label.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "DNS name contains an empty label",
             ));
         }
-        packet.push(length);
+        // A label carries at most 63 bytes: the two high bits of the length
+        // octet are label-type flags, so a longer label would be encoded as a
+        // malformed (pointer/unsupported) name on the wire.
+        if label.len() > 63 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DNS label is longer than 63 bytes",
+            ));
+        }
+        packet.push(u8::try_from(label.len()).expect("label length fits in a u8"));
         packet.extend_from_slice(label.as_bytes());
     }
     packet.push(0);
@@ -322,5 +374,46 @@ mod tests {
         let mut failed = packet;
         failed[3] = 3;
         assert!(parse_response(&failed, 0x0001, 1).is_err());
+    }
+
+    #[test]
+    fn query_rejects_labels_longer_than_63_bytes() {
+        let accepted = format!("{}.example.com", "a".repeat(63));
+        let packet = build_query(1, &accepted, 1).expect("a 63-byte label is legal");
+        assert_eq!(packet[12], 63);
+
+        let rejected = format!("{}.example.com", "a".repeat(64));
+        assert!(build_query(1, &rejected, 1).is_err());
+        assert!(build_query(1, "exa..mple.com", 1).is_err());
+    }
+
+    #[test]
+    fn transaction_ids_are_not_sequential() {
+        let ids: Vec<u16> = (0..8).map(|_| next_id()).collect();
+        let all_adjacent = ids
+            .windows(2)
+            .all(|pair| pair[1] == pair[0].wrapping_add(1));
+        assert!(
+            !all_adjacent,
+            "transaction IDs must not be a guessable counter: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn only_the_queried_resolver_is_trusted() {
+        let server = Ipv4Addr::new(1, 1, 1, 1);
+        assert!(is_expected_source(server, SocketAddr::from((server, 53))));
+        assert!(!is_expected_source(
+            server,
+            SocketAddr::from((server, 5353))
+        ));
+        assert!(!is_expected_source(
+            server,
+            SocketAddr::from((Ipv4Addr::new(1, 1, 1, 2), 53))
+        ));
+        assert!(!is_expected_source(
+            server,
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 53)
+        ));
     }
 }

@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -46,7 +47,10 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
@@ -212,7 +216,7 @@ fun ProfilesScreen() {
             }
         }
         Text(
-            text = "Clipboard or Base64 subscription: ${PROFILE_SCHEMES.joinToString(" ")}",
+            text = "Clipboard or Base64 subscription: ${ltr(PROFILE_SCHEMES.joinToString(" "))}",
             fontSize = 11.sp,
             color = NetRustMuted,
             modifier = Modifier.padding(top = 8.dp),
@@ -307,7 +311,7 @@ private fun BatchImportDialog(
         onDismissRequest = onDismiss,
         title = { Text("Paste / Batch Import") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
+            Column(Modifier.verticalScroll(rememberScrollState()).imePadding()) {
                 Text(
                     "Paste share links (one per line) or a Base64 subscription. Invalid lines are skipped.",
                     fontSize = 12.sp,
@@ -318,8 +322,8 @@ private fun BatchImportDialog(
                     value = text,
                     onValueChange = { text = it },
                     modifier = Modifier.fillMaxWidth().height(180.dp),
-                    textStyle = MaterialTheme.typography.bodySmall,
-                    placeholder = { Text("vless://…\nss://…") },
+                    textStyle = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
+                    placeholder = { Text(ltr("vless://…\nss://…")) },
                 )
             }
         },
@@ -438,6 +442,7 @@ private fun ProfileEditDialog(
     var rawMode by remember { mutableStateOf(false) }
     var raw by remember { mutableStateOf(prettyJson(original)) }
     var localError by remember { mutableStateOf<String?>(null) }
+    var showCredential by remember { mutableStateOf(false) }
 
     fun buildJson(): String? {
         if (rawMode) {
@@ -469,7 +474,7 @@ private fun ProfileEditDialog(
         title = { Text("Edit profile") },
         text = {
             Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
+                modifier = Modifier.verticalScroll(rememberScrollState()).imePadding(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -481,27 +486,63 @@ private fun ProfileEditDialog(
                         value = raw,
                         onValueChange = { raw = it },
                         modifier = Modifier.fillMaxWidth().height(240.dp),
-                        textStyle = MaterialTheme.typography.bodySmall,
+                        textStyle = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
                     )
                 } else {
                     OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name") }, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = address, onValueChange = { address = it }, label = { Text("Address") }, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = address,
+                        onValueChange = { address = it },
+                        label = { Text("Address") },
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                     OutlinedTextField(
                         value = port,
                         onValueChange = { port = it.filter(Char::isDigit).take(5) },
                         label = { Text("Port") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = credential,
                         onValueChange = { credential = it },
                         label = { Text("UUID / Password") },
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+                        visualTransformation = if (showCredential) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            TextButton(onClick = { showCredential = !showCredential }) {
+                                Text(if (showCredential) "Hide" else "Show", fontSize = 11.sp)
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    OutlinedTextField(value = sni, onValueChange = { sni = it }, label = { Text("SNI") }, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("Host / WS host") }, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = path, onValueChange = { path = it }, label = { Text("Path") }, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = sni,
+                        onValueChange = { sni = it },
+                        label = { Text("SNI") },
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = host,
+                        onValueChange = { host = it },
+                        label = { Text("Host / WS host") },
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = path,
+                        onValueChange = { path = it },
+                        label = { Text("Path") },
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
                 localError?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
             }
