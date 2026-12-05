@@ -1612,7 +1612,11 @@ MSVC toolchain, installs dynamic OpenSSL from vcpkg (its `libssl.lib`/`libcrypto
 collide with BoringSSL's static `ssl.lib`/`crypto.lib`), provides MinGW `windres` so the icon and
 the `requireAdministrator` manifest are embedded, and uploads `netrust-desktop-windows-x86_64` with
 `netrust.exe`, `wintun.dll` (resolved next to the executable by the TUN backend), the OpenSSL
-runtime DLLs, and `SPEC.md`.
+runtime DLLs, and `SPEC.md`. Both desktop jobs pin the portable x86-64 baseline
+(`-C target-cpu=x86-64`, and `-march=x86-64 -mtune=generic` for the C/C++ dependencies), disable
+picotls' AVX2 `fusion` engine (`PTLS_WITH_FUSION=OFF`/`WITH_FUSION=OFF`), and delete stale
+`.picoquic-build` directories so artifacts compiled with earlier native flags cannot be reused.
+The release therefore runs on pre-AVX2 CPUs such as Intel Ivy Bridge.
 No `unsafe` is allowed without a `// SAFETY:` comment and a safe abstraction at the module
 boundary. Prefer `#[expect]` over `#[allow]` for any intentional lint suppression.
 

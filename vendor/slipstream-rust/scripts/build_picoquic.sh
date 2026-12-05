@@ -8,6 +8,7 @@ BUILD_TYPE="${BUILD_TYPE:-Release}"
 FETCH_PTLS="${PICOQUIC_FETCH_PTLS:-ON}"
 
 HOST_UNAME="$(uname -s 2>/dev/null || echo unknown)"
+HOST_ARCH="$(uname -m 2>/dev/null || echo unknown)"
 IS_WINDOWS_HOST=""
 if [[ "${OS:-}" == "Windows_NT" ]] || [[ "${HOST_UNAME}" == MINGW* || "${HOST_UNAME}" == MSYS* || "${HOST_UNAME}" == CYGWIN* ]]; then
   IS_WINDOWS_HOST=1
@@ -32,6 +33,9 @@ fi
 # The copied tree can contain host-arch archives for targets disabled on
 # Windows (fusion). Never let those leak into the MinGW static library list.
 rm -f "${BUILD_DIR}/_deps/picotls-build/libpicotls-fusion.a"
+# Stale AVX2 fusion archives must not survive a reconfigure: the FFI resolver
+# links whatever it finds in the build tree, which would reintroduce SIGILL.
+rm -f "${BUILD_DIR}/libpicotls-fusion.a"
 
 if [[ ! -d "${PICOQUIC_DIR}" ]]; then
   echo "picoquic not found at ${PICOQUIC_DIR}. Run: git submodule update --init --recursive" >&2
@@ -46,6 +50,11 @@ CMAKE_ARGS=(
   # picotls' DTrace probe target is unusable with CMake 4.x ("target
   # generate-picotls-probes does not exist"); USDT probes are optional.
   "-DWITH_DTRACE=OFF"
+  # Fusion compiles its AES-GCM engine with -mavx2/-mvaes and crashes with
+  # SIGILL on pre-AVX2 x86-64 CPUs (e.g. Intel Ivy Bridge). The OpenSSL
+  # provider is the portable engine, so never build or select fusion.
+  "-DPTLS_WITH_FUSION=OFF"
+  "-DWITH_FUSION=OFF"
 )
 # Seed the zlib discovery for hosts where FindZLIB cannot resolve it. A
 # MinGW cross build must never see the host's ELF zlib.
@@ -184,7 +193,7 @@ PKG_CONFIG_STUB_EOF
 
   MINGW_COMPAT_DIR="${ROOT_DIR}/scripts/mingw-include"
   CMAKE_ARGS+=(
-    "-DCMAKE_C_FLAGS=-D_WINDOWS -DPICOQUIC_WITHOUT_SSLKEYLOG -Wno-error=incompatible-pointer-types -I${SHIM_DIR} -I${MINGW_COMPAT_DIR} -include ${MINGW_COMPAT_DIR}/wincompat.h -ffile-prefix-map=${HOME}=~"
+    "-DCMAKE_C_FLAGS=-D_WINDOWS -DPICOQUIC_WITHOUT_SSLKEYLOG -Wno-error=incompatible-pointer-types -I${SHIM_DIR} -I${MINGW_COMPAT_DIR} -include ${MINGW_COMPAT_DIR}/wincompat.h -ffile-prefix-map=${HOME}=~ -march=x86-64 -mtune=generic"
   )
   if [[ -d "${BUILD_DIR}/_deps/picotls-src" ]]; then
     CMAKE_ARGS+=("-DFETCHCONTENT_FULLY_DISCONNECTED=ON")
@@ -227,7 +236,11 @@ fi
 # Remap build-machine paths from __FILE__ strings in C assert macros so the
 # developer's home directory is not baked into the compiled static libraries.
 if [[ -z "${IS_WINDOWS}" && -z "${CROSS_WINDOWS}" ]]; then
-  CMAKE_ARGS+=("-DCMAKE_C_FLAGS=-ffile-prefix-map=${HOME}=~")
+  PORTABLE_CFLAGS="-ffile-prefix-map=${HOME}=~"
+  if [[ "${HOST_ARCH}" == "x86_64" || "${HOST_ARCH}" == "amd64" ]]; then
+    PORTABLE_CFLAGS="${PORTABLE_CFLAGS} -march=x86-64 -mtune=generic"
+  fi
+  CMAKE_ARGS+=("-DCMAKE_C_FLAGS=${PORTABLE_CFLAGS}")
 fi
 
 cmake -S "${PICOQUIC_DIR}" -B "${BUILD_DIR}" "${CMAKE_ARGS[@]}"

@@ -63,6 +63,12 @@ jobs:
         with:
           shared-key: desktop-linux
 
+      - name: Clean native picoquic build artifacts
+        # The picoquic/picotls build directory is not part of target/, but a
+        # stale copy would keep native AVX2 flags after a toolchain or workflow
+        # change. Reconfigure from scratch so the portable flags below apply.
+        run: rm -rf vendor/slipstream-rust/.picoquic-build vendor/slipstream-rust/.picoquic-build-win64
+
       - name: Prepare shared-only OpenSSL link directory
         # rustc resolves boring-sys' `-l static=ssl` against command-line -L
         # paths before the crate's own search directories. A link directory
@@ -106,7 +112,12 @@ jobs:
         # bundled libssl.so.3/libcrypto.so.3 next to the binary satisfy the
         # runtime dependency on machines that do not ship OpenSSL 3.
         env:
-          RUSTFLAGS: "-L native=${{ github.workspace }}/target/openssl-link -C link-arg=-L${{ github.workspace }}/target/openssl-link -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-Wl,-rpath-link,${{ github.workspace }}/target/openssl-link"
+          # Baseline x86-64 only: the release must run on pre-AVX2 CPUs such as
+          # Intel Ivy Bridge. picoquic/picotls also build without the AVX2
+          # fusion engine (see vendor/slipstream-rust/scripts/build_picoquic.sh).
+          CFLAGS: "-march=x86-64 -mtune=generic"
+          CXXFLAGS: "-march=x86-64 -mtune=generic"
+          RUSTFLAGS: "-L native=${{ github.workspace }}/target/openssl-link -C link-arg=-L${{ github.workspace }}/target/openssl-link -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-Wl,-rpath-link,${{ github.workspace }}/target/openssl-link -C target-cpu=x86-64"
         run: cargo build --release -p netrust-desktop --locked
 
       - name: Stage release
@@ -154,7 +165,7 @@ jobs:
         with:
           msystem: MINGW64
           update: true
-          install: mingw-w64-x86_64-binutils
+          install: mingw-w64-x86_64-binutils mingw-w64-x86_64-pkgconf
 
       - name: Locate windres
         shell: pwsh
@@ -181,6 +192,31 @@ jobs:
           "RC=$windresPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Split-Path -Parent $windresPath | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
+      - name: Locate pkg-config
+        # picotls runs `FIND_PACKAGE(PkgConfig REQUIRED)` even though it does
+        # not query any module. MSYS2's mingw-w64-x86_64-pkgconf provides a
+        # native `pkgconf.exe`; CMake's FindPkgConfig locates it through PATH
+        # (`find_program(... NAMES pkgconf)`), so add its directory to PATH so
+        # the executable and its runtime DLLs resolve. Export the absolute
+        # path as well for tooling that reads PKG_CONFIG_EXECUTABLE directly.
+        shell: pwsh
+        run: |
+          $roots = @(
+            "C:\msys64",
+            "C:\tools\msys64",
+            "C:\Program Files\Git\mingw64"
+          )
+          $pkgconfig = @(
+            Get-ChildItem -Path $roots -Filter "pkgconf.exe" -Recurse -File -ErrorAction SilentlyContinue
+            Get-ChildItem -Path $roots -Filter "*pkg-config.exe" -Recurse -File -ErrorAction SilentlyContinue
+          ) | Select-Object -First 1
+          if (-not $pkgconfig) {
+            throw "pkgconf.exe was not installed by MSYS2 (mingw-w64-x86_64-pkgconf)"
+          }
+          $pkgconfigPath = $pkgconfig.FullName
+          "PKG_CONFIG_EXECUTABLE=$pkgconfigPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Split-Path -Parent $pkgconfigPath | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
       - name: Install OpenSSL (vcpkg, dynamic)
         # picoquic and openssl-sys need one shared OpenSSL for the MSVC build.
         # MSVC keeps the two libraries distinct (openssl-sys links imported
@@ -194,6 +230,8 @@ jobs:
           $root = Join-Path $vcpkg "installed\x64-windows"
           $include = Join-Path $root "include"
           $lib = Join-Path $root "lib"
+          $pkgconfig = Join-Path $lib "pkgconfig"
+          New-Item -ItemType Directory -Force -Path $pkgconfig | Out-Null
           @(
             "OPENSSL_ROOT_DIR=$root"
             "OPENSSL_DIR=$root"
@@ -201,6 +239,12 @@ jobs:
             "OPENSSL_LIB_DIR=$lib"
             "OPENSSL_STATIC=0"
             "OPENSSL_NO_VENDOR=1"
+            # picotls requires a pkg-config executable; keep its module search
+            # path on the MSVC vcpkg prefix so nothing resolves to MSYS2/MinGW
+            # libraries. PKG_CONFIG_LIBDIR disables pkgconf's compiled-in
+            # MinGW defaults as well.
+            "PKG_CONFIG_PATH=$pkgconfig"
+            "PKG_CONFIG_LIBDIR=$pkgconfig"
           ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Configure libclang for bindgen
@@ -224,7 +268,20 @@ jobs:
         with:
           shared-key: desktop-windows
 
+      - name: Clean native picoquic build artifacts
+        # Force a reconfigure so cached native flags cannot leak into the
+        # portable release build.
+        shell: pwsh
+        run: |
+          foreach ($dir in "vendor/slipstream-rust/.picoquic-build", "vendor/slipstream-rust/.picoquic-build-win64") {
+            if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+          }
+
       - name: Build netrust desktop (release)
+        env:
+          # MSVC defaults to the x64 baseline (no /arch:AVX2 or /arch:AVX512);
+          # pin LLVM's CPU too so Rust code cannot auto-vectorize above SSE2.
+          RUSTFLAGS: "-C target-cpu=x86-64"
         run: cargo build --release -p netrust-desktop --locked
 
       - name: Stage release
