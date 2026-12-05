@@ -17,6 +17,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Quick Settings tile: one tap starts or stops the same foreground service the
@@ -27,6 +28,9 @@ class NetRustTileService : TileService() {
     /** Tile interactions are rare; keep one scope so no work outlives the tile. */
     private val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val refreshHandler = Handler(Looper.getMainLooper())
+
+    /** A second tap inside this window must not dispatch a second ACTION_START. */
+    private val startDispatchInFlight = AtomicBoolean(false)
 
     override fun onStartListening() {
         super.onStartListening()
@@ -74,8 +78,21 @@ class NetRustTileService : TileService() {
             }
             return
         }
+        // A duplicate tap (or a queued tile click after consent) must not open
+        // a second TUN interface; the service is single-flight too, but avoid
+        // sending the duplicate at all.
+        if (!startDispatchInFlight.compareAndSet(false, true)) return
+        refreshHandler.postDelayed(
+            { startDispatchInFlight.set(false) },
+            START_DISPATCH_WINDOW_MS,
+        )
         ContextCompat.startForegroundService(this, NetRustVpnService.startIntent(this))
         scheduleTileRefresh()
+    }
+
+    private companion object {
+        /** Window in which a second ACTION_START dispatch is treated as a duplicate. */
+        const val START_DISPATCH_WINDOW_MS = 2_000L
     }
 
     /** The engine reports state asynchronously; refresh once it has settled. */

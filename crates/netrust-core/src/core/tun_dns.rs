@@ -19,12 +19,13 @@
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
+use crate::core::dns_cache::DnsCache;
 use crate::core::xray_engine::{BoxedStream, ConnectError, EventSender, OutboundConnector, Target};
 use crate::models::{LogLevel, RouteAction, RoutingPolicy};
 
@@ -52,6 +53,8 @@ pub struct DnsIntercept {
     pub upstream: Ipv4Addr,
     /// Snapshot of the rules that decide which records are suppressed.
     pub policy: RoutingPolicy,
+    /// Bounded TTL cache shared by every DNS connection of this session.
+    pub cache: Arc<DnsCache>,
 }
 
 impl DnsIntercept {
@@ -67,6 +70,7 @@ pub struct Question {
     /// Lowercase name without the trailing root dot.
     pub name: String,
     pub query_type: u16,
+    pub query_class: u16,
     /// Byte offset just past the question (QNAME + QTYPE + QCLASS).
     pub end: usize,
 }
@@ -115,10 +119,12 @@ pub fn parse_question(message: &[u8]) -> Option<Question> {
         return None;
     }
     let query_type = u16::from_be_bytes([*message.get(offset)?, *message.get(offset + 1)?]);
+    let query_class = u16::from_be_bytes([*message.get(offset + 2)?, *message.get(offset + 3)?]);
     offset += 4; // QTYPE + QCLASS
     Some(Question {
         name,
         query_type,
+        query_class,
         end: offset,
     })
 }
@@ -214,8 +220,31 @@ pub(crate) async fn serve_stream(
             write_frame(stream, &response).await?;
             continue;
         }
+        // A cache hit replays the raw upstream packet with this query's
+        // transaction ID written over the stored one.
+        if let Some(response) = intercept.cache.lookup_for_query(&message, Instant::now()) {
+            note(
+                events,
+                LogLevel::Debug,
+                format!(
+                    "Answered {} {} from the DNS cache.",
+                    question.name,
+                    record_label(question.query_type)
+                ),
+            );
+            write_frame(stream, &response).await?;
+            continue;
+        }
         match forward(&mut upstream, connector, intercept.upstream, &message).await {
-            Ok(response) => write_frame(stream, &response).await?,
+            Ok(response) => {
+                // Cache only well-formed answers that match the question and
+                // carry a usable rcode/TTL; the first client gets the packet
+                // untouched, later clients get the ID-rewritten copy.
+                let _ = intercept
+                    .cache
+                    .cache_response(&message, &response, Instant::now());
+                write_frame(stream, &response).await?
+            }
             Err(error) => {
                 note(
                     events,

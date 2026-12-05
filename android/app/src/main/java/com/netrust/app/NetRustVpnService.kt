@@ -188,20 +188,35 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         val blockQuicUdp = extras?.getBooleanExtra(EXTRA_BLOCK_QUIC, routing.blockQuic)
             ?: routing.blockQuic
 
-        // A repeated START is idempotent: keep the live session, its counters,
-        // and its notification. Only a changed profile or policy replaces the
-        // tunnel, and that replacement happens through [connect].
-        if (isRunning || connectJob?.isActive == true) {
-            val sameSession = profileJson == lastProfileJson &&
-                routingJson == lastRoutingJson &&
-                ipv6LeakBlock == lastIpv6Block &&
-                blockQuicUdp == lastBlockQuic
-            if (sameSession) {
-                return Service.START_STICKY
+        // Strict single-flight: a repeated ACTION_START for the session that is
+        // already connecting or connected must not run a second establish().
+        // The whole check-and-ignore runs under [lifecycleLock] so a duplicate
+        // delivered by the consent result cannot slip between the state check
+        // and [connect].
+        val duplicateStart = synchronized(lifecycleLock) {
+            val live = !stopping && (isRunning || connectJob?.isActive == true)
+            if (!live) {
+                false
+            } else {
+                val sameSession = profileJson == lastProfileJson &&
+                    routingJson == lastRoutingJson &&
+                    ipv6LeakBlock == lastIpv6Block &&
+                    blockQuicUdp == lastBlockQuic
+                if (sameSession) {
+                    true
+                } else {
+                    // A changed profile or policy replaces the tunnel; the new
+                    // connect attempt below stops the old engine.
+                    reconnectJob?.cancel()
+                    connectJob?.cancel()
+                    isRunning = false
+                    false
+                }
             }
-            reconnectJob?.cancel()
-            connectJob?.cancel()
-            isRunning = false
+        }
+        if (duplicateStart) {
+            NetRustState.log("info", "VPN", "Ignoring a duplicate ACTION_START for the active session.")
+            return Service.START_STICKY
         }
 
         // Invalidate delayed cleanup blocks from a previous session before this
@@ -256,18 +271,13 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             }
             builder.addRoute("::", 0)
 
-            val descriptor = try {
-                // Android only shows one VPN key per app; close the descriptor
-                // of any previous session before establishing the replacement.
-                closeTunInterface()
-                builder.establish()
-            } catch (error: Exception) {
-                null
-            } ?: run {
+            val descriptor = establishSingleFlight(builder) ?: run {
+                // A stop/replacement won the race: its path owns the UI and
+                // teardown, so do not report a spurious establish failure.
+                if (stopping || token != sessionToken || !isActive) return@launch
                 fail("Android refused to establish the VPN interface.")
                 return@launch
             }
-            tunInterface = descriptor
 
             val engine = try {
                 EngineHolder.engine()
@@ -414,8 +424,14 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 }
                 // The descriptor is closed even if the engine exceeded the
                 // bound above: Android must drop `tun0` and the status-bar key
-                // on the first disconnect, never only on the next one.
+                // on the first disconnect, never only on the next one. A newer
+                // ACTION_START may have revived the service meanwhile; that
+                // session owns the descriptor and notification now.
                 withContext(Dispatchers.Main) {
+                    val stillOwner = synchronized(lifecycleLock) {
+                        token == sessionToken && stopping
+                    }
+                    if (!stillOwner) return@withContext
                     closeTunInterface()
                     stopForeground(Service.STOP_FOREGROUND_REMOVE)
                     stopSelf()
@@ -499,9 +515,45 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
      * `tun0` and removes the status-bar VPN key.
      */
     private fun closeTunInterface() {
-        runCatching { tunInterface?.close() }
-        tunInterface = null
+        synchronized(lifecycleLock) {
+            runCatching { tunInterface?.close() }
+            tunInterface = null
+        }
     }
+
+    /**
+     * Create the one TUN interface this service may own.
+     *
+     * Runs under [lifecycleLock] so a consent-result duplicate or a stop can
+     * never race [VpnService.Builder.establish]: the returned descriptor is
+     * published to [tunInterface] before the lock is released, and a
+     * descriptor that would be untracked (because a stop won) is closed
+     * immediately instead of leaking a kernel `tun0`.
+     */
+    private fun establishSingleFlight(builder: VpnService.Builder): ParcelFileDescriptor? =
+        synchronized(lifecycleLock) {
+            // A stop/replacement already owns teardown; never open a new tun.
+            if (stopping) return@synchronized null
+            // Android only shows one VPN key per app: close the previous
+            // descriptor before establishing its replacement.
+            closeTunInterface()
+            val descriptor = try {
+                builder.establish()
+            } catch (error: Exception) {
+                null
+            }
+            if (descriptor == null) {
+                null
+            } else if (stopping) {
+                // Defensive: a stop that landed between the checks must not
+                // leave an untracked descriptor behind.
+                runCatching { descriptor.close() }
+                null
+            } else {
+                tunInterface = descriptor
+                descriptor
+            }
+        }
 
     /**
      * True while callbacks belong to the session this service currently owns.

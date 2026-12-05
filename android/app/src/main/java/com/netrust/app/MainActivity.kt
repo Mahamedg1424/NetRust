@@ -6,6 +6,8 @@ import android.content.pm.PackageManager
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -24,15 +26,30 @@ import com.netrust.app.ui.VpnSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Single-activity host. It owns VPN consent, notification permission, and the
  * start/stop intents; all connection state flows back from the service.
  */
 class MainActivity : ComponentActivity() {
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    /** A single consent flow is in flight; another tap must not open a second dialog. */
+    private val consentInFlight = AtomicBoolean(false)
+
+    /**
+     * A single ACTION_START dispatch is in flight. Activity-result delivery and
+     * post-dialog recomposition can both try to start; only the first wins.
+     */
+    private val startDispatchInFlight = AtomicBoolean(false)
+
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
+        // The consent flow is over regardless of the answer; release it before
+        // dispatching so the result itself is never treated as a duplicate.
+        consentInFlight.set(false)
         if (result.resultCode == Activity.RESULT_OK) {
             startTunnel()
         } else {
@@ -77,11 +94,16 @@ class MainActivity : ComponentActivity() {
         }
         // Choosing between "start" and "import a profile" needs the persisted
         // selection; read it off the main thread and apply the result there.
+        // A second tap while the first request (or the consent dialog) is still
+        // open is ignored, so a consent return can never launch ACTION_START
+        // twice.
+        if (!consentInFlight.compareAndSet(false, true)) return
         lifecycleScope.launch {
             val hasProfile = withContext(Dispatchers.IO) {
                 ProfileStore.selected(applicationContext) != null
             }
             if (!hasProfile) {
+                consentInFlight.set(false)
                 toast(getString(R.string.no_profile_selected))
             } else {
                 requestVpnConsent()
@@ -90,18 +112,35 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestVpnConsent() {
-        val approval = VpnService.prepare(this)
+        val approval = runCatching { VpnService.prepare(this) }.getOrElse { error ->
+            consentInFlight.set(false)
+            toast(error.message ?: getString(R.string.vpn_start_failed))
+            return
+        }
         if (approval != null) {
-            vpnPermissionLauncher.launch(approval)
+            runCatching { vpnPermissionLauncher.launch(approval) }.onFailure { error ->
+                consentInFlight.set(false)
+                toast(error.message ?: getString(R.string.vpn_start_failed))
+            }
         } else {
+            consentInFlight.set(false)
             startTunnel()
         }
     }
 
     private fun startTunnel() {
+        // Debounce duplicate dispatches (activity-result callback plus any
+        // resume-time retry). The service is single-flight as well, but never
+        // sending the second ACTION_START avoids a second builder.establish().
+        if (!startDispatchInFlight.compareAndSet(false, true)) return
+        mainHandler.postDelayed(
+            { startDispatchInFlight.set(false) },
+            START_DISPATCH_WINDOW_MS,
+        )
         runCatching {
             ContextCompat.startForegroundService(this, NetRustVpnService.startIntent(this))
         }.onFailure {
+            startDispatchInFlight.set(false)
             toast(getString(R.string.vpn_start_failed))
         }
     }
@@ -123,5 +162,16 @@ class MainActivity : ComponentActivity() {
 
     private fun toast(message: String) {
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    override fun onDestroy() {
+        // Drop a pending debounce reset so the activity is not retained.
+        mainHandler.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
+    private companion object {
+        /** Window in which a second ACTION_START dispatch is treated as a duplicate. */
+        const val START_DISPATCH_WINDOW_MS = 2_000L
     }
 }

@@ -16,6 +16,7 @@ use percent_encoding::percent_decode_str;
 use serde_json::Value;
 use url::Url;
 
+use crate::core::xray_engine::validate_reality_profile;
 use crate::models::{
     Profile, Protocol, Security, Transport, normalize_connection_id, normalize_vless_flow,
 };
@@ -176,6 +177,7 @@ fn parse_vless(url: Url) -> Result<Profile, String> {
     profile.fingerprint = first_query(&query, &["fp", "fingerprint"]);
     profile.reality_public_key = first_query(&query, &["pbk", "publickey", "public_key"]);
     profile.reality_short_id = first_query(&query, &["sid", "shortid", "short_id"]);
+    profile.reality_spider_x = first_query(&query, &["spx", "spiderx", "spider_x", "spiderxpath"]);
     profile.path = first_query(&query, &["path", "servicename"]);
     normalize_http_path(&mut profile);
     profile.host = host;
@@ -185,6 +187,7 @@ fn parse_vless(url: Url) -> Result<Profile, String> {
     profile.alpn = first_query(&query, &["alpn"]);
     profile.custom_payload = first_query(&query, &["payload"]);
     apply_mux_query(&mut profile, &query);
+    validate_reality_profile(&profile)?;
     Ok(profile)
 }
 
@@ -231,6 +234,7 @@ fn parse_trojan(url: Url) -> Result<Profile, String> {
     profile.fingerprint = first_query(&query, &["fp", "fingerprint"]);
     profile.reality_public_key = first_query(&query, &["pbk", "publickey", "public_key"]);
     profile.reality_short_id = first_query(&query, &["sid", "shortid", "short_id"]);
+    profile.reality_spider_x = first_query(&query, &["spx", "spiderx", "spider_x", "spiderxpath"]);
     profile.path = first_query(&query, &["path", "servicename"]);
     normalize_http_path(&mut profile);
     profile.host = host;
@@ -376,6 +380,10 @@ fn parse_vmess(input: &str) -> Result<Profile, String> {
         .unwrap_or_else(|| json_string(&value, "publicKey").unwrap_or_default());
     profile.reality_short_id = json_string(&value, "sid")
         .unwrap_or_else(|| json_string(&value, "shortId").unwrap_or_default());
+    profile.reality_spider_x = json_string(&value, "spx")
+        .or_else(|| json_string(&value, "spiderX"))
+        .or_else(|| json_string(&value, "spider_x"))
+        .unwrap_or_default();
     profile.path = json_string(&value, "path").unwrap_or_default();
     normalize_http_path(&mut profile);
     profile.host = host;
@@ -387,6 +395,7 @@ fn parse_vmess(input: &str) -> Result<Profile, String> {
     {
         profile.mux_concurrency = value.clamp(1, crate::models::MAX_MUX_CONCURRENCY);
     }
+    validate_reality_profile(&profile)?;
     Ok(profile)
 }
 
@@ -860,7 +869,25 @@ pub fn export_uri(profile: &Profile) -> Result<String, String> {
                 Value::String(profile.transport.label().to_ascii_lowercase()),
             );
             if profile.security != Security::None {
-                json.insert(String::from("tls"), Value::String(String::from("tls")));
+                json.insert(
+                    String::from("tls"),
+                    Value::String(match profile.security {
+                        Security::None => String::from("none"),
+                        Security::Tls => String::from("tls"),
+                        Security::Reality => String::from("reality"),
+                    }),
+                );
+            }
+            if profile.security == Security::Reality {
+                for (key, value) in [
+                    ("pbk", profile.reality_public_key.as_str()),
+                    ("sid", profile.reality_short_id.as_str()),
+                    ("spx", profile.reality_spider_x.as_str()),
+                ] {
+                    if !value.trim().is_empty() {
+                        json.insert(key.to_owned(), Value::String(value.to_owned()));
+                    }
+                }
             }
             for (key, value) in [
                 ("sni", profile.sni.as_str()),
@@ -899,6 +926,7 @@ pub fn export_uri(profile: &Profile) -> Result<String, String> {
             if profile.security == Security::Reality {
                 push_query(&mut query, "pbk", &profile.reality_public_key);
                 push_query(&mut query, "sid", &profile.reality_short_id);
+                push_query(&mut query, "spx", &profile.reality_spider_x);
             }
             push_query(
                 &mut query,
@@ -1088,7 +1116,7 @@ mod tests {
 
     #[test]
     fn parses_vless_reality_uri() {
-        let uri = "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443?type=ws&security=reality&sni=www.microsoft.com&fp=chrome&pbk=abc&sid=6ba7b810&path=%2Fws&host=cdn.example.com&flow=xtls-rprx-vision&alpn=h2%2Chttp%2F1.1#Tokyo%20Edge";
+        let uri = "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443?type=ws&security=reality&sni=www.microsoft.com&fp=chrome&pbk=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk%3D&sid=6ba7b810&spx=%2Ffallback&path=%2Fws&host=cdn.example.com&flow=xtls-rprx-vision&alpn=h2%2Chttp%2F1.1#Tokyo%20Edge";
         let profile = parse_uri(uri).expect("VLESS URI should parse");
         assert_eq!(profile.protocol, Protocol::Vless);
         assert_eq!(profile.address, "example.com");
@@ -1098,13 +1126,59 @@ mod tests {
         assert_eq!(profile.security, Security::Reality);
         assert_eq!(profile.sni, "www.microsoft.com");
         assert_eq!(profile.fingerprint, "chrome");
-        assert_eq!(profile.reality_public_key, "abc");
+        assert_eq!(
+            profile.reality_public_key,
+            "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk="
+        );
         assert_eq!(profile.reality_short_id, "6ba7b810");
+        assert_eq!(profile.reality_spider_x, "/fallback");
         assert_eq!(profile.path, "/ws");
         assert_eq!(profile.host, "cdn.example.com");
         assert_eq!(profile.flow, "xtls-rprx-vision");
         assert_eq!(profile.alpn, "h2,http/1.1");
         assert_eq!(profile.credential, "8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+    }
+
+    #[test]
+    fn reality_uri_validation_rejects_bad_keys_and_short_ids() {
+        let base = "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443?security=reality&sni=www.microsoft.com&type=tcp";
+        let good_key = "pbk=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk%3D";
+        let bad_key = parse_uri(&format!("{base}&pbk=abc")).expect_err("short key");
+        assert!(bad_key.contains("32 bytes"), "{bad_key}");
+        let bad_hex = parse_uri(&format!("{base}&{good_key}&sid=zz")).expect_err("bad hex");
+        assert!(bad_hex.contains("hexadecimal"), "{bad_hex}");
+        let long_sid =
+            parse_uri(&format!("{base}&{good_key}&sid=0123456789abcdef01")).expect_err("long sid");
+        assert!(long_sid.contains("16 hex digits"), "{long_sid}");
+        let ok = parse_uri(&format!("{base}&{good_key}&sid=abcd&spx=%2F"))
+            .expect("valid reality profile");
+        assert_eq!(ok.reality_spider_x, "/");
+    }
+
+    #[test]
+    fn exported_reality_uri_preserves_pbk_sid_and_spx() {
+        let mut profile = parse_uri(
+            "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443?security=reality&sni=www.microsoft.com&pbk=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk%3D&sid=6ba7b810&spx=%2Ffallback&fp=chrome#Reality",
+        )
+        .expect("reality fixture");
+        let exported = export_uri(&profile).expect("export reality");
+        assert!(exported.contains("security=reality"), "{exported}");
+        assert!(
+            exported.contains("pbk=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk"),
+            "{exported}"
+        );
+        assert!(exported.contains("sid=6ba7b810"), "{exported}");
+        assert!(exported.contains("spx=%2Ffallback"), "{exported}");
+        let round_trip = parse_uri(&exported).expect("exported reality parses");
+        assert_eq!(round_trip.reality_public_key, profile.reality_public_key);
+        assert_eq!(round_trip.reality_short_id, profile.reality_short_id);
+        assert_eq!(round_trip.reality_spider_x, profile.reality_spider_x);
+        profile.reality_spider_x = String::from("/other");
+        assert!(
+            export_uri(&profile)
+                .expect("export")
+                .contains("spx=%2Fother")
+        );
     }
 
     #[test]

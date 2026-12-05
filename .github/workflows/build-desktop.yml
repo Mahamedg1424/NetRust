@@ -1,0 +1,196 @@
+name: Build desktop releases
+
+# Desktop builds are native-only: the Linux job links the system OpenSSL 3 for
+# picoquic while BoringSSL stays statically linked, and the Windows job builds
+# with the MSVC toolchain. Local `.cargo/config.toml` points at host-specific
+# OpenSSL prefixes, so every job removes that file before building.
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'crates/**'
+      - 'vendor/**'
+      - 'release_builds/wintun.dll'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/build-desktop.yml'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build Linux desktop
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Remove host-specific Cargo config
+        run: rm -f .cargo/config.toml
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libssl-dev \
+            cmake \
+            clang \
+            libclang-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libxinerama-dev \
+            libxkbcommon-dev \
+            libwayland-dev
+          libclang_path="$(find /usr/lib/llvm-* -name 'libclang.so*' -print -quit 2>/dev/null | xargs -r dirname)"
+          if [ -n "$libclang_path" ]; then
+            echo "LIBCLANG_PATH=$libclang_path" >> "$GITHUB_ENV"
+          fi
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: desktop-linux
+
+      - name: Build netrust desktop (release)
+        # Rustflags make the linker resolve openssl-sys' `-lssl` against the
+        # shared system OpenSSL before BoringSSL's static library directory.
+
+        # `static=ssl` from boring-sys cannot match a shared .so, so BoringSSL
+        # still resolves from its own search path. `$ORIGIN` lets the bundled
+        # libssl.so.3/libcrypto.so.3 next to the binary satisfy the runtime
+        # dependency on machines that do not ship OpenSSL 3.
+        env:
+          RUSTFLAGS: "-L native=/usr/lib/x86_64-linux-gnu -C link-arg=-Wl,-rpath,$ORIGIN"
+        run: cargo build --release -p netrust-desktop --locked
+
+      - name: Stage release
+        run: |
+          set -euo pipefail
+          mkdir -p staging
+          cp target/release/netrust staging/
+          cp SPEC.md staging/
+          libssl="$(ldconfig -p | awk '/libssl\.so\.3 /{print $NF; exit}')"
+          libcrypto="$(ldconfig -p | awk '/libcrypto\.so\.3 /{print $NF; exit}')"
+          if [ -z "$libssl" ] || [ -z "$libcrypto" ]; then
+            echo "OpenSSL 3 shared libraries were not found" >&2
+            exit 1
+          fi
+          cp "$libssl" "$libcrypto" staging/
+          if ldd staging/netrust | grep -q "not found"; then
+            ldd staging/netrust
+            echo "the release binary has unresolved shared libraries" >&2
+            exit 1
+          fi
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: netrust-desktop-linux-x86_64
+          path: staging/
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows desktop
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Remove host-specific Cargo config
+        shell: pwsh
+        run: if (Test-Path .cargo/config.toml) { Remove-Item .cargo/config.toml }
+
+      - name: Install MinGW windres
+        # build.rs embeds the icon and the requireAdministrator UAC manifest
+        # through windres; an MSVC target without it links an icon-less exe
+        # that cannot prompt for elevation and therefore cannot start TUN.
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-binutils
+
+      - name: Locate windres
+        shell: pwsh
+        run: |
+          $windres = @(
+            "C:\msys64\mingw64\bin\windres.exe",
+            "C:\tools\msys64\mingw64\bin\windres.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $windres) { throw "windres.exe was not installed by MSYS2" }
+          "WINDRES=$windres" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install OpenSSL (vcpkg, dynamic)
+        # picoquic and openssl-sys need one shared OpenSSL for the MSVC build:
+        # static OpenSSL would collide with the statically linked BoringSSL,
+        # while the vcpkg import libraries keep the two symbol sets separate.
+        shell: pwsh
+        run: |
+          $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+          & "$vcpkg\vcpkg.exe" install openssl:x64-windows --clean-after-build
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg failed to install OpenSSL" }
+          $root = Join-Path $vcpkg "installed\x64-windows"
+          $include = Join-Path $root "include"
+          $lib = Join-Path $root "lib"
+          @(
+            "OPENSSL_ROOT_DIR=$root"
+            "OPENSSL_DIR=$root"
+            "OPENSSL_INCLUDE_DIR=$include"
+            "OPENSSL_LIB_DIR=$lib"
+            "OPENSSL_STATIC=0"
+            "OPENSSL_NO_VENDOR=1"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Configure libclang for bindgen
+        shell: pwsh
+        run: |
+          $bindgenBin = @(
+            "C:\Program Files\LLVM\bin",
+            "C:\Program Files (x86)\LLVM\bin"
+          ) | Where-Object { Test-Path (Join-Path $_ "libclang.dll") } | Select-Object -First 1
+          if (-not $bindgenBin) {
+            choco install llvm --no-progress -y
+            $bindgenBin = "C:\Program Files\LLVM\bin"
+          }
+          "LIBCLANG_PATH=$bindgenBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: desktop-windows
+
+      - name: Build netrust desktop (release)
+        run: cargo build --release -p netrust-desktop --locked
+
+      - name: Stage release
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path staging | Out-Null
+          Copy-Item target/release/netrust.exe staging/
+          Copy-Item SPEC.md staging/
+          # Windows TUN resolves wintun.dll next to netrust.exe.
+          Copy-Item release_builds/wintun.dll staging/
+          $opensslBin = Join-Path $env:OPENSSL_ROOT_DIR "bin"
+          Copy-Item (Join-Path $opensslBin "*.dll") staging/ -ErrorAction SilentlyContinue
+          Get-ChildItem staging
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: netrust-desktop-windows-x86_64
+          path: staging/
+          if-no-files-found: error

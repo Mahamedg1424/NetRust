@@ -94,3 +94,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 # reaching the network.
 h2 = "0.4"
 http = "1"
+# Independent REALITY server-side check: ring already backs rustls/russh, so
+# this adds no new crate to the lockfile.
+ring = "0.17"

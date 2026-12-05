@@ -1054,6 +1054,11 @@ pub struct Profile {
     pub fingerprint: String,
     pub reality_public_key: String,
     pub reality_short_id: String,
+    /// REALITY `spx` / `spiderX`: the path the client requests during the
+    /// fallback probe. Preserved for links and configs that carry it; it is
+    /// not part of the TLS authentication transcript.
+    #[serde(default)]
+    pub reality_spider_x: String,
     #[serde(default)]
     pub path: String,
     #[serde(default)]
@@ -1162,6 +1167,7 @@ impl std::fmt::Debug for Profile {
             .field("fingerprint", &self.fingerprint)
             .field("reality_public_key", &self.reality_public_key)
             .field("reality_short_id", &self.reality_short_id)
+            .field("reality_spider_x", &self.reality_spider_x)
             .field("path", &self.path)
             .field("host", &self.host)
             .field("flow", &self.flow)
@@ -1210,6 +1216,7 @@ impl Profile {
             fingerprint: String::new(),
             reality_public_key: String::new(),
             reality_short_id: String::new(),
+            reality_spider_x: String::new(),
             path: String::new(),
             host: String::new(),
             grpc_authority: String::new(),

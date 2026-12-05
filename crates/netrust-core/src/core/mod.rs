@@ -5,6 +5,7 @@
 //! `spawn_blocking` boundary.
 
 pub mod dns;
+pub mod dns_cache;
 pub mod host_checker;
 pub mod instance;
 pub mod proxy_server;

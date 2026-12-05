@@ -540,7 +540,9 @@ impl NetRustEngine {
             }
         };
         let (tun_stop, tun_stop_rx) = oneshot::channel();
-        // Hand the descriptor to the core, which closes it on every error path.
+        // Hand the descriptor to the core exactly once. `tun` wraps the raw fd
+        // with close-on-drop enabled, so dropping the bridge closes it; Kotlin
+        // must not close the raw fd it detached.
         #[cfg(target_os = "android")]
         let tun_fd = std::os::fd::IntoRawFd::into_raw_fd(tun_fd);
         let tun_task = match runtime.block_on(attach_tun(

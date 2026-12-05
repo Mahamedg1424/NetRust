@@ -2733,6 +2733,7 @@ mod tests {
                 address: Ipv4Addr::new(198, 18, 0, 1),
                 upstream: Ipv4Addr::LOCALHOST,
                 policy,
+                cache: Arc::new(crate::core::dns_cache::DnsCache::new(8)),
             }),
             sniff_domains: false,
             block_quic: true,

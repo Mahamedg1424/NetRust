@@ -1961,7 +1961,15 @@ pub async fn start_with_fd(
     // The `tun` crate's Android backend always constructs the device with
     // `packet_information = false`, so no explicit flag exists here.
     let mut configuration = tun::Configuration::default();
-    configuration.raw_fd(fd).mtu(mtu).layer(tun::Layer::L3);
+    // Ownership hand-off is explicit: `raw_fd` plus the default
+    // `close_fd_on_drop = true` makes tun's `Fd::drop` the one and only
+    // closer of this descriptor after `create_as_async` succeeds. Callers must
+    // detach their `ParcelFileDescriptor` and never close the raw fd again.
+    configuration
+        .raw_fd(fd)
+        .close_fd_on_drop(true)
+        .mtu(mtu)
+        .layer(tun::Layer::L3);
     let device = tun::create_as_async(&configuration)
         .map_err(|error| tun_failure("cannot attach to the VpnService TUN descriptor", &error))?;
     emit(

@@ -608,7 +608,7 @@ mod tests {
     fn round_trips_profiles_with_credentials() {
         let path = temp_path();
         let mut vless = parse_uri(
-            "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443?type=ws&security=reality&sni=example.com&pbk=key&sid=abcd&path=%2Fws&host=cdn.example.com&alpn=http%2F1.1&flow=xtls-rprx-vision#Tokyo",
+            "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443?type=ws&security=reality&sni=example.com&pbk=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk%3D&sid=abcd&spx=%2Ffallback&path=%2Fws&host=cdn.example.com&alpn=http%2F1.1&flow=xtls-rprx-vision#Tokyo",
         )
         .expect("fixture should parse");
         vless.id = 7;
@@ -631,7 +631,11 @@ mod tests {
         assert_eq!(loaded[0].id, 7);
         assert_eq!(loaded[0].name, "Tokyo");
         assert_eq!(loaded[0].credential, vless.credential);
-        assert_eq!(loaded[0].reality_public_key, "key");
+        assert_eq!(
+            loaded[0].reality_public_key,
+            "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk="
+        );
+        assert_eq!(loaded[0].reality_spider_x, "/fallback");
         assert_eq!(loaded[0].reality_short_id, "abcd");
         assert_eq!(loaded[0].path, "/ws");
         assert_eq!(loaded[0].host, "cdn.example.com");

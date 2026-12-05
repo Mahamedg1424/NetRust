@@ -278,6 +278,7 @@ netrust/                       Cargo workspace, resolver = "2"
 |   |           |-- system_proxy.rs  desktop system-proxy integration
 |   |           |-- tun_mode.rs      TUN adapter, route lifecycle, sudo worker, Android fd attach
 |   |           |-- tun_dns.rs       TUN DNS-over-TCP interceptor and A/AAAA policy filter
+|   |           |-- dns_cache.rs     bounded TTL cache for intercepted DNS answers
 |   |           |-- tun_sniff.rs     TLS SNI / HTTP Host sniffing for raw TUN destinations
 |   |           `-- host_checker.rs  bounded DNS/TCP checks
 |   |-- netrust-ffi/           UniFFI bridge for Android (cdylib + lib)
@@ -408,6 +409,11 @@ native call layer.
   `VpnService.protect`, forwards logs and stats to the UI state, shows a live speed
   notification with a Disconnect action, and handles `onRevoke`. `MainActivity` requests VPN consent, notification permission, and the start/stop
   intents. The service applies `SettingsStore` (DNS, MTU, bypass apps, auto-reconnect) on start.
+  Starts are strictly single-flight: duplicate consent-result `ACTION_START` deliveries for the
+  same profile and policy are ignored, `Builder.establish()` and the `ParcelFileDescriptor`
+  tracking happen atomically under the service lifecycle lock, and `detachFd` transfers the
+  kernel fd to Rust exactly once (the `tun` crate closes it on drop; Kotlin never closes the
+  detached raw fd).
 - `NetRustTileService` toggles the same service from Quick Settings. If consent is still
   missing it surfaces the prepared intent (API 34 `PendingIntent` overload, older deprecated
   intent overload below that).
@@ -460,7 +466,8 @@ required even if names evolve.
 | `server`, `port` | Remote endpoint; port 1-65535. |
 | `credential` | Legacy VLESS/VMess id, SSH/Trojan/Shadowsocks password, or proxy password; persisted with the profile. |
 | `username` | Proxy username for SOCKS5/HTTP, Shadowsocks method (for example `aes-256-gcm`), or the legacy SSH login name. |
-| `mux_enabled`, `mux_concurrency` | Per-profile multiplexing switch and stream limit (`1..=128`, default `8`); both are `#[serde(default)]` so older `profiles.json` files still load. |
+| `mux_enabled`, `mux_concurrency` | Per-profile multiplexing switch and stream limit (`1..=128`, default `8`); both are `#[serde(default)]` so older `profiles.json` files still load. The pool reuses idle carriers for 60 s and caps a carrier at `mux_concurrency` concurrent streams. |
+| `reality_public_key`, `reality_short_id`, `reality_spider_x` | REALITY X25519 server public key (base64/base64url), short ID (0-16 hex digits, zero-padded to 8 bytes), and optional `spiderX` fallback prefix; all `#[serde(default)]` for older profile files. Import and connector build both reject a missing/invalid key or an oversized or non-hex short ID, and require a non-empty SNI for `security = reality`. |
 | `transport` for Slipstream | `quic` (serialized `"quic"`, badge `QUIC`). Slipstream and Slipstream + SSH always normalize to `transport = quic`, `security = none`, and `allow_insecure = true` (the QUIC handshake owns TLS internally); legacy `profiles.json` rows saved as `Transport::Tcp` / `Security::Tls` migrate on load, and the editor shows the transport locked (`quic`, or `quic + ssh`) with `none` security and no separate SNI/ALPN/fingerprint/REALITY fields. |
 | `slipstream_socks_username`, `slipstream_socks_password` | Optional upstream SOCKS5 credentials for the Slipstream tunnel: when the username is non-empty, an RFC 1928/1929 greeting, username/password auth, and `CONNECT` handshake run inside the opened QUIC stream before it is handed to the proxy/TUN layer. |
 | `slipstream_disable_gso` | Disable UDP segmentation offload (`-gso`, default `true`), applied through `TransportConfig::enable_segmentation_offload(!disable_gso)`. |
@@ -662,7 +669,7 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
   for Trojan, AEAD cipher dropdown plus password for Shadowsocks, username plus an auth-type
   selector and password/key path for SSH, optional username and password for SOCKS5/HTTP),
   **Transport & TLS Security** (transport, security, SNI, ALPN, fingerprint, REALITY key/short
-  id, WS/gRPC/H2 host and path, allow-insecure), and **Multiplexing** (enable Mux plus a
+  id/spiderX, WS/gRPC/H2 host and path, allow-insecure), and **Multiplexing** (enable Mux plus a
   `1..=128` concurrency `DragValue`). The scroll area shrinks with the window so the modal fits a
   1000x640 desktop without clipping its footer, and validation messages render in a footer
   banner outside the scroll area so they stay visible wherever the form is scrolled.
@@ -830,7 +837,7 @@ a round-trippable profile.
 | Scheme | Input shape | Notes |
 |---|---|---|
 | `vmess://` | Base64 of the v2rayN JSON object | URL-safe and standard base64, padded or unpadded; JSON field validation; `allowInsecure` accepts a boolean, `1`, or `"1"`/`"true"`. |
-| `vless://` | URL with relaxed id user info and query parameters | TLS/Reality, TCP/WebSocket, SNI, ALPN, fingerprint, flow, and an explicit `insecure`/`allowInsecure` override. |
+| `vless://` | URL with relaxed id user info and query parameters | TLS/Reality, TCP/WebSocket, SNI, ALPN, fingerprint, `pbk`/`sid`/`spx` REALITY parameters, flow, and an explicit `insecure`/`allowInsecure` override. |
 | `trojan://` | URL with password user info and query parameters | TLS is mandatory (the adapter always performs a TLS handshake); SNI, ALPN, `tcp`, and insecure override only when explicit. |
 | `ss://` | `ss://base64(method:password)@host:port#name`, `ss://method:password@host:port#name`, or legacy `ss://base64(method:password@host:port)#name` | AEAD methods only (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`, `xchacha20-ietf-poly1305`, `2022-blake3-*`); the method is stored in `username`, the password in `credential`, and SIP003 `plugin=` parameters are rejected. |
 | `mux query` | `mux=1&mux_concurrency=8` on any query-bearing scheme, or `mux`/`mux_concurrency` in the VMess JSON | Round-trips through `export_uri`; omitted while mux is disabled. |
@@ -924,7 +931,12 @@ protocol.
     answered in-process instead of opening a tunnel. tun2proxy relays every port-53 UDP flow as
     DNS-over-TCP there, and `tun_dns.rs` either suppresses a record type or forwards the message
     to the configured upstream resolver over DNS-over-TCP through the tunnel. Answers are real
-    records; the fake-IP mapping that made a pinned rule dial `198.18.0.0/15` is gone.
+    records; the fake-IP mapping that made a pinned rule dial `198.18.0.0/15` is gone. Forwarded
+    answers are cached in-process in `dns_cache.rs` (`NOERROR` with answers, or `NXDOMAIN` for
+    30 s): the cache is keyed by normalized `(qname, qtype, qclass)`, stores at most 2048
+    entries with expired-first then LRU eviction, clamps record TTLs to 30–3600 s, replays the
+    raw packet with the incoming query's transaction ID, and is flushed when the route/TUN
+    session stops, the profile switches, or the engine shuts down.
   - **Destination sniffing.** When the rule list is not a passthrough and the SOCKS5 destination
     is a literal IP, the listener replies SOCKS5 success first (tun2proxy releases the client
     bytes only after that reply), peeks up to 250 ms for a TLS ClientHello SNI or an HTTP `Host`
@@ -1584,6 +1596,18 @@ Run on Linux and Windows:
 4. `cargo build --release -p netrust-desktop`
 
 Release CI additionally checks dependency advisories and licenses.
+
+`.github/workflows/build-desktop.yml` builds the native desktop release on pushes to `main`
+(touching `crates/**`, `vendor/**`, the workspace manifests, or `release_builds/wintun.dll`) and on
+manual dispatch. Both jobs remove the checkout's host-specific `.cargo/config.toml` before building.
+`build-linux` installs `libssl-dev`, CMake, libclang, and the X11/Wayland headers, resolves
+`openssl-sys` against the shared system OpenSSL 3 (ahead of BoringSSL's static search path), and
+uploads `netrust-desktop-linux-x86_64` containing `netrust`, `SPEC.md`, and the bundled
+`libssl.so.3`/`libcrypto.so.3` that the `$ORIGIN` runpath loads. `build-windows` builds with the
+MSVC toolchain, installs dynamic OpenSSL from vcpkg, provides MinGW `windres` so the icon and the
+`requireAdministrator` manifest are embedded, and uploads `netrust-desktop-windows-x86_64` with
+`netrust.exe`, `wintun.dll` (resolved next to the executable by the TUN backend), the OpenSSL
+runtime DLLs, and `SPEC.md`.
 No `unsafe` is allowed without a `// SAFETY:` comment and a safe abstraction at the module
 boundary. Prefer `#[expect]` over `#[allow]` for any intentional lint suppression.
 

@@ -38,6 +38,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio::time::timeout;
 
 use crate::core::dns;
+use crate::core::dns_cache::{DNS_CACHE_CAPACITY, DnsCache};
 use crate::core::host_checker;
 use crate::core::proxy_server;
 use crate::core::slipstream;
@@ -441,6 +442,7 @@ enum EngineCommand {
         network: NetworkOptions,
         routing: RoutingPolicy,
         sudo_password: Option<String>,
+        dns_cache: Arc<DnsCache>,
     },
     Disconnect,
     Probe(ProbeRequest),
@@ -452,6 +454,8 @@ pub struct EngineHandle {
     stop: tokio::sync::watch::Sender<bool>,
     events: mpsc::Receiver<EngineEvent>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Session-scoped DNS cache, flushed on stop and profile switches.
+    dns_cache: Arc<DnsCache>,
 }
 
 impl EngineHandle {
@@ -493,6 +497,7 @@ impl EngineHandle {
             stop: stop_tx,
             events: event_rx,
             thread,
+            dns_cache: Arc::new(DnsCache::new(DNS_CACHE_CAPACITY)),
         }
     }
 
@@ -512,6 +517,7 @@ impl EngineHandle {
                     network,
                     routing,
                     sudo_password,
+                    dns_cache: Arc::clone(&self.dns_cache),
                 })
                 .is_ok()
         })
@@ -530,6 +536,11 @@ impl EngineHandle {
             .is_some_and(|commands| commands.try_send(EngineCommand::Probe(request)).is_ok())
     }
 
+    #[cfg(test)]
+    pub(crate) fn dns_cache(&self) -> &Arc<DnsCache> {
+        &self.dns_cache
+    }
+
     pub fn try_event(&mut self) -> Option<EngineEvent> {
         self.events.try_recv().ok()
     }
@@ -540,6 +551,10 @@ impl EngineHandle {
     /// stops the listener, sends STOP to a privileged TUN worker, and restores
     /// routes before it returns.
     pub fn shutdown(&mut self) {
+        // DNS answers are session-scoped: drop them before waiting for the
+        // route/TUN teardown so a stopped or switching profile never reuses
+        // another tunnel's records.
+        self.dns_cache.clear();
         // The watch flag wakes the engine even when the bounded command
         // queue is full, so exit cannot be delayed by queued connects.
         let _ = self.stop.send(true);
@@ -562,6 +577,7 @@ impl Drop for EngineHandle {
 struct PreparedRoute {
     connector: Arc<dyn OutboundConnector>,
     relay: proxy_server::RelayPolicy,
+    dns_cache: Arc<DnsCache>,
     traffic: Arc<TrafficCounters>,
     listener: tokio::net::TcpListener,
     shutdown: tokio::sync::watch::Sender<bool>,
@@ -590,6 +606,7 @@ struct ActiveRoute {
     shutdown: tokio::sync::watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     tun: Option<tun_mode::TunSession>,
+    dns_cache: Arc<DnsCache>,
 }
 
 impl ActiveRoute {
@@ -602,6 +619,8 @@ impl ActiveRoute {
         if let Some(tun) = self.tun.take() {
             tun.stop().await;
         }
+        // Session boundary: the TUN is gone, so are its DNS answers.
+        self.dns_cache.clear();
     }
 }
 
@@ -1126,6 +1145,7 @@ async fn run_engine(
                         network,
                         routing,
                         sudo_password,
+                        dns_cache,
                     }) => {
                         probes.cancel_all().await;
                         if let Some(active) = active.take() {
@@ -1146,6 +1166,7 @@ async fn run_engine(
                                 network,
                                 routing,
                                 sudo_password,
+                                dns_cache,
                                 &task_events,
                             )
                             .await;
@@ -1206,6 +1227,7 @@ async fn run_engine(
                         let PreparedRoute {
                             connector,
                             relay,
+                            dns_cache,
                             traffic,
                             listener,
                             shutdown,
@@ -1230,6 +1252,7 @@ async fn run_engine(
                             shutdown,
                             task,
                             tun,
+                            dns_cache,
                         });
                         let _ = events.send(EngineEvent::Connected);
                     }
@@ -1309,6 +1332,7 @@ async fn prepare_route(
     network: NetworkOptions,
     routing: RoutingPolicy,
     sudo_password: Option<String>,
+    dns_cache: Arc<DnsCache>,
     events: &EventSender,
 ) -> Result<PreparedRoute, PrepareError> {
     let original_summary = profile.summary();
@@ -1552,6 +1576,7 @@ async fn prepare_route(
             address: crate::core::tun_mode::DNS_ADDRESS,
             upstream: network.tun_dns,
             policy: routing.clone(),
+            cache: Arc::clone(&dns_cache),
         }),
         sniff_domains: tun_server.is_some() && !routing.is_passthrough(),
         block_quic: tun_server.is_some() && network.block_quic,
@@ -1605,6 +1630,7 @@ async fn prepare_route(
     Ok(PreparedRoute {
         connector,
         relay,
+        dns_cache,
         traffic,
         listener,
         shutdown,
@@ -1993,6 +2019,7 @@ fn build_transport_chain(profile: &Profile) -> Result<TransportChain, String> {
         };
 
         if profile.security == Security::Reality {
+            validate_reality_profile(profile)?;
             let public_key = decode_reality_key(&profile.reality_public_key)?;
             let short_id = decode_short_id(&profile.reality_short_id)?;
             config.reality = Some(RealityConfig {
@@ -3121,6 +3148,23 @@ fn resolve_xray_uuid(id: &str) -> [u8; 16] {
     bytes[6] = (bytes[6] & 0x0f) | 0x50;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
     bytes
+}
+
+/// Validate the REALITY parameters a profile carries before it is dialed or
+/// persisted. Shared by the URI parser (import time) and the connector build
+/// (defense in depth).
+pub(crate) fn validate_reality_profile(profile: &Profile) -> Result<(), String> {
+    if profile.security != Security::Reality {
+        return Ok(());
+    }
+    decode_reality_key(&profile.reality_public_key)?;
+    decode_short_id(&profile.reality_short_id)?;
+    if profile.sni.trim().is_empty() {
+        return Err(String::from(
+            "REALITY requires a non-empty TLS server name (sni)",
+        ));
+    }
+    Ok(())
 }
 
 fn decode_reality_key(raw: &str) -> Result<[u8; 32], String> {
@@ -4540,6 +4584,414 @@ mod tests {
         assert_eq!(
             decode_gun_frame(&frame).expect("decode"),
             payload.as_slice()
+        );
+    }
+
+    #[test]
+    fn engine_shutdown_flushes_the_dns_cache() {
+        let mut handle = EngineHandle::spawn();
+        let cache = Arc::clone(handle.dns_cache());
+        cache.insert(
+            crate::core::dns_cache::CacheKey {
+                name: String::from("shutdown.example"),
+                query_type: 1,
+                query_class: 1,
+            },
+            vec![0u8; 12],
+            std::time::Duration::from_secs(60),
+            std::time::Instant::now(),
+        );
+        assert!(!cache.is_empty());
+        handle.shutdown();
+        assert!(
+            cache.is_empty(),
+            "EngineHandle::shutdown must flush session DNS answers"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn active_route_stop_flushes_the_dns_cache() {
+        let cache = Arc::new(DnsCache::new(8));
+        cache.insert(
+            crate::core::dns_cache::CacheKey {
+                name: String::from("stop.example"),
+                query_type: 1,
+                query_class: 1,
+            },
+            vec![0u8; 12],
+            std::time::Duration::from_secs(60),
+            std::time::Instant::now(),
+        );
+        let (shutdown, _receiver) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async {});
+        let route = ActiveRoute {
+            shutdown,
+            task,
+            tun: None,
+            dns_cache: Arc::clone(&cache),
+        };
+        route.stop().await;
+        assert!(
+            cache.is_empty(),
+            "stopping a route must flush its DNS answers"
+        );
+    }
+
+    /// Parse the first X25519 key share out of a TLS ClientHello handshake
+    /// message (without the 5-byte record header).
+    fn reality_client_hello_x25519(hello: &[u8]) -> [u8; 32] {
+        let body = &hello[4..];
+        let session_id_len = body[34] as usize;
+        let mut offset = 35 + session_id_len;
+        let cipher_suites = u16::from_be_bytes([body[offset], body[offset + 1]]) as usize;
+        offset += 2 + cipher_suites;
+        let compression = body[offset] as usize;
+        offset += 1 + compression;
+        let extensions_len = u16::from_be_bytes([body[offset], body[offset + 1]]) as usize;
+        offset += 2;
+        let extensions_end = offset + extensions_len;
+        assert!(
+            extensions_end <= body.len(),
+            "extension list overruns hello"
+        );
+        while offset + 4 <= extensions_end {
+            let kind = u16::from_be_bytes([body[offset], body[offset + 1]]);
+            let length = u16::from_be_bytes([body[offset + 2], body[offset + 3]]) as usize;
+            let value = &body[offset + 4..offset + 4 + length];
+            if kind == 51 {
+                let list_len = u16::from_be_bytes([value[0], value[1]]) as usize;
+                let mut cursor = 2;
+                while cursor + 4 <= 2 + list_len {
+                    let group = u16::from_be_bytes([value[cursor], value[cursor + 1]]);
+                    let key_len =
+                        u16::from_be_bytes([value[cursor + 2], value[cursor + 3]]) as usize;
+                    if group == 29 && key_len == 32 {
+                        let mut key = [0u8; 32];
+                        key.copy_from_slice(&value[cursor + 4..cursor + 4 + key_len]);
+                        return key;
+                    }
+                    cursor += 4 + key_len;
+                }
+                panic!("no X25519 key share in the ClientHello");
+            }
+            offset += 4 + length;
+        }
+        panic!("key_share extension missing");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reality_handshake_embeds_a_verifiable_auth_payload() {
+        use meow_transport::Transport as _;
+        use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+        use ring::agreement::{EphemeralPrivateKey, UnparsedPublicKey, X25519, agree_ephemeral};
+        use ring::hkdf::{self, KeyType};
+
+        let server_key = EphemeralPrivateKey::generate(&X25519, &ring::rand::SystemRandom::new())
+            .expect("server key");
+        let server_public: [u8; 32] = server_key
+            .compute_public_key()
+            .expect("X25519 public key")
+            .as_ref()
+            .try_into()
+            .expect("X25519 key bytes");
+        let short_id = [0x6b, 0xa7, 0xb8, 0x10, 0, 0, 0, 0];
+        let mut config = TlsConfig::new("www.microsoft.com");
+        config.fingerprint = Some(String::from("chrome"));
+        config.reality = Some(RealityConfig {
+            public_key: server_public,
+            short_id,
+            support_x25519_mlkem768: false,
+            protocol_clock: None,
+        });
+        let tls = TlsLayer::new(&config).expect("reality TLS layer");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let address = listener.local_addr().expect("address");
+        let capture = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut record = [0u8; 5];
+            socket.read_exact(&mut record).await.expect("record");
+            assert_eq!(record[0], 0x16, "a handshake record is expected");
+            let length = u16::from_be_bytes([record[3], record[4]]) as usize;
+            let mut hello = vec![0u8; length];
+            socket.read_exact(&mut hello).await.expect("client hello");
+            assert_eq!(hello[0], 0x01, "ClientHello handshake type");
+            hello
+        });
+
+        let stream = TcpStream::connect(address).await.expect("connect");
+        // The capture peer closes after the hello; the handshake itself is
+        // expected to fail, only its first flight is under test.
+        let _ = tls.connect(Box::new(stream)).await;
+        let hello = capture.await.expect("capture task");
+
+        let key_share = reality_client_hello_x25519(&hello);
+        let peer = UnparsedPublicKey::new(&X25519, &key_share);
+        let shared =
+            agree_ephemeral(server_key, &peer, |shared| shared.to_vec()).expect("x25519 agreement");
+
+        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, &hello[6..26]);
+        let prk = salt.extract(&shared);
+        struct KeyLen(usize);
+        impl KeyType for KeyLen {
+            fn len(&self) -> usize {
+                self.0
+            }
+        }
+        let info = [b"REALITY".as_slice()];
+        let okm = prk.expand(&info, KeyLen(32)).expect("hkdf expand");
+        let mut key = [0u8; 32];
+        okm.fill(&mut key).expect("hkdf fill");
+
+        let mut aad = hello.clone();
+        aad[39..71].fill(0);
+        let mut sealed = hello[39..71].to_vec();
+        let open = |key: &[u8; 32], sealed: &mut Vec<u8>| {
+            let nonce_bytes: [u8; 12] = hello[26..38].try_into().expect("nonce");
+            let unbound = UnboundKey::new(&AES_256_GCM, key).expect("AES key");
+            let key = LessSafeKey::new(unbound);
+            key.open_in_place(
+                Nonce::assume_unique_for_key(nonce_bytes),
+                Aad::from(&aad[..]),
+                sealed.as_mut_slice(),
+            )
+            .map(|plain| plain.to_vec())
+        };
+        let plain = open(&key, &mut sealed).expect("auth payload decrypts");
+        assert_eq!(&plain[..3], &[26, 10, 31], "Reality version marker");
+        assert_eq!(plain[3], 0, "reserved byte");
+        let timestamp = u32::from_be_bytes(plain[4..8].try_into().expect("timestamp"));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs() as u32;
+        assert!(
+            now.abs_diff(timestamp) < 300,
+            "timestamp {timestamp} is not fresh (now {now})"
+        );
+        assert_eq!(&plain[8..16], &short_id, "short id is authenticated");
+
+        // A server with the wrong private key derives a different key and
+        // cannot open the payload; a tampered tag must fail as well.
+        let wrong = EphemeralPrivateKey::generate(&X25519, &ring::rand::SystemRandom::new())
+            .expect("wrong server key");
+        let wrong_shared =
+            agree_ephemeral(wrong, &peer, |shared| shared.to_vec()).expect("wrong agreement");
+        let wrong_prk =
+            hkdf::Salt::new(hkdf::HKDF_SHA256, &hello[6..26]).extract(wrong_shared.as_ref());
+        let wrong_okm = wrong_prk.expand(&info, KeyLen(32)).expect("wrong hkdf");
+        let mut wrong_key = [0u8; 32];
+        wrong_okm.fill(&mut wrong_key).expect("wrong hkdf fill");
+        let mut wrong_sealed = hello[39..71].to_vec();
+        assert!(
+            open(&wrong_key, &mut wrong_sealed).is_err(),
+            "a different server key must not authenticate"
+        );
+        let mut tampered = hello[39..71].to_vec();
+        *tampered.last_mut().expect("tag") ^= 0x01;
+        assert!(
+            open(&key, &mut tampered).is_err(),
+            "a tampered tag must not authenticate"
+        );
+
+        // The configured SNI must be the one carried in the hello.
+        assert!(
+            hello
+                .windows(b"www.microsoft.com".len())
+                .any(|window| window == b"www.microsoft.com"),
+            "configured sni missing from the ClientHello"
+        );
+    }
+
+    struct MuxTrackingConn {
+        inner: tokio::io::DuplexStream,
+        closed: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl tokio::io::AsyncRead for MuxTrackingConn {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for MuxTrackingConn {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    impl meow_common::ProxyConn for MuxTrackingConn {}
+
+    impl Drop for MuxTrackingConn {
+        fn drop(&mut self) {
+            self.closed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Minimal sing-smux server: echoes PSH payloads after skipping the
+    /// per-stream request prefix (`[flags u16][socksaddr]`, 9 bytes for IPv4).
+    async fn smux_echo_server(mut io: tokio::io::DuplexStream) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // sing-mux writes a `[version, protocol]` request header before the
+        // frame stream. The test client uses version 0 (padding off) and
+        // protocol 0 (smux), so exactly two bytes are consumed here.
+        let mut request = [0u8; 2];
+        io.read_exact(&mut request)
+            .await
+            .expect("mux request header");
+        assert_eq!(request, [0, 0], "smux request header");
+
+        // sing-mux streams start with a status byte: 0x00 means the request
+        // was accepted. The client consumes it before the first data byte.
+        let mut responded: std::collections::HashMap<u32, bool> = std::collections::HashMap::new();
+        let mut prefixed: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+        let mut header = [0u8; 8];
+        loop {
+            if io.read_exact(&mut header).await.is_err() {
+                break;
+            }
+            let command = header[1];
+            let length = u16::from_le_bytes([header[2], header[3]]) as usize;
+            let stream_id = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+            let mut payload = vec![0u8; length];
+            if io.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            if command != 2 {
+                continue;
+            }
+            let seen = prefixed.entry(stream_id).or_insert(0);
+            let prefix = 9usize;
+            let drop = (prefix - *seen).min(payload.len());
+            *seen += drop;
+            let rest = &payload[drop..];
+            let needs_status = !responded.get(&stream_id).copied().unwrap_or(false);
+            if rest.is_empty() && !needs_status {
+                continue;
+            }
+            let mut body = Vec::with_capacity(1 + rest.len());
+            if needs_status {
+                body.push(0u8);
+                responded.insert(stream_id, true);
+            }
+            body.extend_from_slice(rest);
+            let mut frame = Vec::with_capacity(8 + body.len());
+            frame.push(1);
+            frame.push(2);
+            frame.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            frame.extend_from_slice(&stream_id.to_le_bytes());
+            frame.extend_from_slice(&body);
+            if io.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mux_streams_share_a_connection_and_close_within_the_bound() {
+        use meow_common::ProxyConn;
+        use meow_proxy::mux::client::IDLE_TIMEOUT;
+        use meow_proxy::mux::{DialFn, MuxClient, MuxOptions, Protocol};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        assert_eq!(IDLE_TIMEOUT, std::time::Duration::from_secs(60));
+
+        let dials = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(AtomicUsize::new(0));
+        let dial: DialFn = {
+            let dials = Arc::clone(&dials);
+            let closed = Arc::clone(&closed);
+            Arc::new(move || {
+                dials.fetch_add(1, Ordering::SeqCst);
+                let closed = Arc::clone(&closed);
+                Box::pin(async move {
+                    let (client, server) = tokio::io::duplex(64 * 1024);
+                    tokio::spawn(smux_echo_server(server));
+                    Ok(Box::new(MuxTrackingConn {
+                        inner: client,
+                        closed,
+                    }) as Box<dyn ProxyConn>)
+                })
+            })
+        };
+        let options = MuxOptions {
+            protocol: Protocol::Smux,
+            padding: false,
+            max_connections: 1,
+            min_streams: 1,
+            max_streams: 8,
+            only_tcp: true,
+            brutal: None,
+        };
+        let client = MuxClient::new(dial, options);
+
+        let mut first = client
+            .open_stream("10.0.0.1", 80)
+            .await
+            .expect("first stream");
+        let mut second = client
+            .open_stream("10.0.0.2", 80)
+            .await
+            .expect("second stream");
+        let (a, b) = tokio::join!(
+            async {
+                first.write_all(b"AAA").await.expect("write A");
+                let mut echoed = [0u8; 3];
+                first.read_exact(&mut echoed).await.expect("read A");
+                echoed
+            },
+            async {
+                second.write_all(b"BBB").await.expect("write B");
+                let mut echoed = [0u8; 3];
+                second.read_exact(&mut echoed).await.expect("read B");
+                echoed
+            }
+        );
+        assert_eq!(&a, b"AAA");
+        assert_eq!(&b, b"BBB");
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            1,
+            "both streams must share one physical connection"
+        );
+
+        drop(first);
+        drop(second);
+        drop(client);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        while closed.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            closed.load(Ordering::SeqCst),
+            1,
+            "dropping the mux pool must close its physical connection within 1 s"
         );
     }
 }
