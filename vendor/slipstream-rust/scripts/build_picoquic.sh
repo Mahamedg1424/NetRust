@@ -119,12 +119,19 @@ fi
 # Windows: force-include wincompat.h (provides ssize_t, Winsock2.h) and
 # ws2tcpip.h (provides sockaddr_in6, inet_pton) before any source file.
 # This ensures all picoquic and picotls headers see these definitions.
+# The /I entry is required because picotls.h does `#include "wincompat.h"`
+# from its own include directory; a force-include alone does not satisfy a
+# quoted include in a different directory.
 if [[ -n "${IS_WINDOWS_HOST}" ]]; then
-  WINCOMPAT_H="${PICOQUIC_DIR}/picoquic/wincompat.h"
+  WINCOMPAT_DIR="${PICOQUIC_DIR}/picoquic"
+  WINCOMPAT_H="${WINCOMPAT_DIR}/wincompat.h"
   if command -v cygpath &>/dev/null; then
+    WINCOMPAT_DIR="$(cygpath -w "${WINCOMPAT_DIR}")"
     WINCOMPAT_H="$(cygpath -w "${WINCOMPAT_H}")"
   fi
-  CMAKE_ARGS+=("-DCMAKE_C_FLAGS_INIT=/FI\"${WINCOMPAT_H}\" /FI\"ws2tcpip.h\"")
+  WINCOMPAT_FLAGS="/I\"${WINCOMPAT_DIR}\" /FI\"${WINCOMPAT_H}\" /FI\"ws2tcpip.h\""
+  CMAKE_ARGS+=("-DCMAKE_C_FLAGS_INIT=${WINCOMPAT_FLAGS}")
+  CMAKE_ARGS+=("-DCMAKE_CXX_FLAGS_INIT=${WINCOMPAT_FLAGS}")
 fi
 
 # MinGW cross-compilation from a case-sensitive POSIX host.

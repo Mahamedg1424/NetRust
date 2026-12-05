@@ -323,6 +323,20 @@ jobs:
           }
           Get-ChildItem -Path "target/release/build" -Directory -Filter "slipstream-ffi*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 
+      - name: Expose picoquic compatibility headers to MSVC
+        # picotls.h includes "wincompat.h" by quoted name from its own include
+        # directory. build_picoquic.sh adds the picoquic include directory to
+        # CMAKE_C_FLAGS/CXX_FLAGS for the CMake subprojects; INCLUDE also
+        # covers direct cl.exe invocations in picotls-core/picotls-openssl.
+        shell: pwsh
+        run: |
+          $picoquicInclude = Join-Path $env:GITHUB_WORKSPACE "vendor\slipstream-rust\vendor\picoquic\picoquic"
+          if (-not (Test-Path (Join-Path $picoquicInclude "wincompat.h"))) {
+            throw "wincompat.h was not found in $picoquicInclude"
+          }
+          $include = if ($env:INCLUDE) { "$picoquicInclude;$env:INCLUDE" } else { $picoquicInclude }
+          "INCLUDE=$include" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Build netrust desktop (release)
         env:
           # MSVC defaults to the x64 baseline (no /arch:AVX2 or /arch:AVX512);
