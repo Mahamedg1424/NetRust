@@ -34,9 +34,11 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -47,6 +49,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 
 private val OUTBOUND_ACTIONS = listOf(
@@ -73,57 +80,80 @@ private val PRIVATE_CIDRS = listOf(
 @Composable
 fun RoutingScreen() {
     val context = LocalContext.current
-    var settings by remember { mutableStateOf(RoutingStore.load(context)) }
+    val scope = rememberCoroutineScope()
+    val writeLock = remember { Mutex() }
+    // Defaults render immediately; the persisted policy is parsed off the main
+    // thread and swapped in once ready.
+    var settings by remember { mutableStateOf(RoutingSettings()) }
+    var loaded by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var defaultExpanded by remember { mutableStateOf(false) }
     var editingRule by remember { mutableStateOf<RouteRule?>(null) }
 
+    LaunchedEffect(Unit) {
+        settings = withContext(Dispatchers.IO) { RoutingStore.load(context) }
+        loaded = true
+    }
+
     fun persist(next: RoutingSettings) {
+        // Ignore edits until the persisted policy arrived; otherwise the
+        // in-memory defaults would overwrite the stored rules.
+        if (!loaded) return
         settings = next
-        RoutingStore.save(context, next)
+        // Serialize writes so two quick toggles cannot land on disk in reverse
+        // order; the caller keeps its instant UI update.
+        scope.launch {
+            writeLock.withLock {
+                withContext(Dispatchers.IO) { RoutingStore.save(context, next) }
+            }
+        }
     }
 
     fun addGeminiPreset() {
-        val array = try {
-            JSONArray(EngineHolder.engine().defaultGeminiIpv4RulesJson())
-        } catch (error: Throwable) {
-            message = describeThrowable(error)
-            return
-        }
-        val policy = settings.policy
-        val existing = policy.rules.map { it.pattern }.toSet()
-        var nextId = policy.nextRuleId()
-        val additions = buildList {
-            for (index in 0 until array.length()) {
-                val item = array.getJSONObject(index)
-                val pattern = item.optString("pattern")
-                if (pattern.isNotBlank() && pattern !in existing) {
-                    add(
-                        RouteRule(
-                            id = nextId++,
-                            enabled = true,
-                            name = item.optString("name", pattern),
-                            matchType = item.optString("match_type", "domain_suffix"),
-                            pattern = pattern,
-                            action = item.optString("action", "proxy_ipv4_only"),
-                        ),
-                    )
+        scope.launch {
+            val array = try {
+                withContext(Dispatchers.IO) {
+                    JSONArray(EngineHolder.engine().defaultGeminiIpv4RulesJson())
+                }
+            } catch (error: Throwable) {
+                message = describeThrowable(error)
+                return@launch
+            }
+            val policy = settings.policy
+            val existing = policy.rules.map { it.pattern }.toSet()
+            var nextId = policy.nextRuleId()
+            val additions = buildList {
+                for (index in 0 until array.length()) {
+                    val item = array.getJSONObject(index)
+                    val pattern = item.optString("pattern")
+                    if (pattern.isNotBlank() && pattern !in existing) {
+                        add(
+                            RouteRule(
+                                id = nextId++,
+                                enabled = true,
+                                name = item.optString("name", pattern),
+                                matchType = item.optString("match_type", "domain_suffix"),
+                                pattern = pattern,
+                                action = item.optString("action", "proxy_ipv4_only"),
+                            ),
+                        )
+                    }
                 }
             }
-        }
-        if (additions.isEmpty()) {
-            message = "Gemini / Google IPv4 rules are already present."
-            return
-        }
-        persist(
-            settings.copy(
-                policy = policy.copy(
-                    defaultAction = "proxy_auto",
-                    rules = policy.rules + additions,
+            if (additions.isEmpty()) {
+                message = "Gemini / Google IPv4 rules are already present."
+                return@launch
+            }
+            persist(
+                settings.copy(
+                    policy = policy.copy(
+                        defaultAction = "proxy_auto",
+                        rules = policy.rules + additions,
+                    ),
                 ),
-            ),
-        )
-        message = "Added ${additions.size} Gemini / Google rules (Force IPv4)."
+            )
+            message = "Added ${additions.size} Gemini / Google rules (Force IPv4)."
+        }
     }
 
     fun addPrivatePreset() {

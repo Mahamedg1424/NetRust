@@ -423,6 +423,19 @@ native call layer.
   Routing offers the default outbound strategy, one-click Fix Gemini / Google (Force IPv4) and
   Bypass Private IPs (Direct), IPv6/QUIC toggles, and per-rule enable/delete. Profiles include
   credentials, so they stay in app-private SharedPreferences JSON and are never logged.
+- Cold start never blocks the first frame on storage or JNA. `MainActivity.onCreate` and the
+  initial Compose composition schedule `SharedPreferences`/profile JSON reads on
+  `Dispatchers.IO`; each tab hydrates its state from a `LaunchedEffect`; the UniFFI/JNA bridge
+  is pre-warmed off the main thread after the first frame; and the per-app bypass picker
+  queries the package manager only when it opens. The launch theme paints the app background
+  (`#0B1220`, plus `windowSplashScreenBackground` on Android 12+) so startup never flashes a
+  blank canvas.
+- `EngineHolder` reaches the foreground service through a `WeakReference` callback delegate
+  that `NetRustVpnService.onDestroy` clears, so Rust/JNA never pins a destroyed service. The
+  in-memory engine log is capped at 500 lines, and `onDestroy` drops the persisted
+  profile/routing JSON (which contain credentials), cancels its service scope, and runs the
+  bounded, idempotent engine stop on a detached scope so the TUN descriptor is released
+  without keeping the service instance alive.
 - `android/build-rust.sh` runs `cargo ndk --link-libcxx-shared -t arm64-v8a -t x86_64
   -o app/src/main/jniLibs build --release -p netrust-ffi`, verifies both
   `libnetrust_ffi.so` and `libc++_shared.so` per ABI, and generates the Kotlin bindings into

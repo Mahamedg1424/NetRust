@@ -36,6 +36,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,11 +62,21 @@ import java.util.Locale
 fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var profiles by remember { mutableStateOf(ProfileStore.all(context)) }
-    var selected by remember { mutableStateOf(ProfileStore.selected(context)) }
+    // The first frame must not touch disk: profiles arrive from a background
+    // read once composition is on screen.
+    var profiles by remember { mutableStateOf<List<SavedProfile>>(emptyList()) }
+    var selected by remember { mutableStateOf<SavedProfile?>(null) }
     var menuExpanded by remember { mutableStateOf(false) }
     var pinging by remember { mutableStateOf(false) }
     var pingResult by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        val loaded = withContext(Dispatchers.IO) {
+            ProfileStore.all(context) to ProfileStore.selected(context)
+        }
+        profiles = loaded.first
+        selected = loaded.second
+    }
 
     Column(
         modifier = Modifier
@@ -124,8 +135,10 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
                 Box {
                     OutlinedButton(
                         onClick = {
-                            profiles = ProfileStore.all(context)
-                            menuExpanded = true
+                            scope.launch {
+                                profiles = withContext(Dispatchers.IO) { ProfileStore.all(context) }
+                                menuExpanded = true
+                            }
                         },
                         enabled = profiles.isNotEmpty(),
                     ) {
@@ -138,7 +151,11 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
                             DropdownMenuItem(
                                 text = { Text(profile.name) },
                                 onClick = {
-                                    ProfileStore.select(context, profile.id)
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) {
+                                            ProfileStore.select(context, profile.id)
+                                        }
+                                    }
                                     selected = profile
                                     pingResult = null
                                     menuExpanded = false
@@ -162,10 +179,13 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
                     scope.launch {
                         try {
                             val latency = withContext(Dispatchers.IO) {
-                                EngineHolder.engine().testProfilePing(profile.json)
+                                val millis = EngineHolder.engine().testProfilePing(profile.json)
+                                ProfileStore.setLatency(context, profile.id, millis.toInt())
+                                millis
                             }
-                            ProfileStore.setLatency(context, profile.id, latency.toInt())
-                            selected = ProfileStore.selected(context)
+                            selected = withContext(Dispatchers.IO) {
+                                ProfileStore.selected(context)
+                            }
                             pingResult = "Latency: $latency ms"
                         } catch (error: Throwable) {
                             pingResult = describeThrowable(error)

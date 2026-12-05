@@ -1,7 +1,6 @@
 package com.netrust.app
 
 import android.app.PendingIntent
-import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
@@ -12,6 +11,12 @@ import androidx.core.content.ContextCompat
 import com.netrust.app.ui.NetRustState
 import com.netrust.app.ui.ProfileStore
 import com.netrust.app.ui.VpnSnapshot
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Quick Settings tile: one tap starts or stops the same foreground service the
@@ -19,6 +24,10 @@ import com.netrust.app.ui.VpnSnapshot
  * surfaced as an activity so the user can approve it from the shade.
  */
 class NetRustTileService : TileService() {
+    /** Tile interactions are rare; keep one scope so no work outlives the tile. */
+    private val tileScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val refreshHandler = Handler(Looper.getMainLooper())
+
     override fun onStartListening() {
         super.onStartListening()
         updateTile()
@@ -27,16 +36,27 @@ class NetRustTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val snapshot = NetRustState.snapshot.value
-        if (snapshot.connected || snapshot.busy) {
+        // Stop whenever the tunnel may be up or still being built, matching the
+        // in-app power button.
+        if (snapshot.active || NetRustVpnService.isRunning) {
             startService(NetRustVpnService.stopIntent(this))
             scheduleTileRefresh()
             return
         }
-        if (ProfileStore.selected(this) == null) {
-            updateTile()
-            return
+        // The persisted selection lives on disk: resolve it off the main thread.
+        tileScope.launch {
+            val hasProfile = ProfileStore.selected(applicationContext) != null
+            withContext(Dispatchers.Main) {
+                if (!hasProfile) {
+                    updateTile()
+                    return@withContext
+                }
+                requestStart()
+            }
         }
+    }
 
+    private fun requestStart() {
         val approval = VpnService.prepare(this)
         if (approval != null) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -54,20 +74,19 @@ class NetRustTileService : TileService() {
             }
             return
         }
-
         ContextCompat.startForegroundService(this, NetRustVpnService.startIntent(this))
         scheduleTileRefresh()
     }
 
     /** The engine reports state asynchronously; refresh once it has settled. */
     private fun scheduleTileRefresh() {
-        Handler(Looper.getMainLooper()).postDelayed({ updateTile() }, 1200)
+        refreshHandler.postDelayed({ updateTile() }, 1200)
     }
 
     private fun updateTile() {
         val tile = qsTile ?: return
         val snapshot: VpnSnapshot = NetRustState.snapshot.value
-        tile.state = if (snapshot.connected) {
+        tile.state = if (snapshot.active || NetRustVpnService.isRunning) {
             Tile.STATE_ACTIVE
         } else {
             Tile.STATE_INACTIVE
@@ -75,8 +94,7 @@ class NetRustTileService : TileService() {
         tile.label = getString(R.string.app_name)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when {
-                snapshot.connected -> "VPN on"
-                snapshot.busy -> "Connecting…"
+                snapshot.active || NetRustVpnService.isRunning -> "VPN on"
                 snapshot.failed -> "VPN error"
                 else -> "VPN off"
             }
@@ -86,5 +104,11 @@ class NetRustTileService : TileService() {
 
     override fun onStopListening() {
         super.onStopListening()
+    }
+
+    override fun onDestroy() {
+        refreshHandler.removeCallbacksAndMessages(null)
+        tileScope.cancel()
+        super.onDestroy()
     }
 }

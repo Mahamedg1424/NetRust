@@ -11,7 +11,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.netrust_ffi.AndroidVpnHost
 import uniffi.netrust_ffi.NetRustEngine
+import java.lang.ref.WeakReference
 import java.util.Locale
+
+/** Hard cap for the in-memory engine log; the oldest lines are evicted first. */
+private const val MAX_LOG_LINES = 500
 
 /** Connection snapshot shared by the service, the tile, and Compose. */
 data class VpnSnapshot(
@@ -60,7 +64,7 @@ object NetRustState {
         if (logRank(level) < minimumLogRank) return
         // Messages come from netrust-core, which never logs credentials.
         val line = "${level.uppercase(Locale.US)} $tag: $message"
-        _logs.update { previous -> (previous + line).takeLast(150) }
+        _logs.update { previous -> (previous + line).takeLast(MAX_LOG_LINES) }
     }
 
     fun clearLogs() {
@@ -114,22 +118,44 @@ object EngineHolder {
     private var loadFailure: Throwable? = null
 
     private object ForwardingHost : AndroidVpnHost {
+        // The service is owned by Android, not by Rust/JNA. A weak reference
+        // lets a destroyed service be collected even if a native callback is
+        // still in flight, and `detach` clears it eagerly in `onDestroy`.
         @Volatile
-        var delegate: AndroidVpnHost? = null
+        private var delegate: WeakReference<AndroidVpnHost>? = null
+
+        private fun currentHost(): AndroidVpnHost? = delegate?.get()
 
         override fun protectFd(fd: Int): Boolean {
             // No established VPN means the socket needs no protection.
-            return delegate?.protectFd(fd) ?: true
+            return currentHost()?.protectFd(fd) ?: true
         }
 
         override fun onLog(level: String, tag: String, message: String) {
-            val host = delegate
+            val host = currentHost()
             if (host != null) host.onLog(level, tag, message) else NetRustState.log(level, tag, message)
         }
 
         override fun onStats(bytesUp: ULong, bytesDown: ULong, state: String) {
-            val host = delegate
-            if (host != null) host.onStats(bytesUp, bytesDown, state) else NetRustState.stats(bytesUp, bytesDown, state)
+            val host = currentHost()
+            if (host != null) {
+                host.onStats(bytesUp, bytesDown, state)
+            } else if (state == "disconnected" || state == "error") {
+                // No service owns a tunnel once onDestroy detached the host. A
+                // late "connected"/"connecting" callback must never resurrect
+                // stale "Connected" UI state after the service stopped.
+                NetRustState.stats(0uL, 0uL, "disconnected")
+            }
+        }
+
+        fun attach(host: AndroidVpnHost) {
+            delegate = WeakReference(host)
+        }
+
+        fun detach(host: AndroidVpnHost) {
+            if (currentHost() === host) {
+                delegate = null
+            }
         }
     }
 
@@ -166,13 +192,11 @@ object EngineHolder {
     fun active(): NetRustEngine? = instance
 
     fun attach(host: AndroidVpnHost) {
-        ForwardingHost.delegate = host
+        ForwardingHost.attach(host)
     }
 
     fun detach(host: AndroidVpnHost) {
-        if (ForwardingHost.delegate === host) {
-            ForwardingHost.delegate = null
-        }
+        ForwardingHost.detach(host)
     }
 }
 

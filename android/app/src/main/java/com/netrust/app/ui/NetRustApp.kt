@@ -17,6 +17,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -24,6 +25,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 private data class Tab(val label: String, val icon: androidx.compose.ui.graphics.vector.ImageVector)
 
@@ -39,6 +42,15 @@ private val tabs = listOf(
 @Composable
 fun NetRustApp(snapshot: VpnSnapshot, onToggle: () -> Unit) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+
+    // Warm the JNA/UniFFI bridge off the main thread after the first frame so
+    // the first connect tap does not pay the native library load.
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            runCatching { EngineHolder.engine() }
+                .onFailure { NetRustState.log("warn", "ENGINE", describeThrowable(it)) }
+        }
+    }
 
     // The UI is English-only: pin the layout direction so punctuation,
     // navigation order, and labels never mirror on an Arabic-locale device.

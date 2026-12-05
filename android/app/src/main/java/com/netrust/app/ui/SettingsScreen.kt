@@ -33,9 +33,11 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,6 +47,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 private val LOG_LEVELS = listOf("debug", "info", "warn", "error")
@@ -53,16 +58,29 @@ private val LOG_LEVELS = listOf("debug", "info", "warn", "error")
 @Composable
 fun SettingsScreen() {
     val context = LocalContext.current
-    val initial = remember { SettingsStore.load(context) }
-    var dns by remember { mutableStateOf(initial.dnsServer) }
-    var mtu by remember { mutableStateOf(initial.mtu.toString()) }
-    var bypass by remember { mutableStateOf(initial.bypassPackages) }
-    var logLevel by remember { mutableStateOf(initial.logLevel) }
-    var autoReconnect by remember { mutableStateOf(initial.autoReconnect) }
+    val scope = rememberCoroutineScope()
+    // Defaults render instantly; the persisted values replace them from a
+    // background read so the tab never blocks the UI thread on SharedPreferences.
+    var loaded by remember { mutableStateOf(false) }
+    var dns by remember { mutableStateOf(SettingsStore.DEFAULT_DNS) }
+    var mtu by remember { mutableStateOf(SettingsStore.DEFAULT_MTU.toString()) }
+    var bypass by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var logLevel by remember { mutableStateOf("info") }
+    var autoReconnect by remember { mutableStateOf(true) }
     var logExpanded by remember { mutableStateOf(false) }
     var showApps by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(Unit) {
+        val initial = withContext(Dispatchers.IO) { SettingsStore.load(context) }
+        dns = initial.dnsServer
+        mtu = initial.mtu.toString()
+        bypass = initial.bypassPackages
+        logLevel = initial.logLevel
+        autoReconnect = initial.autoReconnect
+        loaded = true
+    }
 
     fun save() {
         val mtuValue = mtu.toIntOrNull()
@@ -75,17 +93,17 @@ fun SettingsScreen() {
             return
         }
         error = null
-        SettingsStore.save(
-            context,
-            AppSettings(
-                dnsServer = dns.trim(),
-                mtu = mtuValue,
-                bypassPackages = bypass,
-                logLevel = logLevel,
-                autoReconnect = autoReconnect,
-            ),
+        val snapshot = AppSettings(
+            dnsServer = dns.trim(),
+            mtu = mtuValue,
+            bypassPackages = bypass,
+            logLevel = logLevel,
+            autoReconnect = autoReconnect,
         )
-        message = "Saved. Restart the tunnel to apply MTU, DNS, and bypass apps."
+        scope.launch {
+            withContext(Dispatchers.IO) { SettingsStore.save(context, snapshot) }
+            message = "Saved. Restart the tunnel to apply MTU, DNS, and bypass apps."
+        }
     }
 
     Column(
@@ -196,12 +214,16 @@ fun SettingsScreen() {
                         color = NetRustMuted,
                     )
                 }
-                OutlinedButton(onClick = { showApps = true }) { Text("Choose apps") }
+                OutlinedButton(
+                    onClick = { showApps = true },
+                    enabled = loaded,
+                ) { Text("Choose apps") }
             }
         }
 
         Button(
             onClick = { save() },
+            enabled = loaded,
             modifier = Modifier.fillMaxWidth(),
             colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = NetRustBlue),
         ) {
@@ -239,38 +261,54 @@ private fun BypassAppsDialog(
     onApply: (Set<String>) -> Unit,
 ) {
     val context = LocalContext.current
-    val apps = remember {
-        val manager = context.packageManager
-        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        manager.queryIntentActivities(intent, PackageManager.MATCH_ALL)
-            .mapNotNull { it.activityInfo?.applicationInfo }
-            .filter { it.packageName != context.packageName }
-            .distinctBy { it.packageName }
-            .map { info -> info.packageName to runCatching { manager.getApplicationLabel(info).toString() }.getOrDefault(info.packageName) }
-            .sortedBy { it.second.lowercase() }
-    }
+    // Package-manager enumeration is disk-heavy and only needed once the user
+    // opens this picker; never do it while the Settings tab first composes.
+    var apps by remember { mutableStateOf<List<Pair<String, String>>?>(null) }
     var checked by remember { mutableStateOf(selected) }
+
+    LaunchedEffect(Unit) {
+        apps = withContext(Dispatchers.IO) {
+            val manager = context.packageManager
+            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            manager.queryIntentActivities(intent, PackageManager.MATCH_ALL)
+                .mapNotNull { it.activityInfo?.applicationInfo }
+                .filter { it.packageName != context.packageName }
+                .distinctBy { it.packageName }
+                .map { info ->
+                    info.packageName to runCatching {
+                        manager.getApplicationLabel(info).toString()
+                    }.getOrDefault(info.packageName)
+                }
+                .sortedBy { it.second.lowercase() }
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Bypass apps") },
         text = {
-            if (apps.isEmpty()) {
-                Text("No launchable apps found.", fontSize = 12.sp, color = NetRustMuted)
-            } else {
-                LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
-                    items(apps, key = { it.first }) { (packageName, label) ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Checkbox(
-                                checked = packageName in checked,
-                                onCheckedChange = { isChecked ->
-                                    checked = if (isChecked) checked + packageName else checked - packageName
-                                },
-                            )
-                            Text(label, fontSize = 13.sp, modifier = Modifier.weight(1f))
+            val installed = apps
+            when {
+                installed == null -> Text("Loading apps…", fontSize = 12.sp, color = NetRustMuted)
+                installed.isEmpty() ->
+                    Text("No launchable apps found.", fontSize = 12.sp, color = NetRustMuted)
+                else -> {
+                    LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+                        items(installed, key = { it.first }) { (packageName, label) ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(
+                                    checked = packageName in checked,
+                                    onCheckedChange = { isChecked ->
+                                        checked =
+                                            if (isChecked) checked + packageName
+                                            else checked - packageName
+                                    },
+                                )
+                                Text(label, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                            }
                         }
                     }
                 }

@@ -36,6 +36,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -69,17 +70,27 @@ fun ProfilesScreen() {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
-    var profiles by remember { mutableStateOf(ProfileStore.all(context)) }
-    var selectedId by remember { mutableStateOf(ProfileStore.selected(context)?.id) }
+    // Start empty and hydrate from a background read so the first frame never
+    // parses profile JSON on the main thread.
+    var profiles by remember { mutableStateOf<List<SavedProfile>>(emptyList()) }
+    var selectedId by remember { mutableStateOf<Long?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var messageIsError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var showBatch by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<SavedProfile?>(null) }
 
-    fun refresh() {
-        profiles = ProfileStore.all(context)
-        selectedId = ProfileStore.selected(context)?.id
+    suspend fun refresh() {
+        val loaded = withContext(Dispatchers.IO) {
+            val all = ProfileStore.all(context)
+            all to ProfileStore.selected(context)?.id
+        }
+        profiles = loaded.first
+        selectedId = loaded.second
+    }
+
+    LaunchedEffect(Unit) {
+        refresh()
     }
 
     fun report(text: String, error: Boolean) {
@@ -121,7 +132,9 @@ fun ProfilesScreen() {
                     }
                     result
                 }
-                val added = ProfileStore.addAll(context, parsed)
+                val added = withContext(Dispatchers.IO) {
+                    ProfileStore.addAll(context, parsed)
+                }
                 refresh()
                 val invalidNote = if (invalid.isEmpty()) "" else " (${invalid.size} invalid)"
                 report("Imported ${added.size} profile${if (added.size == 1) "" else "s"}$invalidNote.", false)
@@ -160,7 +173,9 @@ fun ProfilesScreen() {
                 val latency = withContext(Dispatchers.IO) {
                     EngineHolder.engine().testProfilePing(profile.json)
                 }
-                ProfileStore.setLatency(context, profile.id, latency.toInt())
+                withContext(Dispatchers.IO) {
+                    ProfileStore.setLatency(context, profile.id, latency.toInt())
+                }
                 refresh()
                 report("${profile.name}: $latency ms.", false)
             } catch (error: Throwable) {
@@ -180,7 +195,14 @@ fun ProfilesScreen() {
                 val normalized = withContext(Dispatchers.IO) {
                     EngineHolder.engine().parseProfileUri(json)
                 }
-                ProfileStore.update(context, profile.id, name.trim().ifEmpty { profile.name }, normalized)
+                withContext(Dispatchers.IO) {
+                    ProfileStore.update(
+                        context,
+                        profile.id,
+                        name.trim().ifEmpty { profile.name },
+                        normalized,
+                    )
+                }
                 refresh()
                 report("Updated ${name.trim().ifEmpty { profile.name }}.", false)
             } catch (error: Throwable) {
@@ -253,15 +275,23 @@ fun ProfilesScreen() {
                         selected = profile.id == selectedId,
                         busy = busy,
                         onSelect = {
-                            ProfileStore.select(context, profile.id)
-                            refresh()
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    ProfileStore.select(context, profile.id)
+                                }
+                                refresh()
+                            }
                         },
                         onPing = { testLatency(profile) },
                         onEdit = { editing = profile },
                         onDelete = {
-                            ProfileStore.remove(context, profile.id)
-                            refresh()
-                            report("Removed ${profile.name}.", false)
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    ProfileStore.remove(context, profile.id)
+                                }
+                                refresh()
+                                report("Removed ${profile.name}.", false)
+                            }
                         },
                     )
                 }

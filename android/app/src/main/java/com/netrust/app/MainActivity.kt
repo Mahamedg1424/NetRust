@@ -14,12 +14,16 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
 import com.netrust.app.ui.NetRustApp
 import com.netrust.app.ui.NetRustState
 import com.netrust.app.ui.NetRustTheme
 import com.netrust.app.ui.ProfileStore
 import com.netrust.app.ui.SettingsStore
 import com.netrust.app.ui.VpnSnapshot
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Single-activity host. It owns VPN consent, notification permission, and the
@@ -42,8 +46,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        SettingsStore.load(this)
         enableEdgeToEdge()
+        // Settings are only needed once the UI is up: SharedPreferences and
+        // JSON parsing stay off the first-frame path.
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) { SettingsStore.load(applicationContext) }
+        }
         requestNotificationPermission()
         setContent {
             NetRustTheme {
@@ -57,14 +65,27 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun toggleVpn(snapshot: VpnSnapshot) {
-        when {
-            // Stop whenever the tunnel may be up or still being built.
-            // "reconnecting" and "error" can still own a running engine, so
-            // sending a start there would strand the tunnel instead of ending
-            // it. `isRunning` covers the gap while the service is winding down.
-            snapshot.active || NetRustVpnService.isRunning -> stopTunnel()
-            ProfileStore.selected(this) == null -> toast(getString(R.string.no_profile_selected))
-            else -> requestVpnConsent()
+        // Stop whenever the tunnel may be up or still being built. This is a
+        // pure state check, so the tap reacts immediately.
+        if (snapshot.active || NetRustVpnService.isRunning) {
+            // A late Rust callback or a stale snapshot can leave the UI on
+            // "Connected" after the service already stopped. Reset locally when
+            // no service is running; the service reset covers the live case.
+            if (!NetRustVpnService.isRunning) NetRustState.reset()
+            stopTunnel()
+            return
+        }
+        // Choosing between "start" and "import a profile" needs the persisted
+        // selection; read it off the main thread and apply the result there.
+        lifecycleScope.launch {
+            val hasProfile = withContext(Dispatchers.IO) {
+                ProfileStore.selected(applicationContext) != null
+            }
+            if (!hasProfile) {
+                toast(getString(R.string.no_profile_selected))
+            } else {
+                requestVpnConsent()
+            }
         }
     }
 
