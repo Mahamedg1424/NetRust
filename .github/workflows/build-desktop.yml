@@ -39,6 +39,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
             libssl-dev \
+            libdbus-1-dev \
             cmake \
             clang \
             libclang-dev \
@@ -124,12 +125,27 @@ jobs:
       - name: Locate windres
         shell: pwsh
         run: |
-          $windres = @(
-            "C:\msys64\mingw64\bin\windres.exe",
-            "C:\tools\msys64\mingw64\bin\windres.exe"
-          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $windres) { throw "windres.exe was not installed by MSYS2" }
-          "WINDRES=$windres" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          # mingw-w64-binutils can expose the resource compiler as either
+          # `windres.exe` or the target-prefixed `x86_64-w64-mingw32-windres.exe`,
+          # and the MSYS2 root is not guaranteed to be C:\msys64 on every image.
+          $roots = @(
+            "C:\msys64",
+            "C:\tools\msys64",
+            "C:\Program Files\Git\mingw64"
+          )
+          $windres = Get-ChildItem -Path $roots -Filter "*windres.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($windres) {
+            $windresPath = $windres.FullName
+          } else {
+            $windresCommand = Get-Command windres.exe -ErrorAction SilentlyContinue
+            if (-not $windresCommand) {
+              throw "windres.exe was not installed by MSYS2 (mingw-w64-x86_64-binutils)"
+            }
+            $windresPath = $windresCommand.Source
+          }
+          "WINDRES=$windresPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RC=$windresPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Split-Path -Parent $windresPath | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Install OpenSSL (vcpkg, dynamic)
         # picoquic and openssl-sys need one shared OpenSSL for the MSVC build:

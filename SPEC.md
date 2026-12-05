@@ -1600,7 +1600,8 @@ Release CI additionally checks dependency advisories and licenses.
 `.github/workflows/build-desktop.yml` builds the native desktop release on pushes to `main`
 (touching `crates/**`, `vendor/**`, the workspace manifests, or `release_builds/wintun.dll`) and on
 manual dispatch. Both jobs remove the checkout's host-specific `.cargo/config.toml` before building.
-`build-linux` installs `libssl-dev`, CMake, libclang, and the X11/Wayland headers, resolves
+`build-linux` installs `libssl-dev`, `libdbus-1-dev` (the D-Bus backend of the Linux
+`ksni` tray), CMake, libclang, and the X11/Wayland headers, resolves
 `openssl-sys` against the shared system OpenSSL 3 (ahead of BoringSSL's static search path), and
 uploads `netrust-desktop-linux-x86_64` containing `netrust`, `SPEC.md`, and the bundled
 `libssl.so.3`/`libcrypto.so.3` that the `$ORIGIN` runpath loads. `build-windows` builds with the
