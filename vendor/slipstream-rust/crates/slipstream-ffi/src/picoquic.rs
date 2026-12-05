@@ -217,6 +217,9 @@ extern "C" {
         quic: *mut picoquic_quic_t,
         alg_name: *const c_char,
     );
+    pub fn picoquic_get_congestion_algorithm(
+        alg_name: *const c_char,
+    ) -> *const picoquic_congestion_algorithm_t;
     pub fn picoquic_set_default_congestion_algorithm(
         quic: *mut picoquic_quic_t,
         alg: *mut picoquic_congestion_algorithm_t,
@@ -325,6 +328,11 @@ extern "C" {
     pub fn slipstream_get_max_streams_bidir_remote(cnx: *mut picoquic_cnx_t) -> u64;
     pub fn slipstream_set_cc_override(alg_name: *const c_char);
     pub fn slipstream_set_default_path_mode(mode: c_int);
+    pub fn slipstream_set_transport_windows(
+        quic: *mut picoquic_quic_t,
+        max_data: u64,
+        max_stream_data: u64,
+    ) -> c_int;
     pub fn slipstream_set_path_mode(cnx: *mut picoquic_cnx_t, path_id: c_int, mode: c_int);
     pub fn slipstream_set_path_ack_delay(cnx: *mut picoquic_cnx_t, path_id: c_int, disable: c_int);
 

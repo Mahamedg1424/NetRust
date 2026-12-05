@@ -1395,6 +1395,103 @@ mod tests {
     }
 
     #[test]
+    fn upstream_client_config_forwards_each_congestion_algorithm() {
+        let base = SlipstreamConfig {
+            domain: String::from("example.com"),
+            resolvers: vec![SocketAddr::from(([8, 8, 8, 8], 53))],
+            server: SocketAddr::from(([1, 1, 1, 1], 53)),
+            server_name: String::from("example.com"),
+            alpn: DEFAULT_SLIPSTREAM_ALPN
+                .iter()
+                .map(|v| (*v).to_owned())
+                .collect(),
+            insecure: true,
+            cert_pin: String::new(),
+            congestion: String::from("bbr"),
+            keep_alive: Duration::from_millis(500),
+            authoritative: false,
+            token: String::new(),
+            bind_ip: None,
+            socks_username: String::new(),
+            socks_password: String::new(),
+            disable_gso: true,
+        };
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let resolvers = upstream_resolvers(&base);
+        for algorithm in ["bbr", "cubic", "dcubic"] {
+            let mut config = base.clone();
+            config.congestion = String::from(algorithm);
+            let upstream = upstream_client_config(&config, 34567, &resolvers, &flag);
+            assert_eq!(
+                upstream.congestion_control,
+                Some(algorithm),
+                "the profile's congestion algorithm must reach the upstream client"
+            );
+        }
+    }
+
+    #[test]
+    fn picoquic_resolves_bbr_and_cubic_to_distinct_algorithms() {
+        use std::ffi::CString;
+        let bbr = CString::new("bbr").expect("bbr");
+        let cubic = CString::new("cubic").expect("cubic");
+        let bbr_alg =
+            unsafe { slipstream_ffi::picoquic::picoquic_get_congestion_algorithm(bbr.as_ptr()) };
+        let cubic_alg =
+            unsafe { slipstream_ffi::picoquic::picoquic_get_congestion_algorithm(cubic.as_ptr()) };
+        assert!(!bbr_alg.is_null(), "picoquic must register BBR");
+        assert!(!cubic_alg.is_null(), "picoquic must register CUBIC");
+        assert_ne!(
+            bbr_alg, cubic_alg,
+            "BBR and CUBIC must remain distinct picoquic algorithms"
+        );
+    }
+
+    #[test]
+    fn upstream_resolvers_forward_every_configured_resolver() {
+        let mut config = SlipstreamConfig {
+            domain: String::from("example.com"),
+            resolvers: vec![
+                SocketAddr::from(([8, 8, 8, 8], 53)),
+                SocketAddr::from(([1, 1, 1, 1], 53)),
+                SocketAddr::from(([9, 9, 9, 9], 53)),
+            ],
+            server: SocketAddr::from(([1, 1, 1, 1], 53)),
+            server_name: String::from("example.com"),
+            alpn: DEFAULT_SLIPSTREAM_ALPN
+                .iter()
+                .map(|v| (*v).to_owned())
+                .collect(),
+            insecure: true,
+            cert_pin: String::new(),
+            congestion: String::from("bbr"),
+            keep_alive: Duration::from_millis(500),
+            authoritative: false,
+            token: String::new(),
+            bind_ip: None,
+            socks_username: String::new(),
+            socks_password: String::new(),
+            disable_gso: true,
+        };
+        let resolvers = upstream_resolvers(&config);
+        assert_eq!(resolvers.len(), 3);
+        assert_eq!(resolvers[0].resolver.host, "8.8.8.8");
+        assert_eq!(resolvers[1].resolver.host, "1.1.1.1");
+        assert_eq!(resolvers[2].resolver.host, "9.9.9.9");
+
+        // Without a resolver list the authoritative server address is used.
+        config.resolvers.clear();
+        config.authoritative = true;
+        let fallback = upstream_resolvers(&config);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].resolver.host, "1.1.1.1");
+        assert_eq!(
+            fallback[0].mode,
+            slipstream_ffi::ResolverMode::Authoritative
+        );
+    }
+
+    #[test]
     fn parses_resolver_endpoints() {
         assert_eq!(
             parse_resolver("8.8.8.8:53").expect("ipv4"),
@@ -2457,17 +2554,13 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+/// Build the upstream resolver list for a config.
+///
+/// Every configured resolver becomes its own path; when the profile has no
+/// resolvers the authoritative server address is used instead. Keeping this
+/// conversion in one place makes it testable without starting the tunnel.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-async fn start_upstream_tunnel(
-    config: Arc<SlipstreamConfig>,
-    log: Option<crate::core::ssh_tunnel::LogSink>,
-) -> Result<UpstreamTunnel, ConnectError> {
-    let port = ephemeral_loopback_port().map_err(|error| {
-        ConnectError::new(
-            "slipstream upstream",
-            format!("cannot reserve a loopback port: {error}"),
-        )
-    })?;
+fn upstream_resolvers(config: &SlipstreamConfig) -> Vec<slipstream_ffi::ResolverSpec> {
     let mode = if config.authoritative {
         slipstream_ffi::ResolverMode::Authoritative
     } else {
@@ -2478,7 +2571,7 @@ async fn start_upstream_tunnel(
     } else {
         config.resolvers.clone()
     };
-    let resolvers: Vec<slipstream_ffi::ResolverSpec> = targets
+    targets
         .iter()
         .map(|address| slipstream_ffi::ResolverSpec {
             resolver: slipstream_core::HostPort {
@@ -2492,7 +2585,21 @@ async fn start_upstream_tunnel(
             },
             mode,
         })
-        .collect();
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+async fn start_upstream_tunnel(
+    config: Arc<SlipstreamConfig>,
+    log: Option<crate::core::ssh_tunnel::LogSink>,
+) -> Result<UpstreamTunnel, ConnectError> {
+    let port = ephemeral_loopback_port().map_err(|error| {
+        ConnectError::new(
+            "slipstream upstream",
+            format!("cannot reserve a loopback port: {error}"),
+        )
+    })?;
+    let resolvers = upstream_resolvers(&config);
     let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let thread_shutdown = Arc::clone(&shutdown);
     let thread_config = Arc::clone(&config);
@@ -2780,6 +2887,7 @@ async fn open_upstream_stream(
             ));
         }
     };
+    let _ = stream.set_nodelay(true);
     match tokio::time::timeout(
         UPSTREAM_HANDSHAKE_TIMEOUT,
         socks5_connect(

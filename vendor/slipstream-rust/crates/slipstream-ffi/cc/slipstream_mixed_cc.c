@@ -124,3 +124,29 @@ void slipstream_set_path_ack_delay(picoquic_cnx_t* cnx, int path_id, int disable
     }
     cnx->path[path_id]->slipstream_no_ack_delay = (disable != 0) ? 1 : 0;
 }
+
+int slipstream_set_transport_windows(
+    picoquic_quic_t* quic,
+    uint64_t max_data,
+    uint64_t max_stream_data)
+{
+    picoquic_tp_t tp;
+
+    if (quic == NULL) {
+        return -1;
+    }
+    tp = quic->default_tp;
+    if (tp.initial_max_data < max_data) {
+        tp.initial_max_data = max_data;
+    }
+    if (tp.initial_max_stream_data_bidi_local < max_stream_data) {
+        tp.initial_max_stream_data_bidi_local = max_stream_data;
+    }
+    if (tp.initial_max_stream_data_bidi_remote < max_stream_data) {
+        tp.initial_max_stream_data_bidi_remote = max_stream_data;
+    }
+    if (tp.initial_max_stream_data_uni < max_stream_data) {
+        tp.initial_max_stream_data_uni = max_stream_data;
+    }
+    return picoquic_set_default_tp(quic, &tp);
+}

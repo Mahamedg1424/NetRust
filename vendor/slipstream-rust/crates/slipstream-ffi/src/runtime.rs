@@ -7,7 +7,8 @@ use crate::picoquic::{
     picoquic_set_default_priority, picoquic_set_initial_send_mtu,
     picoquic_set_key_log_file_from_env, picoquic_set_max_data_control, picoquic_set_mtu_max,
     picoquic_set_preemptive_repeat_policy, picoquic_set_stream_data_consumption_mode,
-    picoquic_stop_sending, slipstream_take_stateless_packet_for_cid, PICOQUIC_MAX_PACKET_SIZE,
+    picoquic_stop_sending, slipstream_set_transport_windows,
+    slipstream_take_stateless_packet_for_cid, PICOQUIC_MAX_PACKET_SIZE,
 };
 use libc::{c_char, c_int, c_ulong, size_t};
 use slipstream_core::tcp::stream_write_buffer_bytes;
@@ -17,6 +18,13 @@ use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, SocketAddrV4, SocketAdd
 
 pub const SLIPSTREAM_INTERNAL_ERROR: u64 = 0x101;
 pub const SLIPSTREAM_FILE_CANCEL_ERROR: u64 = 0x105;
+
+// Flow-control floors for the DNS-tunnel transport. At a 50 ms resolver RTT
+// the 1 MiB picoquic connection default caps a single stream at ~160 Mbps but
+// the 64 KiB bidi/uni defaults stall pipelined responses after a few packets,
+// so every engine raises both the connection and per-stream windows.
+pub const SLIPSTREAM_MIN_MAX_DATA_BYTES: u64 = 8 * 1024 * 1024;
+pub const SLIPSTREAM_MIN_MAX_STREAM_DATA_BYTES: u64 = 2 * 1024 * 1024;
 
 extern "C" {
     fn ERR_error_string_n(e: c_ulong, buf: *mut c_char, len: size_t);
@@ -75,7 +83,9 @@ unsafe fn configure_quic_common(quic: *mut picoquic_quic_t, mtu: u32) {
     picoquic_set_preemptive_repeat_policy(quic, 1);
     picoquic_disable_port_blocking(quic, 1);
     picoquic_set_stream_data_consumption_mode(quic, 1);
-    picoquic_set_max_data_control(quic, stream_write_buffer_bytes() as u64);
+    let max_data = (stream_write_buffer_bytes() as u64).max(SLIPSTREAM_MIN_MAX_DATA_BYTES);
+    picoquic_set_max_data_control(quic, max_data);
+    slipstream_set_transport_windows(quic, max_data, SLIPSTREAM_MIN_MAX_STREAM_DATA_BYTES);
     picoquic_set_mtu_max(quic, mtu);
     picoquic_set_initial_send_mtu(quic, mtu, mtu);
     picoquic_set_key_log_file_from_env(quic);

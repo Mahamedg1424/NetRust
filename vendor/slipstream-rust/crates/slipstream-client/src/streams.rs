@@ -19,7 +19,9 @@ use tokio::net::TcpStream as TokioTcpStream;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tracing::{debug, error, info, warn};
 
-const STREAM_READ_CHUNK_BYTES: usize = 4096;
+// 64 KiB reads keep the 256 KiB socket receive window full and avoid a
+// syscall/send wakeup per 4 KiB on multi-Mbps tunnels.
+const STREAM_READ_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_TCP_RCVBUF_BYTES: usize = 256 * 1024;
 const CLIENT_WRITE_COALESCE_DEFAULT_BYTES: usize = 256 * 1024;
 static INVARIANT_REPORTER: InvariantReporter = InvariantReporter::new(1_000_000);
@@ -322,6 +324,7 @@ pub(crate) mod acceptor {
                         drop(stream);
                         return true;
                     };
+                    let _ = stream.set_nodelay(true);
                     if command_tx
                         .send(Command::NewStream {
                             stream,

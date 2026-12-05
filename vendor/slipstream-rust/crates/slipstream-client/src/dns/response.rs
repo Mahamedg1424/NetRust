@@ -2,7 +2,6 @@ use crate::error::ClientError;
 use slipstream_dns::decode_response;
 use slipstream_ffi::picoquic::{
     picoquic_cnx_t, picoquic_current_time, picoquic_incoming_packet_ex, picoquic_quic_t,
-    PICOQUIC_PACKET_LOOP_RECV_MAX,
 };
 use slipstream_ffi::{socket_addr_to_storage, ResolverMode};
 use std::net::SocketAddr;
@@ -10,7 +9,7 @@ use tracing::warn;
 
 use super::resolver::{same_endpoint, ResolverState};
 
-const MAX_POLL_BURST: usize = PICOQUIC_PACKET_LOOP_RECV_MAX;
+const MAX_POLL_BURST: usize = super::CLIENT_MAX_POLL_BURST;
 
 pub(crate) struct DnsResponseContext<'a> {
     pub(crate) quic: *mut picoquic_quic_t,

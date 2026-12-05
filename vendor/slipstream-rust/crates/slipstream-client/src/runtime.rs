@@ -47,7 +47,8 @@ fn exceeded_max_failures() -> bool {
 use crate::dns::{
     add_paths, expire_inflight_polls, handle_dns_response, maybe_report_debug, probe_resolvers,
     refresh_resolver_path, resolve_resolvers, resolver_mode_to_c, send_poll_queries,
-    sockaddr_storage_to_socket_addr, DnsResponseContext, SocketFamily, PROBE_TIMEOUT_MS,
+    sockaddr_storage_to_socket_addr, DnsResponseContext, SocketFamily, CLIENT_PACKET_LOOP_RECV_MAX,
+    CLIENT_PACKET_LOOP_SEND_MAX, PROBE_TIMEOUT_MS,
 };
 use crate::error::ClientError;
 use crate::pacing::{cwnd_target_polls, inflight_packet_estimate};
@@ -59,7 +60,7 @@ use crate::streams::{
 use slipstream_core::net::is_transient_udp_error;
 use slipstream_dns::{build_qname, encode_query, QueryParams, CLASS_IN, RR_TXT};
 use slipstream_ffi::{
-    configure_quic_with_custom,
+    configure_quic, configure_quic_with_custom,
     picoquic::{
         picoquic_close, picoquic_cnx_t, picoquic_connection_id_t, picoquic_create,
         picoquic_create_client_cnx, picoquic_current_time, picoquic_disable_keep_alive,
@@ -68,8 +69,7 @@ use slipstream_ffi::{
         picoquic_prepare_next_packet_ex, picoquic_set_callback, picoquic_set_default_idle_timeout,
         slipstream_has_ready_stream, slipstream_is_flow_blocked, slipstream_mixed_cc_algorithm,
         slipstream_set_cc_override, slipstream_set_default_path_mode,
-        PICOQUIC_CONNECTION_ID_MAX_SIZE, PICOQUIC_MAX_PACKET_SIZE, PICOQUIC_PACKET_LOOP_RECV_MAX,
-        PICOQUIC_PACKET_LOOP_SEND_MAX,
+        PICOQUIC_CONNECTION_ID_MAX_SIZE, PICOQUIC_MAX_PACKET_SIZE,
     },
     socket_addr_to_storage, take_crypto_errors, ClientConfig, QuicGuard, ResolverMode,
 };
@@ -258,17 +258,23 @@ pub async fn run_client(config: &ClientConfig<'_>) -> Result<i32, ClientError> {
             return Err(ClientError::new("Could not load mixed congestion control"));
         }
         unsafe {
-            configure_quic_with_custom(quic, mixed_cc, mtu);
+            // Apply the profile's congestion control directly as picoquic's
+            // default algorithm. Previously the name only fed the mixed-CC
+            // global override, so the advertised bbr/cubic choice could be
+            // silently ignored. The mixed algorithm remains the default when
+            // no explicit profile choice was made.
+            match cc_override.as_ref() {
+                Some(name) => configure_quic(quic, name.as_ptr(), mtu),
+                None => configure_quic_with_custom(quic, mixed_cc, mtu),
+            }
             if config.idle_timeout_ms > 0 {
                 picoquic_set_default_idle_timeout(quic, config.idle_timeout_ms);
                 info!("QUIC idle timeout set to {}ms", config.idle_timeout_ms);
             }
             picoquic_enable_path_callbacks_default(quic, 1);
-            let override_ptr = cc_override
-                .as_ref()
-                .map(|value| value.as_ptr())
-                .unwrap_or(std::ptr::null());
-            slipstream_set_cc_override(override_ptr);
+            // The direct default algorithm above is authoritative; clear any
+            // stale override from a previous connection.
+            slipstream_set_cc_override(std::ptr::null());
         }
         unsafe {
             slipstream_set_default_path_mode(resolver_mode_to_c(resolvers[primary_idx].mode));
@@ -317,8 +323,8 @@ pub async fn run_client(config: &ClientConfig<'_>) -> Result<i32, ClientError> {
         let mut dns_id = 1u16;
         let mut recv_buf = vec![0u8; 4096];
         let mut send_buf = vec![0u8; PICOQUIC_MAX_PACKET_SIZE];
-        let packet_loop_send_max = loop_burst_total(&resolvers, PICOQUIC_PACKET_LOOP_SEND_MAX);
-        let packet_loop_recv_max = loop_burst_total(&resolvers, PICOQUIC_PACKET_LOOP_RECV_MAX);
+        let packet_loop_send_max = loop_burst_total(&resolvers, CLIENT_PACKET_LOOP_SEND_MAX);
+        let packet_loop_recv_max = loop_burst_total(&resolvers, CLIENT_PACKET_LOOP_RECV_MAX);
         let mut zero_send_loops = 0u64;
         let mut zero_send_with_streams = 0u64;
         let mut last_flow_block_log_at = 0u64;
