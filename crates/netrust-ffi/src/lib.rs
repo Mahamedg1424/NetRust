@@ -39,7 +39,12 @@ const PING_TIMEOUT: Duration = Duration::from_secs(20);
 /// Cadence at which the event pump drains the engine channel.
 const EVENT_POLL: Duration = Duration::from_millis(80);
 /// Upper bound for tearing the TUN bridge down during `stop_vpn`.
-const TUN_STOP_TIMEOUT: Duration = Duration::from_secs(8);
+///
+/// Android removes the VpnService and its status-bar key as soon as the host
+/// stops the foreground service, but the `tun` descriptor only disappears when
+/// the last owner drops it. Keep this well under a second: the old eight-second
+/// grace period let the system keep routing traffic into a closed service.
+const TUN_STOP_TIMEOUT: Duration = Duration::from_millis(900);
 
 /// Callbacks implemented by the Android host.
 ///
@@ -169,8 +174,12 @@ struct Session {
 impl Session {
     /// Signal the bridge, bound the TUN teardown, and join the event pump.
     ///
-    /// The eight-second cap mirrors [`TUN_STOP_TIMEOUT`]: a wedged socket in
-    /// the engine must never keep the Android service from finishing a stop.
+    /// Android keeps the `tun` interface and its status-bar key alive until the
+    /// descriptor is closed, so teardown is capped at [`TUN_STOP_TIMEOUT`] and
+    /// a bridge that misses that bound is aborted outright. Dropping the
+    /// runtime below then drops the remaining tun2proxy task, which releases
+    /// its `AsyncDevice` (and therefore the kernel descriptor) before this
+    /// method returns.
     fn shut_down(&mut self) {
         if let Some(runtime) = self.runtime.take() {
             runtime.block_on(async {
@@ -178,7 +187,22 @@ impl Session {
                     let _ = stop.send(());
                 }
                 if let Some(task) = self.tun_task.take() {
-                    let _ = tokio::time::timeout(TUN_STOP_TIMEOUT, task).await;
+                    // `TunRuntime::stop` cancels and aborts tun2proxy itself;
+                    // wait for that bounded hand-off, never for the old
+                    // eight-second drain.
+                    let mut task = Box::pin(task);
+                    if tokio::time::timeout(TUN_STOP_TIMEOUT, task.as_mut())
+                        .await
+                        .is_err()
+                    {
+                        // The bridge is wedged past the Android service's
+                        // patience. Aborting the watcher drops its `TunRuntime`,
+                        // whose `Drop` cancels the bridge and aborts its task;
+                        // the runtime teardown right after drops the
+                        // `AsyncDevice`, closing the VpnService descriptor.
+                        task.as_mut().abort();
+                        let _ = task.as_mut().await;
+                    }
                 }
             });
         }
@@ -1084,5 +1108,52 @@ mod tests {
             .test_profile_ping(String::from("{\"address\":"))
             .expect_err("malformed JSON must be rejected");
         assert!(matches!(error, FfiError::InvalidProfile { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_teardown_is_bounded_and_closes_the_descriptor() {
+        use std::io::Read as _;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        // A bridge task that ignores its stop request and owns a descriptor:
+        // this is the worst case `shut_down` must survive without hanging the
+        // Android service and without leaking the `tun` fd.
+        let (descriptor, mut peer) = UnixStream::pair().expect("a socket pair should be available");
+        let descriptor = OwnedFd::from(descriptor);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("the teardown runtime should build");
+        let task = runtime.spawn(async move {
+            let _device = descriptor;
+            std::future::pending::<()>().await;
+        });
+        let (stop_tx, _stop_rx) = oneshot::channel();
+        let mut session = Session {
+            pump_stop: Arc::new(AtomicBool::new(false)),
+            pump: None,
+            tun_stop: Some(stop_tx),
+            tun_task: Some(task),
+            runtime: Some(runtime),
+        };
+
+        let started = Instant::now();
+        session.shut_down();
+        assert!(
+            started.elapsed() < Duration::from_millis(1_500),
+            "teardown must never wait on the retired eight-second drain"
+        );
+
+        peer.set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("the read timeout should be accepted");
+        let mut buffer = [0u8; 1];
+        match peer.read(&mut buffer) {
+            Ok(0) => {}
+            Ok(read) => panic!("the closed TUN descriptor still yielded {read} bytes"),
+            Err(error) => panic!("the TUN descriptor was still open after teardown: {error}"),
+        }
     }
 }

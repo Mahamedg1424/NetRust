@@ -360,14 +360,15 @@ Concurrency contract: `NetRustEngine` is `Send + Sync`; session publication and 
 serialize on a lifecycle mutex, and at most one `Session` exists. A session owns the event-pump
 thread, the TUN watcher task, and a dedicated two-worker Tokio runtime for tun2proxy. `stop_vpn`
 is idempotent and publishes its request before taking any lock: the pump is signalled, the TUN
-task gets up to 8 s, and `disconnected` is reported. A start that is still dialing observes the
-same request on every 80 ms event poll, closes its descriptor/listener, and returns `Cancelled`
-instead of publishing a session; `stop_vpn` never waits on that startup, so a hung connect
-cannot keep the Android service from removing its foreground notification. A start that fails
-before the session is published rolls back its listener, task, and descriptor, so a retry is
-safe. `start_vpn` returns `Unsupported` on non-Android hosts; the host test suite therefore
-covers normalization, routing validation, protector installation, idempotent stop, and argument
-rejection without a real `VpnService`.
+bridge is cancelled and its task aborted, and teardown is capped well under one second so the
+`tun` descriptor is closed (and the Android VPN key disappears) before a foreground service can
+finish stopping. A start that is still dialing observes the same request on every 80 ms event
+poll, closes its descriptor/listener, and returns `Cancelled` instead of publishing a session;
+`stop_vpn` never waits on that startup, so a hung connect cannot keep the Android service from
+removing its foreground notification. A start that fails before the session is published rolls
+back its listener, task, and descriptor, so a retry is safe. `start_vpn` returns `Unsupported` on
+non-Android hosts; the host test suite therefore covers normalization, routing validation,
+protector installation, idempotent stop, and argument rejection without a real `VpnService`.
 
 The TUN descriptor is passed to `tun_mode::start_with_fd(fd, mtu, options, logs)`, which takes
 ownership and closes it on stop; hosts must pass `ParcelFileDescriptor.detachFd()` and must not

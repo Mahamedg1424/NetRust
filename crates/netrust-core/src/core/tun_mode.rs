@@ -1026,8 +1026,12 @@ impl TunRuntime {
     }
 
     /// Stop the bridge, then remove the route guard on the blocking pool.
-    /// Teardown is bounded so application shutdown cannot hang on a stuck
-    /// platform route command.
+    ///
+    /// The device teardown is hard-bounded so Android can drop the `tun`
+    /// descriptor long before the VpnService leaves the foreground: cancel the
+    /// bridge, abort its task, and wait at most 500 ms for the aborted future
+    /// (which owns the `AsyncDevice`) to be dropped. Route cleanup runs only
+    /// after the descriptor is gone and keeps its own bound.
     pub async fn stop(mut self) {
         emit(
             &self.logs,
@@ -1039,7 +1043,16 @@ impl TunRuntime {
         self.cancel.cancel();
         if let Some(task) = self.task.take() {
             task.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(1), task).await;
+            if tokio::time::timeout(Duration::from_millis(500), task)
+                .await
+                .is_err()
+            {
+                emit(
+                    &self.logs,
+                    LogLevel::Warn,
+                    "The TUN bridge ignored the abort for 500 ms; releasing it with the runtime.",
+                );
+            }
         }
         if let Some(mut routes) = self.routes.take() {
             match tokio::time::timeout(
@@ -3673,5 +3686,53 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
         assert!(!routes.contains("203.0.113.7"));
         assert!(!routes.contains("0.0.0.0/1"));
         assert!(!routes.contains("128.0.0.0/1"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_releases_the_tun_descriptor_within_the_android_bound() {
+        use std::io::Read as _;
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        // The bridge task owns the `AsyncDevice` exactly like tun2proxy does:
+        // dropping the future closes the descriptor. The socket pair stands in
+        // for the VpnService descriptor so the test can observe the close
+        // without CAP_NET_ADMIN.
+        let (descriptor, mut peer) = UnixStream::pair().expect("a socket pair should be available");
+        let descriptor = OwnedFd::from(descriptor);
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let task = tokio::spawn(async move {
+            let _device = descriptor;
+            task_cancel.cancelled().await;
+            Ok(())
+        });
+        let (failure_tx, failure) = tokio::sync::watch::channel(None);
+        let logs: LogSink = Arc::new(|_, _| {});
+        let runtime = TunRuntime {
+            cancel,
+            task: Some(task),
+            routes: None,
+            failure,
+            _failure_tx: failure_tx,
+            logs,
+        };
+
+        let started = std::time::Instant::now();
+        runtime.stop().await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the TUN descriptor must be released well under Android's stop bound"
+        );
+
+        peer.set_read_timeout(Some(Duration::from_millis(50)))
+            .expect("the read timeout should be accepted");
+        let mut buffer = [0u8; 1];
+        match peer.read(&mut buffer) {
+            Ok(0) => {}
+            Ok(read) => panic!("the closed TUN descriptor still yielded {read} bytes"),
+            Err(error) => panic!("the TUN descriptor was still open after stop: {error}"),
+        }
     }
 }

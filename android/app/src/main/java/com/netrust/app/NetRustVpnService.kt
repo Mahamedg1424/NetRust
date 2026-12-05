@@ -60,10 +60,11 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
         /**
          * Upper bound for the engine teardown during a user-visible disconnect.
-         * A stuck native socket must never keep the notification and the system
-         * VPN icon alive; the service always finishes its stop inside this cap.
+         * Safely longer than the Rust side's <1 s TUN teardown, so `stopSelf()`
+         * can never cancel the service scope before the kernel descriptor (and
+         * therefore the system VPN key) is released.
          */
-        private const val STOP_TIMEOUT_MS = 2_500L
+        private const val STOP_TIMEOUT_MS = 4_000L
 
         /** Engine log fragments that mean a retry cannot succeed. */
         private val FATAL_LOG_MARKERS = arrayOf(
@@ -330,28 +331,34 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         isRunning = false
         NetRustState.reset()
         scope.launch {
-            withTimeoutOrNull(STOP_TIMEOUT_MS) {
-                // Signal Rust outside [engineMutex] first. A start that is
-                // already dialing holds that mutex for up to 25 s and cannot be
-                // cancelled cooperatively, but the engine observes this request
-                // within one event poll and tears its half-built session down.
-                if (token == sessionToken) {
-                    runCatching { EngineHolder.active()?.stopVpn() }
-                }
-                engineMutex.withLock {
-                    // A newer start may already own the engine; only stop the
-                    // session this token belongs to.
+            // `stopSelf()` cancels this scope, so the engine teardown must be
+            // non-cancellable: Android only removes the VPN key once Rust has
+            // closed the TUN descriptor, and that must finish first.
+            withContext(NonCancellable) {
+                withTimeoutOrNull(STOP_TIMEOUT_MS) {
+                    // Signal Rust outside [engineMutex] first. A start that is
+                    // already dialing holds that mutex for up to 25 s and
+                    // cannot be cancelled cooperatively, but the engine
+                    // observes this request within one event poll and tears its
+                    // half-built session down.
                     if (token == sessionToken) {
-                        stopEngine()
+                        runCatching { EngineHolder.active()?.stopVpn() }
+                    }
+                    engineMutex.withLock {
+                        // A newer start may already own the engine; only stop
+                        // the session this token belongs to.
+                        if (token == sessionToken) {
+                            stopEngine()
+                        }
                     }
                 }
-            }
-            // The notification and the service always go away, even when the
-            // engine did not acknowledge in time, so Android removes the VPN
-            // key icon without requiring a Force Stop.
-            withContext(Dispatchers.Main) {
-                stopForeground(Service.STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                // The notification and the service leave only after the engine
+                // had its bounded chance to close the `tun` fd, so Android can
+                // never keep routing traffic into a dead service.
+                withContext(Dispatchers.Main) {
+                    stopForeground(Service.STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
             }
         }
     }
