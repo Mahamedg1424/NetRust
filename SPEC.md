@@ -1600,23 +1600,28 @@ Release CI additionally checks dependency advisories and licenses.
 `.github/workflows/build-desktop.yml` builds the native desktop release on pushes to `main`
 (touching `crates/**`, `vendor/**`, the workspace manifests, or `release_builds/wintun.dll`) and on
 manual dispatch. Both jobs remove the checkout's host-specific `.cargo/config.toml` before building.
-`build-linux` installs `libssl-dev`, `libdbus-1-dev` (the D-Bus backend of the Linux
-`ksni` tray), CMake, libclang, and the X11/Wayland headers. It then creates a shared-only
-OpenSSL link directory and a synthetic prefix (`lib`/`lib64` point at that directory, `include`
-at `/usr/include`) so every `-L` path seen by rustc is free of static archives: `openssl-sys`'
-dynamic `-lssl` finds the system OpenSSL 3 `.so`, while `boring-sys`' static lookup still
-resolves its own `libssl.a`/`libcrypto.a`. The artifact `netrust-desktop-linux-x86_64` contains
-`netrust`, `SPEC.md`, and the bundled `libssl.so.3`/`libcrypto.so.3` that the `$ORIGIN` runpath
-loads. `build-windows` builds with the
+`build-linux` installs `libdbus-1-dev` (the D-Bus backend of the Linux `ksni` tray), CMake,
+libclang, and the X11/Wayland headers. It then builds OpenSSL 3.5.5 from source with
+`linux-x86_64 -march=x86-64 -mtune=generic` into the cached prefix `target/portable-openssl`;
+Ubuntu's system `libcrypto.so.3` is compiled for x86-64-v3 and executes BMI2 instructions that
+SIGILL on pre-Haswell CPUs, so it is neither linked nor bundled. `OPENSSL_ROOT_DIR`,
+`OPENSSL_DIR`, `OPENSSL_INCLUDE_DIR`, and `OPENSSL_LIB_DIR` point at that prefix, and its
+`lib` directory contains only shared libraries, so `openssl-sys` and picoquic link the portable
+OpenSSL while `boring-sys`' static lookup still resolves its own `libssl.a`/`libcrypto.a`. The
+artifact `netrust-desktop-linux-x86_64` contains `netrust`, `SPEC.md`, and the portable
+`libssl.so.3`/`libcrypto.so.3` that the `$ORIGIN` runpath loads. `build-windows` builds with the
 MSVC toolchain, installs dynamic OpenSSL from vcpkg (its `libssl.lib`/`libcrypto.lib` names do not
 collide with BoringSSL's static `ssl.lib`/`crypto.lib`), provides MinGW `windres` so the icon and
-the `requireAdministrator` manifest are embedded, and uploads `netrust-desktop-windows-x86_64` with
-`netrust.exe`, `wintun.dll` (resolved next to the executable by the TUN backend), the OpenSSL
-runtime DLLs, and `SPEC.md`. Both desktop jobs pin the portable x86-64 baseline
+the `requireAdministrator` manifest are embedded, and locates MSYS2 at the path reported by
+`msys2/setup-msys2` (it may be under `$RUNNER_TEMP` rather than `C:\msys64`) so `windres` and
+`pkgconf.exe` are found. It uploads `netrust-desktop-windows-x86_64` with `netrust.exe`,
+`wintun.dll` (resolved next to the executable by the TUN backend), the OpenSSL runtime DLLs, and
+`SPEC.md`. Both desktop jobs pin the portable x86-64 baseline
 (`-C target-cpu=x86-64`, and `-march=x86-64 -mtune=generic` for the C/C++ dependencies), disable
 picotls' AVX2 `fusion` engine (`PTLS_WITH_FUSION=OFF`/`WITH_FUSION=OFF`), and delete stale
-`.picoquic-build` directories so artifacts compiled with earlier native flags cannot be reused.
-The release therefore runs on pre-AVX2 CPUs such as Intel Ivy Bridge.
+`.picoquic-build` directories and `target/release/build/slipstream-ffi*` so artifacts compiled
+with earlier native flags cannot be reused. The release therefore runs on pre-AVX2 CPUs such as
+Intel Ivy Bridge.
 No `unsafe` is allowed without a `// SAFETY:` comment and a safe abstraction at the module
 boundary. Prefer `#[expect]` over `#[allow]` for any intentional lint suppression.
 

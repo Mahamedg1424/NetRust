@@ -1,9 +1,11 @@
 name: Build desktop releases
 
-# Desktop builds are native-only: the Linux job links the system OpenSSL 3 for
-# picoquic while BoringSSL stays statically linked, and the Windows job builds
-# with the MSVC toolchain. Local `.cargo/config.toml` points at host-specific
-# OpenSSL prefixes, so every job removes that file before building.
+# Desktop builds are native-only: the Linux job links a baseline x86-64
+# OpenSSL 3 built from source (Ubuntu's system libcrypto is compiled for
+# x86-64-v3 and crashes on pre-Haswell CPUs) while BoringSSL stays statically
+# linked, and the Windows job builds with the MSVC toolchain. Local
+# `.cargo/config.toml` points at host-specific OpenSSL prefixes, so every job
+# removes that file before building.
 on:
   workflow_dispatch:
   push:
@@ -38,7 +40,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config \
-            libssl-dev \
             libdbus-1-dev \
             cmake \
             clang \
@@ -63,61 +64,94 @@ jobs:
         with:
           shared-key: desktop-linux
 
-      - name: Clean native picoquic build artifacts
-        # The picoquic/picotls build directory is not part of target/, but a
-        # stale copy would keep native AVX2 flags after a toolchain or workflow
-        # change. Reconfigure from scratch so the portable flags below apply.
-        run: rm -rf vendor/slipstream-rust/.picoquic-build vendor/slipstream-rust/.picoquic-build-win64
+      - name: Cache portable OpenSSL 3
+        id: openssl-cache
+        uses: actions/cache@v4
+        with:
+          path: target/portable-openssl
+          key: portable-openssl-3.5.5-linux-x86_64-baseline-v1
 
-      - name: Prepare shared-only OpenSSL link directory
-        # rustc resolves boring-sys' `-l static=ssl` against command-line -L
-        # paths before the crate's own search directories. A link directory
-        # holding only shared-library symlinks therefore keeps the static
-        # lookup on BoringSSL's libssl.a/libcrypto.a, while openssl-sys'
-        # dynamic -lssl resolves to the system OpenSSL 3 .so first.
+      - name: Build portable OpenSSL 3 (baseline x86-64)
+        # Ubuntu's system libcrypto is built for x86-64-v3 and contains BMI2
+        # (shlx) instructions, which SIGILL on pre-Haswell CPUs such as the
+        # Intel Ivy Bridge. Build OpenSSL from source with a baseline ISA and
+        # use it for both openssl-sys and picoquic/picotls instead of copying
+        # Ubuntu's shared objects into the release artifact.
+        if: steps.openssl-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          link_dir="$GITHUB_WORKSPACE/target/openssl-link"
-          prefix="$GITHUB_WORKSPACE/target/openssl-prefix"
-          mkdir -p "$link_dir" "$prefix"
-          libssl="$(ldconfig -p | awk '/libssl\.so\.3 /{print $NF; exit}')"
-          libcrypto="$(ldconfig -p | awk '/libcrypto\.so\.3 /{print $NF; exit}')"
-          if [ -z "$libssl" ] || [ -z "$libcrypto" ]; then
-            echo "OpenSSL 3 shared libraries were not found" >&2
+          prefix="$GITHUB_WORKSPACE/target/portable-openssl"
+          tarball="$RUNNER_TEMP/openssl-3.5.5.tar.gz"
+          src="$RUNNER_TEMP/openssl-3.5.5"
+          rm -rf "$prefix" "$src" "$tarball"
+          if ! curl -fsSL --retry 3 --retry-delay 2 -o "$tarball" \
+            https://github.com/openssl/openssl/releases/download/openssl-3.5.5/openssl-3.5.5.tar.gz; then
+            curl -fsSL --retry 3 --retry-delay 2 -o "$tarball" \
+              https://www.openssl.org/source/openssl-3.5.5.tar.gz
+          fi
+          tar -xzf "$tarball" -C "$RUNNER_TEMP"
+          cd "$src"
+          ./Configure linux-x86_64 no-tests no-docs \
+            --prefix="$prefix" \
+            --libdir=lib \
+            --openssldir="$prefix/ssl" \
+            -march=x86-64 -mtune=generic
+          make -j"$(nproc)" build_sw
+          make install_sw
+          if [ ! -f "$prefix/lib/libssl.so.3" ] || [ ! -f "$prefix/lib/libcrypto.so.3" ]; then
+            echo "portable OpenSSL 3 shared libraries were not installed" >&2
             exit 1
           fi
-          ln -sfn "$libssl" "$link_dir/libssl.so"
-          ln -sfn "$libcrypto" "$link_dir/libcrypto.so"
-          # A synthetic prefix keeps every -L directory added by
-          # slipstream-ffi/openssl-sys free of static archives. Pointing
-          # OPENSSL_ROOT_DIR at the multiarch install instead would add
-          # /usr/lib/x86_64-linux-gnu, whose libssl.a would shadow
-          # BoringSSL's archive during boring-sys' static lookup.
-          ln -sfn /usr/include "$prefix/include"
-          ln -sfn "$link_dir" "$prefix/lib"
-          ln -sfn "$link_dir" "$prefix/lib64"
+
+      - name: Clean native picoquic build artifacts
+        # The picoquic/picotls build directory and the slipstream-ffi build
+        # script output are not covered by the picoquic source hash, so force
+        # a reconfigure/rebuild against the portable OpenSSL prefix and the
+        # portable ISA flags. Both directories are restored by rust-cache.
+        run: |
+          rm -rf vendor/slipstream-rust/.picoquic-build vendor/slipstream-rust/.picoquic-build-win64
+          rm -rf target/release/build/slipstream-ffi*
+
+      - name: Prepare portable OpenSSL
+        # openssl-sys and slipstream-ffi/picoquic must link the same portable
+        # prefix. Its lib directory contains only shared libraries, so
+        # boring-sys' `-l static=ssl` still falls through to BoringSSL's own
+        # libssl.a instead of matching a system static archive.
+        run: |
+          set -euo pipefail
+          prefix="$GITHUB_WORKSPACE/target/portable-openssl"
+          libssl="$prefix/lib/libssl.so.3"
+          libcrypto="$prefix/lib/libcrypto.so.3"
+          if [ ! -f "$libssl" ] || [ ! -f "$libcrypto" ]; then
+            echo "portable OpenSSL 3 shared libraries are missing" >&2
+            exit 1
+          fi
+          # A shared-only build must not leave static archives where rustc's
+          # `-l static=ssl` could find them before BoringSSL's own archive.
+          rm -f "$prefix/lib/libssl.a" "$prefix/lib/libcrypto.a"
           {
             echo "OPENSSL_ROOT_DIR=$prefix"
+            echo "OPENSSL_DIR=$prefix"
             echo "OPENSSL_INCLUDE_DIR=$prefix/include"
-            echo "OPENSSL_LIB_DIR=$link_dir"
+            echo "OPENSSL_LIB_DIR=$prefix/lib"
             echo "OPENSSL_NO_VENDOR=1"
             echo "OPENSSL_NO_PKG_CONFIG=1"
           } >> "$GITHUB_ENV"
 
       - name: Build netrust desktop (release)
-        # The shared-only link directory must precede every crate's native
-        # search path: openssl-sys' dynamic -lssl then finds the system
-        # OpenSSL 3 .so, while boring-sys' static -lssl cannot match a .so
-        # and still resolves BoringSSL's own libssl.a. `$ORIGIN` lets the
-        # bundled libssl.so.3/libcrypto.so.3 next to the binary satisfy the
-        # runtime dependency on machines that do not ship OpenSSL 3.
+        # The portable prefix's lib directory must precede every crate's native
+        # search path: openssl-sys' dynamic -lssl finds the portable OpenSSL 3
+        # .so, while boring-sys' static -lssl cannot match a .so and still
+        # resolves BoringSSL's own libssl.a. `$ORIGIN` lets the bundled
+        # libssl.so.3/libcrypto.so.3 next to the binary satisfy the runtime
+        # dependency.
         env:
           # Baseline x86-64 only: the release must run on pre-AVX2 CPUs such as
           # Intel Ivy Bridge. picoquic/picotls also build without the AVX2
           # fusion engine (see vendor/slipstream-rust/scripts/build_picoquic.sh).
           CFLAGS: "-march=x86-64 -mtune=generic"
           CXXFLAGS: "-march=x86-64 -mtune=generic"
-          RUSTFLAGS: "-L native=${{ github.workspace }}/target/openssl-link -C link-arg=-L${{ github.workspace }}/target/openssl-link -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-Wl,-rpath-link,${{ github.workspace }}/target/openssl-link -C target-cpu=x86-64"
+          RUSTFLAGS: "-L native=${{ github.workspace }}/target/portable-openssl/lib -C link-arg=-L${{ github.workspace }}/target/portable-openssl/lib -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-Wl,-rpath-link,${{ github.workspace }}/target/portable-openssl/lib -C target-cpu=x86-64"
         run: cargo build --release -p netrust-desktop --locked
 
       - name: Stage release
@@ -126,13 +160,14 @@ jobs:
           mkdir -p staging
           cp target/release/netrust staging/
           cp SPEC.md staging/
-          libssl="$(ldconfig -p | awk '/libssl\.so\.3 /{print $NF; exit}')"
-          libcrypto="$(ldconfig -p | awk '/libcrypto\.so\.3 /{print $NF; exit}')"
-          if [ -z "$libssl" ] || [ -z "$libcrypto" ]; then
-            echo "OpenSSL 3 shared libraries were not found" >&2
-            exit 1
-          fi
-          cp "$libssl" "$libcrypto" staging/
+          prefix="$GITHUB_WORKSPACE/target/portable-openssl"
+          for lib in libssl.so.3 libcrypto.so.3; do
+            if [ ! -f "$prefix/lib/$lib" ]; then
+              echo "portable OpenSSL library $lib is missing" >&2
+              exit 1
+            fi
+            cp -L "$prefix/lib/$lib" staging/
+          done
           if ldd staging/netrust | grep -q "not found"; then
             ldd staging/netrust
             echo "the release binary has unresolved shared libraries" >&2
@@ -161,6 +196,7 @@ jobs:
         # build.rs embeds the icon and the requireAdministrator UAC manifest
         # through windres; an MSVC target without it links an icon-less exe
         # that cannot prompt for elevation and therefore cannot start TUN.
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
@@ -171,13 +207,18 @@ jobs:
         shell: pwsh
         run: |
           # mingw-w64-binutils can expose the resource compiler as either
-          # `windres.exe` or the target-prefixed `x86_64-w64-mingw32-windres.exe`,
-          # and the MSYS2 root is not guaranteed to be C:\msys64 on every image.
+          # `windres.exe` or the target-prefixed `x86_64-w64-mingw32-windres.exe`.
+          # setup-msys2 may install MSYS2 under $RUNNER_TEMP (D:\a\_temp\msys64)
+          # instead of C:\msys64, so search the action's own location first.
+          $msys2Root = "${{ steps.msys2.outputs.msys2-location }}"
           $roots = @(
+            "$env:RUNNER_TEMP\msys64",
+            "D:\msys64",
             "C:\msys64",
             "C:\tools\msys64",
             "C:\Program Files\Git\mingw64"
           )
+          if ($msys2Root) { $roots = @($msys2Root) + $roots }
           $windres = Get-ChildItem -Path $roots -Filter "*windres.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($windres) {
             $windresPath = $windres.FullName
@@ -201,11 +242,14 @@ jobs:
         # path as well for tooling that reads PKG_CONFIG_EXECUTABLE directly.
         shell: pwsh
         run: |
+          $msys2Root = "${{ steps.msys2.outputs.msys2-location }}"
           $roots = @(
+            "$env:RUNNER_TEMP\msys64",
+            "D:\msys64",
             "C:\msys64",
-            "C:\tools\msys64",
-            "C:\Program Files\Git\mingw64"
+            "C:\tools\msys64"
           )
+          if ($msys2Root) { $roots = @($msys2Root) + $roots }
           $pkgconfig = @(
             Get-ChildItem -Path $roots -Filter "pkgconf.exe" -Recurse -File -ErrorAction SilentlyContinue
             Get-ChildItem -Path $roots -Filter "*pkg-config.exe" -Recurse -File -ErrorAction SilentlyContinue
@@ -270,12 +314,14 @@ jobs:
 
       - name: Clean native picoquic build artifacts
         # Force a reconfigure so cached native flags cannot leak into the
-        # portable release build.
+        # portable release build. The slipstream-ffi build script directory
+        # carries the previous CMake output and is restored by rust-cache.
         shell: pwsh
         run: |
           foreach ($dir in "vendor/slipstream-rust/.picoquic-build", "vendor/slipstream-rust/.picoquic-build-win64") {
             if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
           }
+          Get-ChildItem -Path "target/release/build" -Directory -Filter "slipstream-ffi*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 
       - name: Build netrust desktop (release)
         env:
