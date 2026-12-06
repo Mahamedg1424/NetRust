@@ -1137,6 +1137,16 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                             &mut editor.profile.slipstream_cert_pin,
                             "sha256:<hex or base64 digest>",
                         );
+                        if editor.profile.protocol == Protocol::SlipstreamSsh {
+                            ui.add_space(6.0);
+                            field_label(ui, "OUTER AUTH TOKEN (OPTIONAL)");
+                            secret_input(
+                                ui,
+                                &mut editor.profile.credential,
+                                "Slipstream auth token",
+                                editor.show_secret,
+                            );
+                        }
                         ui.add_space(6.0);
                         ui.checkbox(
                             &mut editor.profile.slipstream_disable_gso,
@@ -1292,9 +1302,16 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                         );
                         ui.add_space(8.0);
 
-                        // A Shadowsocks profile has no TLS, WebSocket, REALITY,
-                        // or HTTP payload settings, so those fields stay hidden.
-                        if !shadowsocks && !slipstream {
+                        // Shadowsocks has no TLS, WebSocket, REALITY, or HTTP
+                        // payload settings, and SOCKS5/HTTP proxies only expose
+                        // their username/password, so those fields stay hidden.
+                        if !shadowsocks
+                            && !slipstream
+                            && !matches!(
+                                editor.profile.protocol,
+                                Protocol::Socks5 | Protocol::Http
+                            )
+                        {
                             let two_width = ((ui.available_width() - gap) / 2.0).max(200.0);
                             ui.horizontal_top(|ui| {
                                 field_col(ui, two_width, |ui| {

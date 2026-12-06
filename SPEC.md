@@ -436,11 +436,15 @@ native call layer.
   missing it surfaces the prepared intent (API 34 `PendingIntent` overload, older deprecated
   intent overload below that).
 - Compose UI: five tabs (Home, Profiles, Routing, Logs, Settings). Profiles supports single or
-  Base64 subscription import, batch parsing, and a field/raw-JSON edit dialog. Routing exposes
-  each rule's pattern and add/edit/delete controls. Logs filters engine events by level and can
-  copy or clear them. Settings persists the primary/secondary DNS pair, MTU (1280–1500),
-  per-app bypass, log level, and auto-reconnect; DNS preset chips save immediately. Home has
-  the glowing circular power control, large live upload/download speed cards with tabular
+  Base64 subscription import, batch parsing, and a field/raw-JSON edit dialog. Create profile
+  and Edit profile share one protocol-aware form: the same dynamic field schema renders
+  protocol-specific inputs for VLESS, VMess, Trojan, Shadowsocks, SSH, SOCKS5, HTTP, Slipstream,
+  and Slipstream + SSH (including XHTTP mode/extra when the transport is XHTTP), and switching
+  between Fields and Raw JSON round-trips the same profile JSON without dropping hidden fields.
+  Routing exposes each rule's pattern and add/edit/delete controls. Logs filters engine events
+  by level and can copy or clear them. Settings persists the primary/secondary DNS pair,
+  MTU (1280–1500), per-app bypass, log level, and auto-reconnect; DNS preset chips save
+  immediately. Home has the glowing circular power control, large live upload/download speed cards with tabular
   digits and a `Total: …` subtitle, active profile selector, and a ping test; Profiles imports
   from the clipboard (`vless://`, `ss://`, `trojan://`, `slipstream://`, and the other core
   parser schemes), lists latency badges, and supports select/delete. The selected and
@@ -487,9 +491,9 @@ required even if names evolve.
 | `id` | Stable numeric ID, unique within the store. Never reused after deletion. |
 | `name` | User-visible display name; may come from the URI fragment. |
 | `country_code` | Optional ISO 3166-1 alpha-2 exit country resolved by the Bulk Server Tester and written when working servers are imported into a group. `#[serde(default)]`, so existing `profiles.json` files load with `None`; the Profiles row paints the matching vector flag beside the title. |
-| `protocol` | VMess, VLESS, SSH, SOCKS5, HTTP, Trojan, or Shadowsocks. |
+| `protocol` | VMess, VLESS, SSH, SOCKS5, HTTP, Trojan, Shadowsocks, Slipstream, or Slipstream + SSH. |
 | `server`, `port` | Remote endpoint; port 1-65535. |
-| `credential` | Legacy VLESS/VMess id, SSH/Trojan/Shadowsocks password, or proxy password; persisted with the profile. |
+| `credential` | Legacy VLESS/VMess id, SSH/Trojan/Shadowsocks password, proxy password, Slipstream auth token, or the optional outer auth token for Slipstream + SSH; persisted with the profile. |
 | `username` | Proxy username for SOCKS5/HTTP, Shadowsocks method (for example `aes-256-gcm`), or the legacy SSH login name. |
 | `mux_enabled`, `mux_concurrency` | Per-profile multiplexing switch and stream limit (`1..=128`, default `8`); both are `#[serde(default)]` so older `profiles.json` files still load. The pool reuses idle carriers for 60 s and caps a carrier at `mux_concurrency` concurrent streams. |
 | `reality_public_key`, `reality_short_id`, `reality_spider_x` | REALITY X25519 server public key (base64/base64url), short ID (0-16 hex digits, zero-padded to 8 bytes), and optional `spiderX` fallback prefix; all `#[serde(default)]` for older profile files. Import and connector build both reject a missing/invalid key or an oversized or non-hex short ID, and require a non-empty SNI for `security = reality`. |
@@ -706,13 +710,17 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
 - The add/edit modal is a scrollable, sectioned form: **General** (name, protocol, address,
   port), **Authentication** (protocol-specific: UUID/flow for VLESS, the ID for VMess, password
   for Trojan, AEAD cipher dropdown plus password for Shadowsocks, username plus an auth-type
-  selector and password/key path for SSH, optional username and password for SOCKS5/HTTP),
-  **Transport & TLS Security** (transport, security, SNI, ALPN, fingerprint, REALITY key/short
-  id/spiderX, WS/gRPC/H2 host and path, XHTTP host/path plus a mode selector and optional
-  `extra` JSON, allow-insecure), and **Multiplexing** (enable Mux plus a
-  `1..=128` concurrency `DragValue`). The scroll area shrinks with the window so the modal fits a
-  1000x640 desktop without clipping its footer, and validation messages render in a footer
-  banner outside the scroll area so they stay visible wherever the form is scrolled.
+  selector and password/key path for SSH, optional username and password for SOCKS5/HTTP).
+  Create and Edit use the same protocol-aware schema, so opening an existing Slipstream,
+  Slipstream + SSH, SSH, Shadowsocks, SOCKS5/HTTP, Trojan, VLESS, VMess, or XHTTP profile renders
+  its dedicated fields (including the optional outer Slipstream auth token) instead of a generic
+  UUID/password/SNI form. The remaining sections are **Transport & TLS Security** (transport,
+  security, SNI, ALPN, fingerprint, REALITY key/short id/spiderX, WS/gRPC/H2 host and path,
+  XHTTP host/path plus a mode selector and optional `extra` JSON, allow-insecure), and
+  **Multiplexing** (enable Mux plus a `1..=128` concurrency `DragValue`). The scroll area
+  shrinks with the window so the modal fits a 1000x640 desktop without clipping its footer,
+  and validation messages render in a footer banner outside the scroll area so they stay visible
+  wherever the form is scrolled.
 - Clipboard import accepts one URI at a time; **Bulk Import** accepts one URI per line with an
   optional target group and reports per-line errors.
 - Every modal closes on `Esc` without saving or deleting. The bulk-import and add/edit dialogs

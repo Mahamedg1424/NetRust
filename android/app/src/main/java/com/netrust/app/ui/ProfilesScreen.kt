@@ -386,6 +386,7 @@ fun ProfilesScreen() {
     editing?.let { profile ->
         ProfileEditDialog(
             profile = profile,
+            groups = groups,
             onDismiss = { editing = null },
             onSave = { name, json -> saveEdit(profile, name, json) },
         )
@@ -630,8 +631,11 @@ private fun isIpv6Literal(host: String): Boolean {
     }
 }
 
+private fun resolverDraft(value: String): List<String> =
+    value.split(Regex("[,\\s;]+")).filter { it.isNotBlank() }
+
 private fun parseResolverDraft(value: String): Pair<List<String>, String?> {
-    val resolvers = value.split(Regex("[,\\s;]+")).filter { it.isNotBlank() }
+    val resolvers = resolverDraft(value)
     for (resolver in resolvers) {
         if (resolver.contains("://") || resolver.contains('/')) {
             return emptyList<String>() to "DNS resolvers must be ip:port entries, not URLs."
@@ -681,49 +685,162 @@ private fun parseResolverDraft(value: String): Pair<List<String>, String?> {
     return resolvers to null
 }
 
-@Composable
-private fun CreateProfileDialog(
-    initialGroup: String,
-    groups: List<String>,
-    busy: Boolean,
-    onDismiss: () -> Unit,
-    onCreate: (String, String) -> Unit,
+private val XHTTP_MODE_OPTIONS = listOf("auto", "packet-up", "stream-one", "stream-up")
+
+private fun normalizeXhttpMode(raw: String): String =
+    XHTTP_MODE_OPTIONS.firstOrNull { it.equals(raw.trim(), ignoreCase = true) } ?: "auto"
+
+private fun JSONObject.stringValue(key: String): String =
+    if (isNull(key)) "" else optString(key)
+
+private fun JSONObject.stringArray(key: String): List<String> {
+    val array = optJSONArray(key) ?: return emptyList()
+    return (0 until array.length()).mapNotNull { index ->
+        array.optString(index).takeIf { it.isNotBlank() }
+    }
+}
+
+/**
+ * One editable profile draft shared by Create profile and Edit profile.
+ *
+ * The state owns every field that a protocol can expose. [buildJson] applies
+ * only the fields that belong to the selected protocol to a copy of the source
+ * JSON, so unknown/advanced properties survive an edit even when the form does
+ * not render them.
+ */
+private class ProfileFormState(
+    source: JSONObject? = null,
+    private val fallbackName: String = "",
+    private val fallbackGroup: String = "",
 ) {
-    var protocol by remember { mutableStateOf(EditorProtocol.Vless) }
-    var name by remember { mutableStateOf("") }
-    var group by remember { mutableStateOf(initialGroup) }
-    var address by remember { mutableStateOf("") }
-    var port by remember { mutableStateOf(EditorProtocol.Vless.defaultPort.toString()) }
-    var credential by remember { mutableStateOf("") }
-    var proxyUsername by remember { mutableStateOf("") }
-    var sshUsername by remember { mutableStateOf("") }
-    var sshPassword by remember { mutableStateOf("") }
-    var sshKeyPath by remember { mutableStateOf("") }
-    var sshKeyPassphrase by remember { mutableStateOf("") }
-    var transport by remember { mutableStateOf(TRANSPORT_OPTIONS[0]) }
-    var security by remember { mutableStateOf(SECURITY_OPTIONS[0]) }
-    var sni by remember { mutableStateOf("") }
-    var host by remember { mutableStateOf("") }
-    var path by remember { mutableStateOf("") }
-    var xhttpMode by remember { mutableStateOf("auto") }
-    var xhttpExtra by remember { mutableStateOf("") }
-    var allowInsecure by remember { mutableStateOf(false) }
-    var slipDomain by remember { mutableStateOf("") }
-    var slipResolvers by remember { mutableStateOf("") }
-    var slipCongestion by remember { mutableStateOf("bbr") }
-    var slipKeepAlive by remember { mutableStateOf("50") }
-    var slipMtuAuto by remember { mutableStateOf(true) }
-    var slipMtu by remember { mutableStateOf("1200") }
-    var slipDisableGso by remember { mutableStateOf(true) }
-    var slipAuthoritative by remember { mutableStateOf(false) }
-    var slipSocksUsername by remember { mutableStateOf("") }
-    var slipSocksPassword by remember { mutableStateOf("") }
-    var ssMethod by remember { mutableStateOf(SHADOWSOCKS_METHODS[1]) }
-    var showSecrets by remember { mutableStateOf(false) }
-    var showGroupMenu by remember { mutableStateOf(false) }
-    var localError by remember { mutableStateOf<String?>(null) }
+    val original: JSONObject? = source?.let { JSONObject(it.toString()) }
+
+    var protocol by mutableStateOf(EditorProtocol.Vless)
+    var name by mutableStateOf("")
+    var group by mutableStateOf("")
+    var address by mutableStateOf("")
+    var port by mutableStateOf(EditorProtocol.Vless.defaultPort.toString())
+    var credential by mutableStateOf("")
+    var proxyUsername by mutableStateOf("")
+    var sshUsername by mutableStateOf("")
+    var sshPassword by mutableStateOf("")
+    var sshKeyPath by mutableStateOf("")
+    var sshKeyPassphrase by mutableStateOf("")
+    var transport by mutableStateOf(TRANSPORT_OPTIONS[0])
+    var security by mutableStateOf(SECURITY_OPTIONS[0])
+    var securityOptions by mutableStateOf(SECURITY_OPTIONS)
+    var sni by mutableStateOf("")
+    var host by mutableStateOf("")
+    var path by mutableStateOf("")
+    var xhttpMode by mutableStateOf("auto")
+    var xhttpExtra by mutableStateOf("")
+    var allowInsecure by mutableStateOf(false)
+    var slipDomain by mutableStateOf("")
+    var slipResolvers by mutableStateOf("")
+    var slipCongestion by mutableStateOf("bbr")
+    var slipKeepAlive by mutableStateOf("50")
+    var slipMtuAuto by mutableStateOf(true)
+    var slipMtu by mutableStateOf("1200")
+    var slipDisableGso by mutableStateOf(true)
+    var slipAuthoritative by mutableStateOf(false)
+    var slipCertPin by mutableStateOf("")
+    var slipSocksUsername by mutableStateOf("")
+    var slipSocksPassword by mutableStateOf("")
+    var ssMethod by mutableStateOf(SHADOWSOCKS_METHODS[1])
+    var error by mutableStateOf<String?>(null)
+
+    init {
+        original?.let { hydrate(it) }
+    }
+
+    /** Load a saved profile (or a raw-JSON draft) into the shared fields. */
+    fun hydrate(root: JSONObject) {
+        val rawProtocol = root.stringValue("protocol")
+        protocol = EDITOR_PROTOCOLS.firstOrNull {
+            it.json.equals(rawProtocol, ignoreCase = true)
+        } ?: EditorProtocol.Vless
+        name = root.stringValue("name").ifBlank { fallbackName }
+        group = root.stringValue("group").ifBlank { fallbackGroup }
+        address = root.stringValue("address")
+        val portValue = root.optInt("port", 0)
+        port = portValue.takeIf { it in 1..65535 }?.toString()
+            ?: protocol.defaultPort.toString()
+        credential = root.stringValue("credential")
+        proxyUsername = root.stringValue("username")
+        sshUsername = root.stringValue("ssh_username")
+        if (protocol == EditorProtocol.Ssh && sshUsername.isBlank()) {
+            sshUsername = root.stringValue("username")
+        }
+        sshPassword = root.stringValue("ssh_password")
+        if (protocol == EditorProtocol.Ssh && sshPassword.isBlank()) {
+            sshPassword = root.stringValue("credential")
+        }
+        sshKeyPath = root.stringValue("ssh_private_key_path")
+        sshKeyPassphrase = root.stringValue("ssh_key_passphrase")
+
+        val rawTransport = root.stringValue("transport")
+        val knownTransport = TRANSPORT_OPTIONS.firstOrNull {
+            it.json.equals(rawTransport, ignoreCase = true)
+        }
+        transport = when {
+            rawTransport.equals(QUIC_TRANSPORT.json, ignoreCase = true) && protocol.slipstream ->
+                QUIC_TRANSPORT
+            knownTransport != null -> knownTransport
+            else -> TRANSPORT_OPTIONS[0]
+        }
+
+        val rawSecurity = root.stringValue("security")
+        val knownSecurity = SECURITY_OPTIONS.firstOrNull {
+            it.json.equals(rawSecurity, ignoreCase = true)
+        }
+        // Preserve REALITY or another imported security value even though this
+        // compact form only offers None/TLS. The raw JSON tab remains the place
+        // to edit its dedicated key/short-id fields.
+        securityOptions = if (knownSecurity == null && rawSecurity.isNotBlank()) {
+            SECURITY_OPTIONS + SecurityOption(rawSecurity, rawSecurity)
+        } else {
+            SECURITY_OPTIONS
+        }
+        security = securityOptions.firstOrNull {
+            it.json.equals(rawSecurity, ignoreCase = true)
+        } ?: SECURITY_OPTIONS[0]
+
+        sni = root.stringValue("sni")
+        host = root.stringValue("host")
+        path = root.stringValue("path")
+        xhttpMode = normalizeXhttpMode(root.stringValue("xhttp_mode"))
+        xhttpExtra = root.stringValue("xhttp_extra")
+        allowInsecure = root.optBoolean("allow_insecure", false)
+
+        slipDomain = root.stringValue("slipstream_domain")
+        slipResolvers = root.stringArray("slipstream_resolvers").joinToString(", ")
+        slipCongestion = root.stringValue("slipstream_congestion").lowercase().ifBlank { "bbr" }
+        slipKeepAlive = root.optLong("slipstream_keep_alive_ms", 50L).toString()
+        slipMtuAuto = !root.has("mtu") || root.isNull("mtu")
+        slipMtu = if (slipMtuAuto) "1200" else root.optInt("mtu", 1200).toString()
+        slipDisableGso = root.optBoolean("slipstream_disable_gso", true)
+        slipAuthoritative = root.optBoolean("slipstream_authoritative", false)
+        slipCertPin = root.stringValue("slipstream_cert_pin")
+        slipSocksUsername = root.stringValue("slipstream_socks_username")
+        slipSocksPassword = root.stringValue("slipstream_socks_password")
+
+        if (protocol == EditorProtocol.Shadowsocks) {
+            val method = root.stringValue("username")
+            ssMethod = SHADOWSOCKS_METHODS.firstOrNull {
+                it.equals(method, ignoreCase = true)
+            } ?: method.ifBlank { SHADOWSOCKS_METHODS[1] }
+        }
+        if (protocol.slipstream) {
+            transport = QUIC_TRANSPORT
+            security = SECURITY_OPTIONS[0]
+            allowInsecure = true
+        }
+        error = null
+    }
 
     fun selectProtocol(next: EditorProtocol) {
+        if (next == protocol) return
+        val previous = protocol
         if (port.isBlank() || port == protocol.defaultPort.toString()) {
             port = next.defaultPort.toString()
         }
@@ -732,6 +849,7 @@ private fun CreateProfileDialog(
             security = SECURITY_OPTIONS[0]
             allowInsecure = true
         } else {
+            if (previous.slipstream) allowInsecure = false
             if (transport.json == QUIC_TRANSPORT.json) transport = TRANSPORT_OPTIONS[0]
             if (next == EditorProtocol.Trojan &&
                 transport.json != "Tcp" && transport.json != "Xhttp"
@@ -742,181 +860,624 @@ private fun CreateProfileDialog(
             if (next == EditorProtocol.Shadowsocks) security = SECURITY_OPTIONS[0]
         }
         protocol = next
+        error = null
     }
 
-    fun buildJson(): String? {
-        localError = null
-        val endpoint = address.trim()
-        val portValue = port.toIntOrNull()
-        if (endpoint.isEmpty()) {
-            localError = "Server address is required."
-            return null
+    fun transportChoices(): List<TransportOption> =
+        if (protocol == EditorProtocol.Trojan) {
+            TRANSPORT_OPTIONS.filter { it.json == "Tcp" || it.json == "Xhttp" }
+        } else {
+            TRANSPORT_OPTIONS
         }
-        if (portValue == null || portValue !in 1..65535) {
-            localError = "Port must be between 1 and 65535."
-            return null
-        }
-        val normalizedGroup = normalizeGroupName(group)
-        val resolvedName = name.trim().ifEmpty { "${protocol.label} | $endpoint" }
-        val isSlip = protocol.slipstream
-        val isSsh = protocol.ssh
-        var resolverList = emptyList<String>()
-        var keepAlive = 50L
-        var mtuValue: Any = JSONObject.NULL
 
+    fun effectiveTransport(): String = when {
+        protocol.slipstream -> QUIC_TRANSPORT.json
+        protocol.ssh || protocol == EditorProtocol.Shadowsocks -> "Tcp"
+        protocol == EditorProtocol.Socks5 || protocol == EditorProtocol.Http -> "Tcp"
+        protocol == EditorProtocol.Trojan ->
+            if (transport.json == "Xhttp") "Xhttp" else "Tcp"
+        else -> transport.json
+    }
+
+    fun effectiveSecurity(): String = when {
+        protocol.slipstream || protocol.ssh || protocol == EditorProtocol.Shadowsocks ||
+            protocol == EditorProtocol.Socks5 || protocol == EditorProtocol.Http -> "None"
+        protocol == EditorProtocol.Trojan ->
+            if (transport.json == "Xhttp") security.json else "Tls"
+        else -> security.json
+    }
+
+    fun showsTransportSecurity(): Boolean =
+        !protocol.slipstream && !protocol.ssh &&
+            protocol != EditorProtocol.Shadowsocks &&
+            protocol != EditorProtocol.Socks5 &&
+            protocol != EditorProtocol.Http
+
+    fun showsTlsFields(): Boolean =
+        !protocol.slipstream && !protocol.ssh &&
+            protocol != EditorProtocol.Shadowsocks &&
+            protocol != EditorProtocol.Socks5 &&
+            protocol != EditorProtocol.Http
+
+    private fun validationError(): String? {
+        val endpoint = address.trim()
+        if (endpoint.isEmpty()) return "Server address is required."
+        val portValue = port.toIntOrNull()
+        if (portValue == null || portValue !in 1..65535) {
+            return "Port must be between 1 and 65535."
+        }
         if (protocol == EditorProtocol.Vless || protocol == EditorProtocol.Vmess) {
             if (credential.trim().isEmpty()) {
-                localError = "${protocol.credentialLabel} is required."
-                return null
+                return "${protocol.credentialLabel} is required."
             }
         }
         if (protocol == EditorProtocol.Trojan && credential.trim().isEmpty()) {
-            localError = "Trojan password is required."
-            return null
+            return "Trojan password is required."
         }
         if (protocol == EditorProtocol.Shadowsocks) {
-            if (credential.isEmpty()) {
-                localError = "Shadowsocks password is required."
-                return null
-            }
+            if (credential.isEmpty()) return "Shadowsocks password is required."
             if (SHADOWSOCKS_METHODS.none { it == ssMethod }) {
-                localError = "Choose a supported Shadowsocks AEAD cipher."
-                return null
+                return "Choose a supported Shadowsocks AEAD cipher."
             }
         }
-        if (isSsh) {
-            if (sshUsername.trim().isEmpty()) {
-                localError = "SSH username is required."
-                return null
-            }
+        if (protocol.ssh) {
+            if (sshUsername.trim().isEmpty()) return "SSH username is required."
             if (sshPassword.isEmpty() && sshKeyPath.trim().isEmpty()) {
-                localError = "SSH password or private key path is required."
-                return null
+                return "SSH password or private key path is required."
             }
         }
-        if (isSlip) {
-            validateTunnelDomain(slipDomain)?.let {
-                localError = it
-                return null
-            }
-            val parsedResolvers = parseResolverDraft(slipResolvers)
-            parsedResolvers.second?.let {
-                localError = it
-                return null
-            }
-            resolverList = parsedResolvers.first
-            keepAlive = slipKeepAlive.toLongOrNull() ?: 0L
+        if (protocol.slipstream) {
+            validateTunnelDomain(slipDomain)?.let { return it }
+            parseResolverDraft(slipResolvers).second?.let { return it }
+            val keepAlive = slipKeepAlive.toLongOrNull() ?: 0L
             if (keepAlive !in 10L..10_000L) {
-                localError = "Keep-alive must be between 10 and 10000 ms."
-                return null
+                return "Keep-alive must be between 10 and 10000 ms."
             }
             if (!slipMtuAuto) {
                 val mtu = slipMtu.toIntOrNull()
                 if (mtu == null || mtu !in 512..1400) {
-                    localError = "MTU must be between 512 and 1400, or enable Auto."
-                    return null
+                    return "MTU must be between 512 and 1400, or enable Auto."
                 }
-                mtuValue = mtu
             }
             if (slipSocksUsername.trim().isEmpty() && slipSocksPassword.isNotEmpty()) {
-                localError = "SOCKS5 password needs a username."
-                return null
+                return "SOCKS5 password needs a username."
             }
             if (slipCongestion !in listOf("bbr", "cubic", "dcubic")) {
-                localError = "Congestion control must be BBR, Cubic, or DCubic."
-                return null
+                return "Congestion control must be BBR, Cubic, or DCubic."
             }
         }
-
-        val effectiveTransport = when {
-            isSlip -> QUIC_TRANSPORT.json
-            isSsh || protocol == EditorProtocol.Shadowsocks -> "Tcp"
-            protocol == EditorProtocol.Socks5 || protocol == EditorProtocol.Http -> "Tcp"
-            protocol == EditorProtocol.Trojan ->
-                if (transport.json == "Xhttp") "Xhttp" else "Tcp"
-            else -> transport.json
-        }
-        val effectiveSecurity = when {
-            isSlip || isSsh || protocol == EditorProtocol.Shadowsocks ||
-                protocol == EditorProtocol.Socks5 || protocol == EditorProtocol.Http -> "None"
-            protocol == EditorProtocol.Trojan ->
-                if (transport.json == "Xhttp") security.json else "Tls"
-            else -> security.json
-        }
-        if (effectiveTransport == "Xhttp") {
-            if (xhttpMode !in listOf("auto", "packet-up", "stream-one", "stream-up")) {
-                localError = "XHTTP mode must be auto, packet-up, stream-one, or stream-up."
-                return null
+        if (effectiveTransport() == "Xhttp") {
+            if (xhttpMode !in XHTTP_MODE_OPTIONS) {
+                return "XHTTP mode must be auto, packet-up, stream-one, or stream-up."
             }
             if (xhttpExtra.isNotBlank()) {
                 val parsed = runCatching { JSONObject(xhttpExtra) }.getOrNull()
-                if (parsed == null) {
-                    localError = "XHTTP extra must be a JSON object."
-                    return null
-                }
+                if (parsed == null) return "XHTTP extra must be a JSON object."
             }
         }
-        val sshToken = if (isSsh) sshPassword else ""
-        val sshUser = if (isSsh) sshUsername.trim() else ""
-        val legacyUser = when {
-            protocol == EditorProtocol.Shadowsocks -> ssMethod
-            protocol == EditorProtocol.Socks5 || protocol == EditorProtocol.Http -> proxyUsername.trim()
-            else -> sshUser
-        }
-        val legacyCredential = when {
-            protocol == EditorProtocol.Shadowsocks ||
-                protocol == EditorProtocol.Vless ||
-                protocol == EditorProtocol.Vmess ||
-                protocol == EditorProtocol.Trojan -> credential
-            isSsh -> sshToken
-            else -> credential
-        }
+        return null
+    }
 
-        val root = JSONObject()
-            .put("id", 0L)
-            .put("name", resolvedName)
-            .put("group", if (normalizedGroup == DEFAULT_PROFILE_GROUP) JSONObject.NULL else normalizedGroup)
-            .put("protocol", protocol.json)
-            .put("address", endpoint)
-            .put("port", portValue)
-            .put("credential", legacyCredential)
-            .put("username", legacyUser)
-            .put("ssh_username", sshUser)
-            .put("ssh_password", sshToken)
-            .put("ssh_private_key_path", if (isSsh) sshKeyPath.trim() else "")
-            .put("ssh_key_passphrase", if (isSsh) sshKeyPassphrase else "")
-            .put("transport", effectiveTransport)
-            .put("security", effectiveSecurity)
-            .put("allow_insecure", if (isSlip) true else allowInsecure)
-            .put("sni", sni.trim())
-            .put("fingerprint", "")
-            .put("reality_public_key", "")
-            .put("reality_short_id", "")
-            .put("reality_spider_x", "")
-            .put("path", path.trim())
-            .put("host", host.trim())
-            .put("xhttp_mode", if (effectiveTransport == "Xhttp") xhttpMode else "auto")
-            .put("xhttp_extra", if (effectiveTransport == "Xhttp") xhttpExtra.trim() else "")
-            .put("grpc_authority", "")
-            .put("grpc_mode", "")
-            .put("flow", "")
-            .put("alpn", "")
-            .put("custom_payload", "")
-            .put("mux_enabled", false)
-            .put("mux_concurrency", 8)
-            .put("slipstream_domain", if (isSlip) slipDomain.trim().trimEnd('.') else "")
-            .put("slipstream_resolvers", JSONArray().apply { resolverList.forEach { put(it) } })
-            .put("slipstream_congestion", if (isSlip) slipCongestion else "bbr")
-            .put("slipstream_keep_alive_ms", if (isSlip) keepAlive else 50L)
-            .put("slipstream_authoritative", if (isSlip) slipAuthoritative else false)
-            .put("slipstream_cert_pin", "")
-            .put("slipstream_socks_username", if (isSlip) slipSocksUsername.trim() else "")
-            .put("slipstream_socks_password", if (isSlip) slipSocksPassword else "")
-            .put("slipstream_disable_gso", if (isSlip) slipDisableGso else true)
-            .put("mtu", mtuValue)
+    /**
+     * Build the profile JSON. [base] keeps unknown fields when editing; pass
+     * null to start from the full default schema when creating.
+     *
+     * [validate] is false only for the Fields -> Raw JSON hand-off, so an
+     * incomplete draft can still be inspected and repaired in the raw editor.
+     */
+    fun buildJson(base: JSONObject? = original, validate: Boolean = true): String? {
+        error = null
+        if (validate) {
+            validationError()?.let {
+                error = it
+                return null
+            }
+        }
+        val endpoint = address.trim()
+        val portValue = port.toIntOrNull()?.takeIf { it in 1..65535 }
+        val root = base?.let { JSONObject(it.toString()) } ?: newProfileJson()
+        applyTo(root, endpoint, portValue)
         return root.toString()
     }
 
+    private fun applyTo(root: JSONObject, endpoint: String, portValue: Int?) {
+        val normalizedGroup = normalizeGroupName(group)
+        val resolvedName = name.trim().ifEmpty {
+            fallbackName.ifBlank { "${protocol.label} | $endpoint" }
+        }
+        root.put("name", resolvedName)
+        root.put(
+            "group",
+            if (normalizedGroup == DEFAULT_PROFILE_GROUP) JSONObject.NULL else normalizedGroup,
+        )
+        root.put("protocol", protocol.json)
+        root.put("address", endpoint)
+        portValue?.let { root.put("port", it) }
+        root.put("transport", effectiveTransport())
+        root.put("security", effectiveSecurity())
+        root.put(
+            "allow_insecure",
+            when {
+                protocol.slipstream -> true
+                showsTlsFields() -> allowInsecure
+                else -> root.optBoolean("allow_insecure", false)
+            },
+        )
+        root.put(
+            "credential",
+            if (protocol == EditorProtocol.Ssh) sshPassword else credential,
+        )
+        // Only the protocols that own the legacy username column rewrite it;
+        // everything else keeps whatever the raw JSON carried.
+        when {
+            protocol == EditorProtocol.Shadowsocks -> root.put("username", ssMethod)
+            protocol == EditorProtocol.Socks5 || protocol == EditorProtocol.Http ->
+                root.put("username", proxyUsername.trim())
+            protocol == EditorProtocol.Ssh -> root.put("username", sshUsername.trim())
+        }
+        if (protocol.ssh) {
+            root.put("ssh_username", sshUsername.trim())
+            root.put("ssh_password", sshPassword)
+            root.put("ssh_private_key_path", sshKeyPath.trim())
+            root.put("ssh_key_passphrase", sshKeyPassphrase)
+        } else if (root.has("ssh_username") || root.has("ssh_password") ||
+            root.has("ssh_private_key_path") || root.has("ssh_key_passphrase")
+        ) {
+            // Do not persist SSH-only secrets after a protocol change.
+            root.put("ssh_username", "")
+            root.put("ssh_password", "")
+            root.put("ssh_private_key_path", "")
+            root.put("ssh_key_passphrase", "")
+        }
+        if (showsTlsFields()) {
+            root.put("sni", sni.trim())
+            root.put("host", host.trim())
+            root.put("path", path.trim())
+        }
+        if (effectiveTransport() == "Xhttp") {
+            root.put("xhttp_mode", normalizeXhttpMode(xhttpMode))
+            root.put("xhttp_extra", xhttpExtra.trim())
+        }
+        if (protocol.slipstream) {
+            val resolverList = resolverDraft(slipResolvers)
+            val keepAlive = slipKeepAlive.toLongOrNull() ?: 50L
+            val mtu = if (slipMtuAuto) {
+                JSONObject.NULL
+            } else {
+                slipMtu.toIntOrNull() ?: 1200
+            }
+            root.put("slipstream_domain", slipDomain.trim().trimEnd('.'))
+            root.put(
+                "slipstream_resolvers",
+                JSONArray().apply { resolverList.forEach { put(it) } },
+            )
+            root.put("slipstream_congestion", slipCongestion)
+            root.put("slipstream_keep_alive_ms", keepAlive)
+            root.put("slipstream_authoritative", slipAuthoritative)
+            root.put("slipstream_cert_pin", slipCertPin.trim())
+            root.put("slipstream_socks_username", slipSocksUsername.trim())
+            root.put("slipstream_socks_password", slipSocksPassword)
+            root.put("slipstream_disable_gso", slipDisableGso)
+            root.put("mtu", mtu)
+        }
+    }
+
+    private fun newProfileJson(): JSONObject = JSONObject()
+        .put("id", 0L)
+        .put("name", "")
+        .put("group", JSONObject.NULL)
+        .put("protocol", EditorProtocol.Vless.json)
+        .put("address", "")
+        .put("port", EditorProtocol.Vless.defaultPort)
+        .put("credential", "")
+        .put("username", "")
+        .put("ssh_username", "")
+        .put("ssh_password", "")
+        .put("ssh_private_key_path", "")
+        .put("ssh_key_passphrase", "")
+        .put("transport", "Tcp")
+        .put("security", "None")
+        .put("allow_insecure", false)
+        .put("sni", "")
+        .put("fingerprint", "")
+        .put("reality_public_key", "")
+        .put("reality_short_id", "")
+        .put("reality_spider_x", "")
+        .put("path", "")
+        .put("host", "")
+        .put("xhttp_mode", "auto")
+        .put("xhttp_extra", "")
+        .put("grpc_authority", "")
+        .put("grpc_mode", "")
+        .put("flow", "")
+        .put("alpn", "")
+        .put("custom_payload", "")
+        .put("mux_enabled", false)
+        .put("mux_concurrency", 8)
+        .put("slipstream_domain", "")
+        .put("slipstream_resolvers", JSONArray())
+        .put("slipstream_congestion", "bbr")
+        .put("slipstream_keep_alive_ms", 50L)
+        .put("slipstream_authoritative", false)
+        .put("slipstream_cert_pin", "")
+        .put("slipstream_socks_username", "")
+        .put("slipstream_socks_password", "")
+        .put("slipstream_disable_gso", true)
+        .put("mtu", JSONObject.NULL)
+}
+
+@Composable
+private fun SecretField(
+    label: String,
+    value: String,
+    show: Boolean,
+    onToggle: () -> Unit,
+    onValueChange: (String) -> Unit,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        singleLine = true,
+        visualTransformation = if (show) {
+            VisualTransformation.None
+        } else {
+            PasswordVisualTransformation()
+        },
+        trailingIcon = {
+            TextButton(onClick = onToggle) {
+                Text(if (show) "Hide" else "Show", fontSize = 11.sp)
+            }
+        },
+        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+/** The protocol-aware field body shared by Create profile and Edit profile. */
+@Composable
+private fun ProfileFormFields(
+    form: ProfileFormState,
+    groups: List<String>,
+) {
+    var showSecrets by remember { mutableStateOf(false) }
+    var showGroupMenu by remember { mutableStateOf(false) }
+
+    ChoicePicker(
+        label = "Protocol",
+        selected = form.protocol.label,
+        options = EDITOR_PROTOCOLS.map { it.label },
+    ) { selected ->
+        EDITOR_PROTOCOLS.firstOrNull { it.label == selected }?.let { form.selectProtocol(it) }
+    }
+    OutlinedTextField(
+        value = form.name,
+        onValueChange = { form.name = it },
+        label = { Text("Profile name") },
+        placeholder = { Text("${form.protocol.label} | address") },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+    )
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(
+            value = form.group,
+            onValueChange = { form.group = it },
+            label = { Text("Group") },
+            placeholder = { Text(DEFAULT_PROFILE_GROUP) },
+            singleLine = true,
+            modifier = Modifier.weight(1f),
+        )
+        Spacer(Modifier.width(6.dp))
+        Box {
+            OutlinedButton(onClick = { showGroupMenu = true }) { Text("Groups") }
+            DropdownMenu(
+                expanded = showGroupMenu,
+                onDismissRequest = { showGroupMenu = false },
+            ) {
+                groups.forEach { option ->
+                    DropdownMenuItem(
+                        text = { Text(option) },
+                        onClick = {
+                            form.group = option
+                            showGroupMenu = false
+                        },
+                    )
+                }
+            }
+        }
+    }
+    Text(
+        "Blank group means ${DEFAULT_PROFILE_GROUP}. A new name creates that group.",
+        fontSize = 11.sp,
+        color = NetRustMuted,
+    )
+    OutlinedTextField(
+        value = form.address,
+        onValueChange = { form.address = it },
+        label = { Text("Server address") },
+        singleLine = true,
+        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+        modifier = Modifier.fillMaxWidth(),
+    )
+    OutlinedTextField(
+        value = form.port,
+        onValueChange = { form.port = it.filter(Char::isDigit).take(5) },
+        label = { Text("Port") },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        modifier = Modifier.fillMaxWidth(),
+    )
+
+    when {
+        form.protocol == EditorProtocol.Shadowsocks -> {
+            ChoicePicker(
+                label = "Cipher",
+                selected = form.ssMethod,
+                options = SHADOWSOCKS_METHODS,
+            ) { form.ssMethod = it }
+            SecretField(
+                label = "Password",
+                value = form.credential,
+                show = showSecrets,
+                onToggle = { showSecrets = !showSecrets },
+                onValueChange = { form.credential = it },
+            )
+        }
+        form.protocol == EditorProtocol.Socks5 || form.protocol == EditorProtocol.Http -> {
+            OutlinedTextField(
+                value = form.proxyUsername,
+                onValueChange = { form.proxyUsername = it },
+                label = { Text("Username (optional)") },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            SecretField(
+                label = "Password (optional)",
+                value = form.credential,
+                show = showSecrets,
+                onToggle = { showSecrets = !showSecrets },
+                onValueChange = { form.credential = it },
+            )
+        }
+        form.protocol.ssh -> {
+            if (form.protocol == EditorProtocol.SlipstreamSsh) {
+                SecretField(
+                    label = "Outer auth token (optional)",
+                    value = form.credential,
+                    show = showSecrets,
+                    onToggle = { showSecrets = !showSecrets },
+                    onValueChange = { form.credential = it },
+                )
+            }
+            Text("SSH", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = NetRustMuted)
+            OutlinedTextField(
+                value = form.sshUsername,
+                onValueChange = { form.sshUsername = it },
+                label = { Text("SSH username") },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            SecretField(
+                label = "SSH password",
+                value = form.sshPassword,
+                show = showSecrets,
+                onToggle = { showSecrets = !showSecrets },
+                onValueChange = { form.sshPassword = it },
+            )
+            OutlinedTextField(
+                value = form.sshKeyPath,
+                onValueChange = { form.sshKeyPath = it },
+                label = { Text("Private key path (optional)") },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            SecretField(
+                label = "Key passphrase (optional)",
+                value = form.sshKeyPassphrase,
+                show = showSecrets,
+                onToggle = { showSecrets = !showSecrets },
+                onValueChange = { form.sshKeyPassphrase = it },
+            )
+        }
+        else -> {
+            SecretField(
+                label = form.protocol.credentialLabel,
+                value = form.credential,
+                show = showSecrets,
+                onToggle = { showSecrets = !showSecrets },
+                onValueChange = { form.credential = it },
+            )
+        }
+    }
+
+    if (form.protocol.slipstream) {
+        Text(
+            "SLIPSTREAM",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            color = NetRustMuted,
+        )
+        Text(
+            "QUIC transport and TLS are fixed; the QUIC handshake owns the tunnel.",
+            fontSize = 11.sp,
+            color = NetRustMuted,
+        )
+        OutlinedTextField(
+            value = form.slipDomain,
+            onValueChange = { form.slipDomain = it },
+            label = { Text("Tunnel domain") },
+            placeholder = { Text("t.example.com") },
+            singleLine = true,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = form.slipResolvers,
+            onValueChange = { form.slipResolvers = it },
+            label = { Text("DNS resolvers") },
+            placeholder = { Text("1.1.1.1:53, 8.8.8.8:53") },
+            minLines = 2,
+            textStyle = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        ChoicePicker(
+            label = "Congestion",
+            selected = form.slipCongestion.uppercase(),
+            options = listOf("BBR", "Cubic", "DCubic"),
+        ) { form.slipCongestion = it.lowercase() }
+        OutlinedTextField(
+            value = form.slipKeepAlive,
+            onValueChange = { form.slipKeepAlive = it.filter(Char::isDigit).take(5) },
+            label = { Text("Keep-alive (ms)") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        ToggleRow(
+            title = "MTU",
+            detail = if (form.slipMtuAuto) {
+                "Auto (1200, capped by the tunnel domain)"
+            } else {
+                "Manual 512–1400"
+            },
+            checked = form.slipMtuAuto,
+            onCheckedChange = { form.slipMtuAuto = it },
+        )
+        if (!form.slipMtuAuto) {
+            OutlinedTextField(
+                value = form.slipMtu,
+                onValueChange = { form.slipMtu = it.filter(Char::isDigit).take(4) },
+                label = { Text("MTU value") },
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        ToggleRow(
+            title = "Disable UDP GSO",
+            detail = "Useful when the resolver or device mishandles GSO",
+            checked = form.slipDisableGso,
+            onCheckedChange = { form.slipDisableGso = it },
+        )
+        ToggleRow(
+            title = "Authoritative tunnel",
+            detail = "Send DNS-framed packets straight to the server",
+            checked = form.slipAuthoritative,
+            onCheckedChange = { form.slipAuthoritative = it },
+        )
+        OutlinedTextField(
+            value = form.slipCertPin,
+            onValueChange = { form.slipCertPin = it },
+            label = { Text("Certificate / SPKI pin (optional)") },
+            placeholder = { Text("sha256:<hex or base64 digest>") },
+            singleLine = true,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = form.slipSocksUsername,
+            onValueChange = { form.slipSocksUsername = it },
+            label = { Text("SOCKS5 username (optional)") },
+            singleLine = true,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        SecretField(
+            label = "SOCKS5 password",
+            value = form.slipSocksPassword,
+            show = showSecrets,
+            onToggle = { showSecrets = !showSecrets },
+            onValueChange = { form.slipSocksPassword = it },
+        )
+    }
+
+    if (form.showsTransportSecurity()) {
+        val transportChoices = form.transportChoices()
+        ChoicePicker(
+            label = "Transport",
+            selected = form.transport.label,
+            options = transportChoices.map { it.label },
+        ) { selected ->
+            transportChoices.firstOrNull { it.label == selected }?.let { form.transport = it }
+        }
+        if (form.protocol != EditorProtocol.Trojan || form.transport.json == "Xhttp") {
+            ChoicePicker(
+                label = "Security",
+                selected = form.security.label,
+                options = form.securityOptions.map { it.label },
+            ) { selected ->
+                form.securityOptions.firstOrNull { it.label == selected }?.let {
+                    form.security = it
+                }
+            }
+        }
+    }
+
+    if (form.showsTlsFields()) {
+        OutlinedTextField(
+            value = form.sni,
+            onValueChange = { form.sni = it },
+            label = { Text("SNI (optional)") },
+            singleLine = true,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = form.host,
+            onValueChange = { form.host = it },
+            label = { Text("Host / WS host (optional)") },
+            singleLine = true,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = form.path,
+            onValueChange = { form.path = it },
+            label = { Text("Path (optional)") },
+            singleLine = true,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        if (form.effectiveTransport() == "Xhttp") {
+            ChoicePicker(
+                label = "XHTTP mode",
+                selected = form.xhttpMode,
+                options = XHTTP_MODE_OPTIONS,
+            ) { form.xhttpMode = it }
+            OutlinedTextField(
+                value = form.xhttpExtra,
+                onValueChange = { form.xhttpExtra = it },
+                label = { Text("XHTTP extra JSON (optional)") },
+                placeholder = { Text("{\"xPaddingBytes\":\"100-1000\"}") },
+                minLines = 2,
+                textStyle = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        ToggleRow(
+            title = "Allow insecure TLS",
+            detail = "Skip certificate and hostname verification",
+            checked = form.allowInsecure,
+            onCheckedChange = { form.allowInsecure = it },
+        )
+    }
+    form.error?.let {
+        Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun CreateProfileDialog(
+    initialGroup: String,
+    groups: List<String>,
+    busy: Boolean,
+    onDismiss: () -> Unit,
+    onCreate: (String, String) -> Unit,
+) {
+    val form = remember { ProfileFormState().also { it.group = initialGroup } }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Create profile") },
@@ -925,332 +1486,14 @@ private fun CreateProfileDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()).imePadding().padding(top = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                ChoicePicker(
-                    label = "Protocol",
-                    selected = protocol.label,
-                    options = EDITOR_PROTOCOLS.map { it.label },
-                ) { selected ->
-                    EDITOR_PROTOCOLS.firstOrNull { it.label == selected }?.let(::selectProtocol)
-                }
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("Profile name") },
-                    placeholder = { Text("${protocol.label} | address") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = group,
-                        onValueChange = { group = it },
-                        label = { Text("Group") },
-                        placeholder = { Text(DEFAULT_PROFILE_GROUP) },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Box {
-                        OutlinedButton(onClick = { showGroupMenu = true }) { Text("Groups") }
-                        DropdownMenu(
-                            expanded = showGroupMenu,
-                            onDismissRequest = { showGroupMenu = false },
-                        ) {
-                            groups.forEach { option ->
-                                DropdownMenuItem(
-                                    text = { Text(option) },
-                                    onClick = {
-                                        group = option
-                                        showGroupMenu = false
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
-                Text(
-                    "Blank group means ${DEFAULT_PROFILE_GROUP}. A new name creates that group.",
-                    fontSize = 11.sp,
-                    color = NetRustMuted,
-                )
-                OutlinedTextField(
-                    value = address,
-                    onValueChange = { address = it },
-                    label = { Text("Server address") },
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = port,
-                    onValueChange = { port = it.filter(Char::isDigit).take(5) },
-                    label = { Text("Port") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                if (protocol == EditorProtocol.Shadowsocks) {
-                    ChoicePicker(
-                        label = "Cipher",
-                        selected = ssMethod,
-                        options = SHADOWSOCKS_METHODS,
-                    ) { ssMethod = it }
-                    OutlinedTextField(
-                        value = credential,
-                        onValueChange = { credential = it },
-                        label = { Text("Password") },
-                        singleLine = true,
-                        visualTransformation = if (showSecrets) VisualTransformation.None else PasswordVisualTransformation(),
-                        trailingIcon = {
-                            TextButton(onClick = { showSecrets = !showSecrets }) {
-                                Text(if (showSecrets) "Hide" else "Show", fontSize = 11.sp)
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                } else if (protocol == EditorProtocol.Socks5 || protocol == EditorProtocol.Http) {
-                    OutlinedTextField(
-                        value = proxyUsername,
-                        onValueChange = { proxyUsername = it },
-                        label = { Text("Username (optional)") },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = credential,
-                        onValueChange = { credential = it },
-                        label = { Text("Password (optional)") },
-                        singleLine = true,
-                        visualTransformation = if (showSecrets) VisualTransformation.None else PasswordVisualTransformation(),
-                        trailingIcon = {
-                            TextButton(onClick = { showSecrets = !showSecrets }) {
-                                Text(if (showSecrets) "Hide" else "Show", fontSize = 11.sp)
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                } else if (!protocol.ssh) {
-                    OutlinedTextField(
-                        value = credential,
-                        onValueChange = { credential = it },
-                        label = { Text(protocol.credentialLabel) },
-                        singleLine = true,
-                        visualTransformation = if (showSecrets) VisualTransformation.None else PasswordVisualTransformation(),
-                        trailingIcon = {
-                            TextButton(onClick = { showSecrets = !showSecrets }) {
-                                Text(if (showSecrets) "Hide" else "Show", fontSize = 11.sp)
-                            }
-                        },
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-
-                if (protocol.ssh) {
-                    Text("SSH", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = NetRustMuted)
-                    OutlinedTextField(
-                        value = sshUsername,
-                        onValueChange = { sshUsername = it },
-                        label = { Text("SSH username") },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = sshPassword,
-                        onValueChange = { sshPassword = it },
-                        label = { Text("SSH password") },
-                        singleLine = true,
-                        visualTransformation = if (showSecrets) VisualTransformation.None else PasswordVisualTransformation(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = sshKeyPath,
-                        onValueChange = { sshKeyPath = it },
-                        label = { Text("Private key path (optional)") },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = sshKeyPassphrase,
-                        onValueChange = { sshKeyPassphrase = it },
-                        label = { Text("Key passphrase (optional)") },
-                        singleLine = true,
-                        visualTransformation = if (showSecrets) VisualTransformation.None else PasswordVisualTransformation(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-
-                if (protocol.slipstream) {
-                    Text(
-                        "SLIPSTREAM",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = NetRustMuted,
-                    )
-                    OutlinedTextField(
-                        value = slipDomain,
-                        onValueChange = { slipDomain = it },
-                        label = { Text("Tunnel domain") },
-                        placeholder = { Text("t.example.com") },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = slipResolvers,
-                        onValueChange = { slipResolvers = it },
-                        label = { Text("DNS resolvers") },
-                        placeholder = { Text("1.1.1.1:53, 8.8.8.8:53") },
-                        minLines = 2,
-                        textStyle = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    ChoicePicker(
-                        label = "Congestion",
-                        selected = slipCongestion.uppercase(),
-                        options = listOf("BBR", "Cubic", "DCubic"),
-                    ) { slipCongestion = it.lowercase() }
-                    OutlinedTextField(
-                        value = slipKeepAlive,
-                        onValueChange = { slipKeepAlive = it.filter(Char::isDigit).take(5) },
-                        label = { Text("Keep-alive (ms)") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    ToggleRow(
-                        title = "MTU",
-                        detail = if (slipMtuAuto) "Auto (1200, capped by the tunnel domain)" else "Manual 512–1400",
-                        checked = slipMtuAuto,
-                        onCheckedChange = { slipMtuAuto = it },
-                    )
-                    if (!slipMtuAuto) {
-                        OutlinedTextField(
-                            value = slipMtu,
-                            onValueChange = { slipMtu = it.filter(Char::isDigit).take(4) },
-                            label = { Text("MTU value") },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    ToggleRow(
-                        title = "Disable UDP GSO",
-                        detail = "Useful when the resolver or device mishandles GSO",
-                        checked = slipDisableGso,
-                        onCheckedChange = { slipDisableGso = it },
-                    )
-                    ToggleRow(
-                        title = "Authoritative tunnel",
-                        detail = "Send DNS-framed packets straight to the server",
-                        checked = slipAuthoritative,
-                        onCheckedChange = { slipAuthoritative = it },
-                    )
-                    OutlinedTextField(
-                        value = slipSocksUsername,
-                        onValueChange = { slipSocksUsername = it },
-                        label = { Text("SOCKS5 username (optional)") },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = slipSocksPassword,
-                        onValueChange = { slipSocksPassword = it },
-                        label = { Text("SOCKS5 password") },
-                        singleLine = true,
-                        visualTransformation = if (showSecrets) VisualTransformation.None else PasswordVisualTransformation(),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-
-                if (!protocol.slipstream && !protocol.ssh &&
-                    protocol != EditorProtocol.Shadowsocks
-                ) {
-                    if (protocol != EditorProtocol.Socks5 &&
-                        protocol != EditorProtocol.Http
-                    ) {
-                        val transportChoices = if (protocol == EditorProtocol.Trojan) {
-                            TRANSPORT_OPTIONS.filter { it.json == "Tcp" || it.json == "Xhttp" }
-                        } else {
-                            TRANSPORT_OPTIONS
-                        }
-                        ChoicePicker(
-                            label = "Transport",
-                            selected = transport.label,
-                            options = transportChoices.map { it.label },
-                        ) { selected ->
-                            transportChoices.firstOrNull { it.label == selected }?.let { transport = it }
-                        }
-                        if (protocol != EditorProtocol.Trojan || transport.json == "Xhttp") {
-                            ChoicePicker(
-                                label = "Security",
-                                selected = security.label,
-                                options = SECURITY_OPTIONS.map { it.label },
-                            ) { selected ->
-                                SECURITY_OPTIONS.firstOrNull { it.label == selected }?.let { security = it }
-                            }
-                        }
-                    }
-                    OutlinedTextField(
-                        value = sni,
-                        onValueChange = { sni = it },
-                        label = { Text("SNI (optional)") },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = host,
-                        onValueChange = { host = it },
-                        label = { Text("Host / WS host (optional)") },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = path,
-                        onValueChange = { path = it },
-                        label = { Text("Path (optional)") },
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    if (transport.json == "Xhttp") {
-                        ChoicePicker(
-                            label = "XHTTP mode",
-                            selected = xhttpMode,
-                            options = listOf("auto", "packet-up", "stream-one", "stream-up"),
-                        ) { selected -> xhttpMode = selected }
-                        OutlinedTextField(
-                            value = xhttpExtra,
-                            onValueChange = { xhttpExtra = it },
-                            label = { Text("XHTTP extra JSON (optional)") },
-                            placeholder = { Text("{\"xPaddingBytes\":\"100-1000\"}") },
-                            minLines = 2,
-                            textStyle = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                    ToggleRow(
-                        title = "Allow insecure TLS",
-                        detail = "Skip certificate and hostname verification",
-                        checked = allowInsecure,
-                        onCheckedChange = { allowInsecure = it },
-                    )
-                }
-                localError?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
+                ProfileFormFields(form, groups)
             }
         },
         confirmButton = {
             TextButton(
                 onClick = {
-                    val json = buildJson() ?: return@TextButton
-                    onCreate(normalizeGroupName(group), json)
+                    val json = form.buildJson() ?: return@TextButton
+                    onCreate(normalizeGroupName(form.group), json)
                 },
                 enabled = !busy,
             ) { Text("Create") }
@@ -1498,51 +1741,59 @@ private fun ProfileCard(
 @Composable
 private fun ProfileEditDialog(
     profile: SavedProfile,
+    groups: List<String>,
     onDismiss: () -> Unit,
     onSave: (String, String) -> Unit,
 ) {
-    val original = remember(profile.id) { runCatching { JSONObject(profile.json) }.getOrElse { JSONObject() } }
-    var name by remember { mutableStateOf(profile.name) }
-    var group by remember { mutableStateOf(profile.group) }
-    var address by remember { mutableStateOf(original.optString("address")) }
-    var port by remember { mutableStateOf(original.optInt("port", 0).takeIf { it > 0 }?.toString().orEmpty()) }
-    var credential by remember { mutableStateOf(original.optString("credential")) }
-    var sni by remember { mutableStateOf(original.optString("sni")) }
-    var host by remember { mutableStateOf(original.optString("host")) }
-    var path by remember { mutableStateOf(original.optString("path")) }
-    var rawMode by remember { mutableStateOf(false) }
-    var raw by remember { mutableStateOf(prettyJson(original)) }
-    var localError by remember { mutableStateOf<String?>(null) }
-    var showCredential by remember { mutableStateOf(false) }
+    val original = remember(profile.id) {
+        runCatching { JSONObject(profile.json) }.getOrElse { JSONObject() }
+    }
+    val form = remember(profile.id) {
+        ProfileFormState(original, profile.name, profile.group)
+    }
+    // One JSON draft backs both tabs: Fields rebuilds it from the form, and
+    // Raw JSON rehydrates the form when switching back, so neither direction
+    // drops protocol-specific or advanced fields.
+    var baseJson by remember(profile.id) { mutableStateOf(JSONObject(original.toString())) }
+    var rawMode by remember(profile.id) { mutableStateOf(false) }
+    var raw by remember(profile.id) { mutableStateOf(prettyJson(original)) }
 
-    fun buildJson(): String? {
+    fun showRaw() {
+        val json = form.buildJson(baseJson, validate = false) ?: return
+        baseJson = JSONObject(json)
+        raw = prettyJson(baseJson)
+        rawMode = true
+    }
+
+    fun showFields() {
+        val parsed = runCatching { JSONObject(raw) }
+        val value = parsed.getOrNull()
+        if (value == null) {
+            form.error = "Raw JSON is not valid: " +
+                (parsed.exceptionOrNull()?.message ?: "expected an object")
+            return
+        }
+        baseJson = value
+        form.hydrate(value)
+        rawMode = false
+    }
+
+    fun save() {
         if (rawMode) {
-            runCatching { JSONObject(raw) }.onFailure {
-                localError = "Raw JSON is not valid: ${it.message}"
-                return null
+            val parsed = runCatching { JSONObject(raw) }
+            val value = parsed.getOrNull()
+            if (value == null) {
+                form.error = "Raw JSON is not valid: " +
+                    (parsed.exceptionOrNull()?.message ?: "expected an object")
+                return
             }
-            return raw
+            baseJson = value
+            val savedName = value.stringValue("name").trim().ifEmpty { form.name }
+            onSave(savedName, value.toString())
+        } else {
+            val json = form.buildJson(baseJson, validate = true) ?: return
+            onSave(form.name, json)
         }
-        val portValue = port.toIntOrNull()
-        if (address.isNotBlank() && (portValue == null || portValue !in 1..65535)) {
-            localError = "Port must be between 1 and 65535."
-            return null
-        }
-        val normalizedGroup = normalizeGroupName(group)
-        val edited = JSONObject(original.toString())
-            .put("name", name.trim().ifEmpty { profile.name })
-            .put(
-                "group",
-                if (normalizedGroup == DEFAULT_PROFILE_GROUP) JSONObject.NULL else normalizedGroup,
-            )
-        if (address.isNotBlank()) edited.put("address", address.trim())
-        if (portValue != null) edited.put("port", portValue)
-        edited.put("credential", credential.trim())
-        if (sni.isNotBlank()) edited.put("sni", sni.trim())
-        if (host.isNotBlank()) edited.put("host", host.trim())
-        if (path.isNotBlank()) edited.put("path", path.trim())
-        localError = null
-        return edited.toString()
     }
 
     AlertDialog(
@@ -1554,8 +1805,8 @@ private fun ProfileEditDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = { rawMode = false }) { Text("Fields") }
-                    TextButton(onClick = { rawMode = true }) { Text("Raw JSON") }
+                    TextButton(onClick = { if (rawMode) showFields() }) { Text("Fields") }
+                    TextButton(onClick = { if (!rawMode) showRaw() }) { Text("Raw JSON") }
                 }
                 if (rawMode) {
                     OutlinedTextField(
@@ -1564,78 +1815,16 @@ private fun ProfileEditDialog(
                         modifier = Modifier.fillMaxWidth().height(240.dp),
                         textStyle = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
                     )
+                    form.error?.let {
+                        Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
+                    }
                 } else {
-                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name") }, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(
-                        value = group,
-                        onValueChange = { group = it },
-                        label = { Text("Group") },
-                        placeholder = { Text(DEFAULT_PROFILE_GROUP) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = address,
-                        onValueChange = { address = it },
-                        label = { Text("Address") },
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = port,
-                        onValueChange = { port = it.filter(Char::isDigit).take(5) },
-                        label = { Text("Port") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = credential,
-                        onValueChange = { credential = it },
-                        label = { Text("UUID / Password") },
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                        visualTransformation = if (showCredential) {
-                            VisualTransformation.None
-                        } else {
-                            PasswordVisualTransformation()
-                        },
-                        trailingIcon = {
-                            TextButton(onClick = { showCredential = !showCredential }) {
-                                Text(if (showCredential) "Hide" else "Show", fontSize = 11.sp)
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = sni,
-                        onValueChange = { sni = it },
-                        label = { Text("SNI") },
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = host,
-                        onValueChange = { host = it },
-                        label = { Text("Host / WS host") },
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    OutlinedTextField(
-                        value = path,
-                        onValueChange = { path = it },
-                        label = { Text("Path") },
-                        textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                    ProfileFormFields(form, groups)
                 }
-                localError?.let { Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp) }
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                val json = buildJson() ?: return@TextButton
-                onSave(name, json)
-            }) { Text("Save") }
+            TextButton(onClick = { save() }) { Text("Save") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
