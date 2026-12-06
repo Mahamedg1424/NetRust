@@ -619,7 +619,6 @@ impl BulkToolsUi {
         if self.testing {
             return;
         }
-        self.cancel_geo();
         self.test_handle = None;
         self.test_events = None;
         self.testing = false;
