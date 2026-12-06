@@ -744,10 +744,15 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
   rows and anything slower than the editable cap (default 300 ms). **Rename by Country** writes
   ASCII tags such as `[DE] DE-01 (110ms)` into the profile name and its URI (fragment for
   URL-shaped links, `ps` for VMess). **Copy Working** copies only successful links and
-  **Create Group** persists them into the named group. The results table shows country, name,
-  host:port, protocol, and a color-coded ping, with a per-row remove action. Parsing also resolves
-  unique hosts and queries `ip-api.com/batch` in chunks of at most 100 IPs (4-second deadline);
-  failures leave the country as `UN` / `Unknown` instead of failing the batch.
+  **Create Group** persists them into the named group. The raw box is capped at 120 px with its
+  own scrollbar and collapses after a successful parse (**Show Input** restores it). The results
+  table shows country, name, host:port, protocol, and a color-coded ping, with a per-row remove
+  action; it is capped at 260 px and uses virtual `show_rows`, so 500+ entries stay smooth. Header
+  and rows share fixed column widths and padding, zebra fills, and one separator per row. Invalid
+  lines collapse into one clickable count bar instead of a tall error block. Names are reduced to
+  printable ASCII so flag emojis and decorative symbols never render as replacement boxes.
+  Parsing also resolves unique hosts and queries `ip-api.com/batch` in chunks of at most 100 IPs
+  (4-second deadline); failures leave the country as `UN` / `Unknown` instead of failing the batch.
 - Payload generator: `Keep-Alive`, `Forward Host`, `Online Host`, and `Split` share one aligned
   two-column grid, and `Copy Payload` sits next to `Apply to Selected Profile`, which writes the
   preview into the selected profile's stored payload.
@@ -1536,6 +1541,11 @@ event reports the first actionable error.
   `POST http://ip-api.com/batch?fields=query,countryCode,country,status` in chunks of at most 100.
   One chunk has a 4-second deadline; any resolution or API failure degrades that host to
   `UN` / `Unknown`. No profile URI, credential, or name is sent.
+- `sanitize_display_name` reduces pasted names to printable ASCII, dropping regional-indicator
+  flags, variation selectors, emoji, replacement/box sources, and other non-Latin symbols. It
+  collapses whitespace and punctuation runs; parsing substitutes `host:port` when nothing usable
+  remains. The sanitized name is written back into the URI fragment/VMess `ps` and applied again
+  when rendering the table.
 - Renaming assigns per-country sequences (`[JP] JP-01 (90ms)`) in table order, updates the
   profile name, and rewrites the link with `export`-equivalent rules: percent-encoded `#fragment`
   for URL-shaped schemes and base64 JSON `ps` for `vmess://`. Tags stay ASCII so Windows does not
@@ -1782,8 +1792,8 @@ or enabling additional transports requires a spec update.
 - QR export: every supported protocol's `export_uri` output encodes into a non-empty QR matrix.
 - Bulk tester: blank/comment skipping, invalid-line numbers, endpoint deduplication across
   transport/security/SNI/path changes, stable ping sort, dead and over-cap filtering, ASCII
-  country tags with per-country sequences, and fragment plus VMess `ps` renaming that reparses
-  through `parser::parse_uri`.
+  country tags with per-country sequences, flag/decorative glyph sanitization with host:port
+  fallback, and fragment plus VMess `ps` renaming that reparses through `parser::parse_uri`.
 - Delay test: a local mock tunnel returning `204` reports a real tunnel RTT, while a
   `503` reply or a failed handshake reports `error` with the reason.
 - Routing mode: switching to TUN persists across a settings reload, schema 1-3 files keep every

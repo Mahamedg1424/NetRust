@@ -16,11 +16,11 @@ use crate::models::{
     AppState, ConnectionMode, ConnectionStatus, HostCheckMode, HostCheckResult, Profile,
 };
 use crate::ui::{
-    ACCENT, ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, BORDER, CARD_ALT, CLIPBOARD_TEXT, COPY, CYAN,
-    FAINT, FOLDER, GLOBE, GREEN, INPUT, LIGHTNING, MAGNIFYING_GLASS, MUTED, RED, SHIELD_CHECK,
-    TERMINAL, TERMINAL_WINDOW, TEXT, TRASH, WRENCH, X, card, chip, field_label, icon_text,
-    page_heading_with_icon, persist_settings, secondary_button, text_input, tun_privilege_hint,
-    tun_privilege_label,
+    ACCENT, ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, ARROW_DOWN, ARROW_UP, BORDER, CARD_ALT,
+    CLIPBOARD_TEXT, COPY, CYAN, FAINT, FOLDER, GLOBE, GREEN, INPUT, LIGHTNING, MAGNIFYING_GLASS,
+    MUTED, RED, SHIELD_CHECK, TERMINAL, TERMINAL_WINDOW, TEXT, TRASH, WARNING, WRENCH, X, card,
+    chip, field_label, icon_text, page_heading_with_icon, persist_settings, secondary_button,
+    text_input, tun_privilege_hint, tun_privilege_label,
 };
 
 pub(crate) fn show(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
@@ -571,11 +571,13 @@ fn action_button(ui: &mut Ui, label: &str, color: Color32) -> Response {
 /// netrust-core models keeps its documented dependency boundary.
 pub(crate) struct BulkToolsUi {
     input: String,
+    show_input: bool,
     deduplicate: bool,
     max_ping_ms: u32,
     group: String,
     entries: Vec<BulkEntry>,
     errors: Vec<String>,
+    show_errors: bool,
     skipped: usize,
     duplicates: usize,
     testing: bool,
@@ -597,11 +599,13 @@ impl Default for BulkToolsUi {
     fn default() -> Self {
         Self {
             input: String::new(),
+            show_input: true,
             deduplicate: true,
             max_ping_ms: 300,
             group: String::from("Tested"),
             entries: Vec::new(),
             errors: Vec::new(),
+            show_errors: false,
             skipped: 0,
             duplicates: 0,
             testing: false,
@@ -633,6 +637,7 @@ impl BulkToolsUi {
         self.tested = 0;
         self.working = 0;
         self.dead = 0;
+        self.show_errors = false;
 
         if self.input.trim().is_empty() {
             self.entries.clear();
@@ -923,27 +928,45 @@ fn bulk_tester_card(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
         );
         ui.add_space(10.0);
 
-        field_label(ui, "SERVER LINKS");
-        Frame::new()
-            .fill(INPUT)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(CornerRadius::same(9))
-            .inner_margin(Margin::same(8))
-            .show(ui, |ui| {
-                ui.add(
-                    egui::TextEdit::multiline(&mut bulk.input)
-                        .desired_rows(5)
-                        .desired_width(f32::INFINITY)
-                        .font(egui::TextStyle::Monospace)
-                        .hint_text("vless://...\nvmess://...\n# comment lines are ignored"),
-                );
-            });
-        ui.add_space(8.0);
+        if bulk.show_input {
+            field_label(ui, "SERVER LINKS");
+            Frame::new()
+                .fill(INPUT)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("bulk_input_scroll")
+                        .max_height(120.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut bulk.input)
+                                    .desired_rows(5)
+                                    .desired_width(f32::INFINITY)
+                                    .font(egui::TextStyle::Monospace)
+                                    .hint_text(
+                                        "vless://...\nvmess://...\n# comment lines are ignored",
+                                    ),
+                            );
+                        });
+                });
+            ui.add_space(8.0);
+        }
 
         let mut paste = false;
         let mut clear = false;
         let mut parse = false;
         ui.horizontal_wrapped(|ui| {
+            let (input_icon, input_label) = if bulk.show_input {
+                (ARROW_UP, "Hide Input")
+            } else {
+                (ARROW_DOWN, "Show Input")
+            };
+            if bulk_action(ui, icon_text(input_icon, input_label), false, true).clicked() {
+                bulk.show_input = !bulk.show_input;
+            }
             if bulk_action(ui, icon_text(CLIPBOARD_TEXT, "Paste"), false, true).clicked() {
                 paste = true;
             }
@@ -973,6 +996,7 @@ fn bulk_tester_card(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
             );
         });
         if paste {
+            bulk.show_input = true;
             bulk.paste_pending = true;
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
@@ -983,6 +1007,9 @@ fn bulk_tester_card(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
         }
         if parse {
             bulk.parse();
+            if !bulk.entries.is_empty() {
+                bulk.show_input = false;
+            }
         }
         if bulk.paste_pending {
             let pasted = ui.ctx().input(|input| {
@@ -1008,26 +1035,41 @@ fn bulk_tester_card(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
         }
         if !bulk.errors.is_empty() {
             ui.add_space(6.0);
-            Frame::new()
-                .fill(RED.gamma_multiply(0.07))
-                .stroke(Stroke::new(1.0, RED.gamma_multiply(0.28)))
-                .corner_radius(CornerRadius::same(9))
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    for error in bulk.errors.iter().take(3) {
-                        ui.label(RichText::new(error.as_str()).size(10.5).color(RED));
-                    }
-                    if bulk.errors.len() > 3 {
-                        ui.label(
-                            RichText::new(format!(
-                                "{} more invalid line(s)",
-                                bulk.errors.len() - 3
-                            ))
-                            .size(10.0)
-                            .color(FAINT),
-                        );
-                    }
-                });
+            let count = bulk.errors.len();
+            let label = format!("{count} invalid line(s) — click to show/hide details");
+            let width = ui.available_width();
+            let bar = ui.add_sized(
+                vec2(width, 24.0),
+                egui::Button::new(
+                    RichText::new(icon_text(WARNING, &label))
+                        .size(10.5)
+                        .color(AMBER),
+                )
+                .fill(AMBER.gamma_multiply(0.07))
+                .stroke(Stroke::new(1.0, AMBER.gamma_multiply(0.24)))
+                .corner_radius(CornerRadius::same(6)),
+            );
+            if bar.clicked() {
+                bulk.show_errors = !bulk.show_errors;
+            }
+            if bulk.show_errors {
+                Frame::new()
+                    .fill(INPUT)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::same(7))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("bulk_errors_scroll")
+                            .max_height(96.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for error in &bulk.errors {
+                                    ui.label(RichText::new(error.as_str()).size(10.0).color(RED));
+                                }
+                            });
+                    });
+            }
         }
 
         ui.add_space(10.0);
@@ -1199,79 +1241,103 @@ fn bulk_tester_card(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
                 .corner_radius(CornerRadius::same(9))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
+                    bulk_table_row(ui, BULK_HEADER_HEIGHT, Some(CARD_ALT), |row, name_width| {
+                        bulk_header_cell(row, BULK_COL_INDEX, "#", false);
+                        bulk_header_cell(row, BULK_COL_COUNTRY, "COUNTRY", false);
+                        bulk_header_cell(row, name_width, "NAME", false);
+                        bulk_header_cell(row, BULK_COL_HOST, "HOST:PORT", false);
+                        bulk_header_cell(row, BULK_COL_PROTO, "PROTO", false);
+                        bulk_header_cell(row, BULK_COL_PING, "PING", true);
+                        bulk_header_cell(row, BULK_COL_REMOVE, "", false);
+                    });
+                    // show_rows needs a zero row gap so the virtual row offsets
+                    // match the exact row heights painted below.
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let total = bulk.entries.len();
                     egui::ScrollArea::vertical()
-                        .id_salt("bulk_results")
-                        .auto_shrink([false, false])
-                        .max_height(280.0)
-                        .show(ui, |ui| {
-                            egui::Grid::new("bulk_results_grid")
-                                .num_columns(7)
-                                .striped(true)
-                                .spacing([6.0, 4.0])
-                                .show(ui, |ui| {
-                                    for (label, width) in [
-                                        ("#", 16.0),
-                                        ("COUNTRY", 68.0),
-                                        ("NAME", 100.0),
-                                        ("HOST:PORT", 106.0),
-                                        ("PROTOCOL", 48.0),
-                                        ("PING", 50.0),
-                                        ("", 18.0),
-                                    ] {
-                                        ui.add_sized(
-                                            vec2(width, 14.0),
-                                            egui::Label::new(
-                                                RichText::new(label).size(9.5).color(FAINT),
-                                            )
-                                            .truncate(),
-                                        );
+                        .id_salt("bulk_results_scroll")
+                        .max_height(260.0)
+                        .auto_shrink([false, true])
+                        .show_rows(ui, BULK_ROW_HEIGHT, total, |ui, row_range| {
+                            for index in row_range {
+                                let entry = &bulk.entries[index];
+                                let fill =
+                                    (index % 2 == 1).then_some(CARD_ALT.gamma_multiply(0.45));
+                                bulk_table_row(ui, BULK_ROW_HEIGHT, fill, |row, name_width| {
+                                    bulk_text_cell(
+                                        row,
+                                        BULK_COL_INDEX,
+                                        &(index + 1).to_string(),
+                                        MUTED,
+                                        false,
+                                    );
+                                    bulk_text_cell(
+                                        row,
+                                        BULK_COL_COUNTRY,
+                                        &format!("{} · {}", entry.country_code, entry.country),
+                                        MUTED,
+                                        false,
+                                    );
+                                    let name = sanitized_entry_name(entry);
+                                    bulk_text_cell(row, name_width, &name, TEXT, false);
+                                    bulk_text_cell(
+                                        row,
+                                        BULK_COL_HOST,
+                                        &entry.profile.endpoint(),
+                                        FAINT,
+                                        true,
+                                    );
+                                    bulk_exact_cell(
+                                        row,
+                                        BULK_COL_PROTO,
+                                        BULK_ROW_HEIGHT,
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            Frame::new()
+                                                .fill(CYAN.gamma_multiply(0.10))
+                                                .corner_radius(CornerRadius::same(4))
+                                                .inner_margin(Margin::symmetric(5, 1))
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(
+                                                                entry.profile.protocol.label(),
+                                                            )
+                                                            .size(9.0)
+                                                            .strong()
+                                                            .color(CYAN),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                });
+                                        },
+                                    );
+                                    let (text, color) = ping_style(&entry.status);
+                                    let cell = bulk_ping_cell(row, BULK_COL_PING, &text, color);
+                                    if let ProbeStatus::Dead(reason) = &entry.status {
+                                        let _ = cell.on_hover_text(reason);
                                     }
-                                    ui.end_row();
-
-                                    for (index, entry) in bulk.entries.iter().enumerate() {
-                                        table_cell(
-                                            ui,
-                                            16.0,
-                                            &(index + 1).to_string(),
-                                            MUTED,
-                                            false,
-                                        );
-                                        table_cell(
-                                            ui,
-                                            68.0,
-                                            &format!("{} {}", entry.country_code, entry.country),
-                                            MUTED,
-                                            false,
-                                        );
-                                        table_cell(ui, 100.0, &entry.profile.name, TEXT, false);
-                                        table_cell(
-                                            ui,
-                                            106.0,
-                                            &entry.profile.endpoint(),
-                                            FAINT,
-                                            true,
-                                        );
-                                        table_cell(
-                                            ui,
-                                            48.0,
-                                            entry.profile.protocol.label(),
-                                            CYAN,
-                                            false,
-                                        );
-                                        let (text, color) = ping_style(&entry.status);
-                                        let cell = table_cell(ui, 50.0, &text, color, true);
-                                        if let ProbeStatus::Dead(reason) = &entry.status {
-                                            let _ = cell.on_hover_text(reason);
-                                        }
-                                        if ui
-                                            .add_enabled(!bulk.testing, egui::Button::new("×"))
-                                            .clicked()
-                                        {
-                                            remove = Some(index);
-                                        }
-                                        ui.end_row();
+                                    let clicked = bulk_exact_cell(
+                                        row,
+                                        BULK_COL_REMOVE,
+                                        20.0,
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            ui.add_enabled(
+                                                !bulk.testing,
+                                                egui::Button::new(
+                                                    RichText::new("×").size(14.0).color(FAINT),
+                                                )
+                                                .frame(false),
+                                            )
+                                        },
+                                    )
+                                    .clicked();
+                                    if clicked {
+                                        remove = Some(index);
                                     }
                                 });
+                            }
                         });
                 });
             if let Some(index) = remove {
@@ -1306,13 +1372,129 @@ fn bulk_action(ui: &mut Ui, label: impl Into<String>, accent: bool, enabled: boo
     )
 }
 
-fn table_cell(ui: &mut Ui, width: f32, text: &str, color: Color32, monospace: bool) -> Response {
+const BULK_HEADER_HEIGHT: f32 = 22.0;
+const BULK_ROW_HEIGHT: f32 = 28.0;
+const BULK_ROW_PAD: f32 = 6.0;
+const BULK_COLUMN_GAP: f32 = 4.0;
+const BULK_COL_INDEX: f32 = 30.0;
+const BULK_COL_COUNTRY: f32 = 92.0;
+const BULK_COL_NAME_MIN: f32 = 110.0;
+const BULK_COL_HOST: f32 = 135.0;
+const BULK_COL_PROTO: f32 = 58.0;
+const BULK_COL_PING: f32 = 58.0;
+const BULK_COL_REMOVE: f32 = 26.0;
+const BULK_FIXED_COLUMNS: f32 = BULK_COL_INDEX
+    + BULK_COL_COUNTRY
+    + BULK_COL_HOST
+    + BULK_COL_PROTO
+    + BULK_COL_PING
+    + BULK_COL_REMOVE;
+
+/// One full-width table row with the column padding shared by header and body.
+///
+/// The row is allocated first so the zebra fill and separator paint behind the
+/// text; new_child then renders into that exact rect without advancing the
+/// parent cursor twice.
+fn bulk_table_row<R>(
+    ui: &mut Ui,
+    height: f32,
+    fill: Option<Color32>,
+    add: impl FnOnce(&mut Ui, f32) -> R,
+) -> R {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+    if let Some(fill) = fill {
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
+    }
+    ui.painter().hline(
+        rect.x_range(),
+        rect.bottom(),
+        Stroke::new(1.0, BORDER.gamma_multiply(0.35)),
+    );
+    let inner = rect.shrink2(vec2(BULK_ROW_PAD, 0.0));
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    row.spacing_mut().item_spacing.x = BULK_COLUMN_GAP;
+    let name_width =
+        (inner.width() - BULK_FIXED_COLUMNS - BULK_COLUMN_GAP * 6.0).max(BULK_COL_NAME_MIN);
+    add(&mut row, name_width)
+}
+
+/// Reserve exactly one column cell and render into it.
+///
+/// egui's normal layout helper shrinks a row to the widgets it actually used,
+/// which would let a short name pull every following column left. Allocating
+/// the rect in the parent keeps header and body columns on the same grid.
+fn bulk_exact_cell<R>(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    layout: Layout,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+    let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout));
+    add(&mut cell)
+}
+
+fn bulk_text_cell(
+    ui: &mut Ui,
+    width: f32,
+    text: &str,
+    color: Color32,
+    monospace: bool,
+) -> Response {
     let mut rich = RichText::new(text).size(10.5).color(color);
     if monospace {
         rich = rich.monospace();
     }
-    ui.add_sized(vec2(width, 16.0), egui::Label::new(rich).truncate())
-        .on_hover_text(text)
+    bulk_exact_cell(
+        ui,
+        width,
+        18.0,
+        Layout::left_to_right(Align::Center),
+        |ui| ui.add(egui::Label::new(rich).truncate()),
+    )
+    .on_hover_text(text)
+}
+
+fn bulk_header_cell(ui: &mut Ui, width: f32, label: &str, right_aligned: bool) {
+    let rich = RichText::new(label).size(9.0).color(FAINT);
+    let layout = if right_aligned {
+        Layout::right_to_left(Align::Center)
+    } else {
+        Layout::left_to_right(Align::Center)
+    };
+    let _ = bulk_exact_cell(ui, width, 16.0, layout, |ui| {
+        ui.add(egui::Label::new(rich).truncate())
+    });
+}
+
+fn bulk_ping_cell(ui: &mut Ui, width: f32, text: &str, color: Color32) -> Response {
+    bulk_exact_cell(
+        ui,
+        width,
+        18.0,
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(text).monospace().size(10.5).color(color))
+                    .truncate(),
+            )
+        },
+    )
+}
+
+fn sanitized_entry_name(entry: &BulkEntry) -> String {
+    let name = bulk_tester::sanitize_display_name(&entry.profile.name);
+    if name.is_empty() {
+        entry.profile.endpoint()
+    } else {
+        name
+    }
 }
 
 fn ping_style(status: &ProbeStatus) -> (String, Color32) {
@@ -1386,7 +1568,6 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = AppState::new();
         state.apply_settings(AppSettings::default());
-        let mut bulk = BulkToolsUi::default();
         let mut report = bulk_tester::parse_bulk_links(
             "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443#One\n\
              vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.org:443#Two",
@@ -1399,7 +1580,10 @@ mod tests {
         report.entries[1].country_code = String::from("US");
         report.entries[1].country = String::from("United States");
         report.entries[1].status = ProbeStatus::Dead(String::from("connect timeout"));
-        bulk.entries = report.entries;
+        let mut bulk = BulkToolsUi {
+            entries: report.entries,
+            ..BulkToolsUi::default()
+        };
 
         let mut used = egui::Rect::NOTHING;
         let input = egui::RawInput {

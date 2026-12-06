@@ -101,7 +101,16 @@ pub struct BulkEntry {
 }
 
 impl BulkEntry {
-    fn new(profile: Profile, uri: String) -> Self {
+    fn new(mut profile: Profile, uri: String) -> Self {
+        let sanitized = sanitize_display_name(&profile.name);
+        profile.name = if sanitized.is_empty() {
+            profile.endpoint()
+        } else {
+            sanitized
+        };
+        // Keep the copied/renamed URI's fragment or VMess `ps` in sync with the
+        // sanitized display name, so links never carry a box-drawing fragment.
+        let uri = rename_uri(&uri, &profile.name, profile.protocol);
         Self {
             profile,
             uri,
@@ -111,6 +120,43 @@ impl BulkEntry {
             resolved_ip: None,
         }
     }
+}
+
+/// Make a pasted display name safe for egui's default fonts.
+///
+/// Server subscriptions frequently carry flag emojis, regional indicator
+/// sequences, variation selectors, and decorative symbols. egui on Windows has
+/// no glyphs for many of them and draws replacement boxes, so the name is
+/// reduced to printable ASCII. Runs of whitespace and punctuation collapse, and
+/// the caller substitutes `host:port` when the result is empty.
+pub fn sanitize_display_name(raw: &str) -> String {
+    let mut output = String::with_capacity(raw.len());
+    let mut previous: Option<char> = None;
+    for character in raw.chars() {
+        if !character.is_ascii() || character.is_ascii_control() {
+            continue;
+        }
+        let character = if character.is_ascii_whitespace() {
+            ' '
+        } else if character.is_ascii_graphic() {
+            character
+        } else {
+            continue;
+        };
+        if character == ' ' {
+            if output.is_empty() || previous == Some(' ') {
+                continue;
+            }
+        } else if character.is_ascii_punctuation() && previous == Some(character) {
+            continue;
+        }
+        output.push(character);
+        previous = Some(character);
+    }
+    while output.ends_with(' ') {
+        output.pop();
+    }
+    output
 }
 
 /// Result of parsing one pasted block.
@@ -929,6 +975,21 @@ mod tests {
         entries[0].country_code = String::from("?");
         rename_entries_by_country(&mut entries);
         assert_eq!(entries[0].profile.name, "[UN] UN-01");
+    }
+
+    #[test]
+    fn sanitizes_flags_decorative_symbols_and_box_glyphs() {
+        assert_eq!(sanitize_display_name("🇷🇺 ★ RU-Server □□"), "RU-Server");
+        assert_eq!(sanitize_display_name("  Ready---Set!!  "), "Ready-Set!");
+        assert_eq!(sanitize_display_name("[DE]-01"), "[DE]-01");
+        assert!(sanitize_display_name("Тест 🇩🇪").is_empty());
+    }
+
+    #[test]
+    fn falls_back_to_host_port_when_the_name_has_no_printable_ascii() {
+        let report = parse_bulk_links("vless://id@example.com:443#%F0%9F%87%B7%F0%9F%87%BA", false);
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].profile.name, "example.com:443");
     }
 
     #[test]
