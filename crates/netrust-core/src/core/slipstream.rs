@@ -1814,7 +1814,9 @@ mod tests {
 
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -2675,24 +2677,11 @@ impl Drop for UpstreamTunnelPool {
     }
 }
 
+// Keep the method beside the struct in the outer module. It needs the same cfg
+// as the struct, WorkerLoad, unix_millis, and the free ordering helper;
+// otherwise targets without the native Slipstream daemon already compiled the
+// type out and this impl cannot resolve it.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct WorkerLoad {
-    healthy: bool,
-    active: usize,
-    cooldown_until_ms: u64,
-}
-
-#[cfg(any(target_os = "linux", target_os = "windows"))]
-fn unix_millis() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .try_into()
-        .unwrap_or(u64::MAX)
-}
-
 impl UpstreamTunnelPool {
     /// Least-loaded healthy worker first, then the rest in rotation for
     /// failover. The round-robin cursor only breaks ties so equal workers keep
@@ -2714,6 +2703,24 @@ impl UpstreamTunnelPool {
             .collect();
         worker_attempt_order(&loads, now, start)
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkerLoad {
+    healthy: bool,
+    active: usize,
+    cooldown_until_ms: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
 }
 
 /// Order workers for one dial: least active healthy worker first, round-robin

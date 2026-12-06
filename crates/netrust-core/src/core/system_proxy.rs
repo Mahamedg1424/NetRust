@@ -125,6 +125,8 @@ impl SystemProxyGuard {
 
         #[cfg(not(target_os = "linux"))]
         let _ = socks_port;
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        let _ = http_port;
 
         #[cfg(target_os = "linux")]
         {
