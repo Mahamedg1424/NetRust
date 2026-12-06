@@ -34,6 +34,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.netrust_ffi.AndroidVpnHost
 import uniffi.netrust_ffi.FfiException
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Foreground VPN service and the Android side of the engine bridge.
@@ -102,8 +103,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     private val engineMutex = Mutex()
 
     /**
-     * Serializes session-token publication with teardown, so a start or a late
-     * Rust callback can never republish "connected" after a stop reset.
+     * Serializes every start/stop state transition. The lock orders the
+     * generation bump, `stopping`, `isRunning`, and TUN publication so a start,
+     * stop, revoke, or callback can never observe a half-applied transition.
      */
     private val lifecycleLock = Any()
 
@@ -112,12 +114,15 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     @Volatile
     private var reconnectJob: Job? = null
 
-    /** Bumped whenever a new session is accepted; stale cleanup blocks bail out. */
-    @Volatile
-    private var sessionToken = 0L
+    /**
+     * Monotonic connection generation. Bumped at the start of every accepted
+     * start and every stop/revoke, so a stale establish, engine dial, or Rust
+     * callback can prove it no longer owns the service.
+     */
+    private val generation = AtomicLong(0L)
 
     @Volatile
-    private var stopping = false
+    private var stopping = true
     @Volatile
     private var autoReconnect = true
     @Volatile
@@ -138,13 +143,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
      */
     private var tunInterface: ParcelFileDescriptor? = null
 
-    /**
-     * Generation published to Rust callbacks. Set when this service starts a
-     * session and cleared on every teardown, so callbacks from a stopping or
-     * replaced session can never overwrite [NetRustState] again.
-     */
-    @Volatile
-    private var callbackToken = -1L
+    /** Generation that published [tunInterface]; -1 when no descriptor is owned. */
+    private var tunGeneration = -1L
 
     private var lastProfileJson = ""
     private var lastRoutingJson = ""
@@ -177,7 +177,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             // The service was started with startForegroundService(), so it must
             // enter the foreground before it can report the failure.
             startForeground(NOTIFICATION_ID, buildNotification("NetRust · Disconnected", "No profile selected"))
-            fail("No profile is selected. Import one on the Profiles tab.")
+            fail(
+                "No profile is selected. Import one on the Profiles tab.",
+                generation.get(),
+            )
             return Service.START_NOT_STICKY
         }
         val routingJson = extras?.getStringExtra(EXTRA_ROUTING_JSON)
@@ -188,30 +191,33 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         val blockQuicUdp = extras?.getBooleanExtra(EXTRA_BLOCK_QUIC, routing.blockQuic)
             ?: routing.blockQuic
 
-        // Strict single-flight: a repeated ACTION_START for the session that is
-        // already connecting or connected must not run a second establish().
-        // The whole check-and-ignore runs under [lifecycleLock] so a duplicate
-        // delivered by the consent result cannot slip between the state check
-        // and [connect].
-        val duplicateStart = synchronized(lifecycleLock) {
+        // One serialized transition decides duplicate, replacement, or fresh
+        // start. Bumping the generation invalidates every older establish,
+        // dial, and callback before the new attempt touches the engine.
+        var duplicateStart = false
+        val token = synchronized(lifecycleLock) {
             val live = !stopping && (isRunning || connectJob?.isActive == true)
-            if (!live) {
-                false
+            val sameSession = live &&
+                profileJson == lastProfileJson &&
+                routingJson == lastRoutingJson &&
+                ipv6LeakBlock == lastIpv6Block &&
+                blockQuicUdp == lastBlockQuic
+            if (sameSession) {
+                duplicateStart = true
+                0L
             } else {
-                val sameSession = profileJson == lastProfileJson &&
-                    routingJson == lastRoutingJson &&
-                    ipv6LeakBlock == lastIpv6Block &&
-                    blockQuicUdp == lastBlockQuic
-                if (sameSession) {
-                    true
-                } else {
-                    // A changed profile or policy replaces the tunnel; the new
-                    // connect attempt below stops the old engine.
-                    reconnectJob?.cancel()
-                    connectJob?.cancel()
-                    isRunning = false
-                    false
-                }
+                val next = generation.incrementAndGet()
+                reconnectJob?.cancel()
+                connectJob?.cancel()
+                isRunning = false
+                stopping = false
+                reconnectAttempts = 0
+                lastProfileJson = profileJson
+                lastRoutingJson = routingJson
+                lastIpv6Block = ipv6LeakBlock
+                lastBlockQuic = blockQuicUdp
+                NetRustState.stats(0uL, 0uL, "connecting")
+                next
             }
         }
         if (duplicateStart) {
@@ -219,27 +225,15 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             return Service.START_STICKY
         }
 
-        // Invalidate delayed cleanup blocks from a previous session before this
-        // one takes ownership of the service.
-        synchronized(lifecycleLock) {
-            sessionToken += 1
-            stopping = false
-            callbackToken = sessionToken
-            reconnectAttempts = 0
-            NetRustState.stats(0uL, 0uL, "connecting")
-        }
-        reconnectJob?.cancel()
-        lastProfileJson = profileJson
-        lastRoutingJson = routingJson
-        lastIpv6Block = ipv6LeakBlock
-        lastBlockQuic = blockQuicUdp
         startForeground(NOTIFICATION_ID, buildNotification("Connecting…", "Starting the tunnel"))
-        connect(profileJson, routingJson, ipv6LeakBlock, blockQuicUdp)
+        NetRustTileService.requestTileRefresh(this)
+        connect(token, profileJson, routingJson, ipv6LeakBlock, blockQuicUdp)
         return Service.START_STICKY
     }
 
     /** Build the descriptor, then hand it and the selected policy to Rust. */
     private fun connect(
+        token: Long,
         profileJson: String,
         routingJson: String,
         ipv6LeakBlock: Boolean,
@@ -247,9 +241,6 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     ) {
         connectJob?.cancel()
         fatalError = false
-        val token = sessionToken
-        // Callbacks from this attempt may mutate the UI; teardown clears it.
-        callbackToken = token
         connectJob = scope.launch {
             val settings = SettingsStore.load(this@NetRustVpnService)
             autoReconnect = settings.autoReconnect
@@ -271,20 +262,19 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             }
             builder.addRoute("::", 0)
 
-            val descriptor = establishSingleFlight(builder) ?: run {
+            val descriptor = establishSingleFlight(builder, token) ?: run {
                 // A stop/replacement won the race: its path owns the UI and
                 // teardown, so do not report a spurious establish failure.
-                if (stopping || token != sessionToken || !isActive) return@launch
-                fail("Android refused to establish the VPN interface.")
+                if (stopping || token != generation.get() || !isActive) return@launch
+                fail("Android refused to establish the VPN interface.", token)
                 return@launch
             }
 
             val engine = try {
                 EngineHolder.engine()
             } catch (error: Throwable) {
-                runCatching { descriptor.close() }
-                if (tunInterface === descriptor) tunInterface = null
-                fail(describeThrowable(error))
+                closeTrackedTun(descriptor)
+                fail(describeThrowable(error), token)
                 return@launch
             }
 
@@ -293,20 +283,35 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             var startedHere = false
             try {
                 engineMutex.withLock {
-                    // A stop may have landed while the interface was prepared. The
-                    // descriptor is still owned here until it is detached below.
-                    if (!isActive) {
-                        runCatching { descriptor.close() }
+                    // A stop or newer start may have landed while the interface
+                    // was prepared. The descriptor is still ours until detach.
+                    if (!isActive || stopping || token != generation.get()) {
+                        closeTrackedTun(descriptor)
                         descriptorClosed = true
-                        if (tunInterface === descriptor) tunInterface = null
                         return@launch
                     }
                     // Release any session left behind by a replaced profile/policy.
                     if (engineStarted) {
                         stopEngine()
                     }
-                    val fd = descriptor.detachFd()
+                    val fd = try {
+                        descriptor.detachFd()
+                    } catch (error: Exception) {
+                        // A stop closed the descriptor between the generation
+                        // check and detach; that path owns teardown now.
+                        closeTrackedTun(descriptor)
+                        descriptorClosed = true
+                        return@launch
+                    }
                     descriptorDetached = true
+                    // Kotlin no longer owns this descriptor: Rust wrapped the fd
+                    // immediately and closes it on every start/stop path.
+                    synchronized(lifecycleLock) {
+                        if (tunInterface === descriptor) {
+                            tunInterface = null
+                            tunGeneration = -1L
+                        }
+                    }
                     try {
                         engine.startVpnWithMtu(
                             profileJson,
@@ -322,12 +327,12 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                     } catch (error: FfiException) {
                         // A stop that landed during the dial shows up as a
                         // cancellation; the stop path already owns the UI.
-                        if (token != sessionToken) return@launch
-                        fail(error.message ?: "The engine could not start the tunnel.")
+                        if (token != generation.get()) return@launch
+                        fail(error.message ?: "The engine could not start the tunnel.", token)
                         return@launch
                     } catch (error: Throwable) {
-                        if (token != sessionToken) return@launch
-                        fail(describeThrowable(error))
+                        if (token != generation.get()) return@launch
+                        fail(describeThrowable(error), token)
                         return@launch
                     }
                 }
@@ -336,13 +341,13 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 // starting; so may a stop that set `stopping` without a job
                 // cancellation being observed yet. Never publish "connected"
                 // for a session that is already being torn down.
-                if (!isActive || stopping || token != sessionToken) {
+                if (!isActive || stopping || token != generation.get()) {
                     // The coroutine is cancelled here, so a plain suspension
                     // would throw before cleanup runs; NonCancellable keeps the
                     // engine teardown reachable.
                     withContext(NonCancellable) {
                         engineMutex.withLock {
-                            if (startedHere && (token == sessionToken || stopping)) {
+                            if (startedHere && (token == generation.get() || stopping)) {
                                 stopEngine()
                             }
                         }
@@ -351,7 +356,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 }
 
                 val published = synchronized(lifecycleLock) {
-                    if (stopping || token != sessionToken) {
+                    if (stopping || token != generation.get()) {
                         false
                     } else {
                         isRunning = true
@@ -363,7 +368,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 if (!published) {
                     withContext(NonCancellable) {
                         engineMutex.withLock {
-                            if (startedHere && (token == sessionToken || stopping)) {
+                            if (startedHere && (token == generation.get() || stopping)) {
                                 stopEngine()
                             }
                         }
@@ -373,12 +378,12 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
                 lastNotificationAt = 0L
                 updateNotification(0L, 0L)
+                NetRustTileService.requestTileRefresh(this@NetRustVpnService)
             } finally {
                 // Before detachFd the descriptor is ours to close; afterwards the
                 // engine owns the native fd.
                 if (!descriptorDetached && !descriptorClosed) {
-                    runCatching { descriptor.close() }
-                    if (tunInterface === descriptor) tunInterface = null
+                    closeTrackedTun(descriptor)
                 }
             }
         }
@@ -386,114 +391,142 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
     private fun stopVpn() {
         // Publish the stop before touching the engine: every stale coroutine
-        // observes the new token, and the UI reflects the disconnect
+        // observes the new generation, and the UI reflects the disconnect
         // immediately instead of waiting for the tunnel teardown. The lock
-        // orders this reset against a start/`onStats` that is publishing
-        // "connected" on another thread.
+        // orders this reset against a start or callback publishing "connected".
+        var previousGeneration = 0L
         val token = synchronized(lifecycleLock) {
-            val next = ++sessionToken
+            previousGeneration = generation.get()
+            val next = generation.incrementAndGet()
             stopping = true
-            callbackToken = -1L
             isRunning = false
+            // The lock also covers establish(), so a descriptor published by a
+            // racing start is closed here before onStartCommand returns.
+            closeTunInterface(previousGeneration)
             NetRustState.reset()
             next
         }
         reconnectJob?.cancel()
         connectJob?.cancel()
+        NetRustTileService.requestTileRefresh(this)
         scope.launch {
-            // `stopSelf()` cancels this scope, so the engine teardown must be
-            // non-cancellable: Android only removes the VPN key once Rust has
-            // closed the TUN descriptor, and that must finish first.
+            // `stopSelf()` eventually destroys the service, so teardown must be
+            // non-cancellable: Android only removes the VPN key after the TUN
+            // descriptor is closed, and that must finish first.
             withContext(NonCancellable) {
                 withTimeoutOrNull(STOP_TIMEOUT_MS) {
                     // Signal Rust outside [engineMutex] first. A start that is
-                    // already dialing holds that mutex for up to 25 s and
-                    // cannot be cancelled cooperatively, but the engine
-                    // observes this request within one event poll and tears its
-                    // half-built session down.
-                    if (token == sessionToken) {
+                    // already dialing holds that mutex and cannot be cancelled
+                    // cooperatively, but the engine observes this request within
+                    // one event poll and tears its half-built session down.
+                    if (token == generation.get()) {
                         runCatching { EngineHolder.active()?.stopVpn() }
                     }
                     engineMutex.withLock {
                         // A newer start may already own the engine; only stop
-                        // the session this token belongs to.
-                        if (token == sessionToken) {
+                        // the session this generation belongs to.
+                        if (token == generation.get()) {
                             stopEngine()
                         }
                     }
                 }
-                // The descriptor is closed even if the engine exceeded the
-                // bound above: Android must drop `tun0` and the status-bar key
-                // on the first disconnect, never only on the next one. A newer
-                // ACTION_START may have revived the service meanwhile; that
-                // session owns the descriptor and notification now.
+                // Close the stopped session's Kotlin descriptor even when the
+                // engine exceeded the bound. After detachFd the kernel fd is
+                // Rust-owned, and stopVpn above asked it to close that fd.
+                closeTunInterface(previousGeneration)
                 withContext(Dispatchers.Main) {
                     val stillOwner = synchronized(lifecycleLock) {
-                        token == sessionToken && stopping
+                        token == generation.get() && stopping
                     }
                     if (!stillOwner) return@withContext
-                    closeTunInterface()
-                    stopForeground(Service.STOP_FOREGROUND_REMOVE)
+                    NetRustState.reset()
+                    NetRustTileService.requestTileRefresh(this@NetRustVpnService)
+                    runCatching { stopForeground(Service.STOP_FOREGROUND_REMOVE) }
                     stopSelf()
                 }
             }
         }
     }
 
-    private fun fail(message: String) {
+    private fun fail(message: String, expectedGeneration: Long) {
+        var previousGeneration = 0L
         val token = synchronized(lifecycleLock) {
-            val next = ++sessionToken
+            // A newer start may already own the service; a stale failure from
+            // the replaced session must not tear that one down.
+            if (generation.get() != expectedGeneration) return
+            previousGeneration = generation.get()
+            val next = generation.incrementAndGet()
             stopping = true
-            callbackToken = -1L
             isRunning = false
             reconnectAttempts = 0
+            closeTunInterface(previousGeneration)
             next
         }
         reconnectJob?.cancel()
+        connectJob?.cancel()
         NetRustState.log("error", "VPN", message)
         NetRustState.stats(0uL, 0uL, "error")
         updateNotification(0L, 0L, message)
+        NetRustTileService.requestTileRefresh(this)
         scope.launch {
-            engineMutex.withLock {
-                if (token == sessionToken) {
-                    stopEngine()
+            withContext(NonCancellable) {
+                if (token == generation.get()) {
+                    runCatching { EngineHolder.active()?.stopVpn() }
                 }
-            }
-            closeTunInterface()
-            delay(1500)
-            if (token != sessionToken) return@launch
-            NetRustState.reset()
-            withContext(Dispatchers.Main) {
-                closeTunInterface()
-                stopForeground(Service.STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                engineMutex.withLock {
+                    if (token == generation.get()) {
+                        stopEngine()
+                    }
+                }
+                closeTunInterface(previousGeneration)
+                delay(1500)
+                if (token != generation.get()) return@withContext
+                NetRustState.reset()
+                NetRustTileService.requestTileRefresh(this@NetRustVpnService)
+                withContext(Dispatchers.Main) {
+                    if (token != generation.get()) return@withContext
+                    closeTunInterface(previousGeneration)
+                    runCatching { stopForeground(Service.STOP_FOREGROUND_REMOVE) }
+                    stopSelf()
+                }
             }
         }
     }
 
     override fun onRevoke() {
+        var previousGeneration = 0L
         val token = synchronized(lifecycleLock) {
-            val next = ++sessionToken
+            previousGeneration = generation.get()
+            val next = generation.incrementAndGet()
             stopping = true
-            callbackToken = -1L
             isRunning = false
+            closeTunInterface(previousGeneration)
             next
         }
         reconnectJob?.cancel()
         connectJob?.cancel()
         NetRustState.log("warn", "VPN", "Another VPN app replaced NetRust's tunnel.")
+        NetRustTileService.requestTileRefresh(this)
         scope.launch {
-            engineMutex.withLock {
-                if (token == sessionToken) {
-                    stopEngine()
+            withContext(NonCancellable) {
+                if (token == generation.get()) {
+                    runCatching { EngineHolder.active()?.stopVpn() }
                 }
-            }
-            if (token != sessionToken) return@launch
-            NetRustState.reset()
-            withContext(Dispatchers.Main) {
-                closeTunInterface()
-                stopForeground(Service.STOP_FOREGROUND_REMOVE)
-                stopSelf()
+                engineMutex.withLock {
+                    if (token == generation.get()) {
+                        stopEngine()
+                    }
+                }
+                closeTunInterface(previousGeneration)
+                if (token != generation.get()) return@withContext
+                NetRustState.reset()
+                NetRustTileService.requestTileRefresh(this@NetRustVpnService)
+                withContext(Dispatchers.Main) {
+                    if (token != generation.get()) return@withContext
+                    closeTunInterface(previousGeneration)
+                    runCatching { stopForeground(Service.STOP_FOREGROUND_REMOVE) }
+                    stopSelf()
+                }
             }
         }
     }
@@ -509,15 +542,31 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     }
 
     /**
-     * Close the Kotlin-side `tun` descriptor. Rust owns the detached native fd
-     * after a successful start, so this normally releases only the JVM handle;
-     * on a stopped or failed session it also guarantees Android tears down
-     * `tun0` and removes the status-bar VPN key.
+     * Close the Kotlin-side `tun` descriptor for [expectedGeneration].
+     *
+     * Before `detachFd()` this closes the descriptor Android assigned to the
+     * tunnel, which immediately removes `tun0` and the status-bar VPN key.
+     * After `detachFd()` the PFD wrapper is invalid and Rust owns the kernel fd;
+     * [stopEngine]/[stopVpn] closes that one. Passing a generation prevents a
+     * stale stop from closing a descriptor a newer start just published.
      */
-    private fun closeTunInterface() {
+    private fun closeTunInterface(expectedGeneration: Long? = null) {
         synchronized(lifecycleLock) {
+            if (expectedGeneration != null && tunGeneration != expectedGeneration) return
             runCatching { tunInterface?.close() }
             tunInterface = null
+            tunGeneration = -1L
+        }
+    }
+
+    /** Close a descriptor that is still owned by this `connect()` attempt. */
+    private fun closeTrackedTun(descriptor: ParcelFileDescriptor) {
+        synchronized(lifecycleLock) {
+            runCatching { descriptor.close() }
+            if (tunInterface === descriptor) {
+                tunInterface = null
+                tunGeneration = -1L
+            }
         }
     }
 
@@ -526,34 +575,36 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
      *
      * Runs under [lifecycleLock] so a consent-result duplicate or a stop can
      * never race [VpnService.Builder.establish]: the returned descriptor is
-     * published to [tunInterface] before the lock is released, and a
-     * descriptor that would be untracked (because a stop won) is closed
-     * immediately instead of leaking a kernel `tun0`.
+     * published only when [token] is still current, otherwise it is closed
+     * immediately instead of leaking a kernel `tun0` or stealing the key.
      */
-    private fun establishSingleFlight(builder: VpnService.Builder): ParcelFileDescriptor? =
-        synchronized(lifecycleLock) {
-            // A stop/replacement already owns teardown; never open a new tun.
-            if (stopping) return@synchronized null
-            // Android only shows one VPN key per app: close the previous
-            // descriptor before establishing its replacement.
-            closeTunInterface()
-            val descriptor = try {
-                builder.establish()
-            } catch (error: Exception) {
-                null
-            }
-            if (descriptor == null) {
-                null
-            } else if (stopping) {
-                // Defensive: a stop that landed between the checks must not
-                // leave an untracked descriptor behind.
-                runCatching { descriptor.close() }
-                null
-            } else {
-                tunInterface = descriptor
-                descriptor
-            }
+    private fun establishSingleFlight(
+        builder: VpnService.Builder,
+        token: Long,
+    ): ParcelFileDescriptor? = synchronized(lifecycleLock) {
+        // A stop/replacement already owns teardown; never open a new tun.
+        if (stopping || token != generation.get()) return@synchronized null
+        // Android only shows one VPN key per app: close the previous
+        // descriptor before establishing its replacement.
+        closeTunInterface()
+        val descriptor = try {
+            builder.establish()
+        } catch (error: Exception) {
+            null
         }
+        if (descriptor == null) {
+            null
+        } else if (stopping || token != generation.get()) {
+            // Defensive: a stop or newer start that landed while establish()
+            // was running must not leave an untracked descriptor behind.
+            runCatching { descriptor.close() }
+            null
+        } else {
+            tunInterface = descriptor
+            tunGeneration = token
+            descriptor
+        }
+    }
 
     /**
      * True while callbacks belong to the session this service currently owns.
@@ -563,20 +614,22 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
      * "Connected" after the tunnel is already gone.
      */
     private fun isLiveCallback(): Boolean =
-        !stopping &&
-            callbackToken == sessionToken &&
+        generation.get() > 0L &&
+            !stopping &&
             (isRunning || engineStarted || connectJob?.isActive == true)
 
     override fun onDestroy() {
         synchronized(lifecycleLock) {
+            generation.incrementAndGet()
             stopping = true
-            callbackToken = -1L
             isRunning = false
             closeTunInterface()
             NetRustState.reset()
         }
         reconnectJob?.cancel()
         connectJob?.cancel()
+        NetRustTileService.requestTileRefresh(this)
+        runCatching { stopForeground(Service.STOP_FOREGROUND_REMOVE) }
         // Do not keep profile/routing JSON (which contains credentials) alive
         // with a destroyed Service instance.
         lastProfileJson = ""
@@ -584,13 +637,14 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         // Clear the callback delegate eagerly; Rust/JNA must never pin a
         // destroyed service (it holds only a WeakReference already).
         EngineHolder.detach(this)
-        // The bounded engine teardown runs on a detached scope: the service
-        // scope below is cancelled as the service dies, but the TUN descriptor
-        // must still be released. `stopVpn` is idempotent.
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-            runCatching { EngineHolder.active()?.stopVpn() }
-        }
+        // Release the kernel descriptor synchronously: a detached coroutine
+        // could be killed with the process while the VPN key is still visible.
+        // `stopVpn` is idempotent and returns quickly when no session exists.
+        runCatching { EngineHolder.active()?.stopVpn() }
         scope.cancel()
+        // The service is already being destroyed; this only makes the intent
+        // explicit if a start raced destruction and revived the instance.
+        stopSelf()
         super.onDestroy()
     }
 
@@ -632,6 +686,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             "connected" -> {
                 reconnectAttempts = 0
                 updateNotification(bytesUp.toLong(), bytesDown.toLong())
+                NetRustTileService.requestTileRefresh(this)
             }
             "error" -> {
                 isRunning = false
@@ -656,16 +711,22 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                     )
                     NetRustState.stats(0uL, 0uL, "connecting")
                     updateNotification(0L, 0L, "Reconnecting…")
-                    val token = sessionToken
+                    val token = generation.get()
                     reconnectJob = scope.launch {
                         engineMutex.withLock {
-                            if (token == sessionToken) {
+                            if (token == generation.get()) {
                                 stopEngine()
                             }
                         }
                         delay(delayMs)
-                        if (!stopping && token == sessionToken) {
-                            connect(lastProfileJson, lastRoutingJson, lastIpv6Block, lastBlockQuic)
+                        if (!stopping && token == generation.get()) {
+                            connect(
+                                token,
+                                lastProfileJson,
+                                lastRoutingJson,
+                                lastIpv6Block,
+                                lastBlockQuic,
+                            )
                         }
                     }
                 } else {
@@ -675,24 +736,23 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                         "The tunnel stopped unexpectedly"
                     }
                     updateNotification(0L, 0L, detail)
-                    val token = sessionToken
+                    val token = generation.get()
                     scope.launch {
                         delay(1500)
                         // A newer start may have revived the service meanwhile;
                         // never tear down a session this error did not own.
-                        if (token != sessionToken || isRunning) return@launch
-                        NetRustState.reset()
-                        withContext(Dispatchers.Main) {
-                            closeTunInterface()
-                            stopForeground(Service.STOP_FOREGROUND_REMOVE)
-                            stopSelf()
-                        }
+                        if (token != generation.get() || isRunning) return@launch
+                        // Reuse the full stop path so the TUN descriptor,
+                        // notification, tile, and service lifetime are all
+                        // released by one serialized transition.
+                        stopVpn()
                     }
                 }
             }
             "disconnected" -> {
                 isRunning = false
                 updateNotification(bytesUp.toLong(), bytesDown.toLong())
+                NetRustTileService.requestTileRefresh(this)
             }
             else -> updateNotification(bytesUp.toLong(), bytesDown.toLong())
         }

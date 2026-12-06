@@ -126,8 +126,10 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
                         color = if (selected == null) NetRustMuted else MaterialTheme.colorScheme.onSurface,
                     )
                     Text(
-                        text = selected?.latencyMs?.let { "Last latency $it ms" }
-                            ?: "Import a profile on the Profiles tab.",
+                        text = selected?.let { profile ->
+                            profile.latencyMs?.let { "${profile.group} · last latency $it ms" }
+                                ?: "Group: ${profile.group}"
+                        } ?: "Create or import a profile on the Profiles tab.",
                         fontSize = 11.sp,
                         color = NetRustMuted,
                     )
@@ -149,7 +151,7 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
                     DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
                         profiles.forEach { profile ->
                             DropdownMenuItem(
-                                text = { Text(profile.name) },
+                                text = { Text("${profile.name}  ·  ${profile.group}") },
                                 onClick = {
                                     scope.launch {
                                         withContext(Dispatchers.IO) {

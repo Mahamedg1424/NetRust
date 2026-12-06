@@ -1,6 +1,8 @@
 package com.netrust.app
 
 import android.app.PendingIntent
+import android.content.ComponentName
+import android.content.Context
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
@@ -90,9 +92,23 @@ class NetRustTileService : TileService() {
         scheduleTileRefresh()
     }
 
-    private companion object {
+    companion object {
         /** Window in which a second ACTION_START dispatch is treated as a duplicate. */
-        const val START_DISPATCH_WINDOW_MS = 2_000L
+        private const val START_DISPATCH_WINDOW_MS = 2_000L
+
+        /**
+         * Ask the system to re-deliver [onStartListening] after the service
+         * changes state. Without this a stop in the shade or a revoke can leave
+         * the Quick Settings tile showing "VPN on" until the panel is reopened.
+         */
+        fun requestTileRefresh(context: Context) {
+            runCatching {
+                TileService.requestListeningState(
+                    context,
+                    ComponentName(context, NetRustTileService::class.java),
+                )
+            }
+        }
     }
 
     /** The engine reports state asynchronously; refresh once it has settled. */

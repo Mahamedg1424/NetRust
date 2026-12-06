@@ -17,6 +17,9 @@ import java.util.Locale
 /** Hard cap for the in-memory engine log; the oldest lines are evicted first. */
 private const val MAX_LOG_LINES = 500
 
+/** Group shown for profiles that are not assigned to a named group. */
+const val DEFAULT_PROFILE_GROUP = "Default"
+
 /** Connection snapshot shared by the service, the tile, and Compose. */
 data class VpnSnapshot(
     val state: String = "disconnected",
@@ -206,7 +209,37 @@ data class SavedProfile(
     val name: String,
     val json: String,
     val latencyMs: Int? = null,
+    val group: String = DEFAULT_PROFILE_GROUP,
 )
+
+/** Trim a group name and fold blanks / `Default` into the ungrouped bucket. */
+fun normalizeGroupName(raw: String): String {
+    val trimmed = raw.trim().replace(Regex("\\s+"), " ")
+    return if (trimmed.isEmpty() || trimmed.equals(DEFAULT_PROFILE_GROUP, ignoreCase = true)) {
+        DEFAULT_PROFILE_GROUP
+    } else {
+        trimmed
+    }
+}
+
+/** Group persisted in a profile JSON, falling back to the default group. */
+fun profileGroupName(profileJson: String): String = runCatching {
+    val root = JSONObject(profileJson)
+    if (root.isNull("group")) DEFAULT_PROFILE_GROUP
+    else normalizeGroupName(root.optString("group"))
+}.getOrDefault(DEFAULT_PROFILE_GROUP)
+
+/** Return a copy of [profileJson] assigned to [group] without touching other fields. */
+fun profileWithGroup(profileJson: String, group: String): String = runCatching {
+    val root = JSONObject(profileJson)
+    val normalized = normalizeGroupName(group)
+    if (normalized == DEFAULT_PROFILE_GROUP) {
+        root.put("group", JSONObject.NULL)
+    } else {
+        root.put("group", normalized)
+    }
+    root.toString()
+}.getOrDefault(profileJson)
 
 /** Persistent profile list; credentials stay in app-private storage. */
 object ProfileStore {
@@ -234,6 +267,7 @@ object ProfileStore {
                 name = item.optString("name", "Profile").ifBlank { "Profile" },
                 json = profileJson,
                 latencyMs = item.optInt("latency", -1).takeIf { it >= 0 },
+                group = profileGroupName(profileJson),
             )
             // Duplicate ids would crash the keyed profile list; keep the first record.
             if (seenIds.add(profile.id)) profiles.add(profile)
@@ -269,6 +303,7 @@ object ProfileStore {
             id = maxOf(System.currentTimeMillis(), (profiles.maxOfOrNull { it.id } ?: 0L) + 1L),
             name = name,
             json = profileJson,
+            group = profileGroupName(profileJson),
         )
         write(context, profiles + profile)
         select(context, profile.id)
@@ -285,7 +320,12 @@ object ProfileStore {
             val name = parsed.optString("name").trim().ifEmpty {
                 parsed.optString("address").ifEmpty { "Imported profile" }
             }
-            SavedProfile(id = base + index, name = name, json = profileJson)
+            SavedProfile(
+                id = base + index,
+                name = name,
+                json = profileJson,
+                group = profileGroupName(profileJson),
+            )
         }
         write(context, existing + added)
         added.lastOrNull()?.let { select(context, it.id) }
@@ -297,9 +337,40 @@ object ProfileStore {
         write(
             context,
             all(context).map {
-                if (it.id == id) it.copy(name = name, json = profileJson, latencyMs = null) else it
+                if (it.id == id) {
+                    it.copy(
+                        name = name,
+                        json = profileJson,
+                        latencyMs = null,
+                        group = profileGroupName(profileJson),
+                    )
+                } else {
+                    it
+                }
             },
         )
+    }
+
+    /** Move every profile from [from] to [to]; returns how many changed. */
+    @Synchronized
+    fun applyGroup(context: Context, from: String, to: String): Int {
+        val source = normalizeGroupName(from)
+        val target = normalizeGroupName(to)
+        if (source.equals(target, ignoreCase = true)) return 0
+        var changed = 0
+        val updated = all(context).map { profile ->
+            if (profile.group.equals(source, ignoreCase = true)) {
+                changed += 1
+                profile.copy(
+                    group = target,
+                    json = profileWithGroup(profile.json, target),
+                )
+            } else {
+                profile
+            }
+        }
+        if (changed > 0) write(context, updated)
+        return changed
     }
 
     @Synchronized
@@ -327,6 +398,82 @@ object ProfileStore {
     }
 
     fun selectedJson(context: Context): String? = selected(context)?.json
+}
+
+/**
+ * User-created group names. Profiles store their own group in JSON, so this
+ * list only keeps empty groups visible and preserves rename history.
+ */
+object GroupStore {
+    private const val PREFS = "netrust_groups"
+    private const val KEY_GROUPS = "groups"
+
+    private fun prefs(context: Context): SharedPreferences =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    private fun read(context: Context): List<String> =
+        prefs(context).getString(KEY_GROUPS, "")
+            .orEmpty()
+            .split('\n')
+            .map(::normalizeGroupName)
+            .filter { it != DEFAULT_PROFILE_GROUP }
+            .distinct()
+
+    private fun write(context: Context, groups: List<String>) {
+        prefs(context).edit()
+            .putString(KEY_GROUPS, groups.distinct().joinToString("\n"))
+            .apply()
+    }
+
+    /** Default first, then user groups and groups derived from saved profiles. */
+    fun all(context: Context): List<String> {
+        val names = LinkedHashSet<String>()
+        names.add(DEFAULT_PROFILE_GROUP)
+        read(context).forEach { names.add(it) }
+        ProfileStore.all(context).forEach { names.add(it.group) }
+        return names.toList().sortedWith(
+            compareBy({ it != DEFAULT_PROFILE_GROUP }, { it.lowercase(Locale.US) }),
+        )
+    }
+
+    /** Add [name] if new and return the canonical spelling already in use. */
+    fun add(context: Context, name: String): String {
+        val normalized = normalizeGroupName(name)
+        if (normalized == DEFAULT_PROFILE_GROUP) return DEFAULT_PROFILE_GROUP
+        val existing = all(context).firstOrNull { it.equals(normalized, ignoreCase = true) }
+        if (existing != null) return existing
+        write(context, read(context) + normalized)
+        return normalized
+    }
+
+    /** Rename [from] to [to], moving its profiles. Returns profiles moved. */
+    fun rename(context: Context, from: String, to: String): Int {
+        val source = normalizeGroupName(from)
+        if (source == DEFAULT_PROFILE_GROUP) return 0
+        val requested = normalizeGroupName(to)
+        if (source.equals(requested, ignoreCase = true)) return 0
+        val target = if (requested == DEFAULT_PROFILE_GROUP) {
+            DEFAULT_PROFILE_GROUP
+        } else {
+            all(context).firstOrNull { it.equals(requested, ignoreCase = true) } ?: requested
+        }
+        val moved = ProfileStore.applyGroup(context, source, target)
+        val groups = read(context).filterNot { it.equals(source, ignoreCase = true) }.toMutableList()
+        if (target != DEFAULT_PROFILE_GROUP && groups.none { it.equals(target, ignoreCase = true) }) {
+            groups.add(target)
+        }
+        write(context, groups)
+        return moved
+    }
+
+    /** Delete [name]; its profiles move to [DEFAULT_PROFILE_GROUP]. */
+    fun remove(context: Context, name: String): Int {
+        val source = normalizeGroupName(name)
+        if (source == DEFAULT_PROFILE_GROUP) return 0
+        val moved = ProfileStore.applyGroup(context, source, DEFAULT_PROFILE_GROUP)
+        write(context, read(context).filterNot { it.equals(source, ignoreCase = true) })
+        return moved
+    }
 }
 
 /** Default outbound strategy plus the ordered rule list. */
