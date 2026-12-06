@@ -661,8 +661,9 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
   `host:port` plus transport/security tags on row two; the right zone is right-aligned and
   vertically centred and holds a steady-state RTT pill (`-- ms`, `32 ms`, `timeout`, or
   `error`, coloured by result) followed by
-  fixed 28 px actions: Ping, Copy URI, QR, Connect/Disconnect, Edit, and Delete. Long titles and
-  endpoints truncate inside their zone, so a row can never widen the list or overlap its
+  fixed 28 px actions: Ping, Copy URI, QR, Connect/Disconnect, Edit, and Delete. Hovering an
+  `error` latency badge shows the exact probe failure reason. Long titles and endpoints truncate
+  inside their zone, so a row can never widen the list or overlap its
   neighbour. Every row is scoped by `ui.push_id(profile.id)`, so identical action labels never
   share widget ids. Latency and the probing marker are stored per profile id. **Ping** on a group
   header resets only that group's rows, and a row's **Ping** button probes that exact id and writes
@@ -741,9 +742,10 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
   one measurement. Test All and Ping Group run at most four probes concurrently, and leaving the
   owning page, selecting another profile, or pressing Cancel aborts the in-flight batch.
 - Bulk link tester: paste one share link per line, optionally deduplicate, parse, and probe
-  every entry concurrently (10 in flight, 5-second deadline each) with the real in-process tunnel
-  probe, then a short TCP/TLS handshake fallback when a protocol-specific tunnel probe fails. The
-  card shows `tested / total` with working/dead counts and a **Cancel** action;
+  every entry concurrently (10 in flight, 5-second deadline each) with the exact same real
+  in-process tunnel `generate_204` probe Profiles uses. A failed handshake or HTTP check is
+  `Dead` immediately; there is no raw TCP/TLS fallback. The card shows `tested / total` with
+  working/dead counts and a **Cancel** action;
   **Sort by Ping** orders working rows fastest-first; **Clean Dead & > Max Ping** removes failed
   rows and anything slower than the editable cap (default 300 ms). **Rename by Country** writes
   ASCII tags such as `[DE] DE-01 (110ms)` into the profile name and its URI (fragment for
@@ -1541,12 +1543,12 @@ event reports the first actionable error.
 - The probe worker owns one dedicated thread with its own Tokio runtime and a semaphore bound
   (default 10). Each entry runs `xray_engine::probe_profile_latency` with a 5-second outer
   deadline and reports `Working(ms)` or `Dead(reason)`; cancellation is an `AtomicBool` that
-  stops scheduling new probes and lets in-flight probes finish. When the tunnel probe fails,
-  `fallback_probe` measures a TCP handshake (plus TLS for TLS/Reality profiles, with certificate
-  verification skipped because no data is exchanged) under a 3-second deadline so a healthy
-  Reality, gRPC, or WS endpoint still reports a real network RTT. Results cross back to the UI
-  through one `std::sync::mpsc` channel whose messages are bounded by the entry count; there is
-  no GUI dependency in core.
+  stops scheduling new probes and lets in-flight probes finish. The probe is identical to a
+  disconnected Profiles row: build the real outbound connector, complete the proxy handshake,
+  then time one `generate_204` request over that stream. A failed handshake or HTTP check is
+  `Dead(reason)` immediately, so an open TCP port cannot produce a false working ping. Results
+  cross back to the UI through one `std::sync::mpsc` channel whose messages are bounded by the
+  entry count; there is no GUI dependency in core.
 - Country lookup starts only when **Test All** runs. It resolves each unique host, deduplicates
   IPs, and sends only the IP strings to
   `POST http://ip-api.com/batch?fields=query,countryCode,country,status` in chunks of at most 100.
@@ -1558,12 +1560,15 @@ event reports the first actionable error.
   collapses whitespace and punctuation runs; parsing substitutes `host:port` when nothing usable
   remains. The sanitized name is written back into the URI fragment/VMess `ps` and applied again
   when rendering the table.
-- Renaming assigns per-country sequences (`[JP] JP-01 (90ms)`) in table order, updates the
-  profile name, and rewrites the link with `export`-equivalent rules: percent-encoded `#fragment`
-  for URL-shaped schemes and base64 JSON `ps` for `vmess://`. Tags stay ASCII so Windows does not
-  render missing flag glyphs.
+- Renaming assigns per-country sequences (`[JP] JP-01 (90ms)`) in table order and changes only
+  `Profile.name` plus the link's display name: percent-encoded `#fragment` for URL-shaped
+  schemes and base64 JSON `ps` for `vmess://`. Every parsed transport, TLS, SNI, path, ALPN,
+  fingerprint, mux, and legacy VMess JSON key is retained; the profile is never reparsed or
+  rebuilt. Group import likewise copies the full `Profile` and changes only its allocated id and
+  group. Tags stay ASCII so Windows does not render missing flag glyphs.
 - Pure helpers (dedup key, sort, filter, rename) are covered by unit tests, including fragment
-  round-trip and VMess `ps` round-trip through the parser.
+  round-trip, VMess `ps` round-trip, full-field preservation across rename, and group import
+  changing only id/group.
 
 ## 8. Security and Privacy
 

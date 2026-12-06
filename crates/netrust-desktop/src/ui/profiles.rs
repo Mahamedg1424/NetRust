@@ -698,7 +698,12 @@ fn latency_pill(ui: &mut Ui, outcome: Option<&ProbeOutcome>, testing: bool) -> R
             Some("No response within the 3.5 s handshake + 2.5 s RTT budget"),
         ),
         (_, Some(ProbeOutcome::Unreachable(message))) => {
-            (String::from("error"), RED, Some(message.as_str()))
+            let reason = if message.trim().is_empty() {
+                "Probe failed without a reason"
+            } else {
+                message.as_str()
+            };
+            (String::from("error"), RED, Some(reason))
         }
     };
     let response = ui.add(

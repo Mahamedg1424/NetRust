@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -21,7 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 
-use crate::models::{Profile, Protocol, Security};
+use crate::models::{Profile, Protocol};
 use crate::parser;
 
 /// Default per-entry probe deadline.
@@ -48,9 +48,6 @@ const GEOIP_FALLBACK_HOST: &str = "ipwho.is";
 const GEOIP_FALLBACK_TIMEOUT: Duration = Duration::from_secs(4);
 /// Concurrent per-IP fallback lookups.
 const GEOIP_FALLBACK_CONCURRENCY: usize = 4;
-/// Extra time allowed for the TCP/TLS reachability fallback after a failed
-/// in-process tunnel probe.
-const PROBE_FALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Characters escaped in a URI fragment so a renamed profile always parses
 /// back to the same display name.
@@ -265,10 +262,12 @@ pub fn clean_entries(entries: &mut Vec<BulkEntry>, max_ping_ms: u32) -> usize {
 /// Rename every remaining entry as [CC] CC-01 (123ms).
 ///
 /// Working entries include their ping; pending/dead entries omit it. Names are
-/// plain ASCII so egui on Windows never draws a missing flag glyph. The raw URI
-/// keeps its original endpoint and credentials and only its display name is
-/// replaced: the fragment for URL-shaped links, ps inside the base64 JSON for
-/// vmess://.
+/// plain ASCII so egui on Windows never draws a missing flag glyph. The parsed
+/// `Profile` is preserved as-is except for `name`; its transport, security,
+/// SNI, path, ALPN, fingerprint, mux, and other fields are never rebuilt. The
+/// raw URI keeps its original endpoint, credentials, and every VMess JSON key;
+/// only its display name changes: the fragment for URL-shaped links, `ps`
+/// inside the base64 JSON for `vmess://`.
 pub fn rename_entries_by_country(entries: &mut [BulkEntry]) {
     let mut sequences: HashMap<String, u32> = HashMap::new();
     for entry in entries.iter_mut() {
@@ -509,39 +508,23 @@ async fn wait_for_cancel(cancel: &AtomicBool) {
     }
 }
 
-/// Protocols that only get a raw TCP/TLS reachability fallback. Every protocol
-/// the parser accepts currently has an in-process connector probe; leave the
-/// list empty until one does not.
-const UNPROBED_PROTOCOLS: [Protocol; 0] = [];
-
-fn has_in_process_probe(protocol: Protocol) -> bool {
-    !UNPROBED_PROTOCOLS.contains(&protocol)
-}
-
+/// Probe one entry with the same real outbound tunnel probe Profiles uses.
+///
+/// The engine builds the protocol connector, performs the proxy handshake,
+/// and times one `generate_204` request over the established stream. A failed
+/// handshake or HTTP check is Dead immediately; there is deliberately no raw
+/// TCP/TLS fallback, because an open port says nothing about a working proxy
+/// and previously produced false-positive pings that later failed in Profiles.
 async fn probe_entry(profile: &Profile, timeout: Duration) -> ProbeStatus {
-    if !has_in_process_probe(profile.protocol) {
-        return fallback_probe(profile, timeout).await;
-    }
-    let tunnel = tokio::time::timeout(
+    match tokio::time::timeout(
         timeout,
         super::xray_engine::probe_profile_latency(profile, None),
     )
-    .await;
-    let reason = match tunnel {
-        Ok(Ok(milliseconds)) => return ProbeStatus::Working(milliseconds),
-        Ok(Err(error)) => short_reason(&error),
-        Err(_) => String::from("probe timed out"),
-    };
-    // Reality, gRPC, and WS servers can reject the in-process trial for
-    // protocol reasons even when the endpoint is healthy. A short TCP/TLS
-    // handshake still measures real network latency without opening a tunnel,
-    // and it is only attempted after the full tunnel probe failed.
-    let fallback = fallback_probe(profile, timeout.min(PROBE_FALLBACK_TIMEOUT)).await;
-    match fallback {
-        ProbeStatus::Working(milliseconds) => ProbeStatus::Working(milliseconds),
-        ProbeStatus::Dead(_) | ProbeStatus::Pending | ProbeStatus::Testing => {
-            ProbeStatus::Dead(reason)
-        }
+    .await
+    {
+        Ok(Ok(milliseconds)) => ProbeStatus::Working(milliseconds),
+        Ok(Err(error)) => ProbeStatus::Dead(short_reason(&error)),
+        Err(_) => ProbeStatus::Dead(String::from("probe timed out")),
     }
 }
 
@@ -554,52 +537,6 @@ fn short_reason(reason: &str) -> String {
     let mut short: String = trimmed.chars().take(MAX_CHARS).collect();
     short.push('…');
     short
-}
-
-/// TCP (and TLS for TLS/Reality profiles) handshake latency used for protocols
-/// without an in-process connector probe and after a failed tunnel probe.
-async fn fallback_probe(profile: &Profile, timeout: Duration) -> ProbeStatus {
-    let started = Instant::now();
-    let attempt = async {
-        let addresses = super::dns::resolve(&profile.address, profile.port)
-            .await
-            .map_err(|error| format!("DNS lookup failed: {error}"))?;
-        let address = addresses
-            .first()
-            .copied()
-            .ok_or_else(|| format!("no address for {}", profile.address))?;
-        let stream = TcpStream::connect(address)
-            .await
-            .map_err(|error| format!("TCP connect failed: {error}"))?;
-        let _ = stream.set_nodelay(true);
-        if matches!(profile.security, Security::Tls | Security::Reality) {
-            let server_name = if profile.sni.trim().is_empty() {
-                profile.address.clone()
-            } else {
-                profile.sni.clone()
-            };
-            let mut config = meow_transport::tls::TlsConfig::new(server_name);
-            // The fallback only times the handshake and never exchanges data,
-            // so certificate validity must not hide a reachable endpoint.
-            config.skip_cert_verify = true;
-            let layer = meow_transport::tls::TlsLayer::new(&config)
-                .map_err(|error| format!("TLS setup failed: {error}"))?;
-            layer
-                .connect_typed(stream)
-                .await
-                .map_err(|error| format!("TLS handshake failed: {}", error.into_transport()))?;
-        }
-        Ok::<(), String>(())
-    };
-    match tokio::time::timeout(timeout, attempt).await {
-        Ok(Ok(())) => ProbeStatus::Working(elapsed_ms(started)),
-        Ok(Err(error)) => ProbeStatus::Dead(error),
-        Err(_) => ProbeStatus::Dead(String::from("TCP/TLS probe timed out")),
-    }
-}
-
-fn elapsed_ms(started: Instant) -> u32 {
-    started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32
 }
 
 /// Cancellation handle for a country lookup.
@@ -1035,13 +972,21 @@ fn decode_chunked(input: &[u8]) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::Transport;
+    use crate::models::{Security, Transport};
 
     fn vless(name: &str, address: &str) -> BulkEntry {
         BulkEntry::new(
             Profile::new(1, Protocol::Vless, name, address, 443),
             format!("vless://id@example.com:443#{name}"),
         )
+    }
+
+    /// VMess payload with every transport/TLS field the parser understands,
+    /// plus legacy JSON keys (alterId, scy, type) that must survive renaming
+    /// even though `Profile` only models the modern fields.
+    fn vmess_fixture_uri() -> String {
+        let json = r#"{"v":"2","ps":"Node A","add":"vmess.example.com","port":"443","id":"4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42","aid":"0","alterId":"0","scy":"auto","net":"ws","type":"none","headerType":"none","tls":"tls","host":"cdn.example.com","path":"/ray","sni":"sni.example.com","fp":"chrome","alpn":"h2,http/1.1","mux":true,"mux_concurrency":"4"}"#;
+        format!("vmess://{}", STANDARD.encode(json))
     }
 
     #[test]
@@ -1151,6 +1096,79 @@ mod tests {
         assert_eq!(value["ps"], "[JP] JP-01 (90ms)");
         profile = parser::parse_uri(&entries[0].uri).expect("renamed vmess URI should parse");
         assert_eq!(profile.name, "[JP] JP-01 (90ms)");
+    }
+
+    #[test]
+    fn renaming_preserves_every_parsed_profile_field_and_vmess_json_key() {
+        let uri = vmess_fixture_uri();
+        let profile = parser::parse_uri(&uri).expect("fixture VMess URI should parse");
+        assert_eq!(profile.transport, Transport::Ws);
+        assert_eq!(profile.security, Security::Tls);
+        assert_eq!(profile.host, "cdn.example.com");
+        assert_eq!(profile.path, "/ray");
+        assert_eq!(profile.sni, "sni.example.com");
+        assert_eq!(profile.fingerprint, "chrome");
+        assert_eq!(profile.alpn, "h2,http/1.1");
+        assert!(profile.mux_enabled);
+        assert_eq!(profile.mux_concurrency, 4);
+
+        let mut expected = profile.clone();
+        let mut entries = vec![BulkEntry::new(profile, uri)];
+        entries[0].country_code = String::from("DE");
+        entries[0].status = ProbeStatus::Working(110);
+        rename_entries_by_country(&mut entries);
+        expected.name = String::from("[DE] DE-01 (110ms)");
+        assert_eq!(
+            entries[0].profile, expected,
+            "renaming may change the name but no other Profile field"
+        );
+
+        let payload = entries[0]
+            .uri
+            .strip_prefix("vmess://")
+            .expect("vmess URI keeps its scheme");
+        let decoded = decode_base64(payload).expect("renamed payload stays base64");
+        let value: serde_json::Value =
+            serde_json::from_slice(&decoded).expect("renamed payload stays JSON");
+        for (key, expected) in [
+            ("alterId", "0"),
+            ("scy", "auto"),
+            ("net", "ws"),
+            ("type", "none"),
+            ("headerType", "none"),
+            ("tls", "tls"),
+            ("host", "cdn.example.com"),
+            ("path", "/ray"),
+            ("sni", "sni.example.com"),
+            ("fp", "chrome"),
+            ("alpn", "h2,http/1.1"),
+        ] {
+            assert_eq!(value[key], expected, "VMess JSON key {key} was dropped");
+        }
+        assert_eq!(value["ps"], "[DE] DE-01 (110ms)");
+    }
+
+    #[test]
+    fn group_import_changes_only_id_and_group() {
+        let uri = vmess_fixture_uri();
+        let profile = parser::parse_uri(&uri).expect("fixture VMess URI should parse");
+        let mut state = crate::models::AppState::new();
+        assert_eq!(
+            state.add_profiles_to_group(vec![profile.clone()], "Tested"),
+            1
+        );
+        let stored = &state.profiles[0];
+        let mut expected = profile;
+        expected.id = stored.id;
+        expected.set_group("Tested");
+        assert_eq!(
+            stored, &expected,
+            "group import may change only id and group"
+        );
+        assert_eq!(stored.transport, Transport::Ws);
+        assert_eq!(stored.security, Security::Tls);
+        assert_eq!(stored.alpn, "h2,http/1.1");
+        assert_eq!(stored.fingerprint, "chrome");
     }
 
     #[test]
