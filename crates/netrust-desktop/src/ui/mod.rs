@@ -119,6 +119,10 @@ pub struct NetrustApp {
     last_page: Page,
     /// Bulk server tester input, results, and background workers.
     bulk_tools: tools::BulkToolsUi,
+    /// Selection pair last written to `settings.json`. A row change or a new
+    /// successful connection updates `AppSettings`; this field makes the app
+    /// persist that change once instead of on every frame.
+    persisted_selection: (Option<u64>, Option<u64>),
 }
 
 impl NetrustApp {
@@ -128,27 +132,8 @@ impl NetrustApp {
     ) -> Self {
         configure_style(&cc.egui_ctx);
         let mut state = AppState::new();
-        match crate::storage::load_profiles() {
-            Ok(Some(profiles)) => {
-                let count = profiles.len();
-                state.restore_profiles(profiles);
-                state.push_log(
-                    LogLevel::Info,
-                    "PROFILES",
-                    format!("Loaded {count} saved profile(s)"),
-                );
-            }
-            Ok(None) => state.push_log(
-                LogLevel::Debug,
-                "PROFILES",
-                "No profiles.json yet; starting with an empty profile list",
-            ),
-            Err(error) => state.push_log(
-                LogLevel::Error,
-                "PROFILES",
-                format!("Could not load profiles: {error}"),
-            ),
-        }
+        // Settings must load before the profile list: `restore_profiles` uses
+        // the persisted selection pair to pick the row shown on Home.
         match crate::storage::load_settings() {
             Ok(Some(settings)) => {
                 // The saved sudo password belongs to the Linux privileged
@@ -181,6 +166,27 @@ impl NetrustApp {
                 LogLevel::Error,
                 "SETTINGS",
                 format!("Could not load settings: {error}"),
+            ),
+        }
+        match crate::storage::load_profiles() {
+            Ok(Some(profiles)) => {
+                let count = profiles.len();
+                state.restore_profiles(profiles);
+                state.push_log(
+                    LogLevel::Info,
+                    "PROFILES",
+                    format!("Loaded {count} saved profile(s)"),
+                );
+            }
+            Ok(None) => state.push_log(
+                LogLevel::Debug,
+                "PROFILES",
+                "No profiles.json yet; starting with an empty profile list",
+            ),
+            Err(error) => state.push_log(
+                LogLevel::Error,
+                "PROFILES",
+                format!("Could not load profiles: {error}"),
             ),
         }
         // Restore the last routing mode and, when the user asked for it, queue
@@ -238,6 +244,10 @@ impl NetrustApp {
             &cc.egui_ctx,
         );
         let initial_page = state.page;
+        let persisted_selection = (
+            state.settings.selected_profile_id,
+            state.settings.last_connected_profile_id,
+        );
         Self {
             state,
             engine,
@@ -252,6 +262,19 @@ impl NetrustApp {
             restore_nudge_frames: 0,
             last_page: initial_page,
             bulk_tools: tools::BulkToolsUi::default(),
+            persisted_selection,
+        }
+    }
+
+    /// Persist a selection or last-connected change once it settles.
+    fn persist_selection_change(&mut self) {
+        let current = (
+            self.state.settings.selected_profile_id,
+            self.state.settings.last_connected_profile_id,
+        );
+        if current != self.persisted_selection {
+            persist_settings_quiet(&mut self.state);
+            self.persisted_selection = current;
         }
     }
 
@@ -646,13 +669,14 @@ pub(crate) fn persist_settings(state: &mut AppState) -> bool {
     }
 }
 
-/// Clear a rejected password on disk without replacing the auth-failure toast.
+/// Save settings without replacing the current toast. Used for background
+/// corrections (a rejected sudo password, a selection change).
 pub(crate) fn persist_settings_quiet(state: &mut AppState) {
     if let Err(error) = crate::storage::save_settings(&state.settings) {
         state.push_log(
             LogLevel::Error,
             "SETTINGS",
-            format!("Could not save cleared settings: {error}"),
+            format!("Could not save settings: {error}"),
         );
     }
 }
@@ -753,6 +777,7 @@ impl eframe::App for NetrustApp {
         self.dispatch_pending();
         self.drain_engine_events(&ctx);
         self.sync_system_proxy();
+        self.persist_selection_change();
 
         if self.state.status == ConnectionStatus::Connected {
             let interval = if self.state.page == Page::Home {

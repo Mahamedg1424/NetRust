@@ -2,6 +2,7 @@ package com.netrust.app.ui
 
 import android.content.Intent
 import android.content.pm.PackageManager
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -20,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
@@ -62,7 +64,8 @@ fun SettingsScreen() {
     // Defaults render instantly; the persisted values replace them from a
     // background read so the tab never blocks the UI thread on SharedPreferences.
     var loaded by remember { mutableStateOf(false) }
-    var dns by remember { mutableStateOf(SettingsStore.DEFAULT_DNS) }
+    var primaryDns by remember { mutableStateOf(SettingsStore.DEFAULT_DNS) }
+    var secondaryDns by remember { mutableStateOf(SettingsStore.DEFAULT_DNS_SECONDARY) }
     var mtu by remember { mutableStateOf(SettingsStore.DEFAULT_MTU.toString()) }
     var bypass by remember { mutableStateOf<Set<String>>(emptySet()) }
     var logLevel by remember { mutableStateOf("info") }
@@ -74,12 +77,39 @@ fun SettingsScreen() {
 
     LaunchedEffect(Unit) {
         val initial = withContext(Dispatchers.IO) { SettingsStore.load(context) }
-        dns = initial.dnsServer
+        primaryDns = initial.primaryDns
+        secondaryDns = initial.secondaryDns
         mtu = initial.mtu.toString()
         bypass = initial.bypassPackages
         logLevel = initial.logLevel
         autoReconnect = initial.autoReconnect
         loaded = true
+    }
+
+    fun saveDns() {
+        val primary = primaryDns.trim()
+        val secondary = secondaryDns.trim()
+        if (!isDnsLiteral(primary)) {
+            error = "Primary DNS must be an IPv4 or IPv6 address, for example 1.1.1.1."
+            return
+        }
+        if (!isDnsLiteral(secondary)) {
+            error = "Secondary DNS must be an IPv4 or IPv6 address, for example 8.8.8.8."
+            return
+        }
+        error = null
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                val current = SettingsStore.load(context)
+                SettingsStore.save(
+                    context,
+                    current.copy(primaryDns = primary, secondaryDns = secondary),
+                )
+            }
+            primaryDns = primary
+            secondaryDns = secondary
+            message = "DNS saved. Reconnect the tunnel to apply it."
+        }
     }
 
     fun save() {
@@ -88,13 +118,18 @@ fun SettingsScreen() {
             error = "MTU must be between ${SettingsStore.MIN_MTU} and ${SettingsStore.MAX_MTU}."
             return
         }
-        if (!isDnsLiteral(dns.trim())) {
-            error = "DNS must be an IPv4 address, for example 1.1.1.1."
+        if (!isDnsLiteral(primaryDns.trim())) {
+            error = "Primary DNS must be an IPv4 or IPv6 address, for example 1.1.1.1."
+            return
+        }
+        if (!isDnsLiteral(secondaryDns.trim())) {
+            error = "Secondary DNS must be an IPv4 or IPv6 address, for example 8.8.8.8."
             return
         }
         error = null
         val snapshot = AppSettings(
-            dnsServer = dns.trim(),
+            primaryDns = primaryDns.trim(),
+            secondaryDns = secondaryDns.trim(),
             mtu = mtuValue,
             bypassPackages = bypass,
             logLevel = logLevel,
@@ -136,14 +171,39 @@ fun SettingsScreen() {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("TUN INTERFACE", fontSize = 10.sp, letterSpacing = 1.2.sp, color = NetRustMuted)
                 OutlinedTextField(
-                    value = dns,
-                    onValueChange = { dns = it },
-                    label = { Text("DNS server") },
+                    value = primaryDns,
+                    onValueChange = { primaryDns = it },
+                    label = { Text("Primary DNS") },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
                     supportingText = { Text("Default ${SettingsStore.DEFAULT_DNS}", fontSize = 10.sp) },
                     modifier = Modifier.fillMaxWidth(),
                 )
+                OutlinedTextField(
+                    value = secondaryDns,
+                    onValueChange = { secondaryDns = it },
+                    label = { Text("Secondary DNS") },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+                    supportingText = { Text("Fallback when the primary fails", fontSize = 10.sp) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    DNS_PRESETS.forEach { preset ->
+                        AssistChip(
+                            onClick = {
+                                primaryDns = preset.primary
+                                secondaryDns = preset.secondary
+                                saveDns()
+                            },
+                            label = { Text("${preset.name} · ${preset.primary}", fontSize = 11.sp) },
+                        )
+                    }
+                }
+                OutlinedButton(onClick = { saveDns() }) { Text("Apply DNS now") }
                 OutlinedTextField(
                     value = mtu,
                     onValueChange = { mtu = it.filter(Char::isDigit).take(4) },
@@ -242,15 +302,6 @@ fun SettingsScreen() {
                 message = "Bypass list updated; save to persist it."
             },
         )
-    }
-}
-
-/** Core's TUN DNS interceptor is IPv4-only, so accept literal IPv4 here. */
-private fun isDnsLiteral(value: String): Boolean {
-    if (value.contains(':')) return false
-    val parts = value.split('.')
-    return parts.size == 4 && parts.all { part ->
-        part.isNotEmpty() && part.all(Char::isDigit) && (part.toIntOrNull() ?: -1) in 0..255
     }
 }
 

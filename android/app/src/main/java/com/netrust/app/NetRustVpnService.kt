@@ -7,8 +7,10 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.net.TrafficStats
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -50,6 +52,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         const val ACTION_STOP = "com.netrust.app.action.STOP"
 
         private const val EXTRA_PROFILE_JSON = "profile_json"
+        private const val EXTRA_PROFILE_ID = "profile_id"
         private const val EXTRA_ROUTING_JSON = "routing_json"
         private const val EXTRA_IPV6_BLOCK = "ipv6_block"
         private const val EXTRA_BLOCK_QUIC = "block_quic"
@@ -85,9 +88,11 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         /** Intent that starts the service from the current persisted settings. */
         fun startIntent(context: Context): Intent {
             val routing = RoutingStore.load(context)
+            val selected = ProfileStore.selected(context)
             return Intent(context, NetRustVpnService::class.java)
                 .setAction(ACTION_START)
-                .putExtra(EXTRA_PROFILE_JSON, ProfileStore.selectedJson(context).orEmpty())
+                .putExtra(EXTRA_PROFILE_JSON, selected?.json.orEmpty())
+                .putExtra(EXTRA_PROFILE_ID, selected?.id ?: -1L)
                 .putExtra(EXTRA_ROUTING_JSON, routing.policy.toJson())
                 .putExtra(EXTRA_IPV6_BLOCK, routing.blockIpv6)
                 .putExtra(EXTRA_BLOCK_QUIC, routing.blockQuic)
@@ -147,13 +152,18 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     private var tunGeneration = -1L
 
     private var lastProfileJson = ""
+    private var lastProfileId = -1L
     private var lastRoutingJson = ""
     private var lastIpv6Block = true
     private var lastBlockQuic = false
 
-    private var lastUp = 0L
-    private var lastDown = 0L
-    private var lastStatsAt = 0L
+    /** One-second meter that publishes live rates and cumulative totals. */
+    private var meterJob: Job? = null
+    private var meterPrevTx = 0L
+    private var meterPrevRx = 0L
+    private var meterPrevAt = 0L
+    private var meterUploadBps = 0L
+    private var meterDownloadBps = 0L
     private var lastNotificationAt = 0L
 
     override fun onCreate() {
@@ -171,8 +181,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
         val extras = intent
         val routing = RoutingStore.load(this)
+        val selectedProfile = ProfileStore.selected(this)
         val profileJson = extras?.getStringExtra(EXTRA_PROFILE_JSON)?.takeIf { it.isNotBlank() }
-            ?: ProfileStore.selectedJson(this)
+            ?: selectedProfile?.json
         if (profileJson.isNullOrBlank()) {
             // The service was started with startForegroundService(), so it must
             // enter the foreground before it can report the failure.
@@ -183,6 +194,11 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             )
             return Service.START_NOT_STICKY
         }
+        val profileId = extras?.getLongExtra(EXTRA_PROFILE_ID, -1L)?.takeIf { it > 0L }
+            ?.takeIf { id -> ProfileStore.all(this).any { it.id == id && it.json == profileJson } }
+            ?: selectedProfile?.takeIf { it.json == profileJson }?.id
+            ?: ProfileStore.all(this).firstOrNull { it.json == profileJson }?.id
+            ?: -1L
         val routingJson = extras?.getStringExtra(EXTRA_ROUTING_JSON)
             ?.takeIf { it.isNotBlank() }
             ?: routing.policy.toJson()
@@ -213,6 +229,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 stopping = false
                 reconnectAttempts = 0
                 lastProfileJson = profileJson
+                lastProfileId = profileId
                 lastRoutingJson = routingJson
                 lastIpv6Block = ipv6LeakBlock
                 lastBlockQuic = blockQuicUdp
@@ -249,7 +266,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 .setMtu(settings.mtu)
                 .addAddress("10.0.0.2", 32)
                 .addRoute("0.0.0.0", 0)
-                .addDnsServer(settings.dnsServer)
+                .addDnsServer(settings.primaryDns)
+                .addDnsServer(settings.secondaryDns)
                 .addDisallowedApplication(packageName)
             // Bypass the configured apps; uninstalled entries are harmless.
             settings.bypassPackages.forEach { pkg ->
@@ -317,7 +335,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                             profileJson,
                             routingJson,
                             fd,
-                            settings.dnsServer,
+                            settings.primaryDns,
+                            settings.secondaryDns,
                             settings.mtu.toUShort(),
                             ipv6LeakBlock,
                             blockQuicUdp,
@@ -377,7 +396,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 }
 
                 lastNotificationAt = 0L
-                updateNotification(0L, 0L)
+                ProfileStore.markConnected(this@NetRustVpnService, lastProfileId)
+                updateNotification()
+                startMeter(token)
                 NetRustTileService.requestTileRefresh(this@NetRustVpnService)
             } finally {
                 // Before detachFd the descriptor is ours to close; afterwards the
@@ -387,6 +408,80 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 }
             }
         }
+    }
+
+    /**
+     * Poll the shared engine counters once per second and publish smoothed
+     * rates to the Home cards and the notification.
+     *
+     * The FFI snapshot is cumulative and survives coalesced traffic events.
+     * When it still reports zero while connected (an outbound that has not
+     * counted its first byte yet), fall back to the process UID counters minus
+     * the baseline captured at meter start.
+     */
+    private fun startMeter(token: Long) {
+        meterJob?.cancel()
+        meterPrevTx = 0L
+        meterPrevRx = 0L
+        meterPrevAt = 0L
+        meterUploadBps = 0L
+        meterDownloadBps = 0L
+        meterJob = scope.launch {
+            val uid = Process.myUid()
+            val baselineTx = TrafficStats.getUidTxBytes(uid)
+            val baselineRx = TrafficStats.getUidRxBytes(uid)
+            while (isActive && token == generation.get() && !stopping) {
+                delay(1_000L)
+                if (token != generation.get() || stopping) break
+                val engine = EngineHolder.active()
+                val snapshot = runCatching { engine?.trafficSnapshot() }.getOrNull()
+                var tx = snapshot?.txBytes?.toLong() ?: 0L
+                var rx = snapshot?.rxBytes?.toLong() ?: 0L
+                if (tx == 0L && rx == 0L) {
+                    val uidTx = TrafficStats.getUidTxBytes(uid)
+                    val uidRx = TrafficStats.getUidRxBytes(uid)
+                    if (uidTx >= 0 && baselineTx >= 0) tx = (uidTx - baselineTx).coerceAtLeast(0L)
+                    if (uidRx >= 0 && baselineRx >= 0) rx = (uidRx - baselineRx).coerceAtLeast(0L)
+                }
+                val now = SystemClock.elapsedRealtime()
+                val elapsed = if (meterPrevAt == 0L) {
+                    1.0
+                } else {
+                    (now - meterPrevAt).coerceAtLeast(1L) / 1000.0
+                }
+                val instantUp = ((tx - meterPrevTx).coerceAtLeast(0L) / elapsed).toLong()
+                val instantDown = ((rx - meterPrevRx).coerceAtLeast(0L) / elapsed).toLong()
+                val smoothUp = if (meterPrevAt == 0L) {
+                    instantUp
+                } else {
+                    (0.65 * instantUp + 0.35 * meterUploadBps).toLong()
+                }
+                val smoothDown = if (meterPrevAt == 0L) {
+                    instantDown
+                } else {
+                    (0.65 * instantDown + 0.35 * meterDownloadBps).toLong()
+                }
+                meterPrevTx = tx
+                meterPrevRx = rx
+                meterPrevAt = now
+                meterUploadBps = smoothUp.coerceAtLeast(0L)
+                meterDownloadBps = smoothDown.coerceAtLeast(0L)
+                if (token != generation.get() || stopping) break
+                if (NetRustState.snapshot.value.state != "connected") break
+                NetRustState.traffic(tx, rx, meterUploadBps, meterDownloadBps)
+                updateNotification()
+            }
+        }
+    }
+
+    private fun stopMeter() {
+        meterJob?.cancel()
+        meterJob = null
+        meterPrevTx = 0L
+        meterPrevRx = 0L
+        meterPrevAt = 0L
+        meterUploadBps = 0L
+        meterDownloadBps = 0L
     }
 
     private fun stopVpn() {
@@ -408,6 +503,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         }
         reconnectJob?.cancel()
         connectJob?.cancel()
+        stopMeter()
         NetRustTileService.requestTileRefresh(this)
         scope.launch {
             // `stopSelf()` eventually destroys the service, so teardown must be
@@ -464,9 +560,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         }
         reconnectJob?.cancel()
         connectJob?.cancel()
+        stopMeter()
         NetRustState.log("error", "VPN", message)
         NetRustState.stats(0uL, 0uL, "error")
-        updateNotification(0L, 0L, message)
+        updateNotification(message)
         NetRustTileService.requestTileRefresh(this)
         scope.launch {
             withContext(NonCancellable) {
@@ -505,6 +602,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         }
         reconnectJob?.cancel()
         connectJob?.cancel()
+        stopMeter()
         NetRustState.log("warn", "VPN", "Another VPN app replaced NetRust's tunnel.")
         NetRustTileService.requestTileRefresh(this)
         scope.launch {
@@ -628,6 +726,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         }
         reconnectJob?.cancel()
         connectJob?.cancel()
+        stopMeter()
         NetRustTileService.requestTileRefresh(this)
         runCatching { stopForeground(Service.STOP_FOREGROUND_REMOVE) }
         // Do not keep profile/routing JSON (which contains credentials) alive
@@ -672,6 +771,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         // restart the reconnect loop while the service is leaving. Re-check
         // under [lifecycleLock] so a stop that lands right now still wins.
         if (!isLiveCallback()) return
+        // A non-connected event ends the live meter immediately. The engine
+        // callback can race the meter coroutine, so stop it before publishing
+        // the new state instead of after.
+        if (state != "connected") stopMeter()
         val accepted = synchronized(lifecycleLock) {
             if (!isLiveCallback()) {
                 false
@@ -685,7 +788,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         when (state) {
             "connected" -> {
                 reconnectAttempts = 0
-                updateNotification(bytesUp.toLong(), bytesDown.toLong())
+                updateNotification()
                 NetRustTileService.requestTileRefresh(this)
             }
             "error" -> {
@@ -710,7 +813,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                             "$reconnectAttempts/$MAX_RECONNECT_ATTEMPTS in ${delayMs / 1000}s.",
                     )
                     NetRustState.stats(0uL, 0uL, "connecting")
-                    updateNotification(0L, 0L, "Reconnecting…")
+                    updateNotification("Reconnecting…")
                     val token = generation.get()
                     reconnectJob = scope.launch {
                         engineMutex.withLock {
@@ -735,7 +838,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                     } else {
                         "The tunnel stopped unexpectedly"
                     }
-                    updateNotification(0L, 0L, detail)
+                    updateNotification(detail)
                     val token = generation.get()
                     scope.launch {
                         delay(1500)
@@ -751,10 +854,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             }
             "disconnected" -> {
                 isRunning = false
-                updateNotification(bytesUp.toLong(), bytesDown.toLong())
+                updateNotification()
                 NetRustTileService.requestTileRefresh(this)
             }
-            else -> updateNotification(bytesUp.toLong(), bytesDown.toLong())
+            else -> updateNotification()
         }
     }
 
@@ -778,7 +881,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     }
 
     @Synchronized
-    private fun updateNotification(bytesUp: Long, bytesDown: Long, overrideText: String? = null) {
+    private fun updateNotification(overrideText: String? = null) {
         val now = SystemClock.elapsedRealtime()
         if (now - lastNotificationAt < 1500L && overrideText == null) return
         lastNotificationAt = now
@@ -789,7 +892,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             "error" -> "NetRust · Error"
             else -> "NetRust · Disconnected"
         }
-        val detail = overrideText ?: speedLine(bytesUp, bytesDown, now)
+        val detail = overrideText ?: speedLine()
         runCatching {
             NotificationManagerCompat.from(this).notify(
                 NOTIFICATION_ID,
@@ -798,16 +901,11 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         }
     }
 
-    /** Bytes per second since the previous sample, rendered for the shade. */
-    private fun speedLine(bytesUp: Long, bytesDown: Long, now: Long): String {
-        val elapsedSeconds = (now - lastStatsAt).coerceAtLeast(1L) / 1000.0
-        val upDelta = (bytesUp - lastUp).coerceAtLeast(0L)
-        val downDelta = (bytesDown - lastDown).coerceAtLeast(0L)
-        lastUp = bytesUp
-        lastDown = bytesDown
-        lastStatsAt = now
-        return "↑ ${humanRate((upDelta / elapsedSeconds).toLong())}   ↓ ${
-            humanRate((downDelta / elapsedSeconds).toLong())
+    /** Live rates published by the one-second meter, rendered for the shade. */
+    private fun speedLine(): String {
+        val snapshot = NetRustState.snapshot.value
+        return "↑ ${humanRate(snapshot.uploadBytesPerSecond)}   ↓ ${
+            humanRate(snapshot.downloadBytesPerSecond)
         }"
     }
 

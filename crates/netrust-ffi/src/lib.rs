@@ -11,7 +11,7 @@
 //! This crate is intentionally a thin adapter: protocol parsing, routing, TUN
 //! bridging, and logging semantics live in `netrust-core`.
 
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{IpAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle as ThreadJoinHandle;
@@ -19,11 +19,13 @@ use std::time::{Duration, Instant};
 
 use netrust_core::core::socket_protect::SocketProtector;
 use netrust_core::core::tun_mode::{LogSink, TUN_MTU, TunOptions};
-use netrust_core::core::xray_engine::{EngineEvent, EngineHandle, probe_profile_latency};
+use netrust_core::core::xray_engine::{
+    EngineEvent, EngineHandle, TrafficCounters, probe_profile_latency,
+};
 use netrust_core::install_socket_protector;
 use netrust_core::models::{
-    ConnectionMode, DEFAULT_TUN_DNS, LogLevel, MAX_ROUTING_RULES, NetworkOptions, Profile,
-    RouteAction, RoutingPolicy, RoutingRule, validate_rule_pattern,
+    ConnectionMode, DEFAULT_TUN_DNS, DEFAULT_TUN_DNS_SECONDARY, LogLevel, MAX_ROUTING_RULES,
+    NetworkOptions, Profile, RouteAction, RoutingPolicy, RoutingRule, validate_rule_pattern,
 };
 use netrust_core::parser;
 use tokio::runtime::Runtime;
@@ -128,6 +130,18 @@ pub enum FfiError {
     },
 }
 
+/// Cumulative byte counters for the current route.
+///
+/// Android polls this once per second instead of deriving totals from the
+/// lossy `on_stats` event stream, which only carries per-sample deltas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct EngineTrafficStats {
+    /// Bytes written from the client into the tunnel.
+    pub tx_bytes: u64,
+    /// Bytes read from the tunnel back to the client.
+    pub rx_bytes: u64,
+}
+
 /// Adapts the UniFFI callback object to the engine's process-wide protector.
 struct HostProtector(Arc<dyn AndroidVpnHost>);
 
@@ -154,6 +168,8 @@ pub struct NetRustEngine {
     starting: AtomicBool,
     /// Loopback port of the active mixed listener, `0` while stopped.
     active_port: AtomicU32,
+    /// Counters shared with the engine route; polled by the Android meter.
+    traffic: Arc<TrafficCounters>,
 }
 
 /// Resources owned by one running VPN session.
@@ -241,7 +257,17 @@ impl NetRustEngine {
             stop_requested: AtomicBool::new(false),
             starting: AtomicBool::new(false),
             active_port: AtomicU32::new(0),
+            traffic: Arc::new(TrafficCounters::default()),
         })
+    }
+
+    /// Cumulative `(tx, rx)` byte counters for the active or last session.
+    ///
+    /// Returns zeros after a stop. Android polls this once per second so the
+    /// Home cards show stable totals even when traffic events are coalesced.
+    pub fn traffic_snapshot(&self) -> EngineTrafficStats {
+        let (tx_bytes, rx_bytes) = self.traffic.snapshot();
+        EngineTrafficStats { tx_bytes, rx_bytes }
     }
 
     /// Establish the outbound profile, then attach the VpnService TUN
@@ -251,8 +277,9 @@ impl NetRustEngine {
     /// transfers to the bridge. `profile_uri_or_json` accepts any URI supported
     /// by [`netrust_core::parser`] or a normalized profile JSON object.
     /// `routing_json` is `{"default_action": ..., "rules": [...]}` and may be
-    /// empty for an all-proxy policy. `dns_server` is the IPv4 resolver the
-    /// host put into the `VpnService.Builder` (empty means `1.1.1.1`).
+    /// empty for an all-proxy policy. `dns_server` is the primary resolver the
+    /// host put into the `VpnService.Builder` (empty means `1.1.1.1`). The
+    /// secondary resolver is left at its default (`8.8.8.8`).
     ///
     /// Returns once the engine reports `Connected` and the TUN bridge is
     /// attached. Android-only.
@@ -274,15 +301,16 @@ impl NetRustEngine {
             routing_json,
             tun_fd,
             dns_server,
+            String::new(),
             TUN_MTU,
             ipv6_leak_block,
             block_quic_udp,
         )
     }
 
-    /// Same as [`Self::start_vpn`], with an explicit `VpnService.Builder`
-    /// MTU (1280–1500) so the TUN buffer, tun2proxy, and Android interface
-    /// agree on the packet size.
+    /// Same as [`Self::start_vpn`], with explicit primary/secondary resolvers
+    /// and a `VpnService.Builder` MTU (1280–1500) so the TUN buffer, tun2proxy,
+    /// and Android interface agree on the packet size.
     // UniFFI exposes a flat argument list; keeping the Builder values explicit
     // is worth the extra parameter at this single boundary.
     #[allow(clippy::too_many_arguments)]
@@ -292,6 +320,7 @@ impl NetRustEngine {
         routing_json: String,
         tun_fd: i32,
         dns_server: String,
+        dns_server_secondary: String,
         mtu: u16,
         ipv6_leak_block: bool,
         block_quic_udp: bool,
@@ -316,7 +345,8 @@ impl NetRustEngine {
 
         let profile = parse_profile(&profile_uri_or_json)?;
         let routing = parse_routing(&routing_json)?;
-        let dns = parse_dns(&dns_server)?;
+        let dns = parse_dns(&dns_server, DEFAULT_TUN_DNS)?;
+        let dns_secondary = parse_dns(&dns_server_secondary, DEFAULT_TUN_DNS_SECONDARY)?;
 
         // A new start supersedes an earlier stop request, but only once it owns
         // the engine: clearing the flag before winning `starting` would revive a
@@ -345,6 +375,7 @@ impl NetRustEngine {
             routing,
             tun_fd,
             dns,
+            dns_secondary,
             mtu,
             ipv6_leak_block,
             block_quic_udp,
@@ -397,6 +428,7 @@ impl NetRustEngine {
             String::from("Stopping the NetRust VPN bridge."),
         );
         session.shut_down();
+        self.traffic.reset();
         self.host.on_stats(0, 0, String::from("disconnected"));
     }
 
@@ -457,7 +489,8 @@ impl NetRustEngine {
         profile: Profile,
         routing: RoutingPolicy,
         tun_fd: TunDescriptor,
-        dns: Ipv4Addr,
+        dns: IpAddr,
+        dns_secondary: IpAddr,
         mtu: u16,
         ipv6_leak_block: bool,
         block_quic_udp: bool,
@@ -474,10 +507,11 @@ impl NetRustEngine {
         }
 
         let local_port = free_loopback_port()?;
-        let mut engine = EngineHandle::spawn();
+        let mut engine = EngineHandle::spawn_with_traffic(Arc::clone(&self.traffic));
         let network = NetworkOptions {
             local_port,
             tun_dns: dns,
+            tun_dns_secondary: dns_secondary,
             bypass_lan: true,
             block_ipv6_in_tun: ipv6_leak_block,
             block_quic: block_quic_udp,
@@ -664,7 +698,7 @@ fn await_connected(
                     engine.shutdown();
                     return Err(FfiError::Engine { message });
                 }
-                event => forward_event(host, event, "connecting"),
+                event => forward_event(host, event, "connecting", &engine),
             }
         }
         if Instant::now() >= deadline {
@@ -685,7 +719,7 @@ fn await_connected(
 fn pump_events(mut engine: EngineHandle, host: Arc<dyn AndroidVpnHost>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Acquire) {
         while let Some(event) = engine.try_event() {
-            forward_event(&host, event, "connected");
+            forward_event(&host, event, "connected", &engine);
         }
         std::thread::sleep(EVENT_POLL);
     }
@@ -693,7 +727,16 @@ fn pump_events(mut engine: EngineHandle, host: Arc<dyn AndroidVpnHost>, stop: Ar
 }
 
 /// Translate one engine event into the Android callback surface.
-fn forward_event(host: &Arc<dyn AndroidVpnHost>, event: EngineEvent, state: &str) {
+///
+/// Traffic events carry per-sample deltas; the callback receives the shared
+/// cumulative totals instead so a coalesced event never loses bytes from the
+/// Home meter.
+fn forward_event(
+    host: &Arc<dyn AndroidVpnHost>,
+    event: EngineEvent,
+    state: &str,
+    engine: &EngineHandle,
+) {
     match event {
         EngineEvent::Connecting => host.on_stats(0, 0, String::from("connecting")),
         EngineEvent::Connected => host.on_stats(0, 0, String::from("connected")),
@@ -707,11 +750,10 @@ fn forward_event(host: &Arc<dyn AndroidVpnHost>, event: EngineEvent, state: &str
             target.to_owned(),
             message,
         ),
-        EngineEvent::Traffic {
-            uploaded,
-            downloaded,
-            ..
-        } => host.on_stats(uploaded, downloaded, state.to_owned()),
+        EngineEvent::Traffic { .. } => {
+            let (uploaded, downloaded) = engine.traffic_snapshot();
+            host.on_stats(uploaded, downloaded, state.to_owned());
+        }
         EngineEvent::Failed(message) => {
             host.on_log(String::from("error"), String::from("CORE"), message);
             host.on_stats(0, 0, String::from("error"));
@@ -880,14 +922,16 @@ fn parse_routing(input: &str) -> Result<RoutingPolicy, FfiError> {
     })
 }
 
-/// Parse the builder DNS as IPv4; empty means the documented default.
-fn parse_dns(input: &str) -> Result<Ipv4Addr, FfiError> {
+/// Parse a builder DNS literal as IPv4 or IPv6; empty means `default`.
+fn parse_dns(input: &str, default: &str) -> Result<IpAddr, FfiError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Ok(DEFAULT_TUN_DNS.parse().unwrap_or(Ipv4Addr::new(1, 1, 1, 1)));
+        return Ok(default
+            .parse()
+            .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))));
     }
     trimmed.parse().map_err(|_| FfiError::InvalidArgument {
-        message: format!("dns_server must be an IPv4 address, got {trimmed:?}"),
+        message: format!("dns_server must be an IPv4 or IPv6 address, got {trimmed:?}"),
     })
 }
 
@@ -1025,6 +1069,23 @@ mod tests {
     }
 
     #[test]
+    fn dns_pair_accepts_ipv4_ipv6_and_defaults() {
+        assert_eq!(
+            parse_dns("", DEFAULT_TUN_DNS).expect("empty primary"),
+            IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1))
+        );
+        assert_eq!(
+            parse_dns(" ", DEFAULT_TUN_DNS_SECONDARY).expect("blank secondary"),
+            IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8))
+        );
+        assert_eq!(
+            parse_dns("2606:4700:4700::1111", DEFAULT_TUN_DNS).expect("IPv6 resolver"),
+            "2606:4700:4700::1111".parse::<IpAddr>().expect("literal")
+        );
+        assert!(parse_dns("not-an-ip", DEFAULT_TUN_DNS).is_err());
+    }
+
+    #[test]
     fn gemini_rules_are_a_valid_routing_json_fragment() {
         let engine = engine();
         let rules = engine.default_gemini_ipv4_rules_json();
@@ -1058,6 +1119,7 @@ mod tests {
                 String::new(),
                 -1,
                 String::new(),
+                String::new(),
                 1500,
                 false,
                 false,
@@ -1075,6 +1137,7 @@ mod tests {
                 String::new(),
                 7,
                 String::from("1.1.1.1"),
+                String::from("8.8.8.8"),
                 900,
                 false,
                 false,
@@ -1095,6 +1158,7 @@ mod tests {
                 String::new(),
                 7,
                 String::from("1.1.1.1"),
+                String::from("8.8.8.8"),
                 1500,
                 false,
                 false,

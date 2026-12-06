@@ -25,6 +25,10 @@ data class VpnSnapshot(
     val state: String = "disconnected",
     val bytesUp: Long = 0L,
     val bytesDown: Long = 0L,
+    /** Smoothed upload rate in bytes per second, updated by the service meter. */
+    val uploadBytesPerSecond: Long = 0L,
+    /** Smoothed download rate in bytes per second, updated by the service meter. */
+    val downloadBytesPerSecond: Long = 0L,
 ) {
     val connected: Boolean get() = state == "connected"
     val busy: Boolean get() = state == "connecting"
@@ -55,12 +59,43 @@ object NetRustState {
         minimumLogRank = logRank(level)
     }
 
+    /**
+     * Publish cumulative totals and a connection state.
+     *
+     * The service meter owns the live rates; a state event keeps the previous
+     * rate only while the tunnel stays connected, so connecting/disconnected/
+     * error snapshots never show a stale speed.
+     */
     fun stats(bytesUp: ULong, bytesDown: ULong, state: String) {
-        _snapshot.value = VpnSnapshot(
-            state = state,
-            bytesUp = bytesUp.toLong(),
-            bytesDown = bytesDown.toLong(),
-        )
+        _snapshot.update { previous ->
+            VpnSnapshot(
+                state = state,
+                bytesUp = bytesUp.toLong(),
+                bytesDown = bytesDown.toLong(),
+                uploadBytesPerSecond = if (state == "connected") {
+                    previous.uploadBytesPerSecond
+                } else {
+                    0L
+                },
+                downloadBytesPerSecond = if (state == "connected") {
+                    previous.downloadBytesPerSecond
+                } else {
+                    0L
+                },
+            )
+        }
+    }
+
+    /** Publish the service meter's cumulative totals and smoothed rates. */
+    fun traffic(bytesUp: Long, bytesDown: Long, uploadBytesPerSecond: Long, downloadBytesPerSecond: Long) {
+        _snapshot.update { previous ->
+            previous.copy(
+                bytesUp = bytesUp.coerceAtLeast(0L),
+                bytesDown = bytesDown.coerceAtLeast(0L),
+                uploadBytesPerSecond = uploadBytesPerSecond.coerceAtLeast(0L),
+                downloadBytesPerSecond = downloadBytesPerSecond.coerceAtLeast(0L),
+            )
+        }
     }
 
     fun log(level: String, tag: String, message: String) {
@@ -258,6 +293,43 @@ fun profileWithGroup(profileJson: String, group: String): String = runCatching {
     root.toString()
 }.getOrDefault(profileJson)
 
+/** Persisted selected/last-connected profile IDs for startup and tile launch. */
+object SelectionStore {
+    private const val PREFS = "netrust_prefs"
+    private const val KEY_SELECTED = "selected_profile_id"
+    private const val KEY_LAST_CONNECTED = "last_connected_profile_id"
+
+    private fun prefs(context: Context): SharedPreferences =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun selected(context: Context): Long? =
+        prefs(context).getLong(KEY_SELECTED, -1L).takeIf { it > 0L }
+
+    fun lastConnected(context: Context): Long? =
+        prefs(context).getLong(KEY_LAST_CONNECTED, -1L).takeIf { it > 0L }
+
+    fun select(context: Context, id: Long) {
+        prefs(context).edit().putLong(KEY_SELECTED, id).apply()
+    }
+
+    /** Record the profile that reached the connected state; also reselect it. */
+    fun markConnected(context: Context, id: Long) {
+        prefs(context).edit()
+            .putLong(KEY_SELECTED, id)
+            .putLong(KEY_LAST_CONNECTED, id)
+            .apply()
+    }
+
+    /** Drop both IDs when their profile is deleted. */
+    fun forget(context: Context, id: Long) {
+        val prefs = prefs(context)
+        val editor = prefs.edit()
+        if (prefs.getLong(KEY_SELECTED, -1L) == id) editor.remove(KEY_SELECTED)
+        if (prefs.getLong(KEY_LAST_CONNECTED, -1L) == id) editor.remove(KEY_LAST_CONNECTED)
+        editor.apply()
+    }
+}
+
 /** Persistent profile list; credentials stay in app-private storage. */
 object ProfileStore {
     private const val PREFS = "netrust_profiles"
@@ -397,6 +469,7 @@ object ProfileStore {
     @Synchronized
     fun remove(context: Context, id: Long) {
         write(context, all(context).filterNot { it.id == id })
+        SelectionStore.forget(context, id)
         if (prefs(context).getLong(KEY_SELECTED, -1L) == id) {
             prefs(context).edit().remove(KEY_SELECTED).apply()
         }
@@ -404,7 +477,13 @@ object ProfileStore {
 
     @Synchronized
     fun select(context: Context, id: Long) {
+        SelectionStore.select(context, id)
         prefs(context).edit().putLong(KEY_SELECTED, id).apply()
+    }
+
+    /** Record the profile that actually connected, for the next cold start. */
+    fun markConnected(context: Context, id: Long) {
+        if (id > 0L) SelectionStore.markConnected(context, id)
     }
 
     @Synchronized
@@ -414,7 +493,15 @@ object ProfileStore {
 
     fun selected(context: Context): SavedProfile? {
         val profiles = all(context)
-        val id = prefs(context).getLong(KEY_SELECTED, -1L)
+        if (profiles.isEmpty()) return null
+        // Prefer the explicit selection, then the last profile that actually
+        // connected, then the legacy key, and only then the first row.
+        val candidates = sequenceOf(
+            SelectionStore.selected(context),
+            SelectionStore.lastConnected(context),
+            prefs(context).getLong(KEY_SELECTED, -1L).takeIf { it > 0L },
+        )
+        val id = candidates.filterNotNull().firstOrNull()
         return profiles.firstOrNull { it.id == id } ?: profiles.firstOrNull()
     }
 
@@ -569,36 +656,82 @@ data class RoutingPolicy(
 /**
  * Settings applied when the service builds the Android TUN interface.
  *
- * The MTU and DNS server are consumed by `VpnService.Builder`; the engine's TUN
- * attachment receives the already-built descriptor, so these cannot live in
+ * The MTU and DNS resolvers are consumed by `VpnService.Builder`; the engine's
+ * TUN attachment receives the already-built descriptor, so these cannot live in
  * the FFI call. Log level filters the in-memory stream and auto-reconnect is
  * consumed by [com.netrust.app.NetRustVpnService].
  */
 data class AppSettings(
-    val dnsServer: String = "1.1.1.1",
+    val primaryDns: String = SettingsStore.DEFAULT_DNS,
+    val secondaryDns: String = SettingsStore.DEFAULT_DNS_SECONDARY,
     val mtu: Int = 1500,
     val bypassPackages: Set<String> = emptySet(),
     val logLevel: String = "info",
     val autoReconnect: Boolean = true,
 )
 
+/** One quick-pick resolver pair shown in the Settings tab. */
+data class DnsPreset(val name: String, val primary: String, val secondary: String)
+
+val DNS_PRESETS = listOf(
+    DnsPreset("Cloudflare", "1.1.1.1", "1.0.0.1"),
+    DnsPreset("Google", "8.8.8.8", "8.8.4.4"),
+    DnsPreset("Quad9", "9.9.9.9", "149.112.112.112"),
+    DnsPreset("AdGuard", "94.140.14.14", "94.140.15.15"),
+)
+
+/**
+ * Accept a literal IPv4 or IPv6 resolver. Hostnames are rejected so a typo is
+ * reported instead of being resolved through the physical network.
+ */
+fun isDnsLiteral(value: String): Boolean {
+    val trimmed = value.trim()
+    if (trimmed.isEmpty()) return false
+    if (trimmed.contains(':')) {
+        // Only hex digits, separators, and an optional IPv4 tail can be an
+        // IPv6 literal. Reject hostnames before `getByName` so validation can
+        // never trigger a DNS lookup over the physical network.
+        if (!trimmed.all { it in "0123456789abcdefABCDEF:." }) return false
+        return runCatching { java.net.InetAddress.getByName(trimmed) }
+            .getOrNull() is java.net.Inet6Address
+    }
+    val parts = trimmed.split('.')
+    return parts.size == 4 && parts.all { part ->
+        part.isNotEmpty() && part.length <= 3 && part.all(Char::isDigit) &&
+            (part.toIntOrNull() ?: -1) in 0..255
+    }
+}
+
 object SettingsStore {
     private const val PREFS = "netrust_settings"
     private const val KEY_DNS = "dns_server"
+    private const val KEY_PRIMARY_DNS = "primary_dns"
+    private const val KEY_SECONDARY_DNS = "secondary_dns"
     private const val KEY_MTU = "mtu"
     private const val KEY_BYPASS = "bypass_packages"
     private const val KEY_LOG_LEVEL = "log_level"
     private const val KEY_AUTO_RECONNECT = "auto_reconnect"
     const val DEFAULT_DNS = "1.1.1.1"
+    const val DEFAULT_DNS_SECONDARY = "8.8.8.8"
     const val DEFAULT_MTU = 1500
     const val MIN_MTU = 1280
     const val MAX_MTU = 1500
 
     fun load(context: Context): AppSettings {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        // Schema 1 stored one `dns_server`; migrate it into the primary slot
+        // and leave the secondary at its default.
+        val legacy = prefs.getString(KEY_DNS, null)?.trim().orEmpty()
+        val primary = prefs.getString(KEY_PRIMARY_DNS, null)?.trim()
+            ?.takeIf(::isDnsLiteral)
+            ?: legacy.takeIf(::isDnsLiteral)
+            ?: DEFAULT_DNS
+        val secondary = prefs.getString(KEY_SECONDARY_DNS, null)?.trim()
+            ?.takeIf(::isDnsLiteral)
+            ?: DEFAULT_DNS_SECONDARY
         return AppSettings(
-            dnsServer = prefs.getString(KEY_DNS, DEFAULT_DNS)
-                ?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_DNS,
+            primaryDns = primary,
+            secondaryDns = secondary,
             mtu = prefs.getInt(KEY_MTU, DEFAULT_MTU).coerceIn(MIN_MTU, MAX_MTU),
             bypassPackages = prefs.getStringSet(KEY_BYPASS, emptySet()).orEmpty(),
             logLevel = prefs.getString(KEY_LOG_LEVEL, "info") ?: "info",
@@ -607,9 +740,13 @@ object SettingsStore {
     }
 
     fun save(context: Context, settings: AppSettings) {
+        val primary = settings.primaryDns.trim().takeIf(::isDnsLiteral) ?: DEFAULT_DNS
+        val secondary = settings.secondaryDns.trim().takeIf(::isDnsLiteral) ?: DEFAULT_DNS_SECONDARY
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_DNS, settings.dnsServer.trim().ifEmpty { DEFAULT_DNS })
+            .putString(KEY_PRIMARY_DNS, primary)
+            .putString(KEY_SECONDARY_DNS, secondary)
+            .remove(KEY_DNS)
             .putInt(KEY_MTU, settings.mtu.coerceIn(MIN_MTU, MAX_MTU))
             .putStringSet(KEY_BYPASS, settings.bypassPackages)
             .putString(KEY_LOG_LEVEL, settings.logLevel)

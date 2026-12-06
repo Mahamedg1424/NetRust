@@ -171,7 +171,7 @@ UI  <--EngineEvent----  bounded mpsc (capacity 4096) <--  engine supervisor
   handshakes, carrying latency, timeout, or a short unreachable reason;
 - `HostCheckFinished { batch, result }` for a real HTTP HEAD response or a bounded error.
 
-`AppState` owns the rendered status, session totals, engine-smoothed rates, and bounded log ring.
+`AppState` owns the rendered status, session totals, smoothed rates, and bounded log ring.
 The engine never sends raw credentials, UUIDs, passwords, or full URIs.
 
 ### 2.6 Ownership and state
@@ -412,17 +412,21 @@ is the only non-Compose runtime dependency because UniFFI's Kotlin bindings use 
 native call layer.
 
 - `NetRustVpnService` is a foreground `VpnService`. It builds `VpnService.Builder` with
-  `10.0.0.2/32`, `0.0.0.0/0`, the persisted DNS/MTU (default `1.1.1.1`/1500), and
-  `addDisallowedApplication(packageName)` so its own sockets never enter the tunnel. Persisted
-  bypass apps are added as additional disallowed packages. The selected MTU is passed to
-  `startVpnWithMtu`, so the `tun` device buffer, tun2proxy MTU, and Android interface agree.
-  The original six-argument `startVpn` remains a compatibility wrapper that uses the engine
-  default MTU. When IPv6 leak blocking is disabled it adds `fd00::2/64`; it always adds a
-  `::/0` route so a dual-stack app cannot bypass the tunnel over IPv6. It detaches the
-  descriptor into `startVpnWithMtu`, implements `AndroidVpnHost.protectFd` as
-  `VpnService.protect`, forwards logs and stats to the UI state, shows a live speed
-  notification with a Disconnect action, and handles `onRevoke`. `MainActivity` requests VPN consent, notification permission, and the start/stop
-  intents. The service applies `SettingsStore` (DNS, MTU, bypass apps, auto-reconnect) on start.
+  `10.0.0.2/32`, `0.0.0.0/0`, the persisted primary/secondary DNS and MTU (defaults
+  `1.1.1.1`/`8.8.8.8`/1500), and `addDisallowedApplication(packageName)` so its own sockets
+  never enter the tunnel. Persisted bypass apps are added as additional disallowed packages.
+  The selected MTU and resolver pair are passed to `startVpnWithMtu`, so the `tun` device
+  buffer, tun2proxy MTU, and Android interface agree. The original six-argument `startVpn`
+  remains a compatibility wrapper that uses the default MTU and secondary resolver. When IPv6
+  leak blocking is disabled it adds `fd00::2/64`; it always adds a `::/0` route so a
+  dual-stack app cannot bypass the tunnel over IPv6. It detaches the descriptor into
+  `startVpnWithMtu`, implements `AndroidVpnHost.protectFd` as `VpnService.protect`, forwards
+  logs and stats to the UI state, and runs a one-second meter that polls the FFI cumulative
+  `trafficSnapshot()`, falls back to `TrafficStats` UID counters minus a start baseline when
+  the engine reports zero, applies a `0.65/0.35` EMA, and publishes live rates plus session
+  totals to Home and the speed notification. It also handles `onRevoke`. `MainActivity`
+  requests VPN consent, notification permission, and the start/stop intents. The service
+  applies `SettingsStore` (DNS pair, MTU, bypass apps, auto-reconnect) on start.
   Starts are strictly single-flight: duplicate consent-result `ACTION_START` deliveries for the
   same profile and policy are ignored, `Builder.establish()` and the `ParcelFileDescriptor`
   tracking happen atomically under the service lifecycle lock, and `detachFd` transfers the
@@ -434,11 +438,15 @@ native call layer.
 - Compose UI: five tabs (Home, Profiles, Routing, Logs, Settings). Profiles supports single or
   Base64 subscription import, batch parsing, and a field/raw-JSON edit dialog. Routing exposes
   each rule's pattern and add/edit/delete controls. Logs filters engine events by level and can
-  copy or clear them. Settings persists DNS, MTU (1280–1500), per-app bypass, log level, and
-  auto-reconnect. Home has the glowing circular power control, upload/download counters, active
-  profile selector, and a ping test; Profiles imports from the clipboard (`vless://`, `ss://`,
-  `trojan://`, `slipstream://`, and the other core parser schemes), lists latency badges, and
-  supports select/delete. `SavedProfile` exposes the ISO `countryCode` parsed from the saved
+  copy or clear them. Settings persists the primary/secondary DNS pair, MTU (1280–1500),
+  per-app bypass, log level, and auto-reconnect; DNS preset chips save immediately. Home has
+  the glowing circular power control, large live upload/download speed cards with tabular
+  digits and a `Total: …` subtitle, active profile selector, and a ping test; Profiles imports
+  from the clipboard (`vless://`, `ss://`, `trojan://`, `slipstream://`, and the other core
+  parser schemes), lists latency badges, and supports select/delete. The selected and
+  last-connected profile IDs are stored under `netrust_prefs`, so a cold start or Quick
+  Settings tile launch restores the last working profile, then falls back to the legacy
+  selection key and finally the first row. `SavedProfile` exposes the ISO `countryCode` parsed from the saved
   profile JSON, and cards prepend the native regional-indicator flag emoji (`🇫🇮`,
   `🇦🇹`, `🇩🇪`) whenever it is present. `meow://` is rejected with guidance because it is
   the transport library, not a core profile URI.
@@ -526,11 +534,11 @@ private key, and strict known-hosts verification. The separate tunnel page is no
 a reason to invent demo endpoints, and an existing file is loaded verbatim. It contains the page
 enum, profile list, selected profile/tunnel IDs, editor drafts,
 validation errors, persisted settings (including the optional sudo password, the loopback
-listener port, the TUN DNS server, the LAN/IPv6 routing switches, and the outbound rule list
-with its default action), the sudo prompt draft, the routing-rule editor draft and delete
-confirmation, pending connect/disconnect requests, live connection state, log filters,
-host-check form/results, and transient banners. It does not contain sockets, child handles, or runtime
-locks.
+listener port, the primary/secondary TUN DNS resolvers, the selected/last-connected profile IDs,
+the LAN/IPv6 routing switches, and the outbound rule list with its default action), the sudo
+prompt draft, the routing-rule editor draft and delete confirmation, pending connect/disconnect
+requests, live connection state, log filters, host-check form/results, and transient banners. It
+does not contain sockets, child handles, or runtime locks.
 
 ### 4.4 Engine command and event surface
 
@@ -543,8 +551,9 @@ EngineCommand
 ```
 
 `NetworkOptions` carries the connection's network choices — the validated loopback listener
-port, the TUN DNS server, `bypass_lan`, and `block_ipv6_in_tun` — snapshotted from `AppSettings`
-when the UI queues the command, so a settings edit never mutates a running connection.
+port, the primary/secondary TUN DNS resolvers, `bypass_lan`, and `block_ipv6_in_tun` — snapshotted
+from `AppSettings` when the UI queues the command, so a settings edit never mutates a running
+connection.
 `RoutingPolicy` is the same snapshot for the ordered routing rules: the list plus the fallback
 action captured when the attempt was queued, so editing rules never changes the policy of a live
 route. An empty list with the `ProxyAuto` default is a passthrough that installs no routing layer.
@@ -557,19 +566,24 @@ deltas, and sanitized log lines.
 
 Persisted JSON has a `schema_version` and is stored as two files in the platform config
 directory: `profiles.json` (profiles with their credentials; schema 2 adds persisted
-credentials and schema 1 still loads with empty credentials) and `settings.json` (schema 4,
+credentials and schema 1 still loads with empty credentials) and `settings.json` (schema 5,
 holding `save_sudo_password`, the optional plaintext sudo password,
-`auto_set_system_proxy`, `local_socks_port`, `tun_dns_server`, `bypass_lan`,
+`auto_set_system_proxy`, `local_socks_port`, `primary_dns`, `secondary_dns`,
+`selected_profile_id`, `last_connected_profile_id`, `bypass_lan`,
 `block_ipv6_in_tun`, `block_quic_udp`, `minimize_to_tray_on_close`, `connection_mode`, `auto_connect_on_startup`,
-`default_route_action`, and `routing_rules`; schemas 1-3 still load and every new field falls
+`default_route_action`, and `routing_rules`; schemas 1-4 still load and every new field falls
 back to its default: `minimize_to_tray_on_close = true`, `connection_mode = "proxy"`,
 `auto_connect_on_startup = false`, `default_route_action = "proxy_auto"`, an empty rule
-list, and `block_quic_udp = true`). Routing keys are additive inside schema 4, so a file written before they existed loads
-with no rules and keeps the dual-stack behaviour. `normalize()` drops rules whose pattern is
-blank or whose CIDR cannot be parsed, so a hand-edited typo can never widen a match.
-Settings are normalized on load: `local_socks_port` must be `1024..=65535` and
-`tun_dns_server` must parse as an IPv4 address, otherwise the defaults `10808` and `1.1.1.1`
-are used and the corrected values are written back on the next save. Writes are atomic: write
+list, and `block_quic_udp = true`). A schema 4 `tun_dns_server` value migrates into
+`primary_dns`; the secondary defaults to `8.8.8.8`. Routing keys are additive inside schema 4,
+so a file written before they existed loads with no rules and keeps the dual-stack behaviour.
+`normalize()` drops rules whose pattern is blank or whose CIDR cannot be parsed, so a
+hand-edited typo can never widen a match. Settings are normalized on load: `local_socks_port`
+must be `1024..=65535`, and both resolvers must parse as IPv4 or IPv6 literals, otherwise the
+defaults `10808`, `1.1.1.1`, and `8.8.8.8` are used and the corrected values are written back
+on the next save. The selected/last-connected IDs are only advisory; `restore_profiles`
+ignores an ID whose profile no longer exists and falls back to the last connected profile,
+then the first row. Writes are atomic: write
 a temporary file in the same directory, flush and sync it, then rename over the target. On Unix
 both files use mode 0600 and the directory uses 0700; readers repair permissions when possible.
 Windows permissions are restricted to the current user where the platform allows. A newer
@@ -827,10 +841,13 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
      `1024..=65535`, default `10808`), the `Bypass LAN ranges` switch (`bypass_lan`), and the
      `Block IPv6 leaks in TUN mode` switch (`block_ipv6_in_tun`), and the
      `Block QUIC (UDP 443) over TCP tunnels` switch (`block_quic_udp`, default on).
-  2. **DNS Configuration:** the TUN upstream DNS server (`tun_dns_server`, validated IPv4,
-     default `1.1.1.1`) with `1.1.1.1`, `8.8.8.8`, and `9.9.9.9` presets. The OS resolver is
-     pointed at the intercepted `198.18.0.1`; this value is the resolver that intercepted
-     queries are forwarded to over DNS-over-TCP through the tunnel.
+  2. **DNS Configuration:** the TUN primary and secondary upstream resolvers (`primary_dns` /
+     `secondary_dns`, validated IPv4 or IPv6, defaults `1.1.1.1` / `8.8.8.8`) with Cloudflare
+     (`1.1.1.1` / `1.0.0.1`), Google (`8.8.8.8` / `8.8.4.4`), Quad9 (`9.9.9.9` /
+     `149.112.112.112`), and AdGuard (`94.140.14.14` / `94.140.15.15`) preset pairs. The OS
+     resolver is pointed at the intercepted `198.18.0.1`; intercepted queries are forwarded to
+     the primary over DNS-over-TCP through the tunnel, and retried against the secondary when the
+     primary connection or exchange fails.
   3. **TUN Privileges (platform-specific):** on Linux, a save-password toggle, a masked password
      field, Save, Clear Saved Password, a `Saved` / `Not saved` badge, and the stdin-only security
      guidance; Save is disabled until the field holds a usable password and Clear is disabled
@@ -840,11 +857,11 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
   4. **App Behavior:** the `Minimize to tray when closing` switch
      (`minimize_to_tray_on_close`, default on) with a short explanation of tray **Quit** versus
      hiding the window, plus `Auto-connect to the first saved profile on startup`
-     (`auto_connect_on_startup`, default off). The selection itself is not persisted yet, so
-     startup connects to the first row of `profiles.json`; persisting the last selected profile
-     is a future schema addition. The routing mode used for that automatic connection is the
-     persisted `connection_mode`, and the Dashboard/tray toggles write it to `settings.json`
-     immediately.
+     (`auto_connect_on_startup`, default off). The selected profile and the last profile that
+     actually connected are persisted as `selected_profile_id` / `last_connected_profile_id`
+     in `settings.json`; startup restores the selected row, then the last connected row, then
+     the first profile. The routing mode used for that automatic connection is the persisted
+     `connection_mode`, and the Dashboard/tray toggles write it to `settings.json` immediately.
   5. **Local Storage:** the config directory path, the settings/profiles file paths, and the
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
@@ -985,7 +1002,10 @@ protocol.
   250 ms. A one-second four-bucket window divides by exact `Instant` elapsed time and applies a
   `0.4 * window + 0.6 * previous` EMA; idle directions snap to zero after one second. When the
   bounded event queue rejects a sample, its bytes are folded into the next delivered sample so
-  the session totals stay exact.
+  the session totals stay exact. The same atomics are exposed as a cumulative
+  `EngineHandle::traffic_snapshot()` / FFI `trafficSnapshot()` so a host can poll totals without
+  consuming every event; the desktop re-derives smoothed rates from monotonic deltas, and
+  Android polls once per second with a `TrafficStats` fallback.
 - The listener must be restartable without changing the configured port; if the port is taken,
   fail the start instead of silently choosing another port.
 - Bind only to `127.0.0.1`. Non-loopback binding is intentionally unimplemented.
@@ -994,7 +1014,8 @@ protocol.
   - **DNS interception.** A SOCKS5 CONNECT to the virtual DNS address (`198.18.0.1:53`) is
     answered in-process instead of opening a tunnel. tun2proxy relays every port-53 UDP flow as
     DNS-over-TCP there, and `tun_dns.rs` either suppresses a record type or forwards the message
-    to the configured upstream resolver over DNS-over-TCP through the tunnel. Answers are real
+    to the configured primary upstream resolver over DNS-over-TCP through the tunnel, retrying
+    the secondary resolver when the primary connection or exchange fails. Answers are real
     records; the fake-IP mapping that made a pinned rule dial `198.18.0.0/15` is gone. Forwarded
     answers are cached in-process in `dns_cache.rs` (`NOERROR` with answers, or `NXDOMAIN` for
     30 s): the cache is keyed by normalized `(qname, qtype, qclass)`, stores at most 2048
@@ -1134,13 +1155,14 @@ executable through sudo as a headless worker:
 ```text
 sudo -S -p "" <current_exe> --tun-worker --socks-port <local_port> --server-host <pinned_ipv4> \
     --bypass-ip <resolver_ipv4> [--bypass-ip <resolver_ipv4> ...] \
-    --dns-server <tun_dns_server> --bypass-lan <true|false> --block-ipv6 <true|false> \
+    --dns-server <primary_dns> --bypass-lan <true|false> --block-ipv6 <true|false> \
     --block-quic <true|false>
 ```
 
 Only non-secret routing choices travel in argv; the sudo password stays on stdin.
-`--dns-server` names the upstream resolver the in-process interceptor forwards to; the worker
-points the OS resolver at the intercepted `198.18.0.1` and logs that upstream.
+`--dns-server` names the primary upstream resolver for the worker's log line; the worker
+points the OS resolver at the intercepted `198.18.0.1`. The in-process interceptor in the
+engine owns the primary/secondary pair and performs the fallback.
 
 The password is written to the child's stdin followed by a newline; stdin then remains open as the
 lifecycle pipe. The worker prints exactly `TUN_READY` on stdout once routes, tun2proxy, and the DNS
@@ -1212,9 +1234,10 @@ A password is never passed in argv or written to a log.
   query enters the device instead of being delivered locally. The local listener recognizes that
   destination (`tun_dns.rs`) and answers in-process: `AAAA` for a `ProxyIpv4Only` rule and `A`
   for a `ProxyIpv6Only` rule are answered with an empty `NOERROR` (0 answers) so the browser uses
-  only the permitted family; every other query is forwarded over DNS-over-TCP to `tun_dns_server`
-  (default `1.1.1.1`, validated as an IPv4 address) **through the tunnel**, so answers are real
-  records and no lookup leaks. Under `ProxyAuto` both `A` and `AAAA` answers are relayed
+  only the permitted family; every other query is forwarded over DNS-over-TCP to `primary_dns`
+  (default `1.1.1.1`, validated as an IPv4 or IPv6 address) **through the tunnel**, retrying
+  `secondary_dns` (default `8.8.8.8`) when the primary connection or exchange fails, so answers
+  are real records and no lookup leaks. Under `ProxyAuto` both `A` and `AAAA` answers are relayed
   unchanged. Whether tun2proxy strips IPv6 records from relayed answers follows the leak-block
   switch: `ipv6_enabled(true)` when IPv6 is forwarded, `ipv6_enabled(false)` when it is
   blackholed. After the routes and bridge are up, best effort resolver

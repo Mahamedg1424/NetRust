@@ -311,7 +311,7 @@ pub struct WorkerOptions {
     /// the resolved server and drops duplicates, so this may repeat the server
     /// address.
     pub bypass_ips: Vec<Ipv4Addr>,
-    pub dns_server: Ipv4Addr,
+    pub dns_server: IpAddr,
     pub bypass_lan: bool,
     pub block_ipv6: bool,
     pub block_quic: bool,
@@ -321,8 +321,8 @@ pub struct WorkerOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TunOptions {
     pub socks_port: u16,
-    /// DNS server handed to the OS resolver while the tunnel is up.
-    pub dns_server: Ipv4Addr,
+    /// Primary upstream resolver the interceptor forwards to.
+    pub dns_server: IpAddr,
     /// Keep the private-range LAN bypass routes.
     pub bypass_lan: bool,
     /// Blackhole IPv6 into the TUN device.
@@ -336,7 +336,7 @@ impl Default for TunOptions {
     fn default() -> Self {
         Self {
             socks_port: crate::models::SOCKS5_PORT,
-            dns_server: DNS_ADDRESS,
+            dns_server: IpAddr::V4(DNS_ADDRESS),
             bypass_lan: true,
             block_ipv6: true,
             block_quic: true,
@@ -344,7 +344,7 @@ impl Default for TunOptions {
     }
 }
 
-/// Parse `--tun-worker --socks-port <port> --server-host <host> --dns-server <ipv4>
+/// Parse `--tun-worker --socks-port <port> --server-host <host> --dns-server <ip>
 /// --bypass-ip <ipv4>... --bypass-lan <bool> --block-ipv6 <bool>`.
 ///
 /// `Ok(None)` means the ordinary GUI should start. Arguments are only
@@ -419,7 +419,7 @@ where
                     .ok_or_else(|| String::from("--dns-server requires a value"))?;
                 dns_server = Some(
                     value
-                        .parse::<Ipv4Addr>()
+                        .parse::<IpAddr>()
                         .map_err(|_| format!("invalid --dns-server value: {value}"))?,
                 );
             }
@@ -490,7 +490,7 @@ where
         server_host: server_host
             .ok_or_else(|| String::from("--tun-worker requires --server-host"))?,
         bypass_ips,
-        dns_server: dns_server.unwrap_or(DNS_ADDRESS),
+        dns_server: dns_server.unwrap_or(IpAddr::V4(DNS_ADDRESS)),
         bypass_lan: bypass_lan.unwrap_or(true),
         block_ipv6: block_ipv6.unwrap_or(true),
         block_quic: block_quic.unwrap_or(true),

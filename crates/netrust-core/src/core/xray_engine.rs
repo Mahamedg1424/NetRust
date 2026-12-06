@@ -12,7 +12,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -303,9 +303,25 @@ impl std::error::Error for ConnectError {}
 /// that counts its own decrypted stream (SSH) reports `counts_traffic()` and
 /// updates the same atomics instead, so the dashboard never double-counts.
 #[derive(Default)]
-pub(crate) struct TrafficCounters {
+pub struct TrafficCounters {
     pub(crate) up: AtomicU64,
     pub(crate) down: AtomicU64,
+}
+
+impl TrafficCounters {
+    /// Cumulative `(uploaded, downloaded)` bytes for the current route.
+    pub fn snapshot(&self) -> (u64, u64) {
+        (
+            self.up.load(Ordering::Relaxed),
+            self.down.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Clear both counters when a new route starts.
+    pub fn reset(&self) {
+        self.up.store(0, Ordering::Relaxed);
+        self.down.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Byte stream returned by every outbound connector.
@@ -445,6 +461,7 @@ enum EngineCommand {
         routing: RoutingPolicy,
         sudo_password: Option<String>,
         dns_cache: Arc<DnsCache>,
+        traffic: Arc<TrafficCounters>,
     },
     Disconnect,
     Probe(ProbeRequest),
@@ -458,10 +475,20 @@ pub struct EngineHandle {
     thread: Option<std::thread::JoinHandle<()>>,
     /// Session-scoped DNS cache, flushed on stop and profile switches.
     dns_cache: Arc<DnsCache>,
+    /// Cumulative counters shared with the active route. Hosts that need a
+    /// pull-based snapshot (Android's one-second meter) hold this same `Arc`.
+    traffic: Arc<TrafficCounters>,
 }
 
 impl EngineHandle {
     pub fn spawn() -> Self {
+        Self::spawn_with_traffic(Arc::new(TrafficCounters::default()))
+    }
+
+    /// Spawn the engine with counters owned by the caller. The counters are
+    /// reset when each route starts and shared with the connector/relay, so a
+    /// host can poll them without receiving every traffic event.
+    pub fn spawn_with_traffic(traffic: Arc<TrafficCounters>) -> Self {
         let (command_tx, command_rx) = mpsc::channel(COMMAND_QUEUE_CAPACITY);
         let (event_tx, event_rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
         let event_tx = EventSender::new(event_tx);
@@ -500,6 +527,7 @@ impl EngineHandle {
             events: event_rx,
             thread,
             dns_cache: Arc::new(DnsCache::new(DNS_CACHE_CAPACITY)),
+            traffic,
         }
     }
 
@@ -520,9 +548,15 @@ impl EngineHandle {
                     routing,
                     sudo_password,
                     dns_cache: Arc::clone(&self.dns_cache),
+                    traffic: Arc::clone(&self.traffic),
                 })
                 .is_ok()
         })
+    }
+
+    /// Cumulative `(uploaded, downloaded)` bytes of the current or last route.
+    pub fn traffic_snapshot(&self) -> (u64, u64) {
+        self.traffic.snapshot()
     }
 
     pub fn disconnect(&self) -> bool {
@@ -1205,6 +1239,7 @@ async fn run_engine(
                         routing,
                         sudo_password,
                         dns_cache,
+                        traffic,
                     }) => {
                         probes.cancel_all().await;
                         if let Some(active) = active.take() {
@@ -1226,6 +1261,7 @@ async fn run_engine(
                                 routing,
                                 sudo_password,
                                 dns_cache,
+                                traffic,
                                 &task_events,
                             )
                             .await;
@@ -1392,6 +1428,7 @@ async fn prepare_route(
     routing: RoutingPolicy,
     sudo_password: Option<String>,
     dns_cache: Arc<DnsCache>,
+    traffic: Arc<TrafficCounters>,
     events: &EventSender,
 ) -> Result<PreparedRoute, PrepareError> {
     let original_summary = profile.summary();
@@ -1412,11 +1449,12 @@ async fn prepare_route(
             LogLevel::Info,
             "NETWORK",
             format!(
-                "TUN options: listener 127.0.0.1:{}, LAN bypass {}, IPv6 leak block {}, DNS {}.",
+                "TUN options: listener 127.0.0.1:{}, LAN bypass {}, IPv6 leak block {}, DNS {} / {}.",
                 network.local_port,
                 enabled_label(network.bypass_lan),
                 enabled_label(network.block_ipv6_in_tun),
-                network.tun_dns
+                network.tun_dns,
+                network.tun_dns_secondary
             ),
         );
     }
@@ -1489,7 +1527,9 @@ async fn prepare_route(
         }
         None => None,
     };
-    let traffic = Arc::new(TrafficCounters::default());
+    // A new route starts a new session meter even when the same host-owned
+    // counters are reused across reconnects.
+    traffic.reset();
     // The SSH routes and the Slipstream engine report into the UI log through
     // this sink; the label names the tunnel the message came from.
     let tunnel_log_target = match profile.protocol {
@@ -1642,6 +1682,7 @@ async fn prepare_route(
         dns: tun_server.map(|_| crate::core::tun_dns::DnsIntercept {
             address: crate::core::tun_mode::DNS_ADDRESS,
             upstream: network.tun_dns,
+            upstream_secondary: network.tun_dns_secondary,
             policy: routing.clone(),
             cache: Arc::clone(&dns_cache),
         }),

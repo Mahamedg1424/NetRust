@@ -17,7 +17,7 @@
 //!    locally then dialed a fake address, which the upstream could not reach
 //!    and the browser reported as `ERR_CONNECTION_CLOSED`.
 
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -49,9 +49,11 @@ const READ_CHUNK: usize = 4 * 1024;
 pub struct DnsIntercept {
     /// Interception endpoint reachable inside the TUN (`198.18.0.1:53`).
     pub address: Ipv4Addr,
-    /// Resolver the forwarded queries go to, reached over TCP through the
-    /// tunnel so the lookup never leaks to the physical network.
-    pub upstream: Ipv4Addr,
+    /// Primary resolver the forwarded queries go to, reached over TCP through
+    /// the tunnel so the lookup never leaks to the physical network.
+    pub upstream: IpAddr,
+    /// Fallback resolver tried when the primary connection or exchange fails.
+    pub upstream_secondary: IpAddr,
     /// Snapshot of the rules that decide which records are suppressed.
     pub policy: RoutingPolicy,
     /// Bounded TTL cache shared by every DNS connection of this session.
@@ -190,6 +192,7 @@ pub(crate) async fn serve_stream(
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = [0u8; READ_CHUNK];
     let mut upstream: Option<BoxedStream> = None;
+    let mut upstream_fallback: Option<BoxedStream> = None;
 
     loop {
         let Some(message) = read_frame(stream, &mut pending, &mut chunk)
@@ -236,7 +239,25 @@ pub(crate) async fn serve_stream(
             write_frame(stream, &response).await?;
             continue;
         }
-        match forward(&mut upstream, connector, intercept.upstream, &message).await {
+        let mut forwarded = forward(&mut upstream, connector, intercept.upstream, &message).await;
+        if forwarded.is_err() && intercept.upstream_secondary != intercept.upstream {
+            note(
+                events,
+                LogLevel::Debug,
+                format!(
+                    "Primary DNS resolver {} failed; retrying with {}.",
+                    intercept.upstream, intercept.upstream_secondary
+                ),
+            );
+            forwarded = forward(
+                &mut upstream_fallback,
+                connector,
+                intercept.upstream_secondary,
+                &message,
+            )
+            .await;
+        }
+        match forwarded {
             Ok(response) => {
                 // Cache only well-formed answers that match the question and
                 // carry a usable rcode/TTL; the first client gets the packet
@@ -271,7 +292,7 @@ pub(crate) async fn serve_stream(
 async fn forward(
     upstream: &mut Option<BoxedStream>,
     connector: &Arc<dyn OutboundConnector>,
-    resolver: Ipv4Addr,
+    resolver: IpAddr,
     message: &[u8],
 ) -> Result<Vec<u8>, String> {
     if upstream.is_none() {
@@ -522,7 +543,7 @@ mod tests {
         let response = forward(
             &mut upstream_stream,
             &upstream_connector,
-            Ipv4Addr::new(1, 1, 1, 1),
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
             &request,
         )
         .await

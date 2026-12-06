@@ -19,7 +19,7 @@ use crate::models::{AppSettings, ConnectionMode, Profile, RouteAction, RoutingRu
 const SCHEMA_VERSION: u32 = 2;
 const PROFILES_FILE: &str = "profiles.json";
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const SETTINGS_SCHEMA_VERSION: u32 = 4;
+const SETTINGS_SCHEMA_VERSION: u32 = 5;
 const SETTINGS_FILE: &str = "settings.json";
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 
@@ -50,7 +50,10 @@ struct SettingsDocument<'a> {
     saved_sudo_password: &'a str,
     auto_set_system_proxy: bool,
     local_socks_port: u16,
-    tun_dns_server: &'a str,
+    primary_dns: &'a str,
+    secondary_dns: &'a str,
+    selected_profile_id: Option<u64>,
+    last_connected_profile_id: Option<u64>,
     bypass_lan: bool,
     block_ipv6_in_tun: bool,
     block_quic_udp: bool,
@@ -74,8 +77,18 @@ struct LoadedSettings {
     auto_set_system_proxy: bool,
     #[serde(default)]
     local_socks_port: u16,
+    /// Legacy single-resolver key from schema 4 and older. Kept only so an old
+    /// `settings.json` migrates its primary resolver instead of resetting it.
     #[serde(default)]
     tun_dns_server: String,
+    #[serde(default)]
+    primary_dns: String,
+    #[serde(default)]
+    secondary_dns: String,
+    #[serde(default)]
+    selected_profile_id: Option<u64>,
+    #[serde(default)]
+    last_connected_profile_id: Option<u64>,
     #[serde(default = "default_bypass_lan")]
     bypass_lan: bool,
     #[serde(default = "default_block_ipv6_in_tun")]
@@ -234,11 +247,20 @@ fn load_settings_from(path: &Path) -> Result<Option<AppSettings>, String> {
         saved_sudo_password: loaded.saved_sudo_password,
         auto_set_system_proxy: loaded.auto_set_system_proxy,
         local_socks_port: loaded.local_socks_port,
-        tun_dns_server: if loaded.tun_dns_server.trim().is_empty() {
-            defaults.tun_dns_server
-        } else {
+        primary_dns: if !loaded.primary_dns.trim().is_empty() {
+            loaded.primary_dns
+        } else if !loaded.tun_dns_server.trim().is_empty() {
             loaded.tun_dns_server
+        } else {
+            defaults.primary_dns
         },
+        secondary_dns: if loaded.secondary_dns.trim().is_empty() {
+            defaults.secondary_dns
+        } else {
+            loaded.secondary_dns
+        },
+        selected_profile_id: loaded.selected_profile_id,
+        last_connected_profile_id: loaded.last_connected_profile_id,
         bypass_lan: loaded.bypass_lan,
         block_ipv6_in_tun: loaded.block_ipv6_in_tun,
         block_quic_udp: loaded.block_quic_udp,
@@ -279,7 +301,10 @@ fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<(), String> {
         },
         auto_set_system_proxy: settings.auto_set_system_proxy,
         local_socks_port: settings.listener_port(),
-        tun_dns_server: settings.tun_dns_server.as_str(),
+        primary_dns: settings.primary_dns.as_str(),
+        secondary_dns: settings.secondary_dns.as_str(),
+        selected_profile_id: settings.selected_profile_id,
+        last_connected_profile_id: settings.last_connected_profile_id,
         bypass_lan: settings.bypass_lan,
         block_ipv6_in_tun: settings.block_ipv6_in_tun,
         block_quic_udp: settings.block_quic_udp,
@@ -704,7 +729,10 @@ mod tests {
             saved_sudo_password: String::from("test-password"),
             auto_set_system_proxy: true,
             local_socks_port: 18080,
-            tun_dns_server: String::from("9.9.9.9"),
+            primary_dns: String::from("9.9.9.9"),
+            secondary_dns: String::from("149.112.112.112"),
+            selected_profile_id: Some(7),
+            last_connected_profile_id: Some(7),
             bypass_lan: false,
             block_ipv6_in_tun: false,
             minimize_to_tray_on_close: false,
@@ -715,9 +743,11 @@ mod tests {
         save_settings_to(&path, &settings).expect("settings save should work");
 
         let raw = fs::read_to_string(&path).expect("settings file should exist");
-        assert!(raw.contains("\"schema_version\": 4"));
+        assert!(raw.contains("\"schema_version\": 5"));
         assert!(raw.contains("\"local_socks_port\": 18080"));
-        assert!(raw.contains("\"tun_dns_server\": \"9.9.9.9\""));
+        assert!(raw.contains("\"primary_dns\": \"9.9.9.9\""));
+        assert!(raw.contains("\"secondary_dns\": \"149.112.112.112\""));
+        assert!(raw.contains("\"selected_profile_id\": 7"));
         assert!(raw.contains("\"minimize_to_tray_on_close\": false"));
         assert!(raw.contains("\"connection_mode\": \"tun\""));
         assert!(raw.contains("\"auto_connect_on_startup\": true"));
@@ -786,7 +816,11 @@ mod tests {
             .expect("settings file should exist");
         assert!(loaded.auto_set_system_proxy);
         assert_eq!(loaded.local_socks_port, crate::models::SOCKS5_PORT);
-        assert_eq!(loaded.tun_dns_server, crate::models::DEFAULT_TUN_DNS);
+        assert_eq!(loaded.primary_dns, crate::models::DEFAULT_TUN_DNS);
+        assert_eq!(
+            loaded.secondary_dns,
+            crate::models::DEFAULT_TUN_DNS_SECONDARY
+        );
         assert!(loaded.bypass_lan);
         assert!(loaded.block_ipv6_in_tun);
         assert!(loaded.minimize_to_tray_on_close);
@@ -808,7 +842,11 @@ mod tests {
             .expect("settings load should work")
             .expect("settings file should exist");
         assert_eq!(loaded.local_socks_port, crate::models::SOCKS5_PORT);
-        assert_eq!(loaded.tun_dns_server, crate::models::DEFAULT_TUN_DNS);
+        assert_eq!(loaded.primary_dns, crate::models::DEFAULT_TUN_DNS);
+        assert_eq!(
+            loaded.secondary_dns,
+            crate::models::DEFAULT_TUN_DNS_SECONDARY
+        );
         let _ = fs::remove_dir_all(parent);
     }
 
@@ -827,7 +865,14 @@ mod tests {
             .expect("schema 3 settings load should work")
             .expect("settings file should exist");
         assert_eq!(loaded.local_socks_port, 18080);
-        assert_eq!(loaded.tun_dns_server, "9.9.9.9");
+        assert_eq!(
+            loaded.primary_dns, "9.9.9.9",
+            "the legacy tun_dns_server key migrates to the primary resolver"
+        );
+        assert_eq!(
+            loaded.secondary_dns,
+            crate::models::DEFAULT_TUN_DNS_SECONDARY
+        );
         assert!(!loaded.bypass_lan && !loaded.block_ipv6_in_tun);
         assert_eq!(
             loaded.connection_mode,

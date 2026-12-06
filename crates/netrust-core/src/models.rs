@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
+use std::net::IpAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -30,8 +31,11 @@ pub fn is_supported_shadowsocks_method(method: &str) -> bool {
 }
 /// Lowest loopback listener port the settings page accepts.
 pub const MIN_LOCAL_PORT: u16 = 1024;
-/// Default TUN DNS server handed to the OS resolver while TUN is active.
+/// Default primary resolver used by the TUN DNS interceptor and the Android
+/// `VpnService.Builder`.
 pub const DEFAULT_TUN_DNS: &str = "1.1.1.1";
+/// Default fallback resolver used when the primary DNS server cannot answer.
+pub const DEFAULT_TUN_DNS_SECONDARY: &str = "8.8.8.8";
 /// Maximum in-flight steady-state RTT probes for one Test All batch.
 ///
 /// Four keeps a group finishing in a couple of waves while limiting how much
@@ -99,8 +103,17 @@ pub struct AppSettings {
     pub auto_set_system_proxy: bool,
     /// Loopback port for the mixed SOCKS5/HTTP listener (`10808` by default).
     pub local_socks_port: u16,
-    /// DNS server handed to the OS resolver while TUN mode is active.
-    pub tun_dns_server: String,
+    /// Primary resolver used by the TUN DNS interceptor and the Android
+    /// `VpnService.Builder` (`1.1.1.1` by default).
+    pub primary_dns: String,
+    /// Fallback resolver used when the primary resolver fails (`8.8.8.8` by
+    /// default).
+    pub secondary_dns: String,
+    /// Profile selected on the last run, restored on startup.
+    pub selected_profile_id: Option<u64>,
+    /// Last profile that actually reached the connected state. Used when the
+    /// selected profile was deleted or never selected.
+    pub last_connected_profile_id: Option<u64>,
     /// Keep the private-range LAN bypass routes while TUN mode is active.
     pub bypass_lan: bool,
     /// Blackhole IPv6 into the TUN device while TUN mode is active.
@@ -131,7 +144,10 @@ impl Default for AppSettings {
             saved_sudo_password: String::new(),
             auto_set_system_proxy: false,
             local_socks_port: SOCKS5_PORT,
-            tun_dns_server: String::from(DEFAULT_TUN_DNS),
+            primary_dns: String::from(DEFAULT_TUN_DNS),
+            secondary_dns: String::from(DEFAULT_TUN_DNS_SECONDARY),
+            selected_profile_id: None,
+            last_connected_profile_id: None,
             bypass_lan: true,
             block_ipv6_in_tun: true,
             block_quic_udp: true,
@@ -152,11 +168,9 @@ impl AppSettings {
         if !(MIN_LOCAL_PORT..=u16::MAX).contains(&self.local_socks_port) {
             self.local_socks_port = SOCKS5_PORT;
         }
-        let dns = self.tun_dns_server.trim();
-        match dns.parse::<std::net::Ipv4Addr>() {
-            Ok(address) => self.tun_dns_server = address.to_string(),
-            Err(_) => self.tun_dns_server = String::from(DEFAULT_TUN_DNS),
-        }
+        let (primary, secondary) = self.validated_dns_pair();
+        self.primary_dns = primary.to_string();
+        self.secondary_dns = secondary.to_string();
         self.normalize_routing_rules();
     }
 
@@ -196,16 +210,29 @@ impl AppSettings {
         }
     }
 
-    /// The validated TUN DNS server, even if the field was never normalized.
-    pub fn tun_dns(&self) -> std::net::Ipv4Addr {
-        self.tun_dns_server
+    /// The validated primary/secondary resolver pair, even if the fields were
+    /// never normalized. Invalid or blank values fall back to the defaults so
+    /// the engine and the Android builder always receive a usable pair.
+    pub fn validated_dns_pair(&self) -> (IpAddr, IpAddr) {
+        let primary = self
+            .primary_dns
             .trim()
-            .parse::<std::net::Ipv4Addr>()
+            .parse::<IpAddr>()
             .unwrap_or_else(|_| {
                 DEFAULT_TUN_DNS
-                    .parse::<std::net::Ipv4Addr>()
-                    .expect("default TUN DNS is a valid IPv4 address")
-            })
+                    .parse::<IpAddr>()
+                    .expect("default TUN DNS is a valid IP address")
+            });
+        let secondary = self
+            .secondary_dns
+            .trim()
+            .parse::<IpAddr>()
+            .unwrap_or_else(|_| {
+                DEFAULT_TUN_DNS_SECONDARY
+                    .parse::<IpAddr>()
+                    .expect("default secondary TUN DNS is a valid IP address")
+            });
+        (primary, secondary)
     }
 }
 
@@ -217,7 +244,10 @@ impl std::fmt::Debug for AppSettings {
             .field("saved_sudo_password", &Redacted)
             .field("auto_set_system_proxy", &self.auto_set_system_proxy)
             .field("local_socks_port", &self.local_socks_port)
-            .field("tun_dns_server", &self.tun_dns_server)
+            .field("primary_dns", &self.primary_dns)
+            .field("secondary_dns", &self.secondary_dns)
+            .field("selected_profile_id", &self.selected_profile_id)
+            .field("last_connected_profile_id", &self.last_connected_profile_id)
             .field("bypass_lan", &self.bypass_lan)
             .field("block_ipv6_in_tun", &self.block_ipv6_in_tun)
             .field("block_quic_udp", &self.block_quic_udp)
@@ -235,7 +265,11 @@ impl std::fmt::Debug for AppSettings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NetworkOptions {
     pub local_port: u16,
-    pub tun_dns: std::net::Ipv4Addr,
+    /// Primary resolver used by the TUN DNS interceptor and the Android
+    /// builder.
+    pub tun_dns: IpAddr,
+    /// Fallback resolver used when the primary resolver fails.
+    pub tun_dns_secondary: IpAddr,
     pub bypass_lan: bool,
     pub block_ipv6_in_tun: bool,
     /// Drop UDP port 443 while TUN runs over a TCP-only outbound.
@@ -244,9 +278,11 @@ pub struct NetworkOptions {
 
 impl NetworkOptions {
     pub fn from_settings(settings: &AppSettings) -> Self {
+        let (primary, secondary) = settings.validated_dns_pair();
         Self {
             local_port: settings.listener_port(),
-            tun_dns: settings.tun_dns(),
+            tun_dns: primary,
+            tun_dns_secondary: secondary,
             bypass_lan: settings.bypass_lan,
             block_ipv6_in_tun: settings.block_ipv6_in_tun,
             block_quic: settings.block_quic_udp,
@@ -1948,7 +1984,19 @@ impl AppState {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        self.selected_profile_id = profiles.first().map(|profile| profile.id);
+        // Prefer the last explicit selection, then the last profile that
+        // actually connected, and only then the first row. A stale ID from a
+        // deleted profile must never leave Home with no endpoint.
+        let preferred = [
+            self.settings.selected_profile_id,
+            self.settings.last_connected_profile_id,
+        ]
+        .into_iter()
+        .flatten()
+        .find(|id| profiles.iter().any(|profile| profile.id == *id))
+        .or_else(|| profiles.first().map(|profile| profile.id));
+        self.selected_profile_id = preferred;
+        self.settings.selected_profile_id = preferred;
         self.profiles = profiles;
         self.ping = PingState::default();
         self.ping_all = PingAllState::default();
@@ -1995,13 +2043,20 @@ impl AppState {
         Ok(())
     }
 
-    /// Set the TUN DNS server, accepting only an IPv4 address.
-    pub fn set_tun_dns_server(&mut self, value: &str) -> Result<(), String> {
-        let address = value
+    /// Set the primary and secondary resolvers, accepting IPv4 or IPv6
+    /// literals. Both are validated before either field changes so the saved
+    /// pair is always usable.
+    pub fn set_dns_servers(&mut self, primary: &str, secondary: &str) -> Result<(), String> {
+        let primary = primary
             .trim()
-            .parse::<std::net::Ipv4Addr>()
-            .map_err(|_| String::from("Enter a valid IPv4 DNS server, for example 1.1.1.1"))?;
-        self.settings.tun_dns_server = address.to_string();
+            .parse::<IpAddr>()
+            .map_err(|_| String::from("Enter a valid primary IPv4 or IPv6 address"))?;
+        let secondary = secondary
+            .trim()
+            .parse::<IpAddr>()
+            .map_err(|_| String::from("Enter a valid secondary IPv4 or IPv6 address"))?;
+        self.settings.primary_dns = primary.to_string();
+        self.settings.secondary_dns = secondary.to_string();
         Ok(())
     }
 
@@ -2286,6 +2341,7 @@ impl AppState {
         self.download_kbps = 0.0;
         self.pending_disconnect = false;
         self.running_profile_id = Some(profile.id);
+        self.settings.selected_profile_id = Some(profile.id);
         self.running_local_port = Some(request.network.local_port);
         self.pending_connect = Some(request);
         self.push_log(
@@ -2320,6 +2376,7 @@ impl AppState {
         }
         if self.profiles.iter().any(|profile| profile.id == id) {
             self.selected_profile_id = Some(id);
+            self.sync_selection_setting();
             // Moving away from a row aborts its in-flight single probe instead
             // of leaving the engine to finish a measurement the UI will drop.
             if self.ping.in_progress && self.ping.profile_id != Some(id) {
@@ -2351,6 +2408,19 @@ impl AppState {
         self.profile_revision = self.profile_revision.wrapping_add(1);
     }
 
+    /// Mirror the in-memory selection into the persisted settings and drop a
+    /// last-connected ID whose profile no longer exists.
+    fn sync_selection_setting(&mut self) {
+        self.settings.selected_profile_id = self.selected_profile_id;
+        if self
+            .settings
+            .last_connected_profile_id
+            .is_some_and(|id| !self.profiles.iter().any(|profile| profile.id == id))
+        {
+            self.settings.last_connected_profile_id = None;
+        }
+    }
+
     pub fn allocate_profile_id(&mut self) -> u64 {
         let id = self.next_profile_id;
         self.next_profile_id = self.next_profile_id.saturating_add(1);
@@ -2360,6 +2430,7 @@ impl AppState {
     pub fn save_profile(&mut self, profile: Profile, is_new: bool) {
         if is_new {
             self.selected_profile_id = Some(profile.id);
+            self.sync_selection_setting();
             self.push_log(
                 LogLevel::Success,
                 "PROFILES",
@@ -2399,6 +2470,7 @@ impl AppState {
         let group_name = profiles[0].group_name().to_owned();
         self.selected_profile_id = Some(profiles[0].id);
         self.profiles.extend(profiles);
+        self.sync_selection_setting();
         self.bump_profile_revision();
         self.push_log(
             LogLevel::Success,
@@ -2449,6 +2521,7 @@ impl AppState {
             self.selected_profile_id = self.profiles.first().map(|profile| profile.id);
             self.ping = PingState::default();
         }
+        self.sync_selection_setting();
         self.push_log(
             LogLevel::Warn,
             "PROFILES",
@@ -2648,6 +2721,7 @@ impl AppState {
         }
         if !imported.is_empty() {
             self.profiles.extend(imported);
+            self.sync_selection_setting();
             self.bump_profile_revision();
         }
         if summary.imported > 0 {
@@ -2794,6 +2868,7 @@ impl AppState {
             self.selected_profile_id = self.profiles.first().map(|profile| profile.id);
             self.ping = PingState::default();
         }
+        self.sync_selection_setting();
         self.push_log(
             LogLevel::Warn,
             "PROFILES",
@@ -3274,6 +3349,9 @@ impl AppState {
 
     pub fn mark_connected(&mut self) {
         self.status = ConnectionStatus::Connected;
+        if let Some(id) = self.running_profile_id {
+            self.settings.last_connected_profile_id = Some(id);
+        }
         self.connected_since = Some(Instant::now());
         self.last_traffic_at = Some(Instant::now());
         self.upload_kbps = 0.0;
@@ -3314,9 +3392,41 @@ impl AppState {
         }
         self.session_uploaded = self.session_uploaded.saturating_add(uploaded);
         self.session_downloaded = self.session_downloaded.saturating_add(downloaded);
-        self.upload_kbps = upload_kbps.max(0.0);
-        self.download_kbps = download_kbps.max(0.0);
-        self.last_traffic_at = Some(Instant::now());
+
+        // Derive the instantaneous rate from the monotonic sample interval
+        // instead of trusting a wall-clock cadence. The engine's deltas are
+        // cumulative since the last queued sample, so a dropped event widens
+        // the interval instead of losing bytes. A light EMA keeps the label
+        // readable without lagging a real burst by more than one tick.
+        let now = Instant::now();
+        let elapsed = self
+            .last_traffic_at
+            .map(|last| now.saturating_duration_since(last))
+            .unwrap_or_default();
+        let elapsed_secs = elapsed.as_secs_f64();
+        let (instant_up, instant_down) = if elapsed_secs >= 0.05 {
+            (
+                uploaded as f64 / elapsed_secs,
+                downloaded as f64 / elapsed_secs,
+            )
+        } else {
+            (
+                f64::from(upload_kbps) * 1024.0,
+                f64::from(download_kbps) * 1024.0,
+            )
+        };
+        let previous_up = f64::from(self.upload_kbps) * 1024.0;
+        let previous_down = f64::from(self.download_kbps) * 1024.0;
+        let smooth = |instant: f64, previous: f64| {
+            if previous > 0.0 && elapsed <= Duration::from_secs(2) {
+                0.65 * instant + 0.35 * previous
+            } else {
+                instant
+            }
+        };
+        self.upload_kbps = (smooth(instant_up, previous_up) / 1024.0).max(0.0) as f32;
+        self.download_kbps = (smooth(instant_down, previous_down) / 1024.0).max(0.0) as f32;
+        self.last_traffic_at = Some(now);
     }
 
     fn sample_traffic_history(&mut self, now: Instant) {
@@ -3405,6 +3515,63 @@ mod tests {
         assert!(profile.group.is_none());
         profile.set_group("   ");
         assert!(profile.group.is_none());
+    }
+
+    #[test]
+    fn dns_pair_normalizes_both_families_and_rejects_typos() {
+        let mut settings = AppSettings {
+            primary_dns: String::from(" 2606:4700:4700::1111 "),
+            secondary_dns: String::from(" 8.8.4.4 "),
+            ..AppSettings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.primary_dns, "2606:4700:4700::1111");
+        assert_eq!(settings.secondary_dns, "8.8.4.4");
+
+        settings.primary_dns = String::from("not-an-ip");
+        settings.secondary_dns = String::new();
+        settings.normalize();
+        assert_eq!(settings.primary_dns, DEFAULT_TUN_DNS);
+        assert_eq!(settings.secondary_dns, DEFAULT_TUN_DNS_SECONDARY);
+        assert_eq!(
+            settings.validated_dns_pair(),
+            (
+                DEFAULT_TUN_DNS.parse::<IpAddr>().expect("default primary"),
+                DEFAULT_TUN_DNS_SECONDARY
+                    .parse::<IpAddr>()
+                    .expect("default secondary")
+            )
+        );
+    }
+
+    #[test]
+    fn restore_profiles_prefers_selected_then_last_connected_then_first() {
+        let profiles = || {
+            vec![
+                Profile::new(1, Protocol::Vless, "One", "one.example.com", 443),
+                Profile::new(7, Protocol::Vless, "Seven", "seven.example.com", 443),
+                Profile::new(9, Protocol::Vless, "Nine", "nine.example.com", 443),
+            ]
+        };
+
+        let mut state = AppState::new();
+        state.settings.selected_profile_id = Some(9);
+        state.settings.last_connected_profile_id = Some(7);
+        state.restore_profiles(profiles());
+        assert_eq!(state.selected_profile_id, Some(9));
+        assert_eq!(state.settings.selected_profile_id, Some(9));
+
+        let mut state = AppState::new();
+        state.settings.selected_profile_id = Some(99);
+        state.settings.last_connected_profile_id = Some(7);
+        state.restore_profiles(profiles());
+        assert_eq!(state.selected_profile_id, Some(7));
+
+        let mut state = AppState::new();
+        state.settings.selected_profile_id = Some(99);
+        state.settings.last_connected_profile_id = Some(98);
+        state.restore_profiles(profiles());
+        assert_eq!(state.selected_profile_id, Some(1));
     }
 
     #[test]

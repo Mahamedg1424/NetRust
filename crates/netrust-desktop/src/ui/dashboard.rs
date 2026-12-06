@@ -469,8 +469,9 @@ fn routing_column(ui: &mut Ui, state: &mut AppState) {
                 ui,
                 "DNS",
                 &format!(
-                    "{} · IPv6 {}",
-                    state.settings.tun_dns_server,
+                    "{} / {} · IPv6 {}",
+                    state.settings.primary_dns,
+                    state.settings.secondary_dns,
                     if state.settings.block_ipv6_in_tun {
                         "blocked"
                     } else {

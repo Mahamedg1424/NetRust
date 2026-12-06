@@ -48,6 +48,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -314,14 +315,16 @@ private fun StatsRow(snapshot: VpnSnapshot) {
             modifier = Modifier.weight(1f),
             label = "UPLOAD",
             arrow = "↑",
-            value = ltr(humanBytes(snapshot.bytesUp)),
+            speed = humanRate(snapshot.uploadBytesPerSecond),
+            total = "Total: ${humanBytes(snapshot.bytesUp)}",
             accent = NetRustBlue,
         )
         StatCard(
             modifier = Modifier.weight(1f),
             label = "DOWNLOAD",
             arrow = "↓",
-            value = ltr(humanBytes(snapshot.bytesDown)),
+            speed = humanRate(snapshot.downloadBytesPerSecond),
+            total = "Total: ${humanBytes(snapshot.bytesDown)}",
             accent = NetRustOrange,
         )
     }
@@ -332,7 +335,8 @@ private fun StatCard(
     modifier: Modifier,
     label: String,
     arrow: String,
-    value: String,
+    speed: String,
+    total: String,
     accent: Color,
 ) {
     Surface(color = NetRustSurface, shape = RoundedCornerShape(18.dp), modifier = modifier) {
@@ -343,7 +347,23 @@ private fun StatCard(
                 Text(label, fontSize = 10.sp, letterSpacing = 1.2.sp, color = NetRustMuted)
             }
             Spacer(Modifier.height(8.dp))
-            Text(value, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+            Text(
+                text = ltr(speed),
+                style = TextStyle(
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFeatureSettings = "tnum",
+                ),
+                maxLines = 1,
+                softWrap = false,
+            )
+            Text(
+                text = ltr(total),
+                fontSize = 10.sp,
+                color = NetRustMuted,
+                maxLines = 1,
+                softWrap = false,
+            )
         }
     }
 }

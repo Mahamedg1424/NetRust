@@ -2737,7 +2737,8 @@ mod tests {
         let relay = RelayPolicy {
             dns: Some(DnsIntercept {
                 address: Ipv4Addr::new(198, 18, 0, 1),
-                upstream: Ipv4Addr::LOCALHOST,
+                upstream: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                upstream_secondary: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 policy,
                 cache: Arc::new(crate::core::dns_cache::DnsCache::new(8)),
             }),

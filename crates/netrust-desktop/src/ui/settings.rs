@@ -14,8 +14,13 @@ use crate::ui::{
     text_input,
 };
 
-/// Quick-pick resolvers offered next to the TUN DNS field.
-const DNS_PRESETS: [&str; 3] = ["1.1.1.1", "8.8.8.8", "9.9.9.9"];
+/// Quick-pick resolver pairs offered next to the TUN DNS fields.
+const DNS_PRESETS: [(&str, &str, &str); 4] = [
+    ("Cloudflare", "1.1.1.1", "1.0.0.1"),
+    ("Google", "8.8.8.8", "8.8.4.4"),
+    ("Quad9", "9.9.9.9", "149.112.112.112"),
+    ("AdGuard", "94.140.14.14", "94.140.15.15"),
+];
 
 pub fn show(ui: &mut Ui, state: &mut AppState) {
     page_heading_with_icon(
@@ -168,89 +173,127 @@ fn dns_card(ui: &mut Ui, state: &mut AppState) {
     card(ui, |ui| {
         card_header(ui, MAGNIFYING_GLASS, "DNS CONFIGURATION", None);
         ui.label(
-            RichText::new("TUN DNS server")
+            RichText::new("TUN DNS resolvers")
                 .size(15.0)
                 .strong()
                 .color(TEXT),
         );
         ui.label(
             RichText::new(
-                "Handed to the OS resolver while TUN mode is active. Queries travel through the tunnel, so no lookup leaks around it.",
+                "The primary resolver answers every lookup through the tunnel. The secondary is tried when the primary fails. No lookup leaks around the tunnel.",
             )
             .size(11.0)
             .color(MUTED),
         );
         ui.add_space(10.0);
 
-        let draft_id = Id::unique("settings_dns_draft");
-        let mut draft = ui
-            .data_mut(|data| data.get_temp::<String>(draft_id))
-            .unwrap_or_else(|| state.settings.tun_dns_server.clone());
+        let primary_id = Id::unique("settings_dns_primary_draft");
+        let secondary_id = Id::unique("settings_dns_secondary_draft");
+        let mut primary = ui
+            .data_mut(|data| data.get_temp::<String>(primary_id))
+            .unwrap_or_else(|| state.settings.primary_dns.clone());
+        let mut secondary = ui
+            .data_mut(|data| data.get_temp::<String>(secondary_id))
+            .unwrap_or_else(|| state.settings.secondary_dns.clone());
+        let mut commit = false;
         ui.horizontal(|ui| {
-            field_label(ui, "DNS SERVER");
+            field_label(ui, "PRIMARY");
             ui.add_space(8.0);
             let response = ui
                 .allocate_ui_with_layout(
-                    vec2(190.0, 32.0),
+                    vec2(150.0, 32.0),
                     Layout::left_to_right(Align::Center),
-                    |ui| text_input(ui, &mut draft, "1.1.1.1"),
+                    |ui| text_input(ui, &mut primary, "1.1.1.1"),
                 )
                 .inner;
-            // Enter only commits while the field itself has focus.
-            let commit =
+            commit |=
                 response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            if secondary_button(ui, icon_text(CHECK, "Apply")).clicked() || commit {
-                match state.set_tun_dns_server(&draft) {
-                    Ok(()) => {
-                        draft = state.settings.tun_dns_server.clone();
-                        if persist_settings(state) {
-                            state.notify(ToastKind::Success, "TUN DNS server saved");
-                        }
-                    }
-                    Err(error) => state.notify(ToastKind::Warning, error),
-                }
+            ui.add_space(12.0);
+            field_label(ui, "SECONDARY");
+            ui.add_space(8.0);
+            let response = ui
+                .allocate_ui_with_layout(
+                    vec2(150.0, 32.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| text_input(ui, &mut secondary, "8.8.8.8"),
+                )
+                .inner;
+            commit |=
+                response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            ui.add_space(8.0);
+            if secondary_button(ui, icon_text(CHECK, "Apply")).clicked() {
+                commit = true;
             }
         });
+        if commit {
+            match state.set_dns_servers(&primary, &secondary) {
+                Ok(()) => {
+                    primary = state.settings.primary_dns.clone();
+                    secondary = state.settings.secondary_dns.clone();
+                    if persist_settings(state) {
+                        state.notify(ToastKind::Success, "DNS resolvers saved");
+                    }
+                }
+                Err(error) => state.notify(ToastKind::Warning, error),
+            }
+        }
         ui.add_space(8.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             field_label(ui, "PRESETS");
             ui.add_space(8.0);
-            for preset in DNS_PRESETS {
-                let selected = state.settings.tun_dns_server == preset;
+            for (name, preset_primary, preset_secondary) in DNS_PRESETS {
+                let selected = state.settings.primary_dns == preset_primary
+                    && state.settings.secondary_dns == preset_secondary;
                 let color = if selected { ACCENT_BRIGHT } else { MUTED };
                 let button = ui.add(
-                    egui::Button::new(RichText::new(preset).monospace().size(10.5).color(color))
-                        .fill(if selected {
-                            ACCENT_BRIGHT.gamma_multiply(0.14)
+                    egui::Button::new(
+                        RichText::new(format!("{name} {preset_primary}"))
+                            .monospace()
+                            .size(10.5)
+                            .color(color),
+                    )
+                    .fill(if selected {
+                        ACCENT_BRIGHT.gamma_multiply(0.14)
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if selected {
+                            ACCENT_BRIGHT.gamma_multiply(0.4)
                         } else {
-                            Color32::TRANSPARENT
-                        })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if selected {
-                                ACCENT_BRIGHT.gamma_multiply(0.4)
-                            } else {
-                                BORDER
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(6))
-                        .min_size(vec2(76.0, 26.0)),
+                            BORDER
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(vec2(96.0, 26.0)),
                 );
-                if button.clicked() && state.set_tun_dns_server(preset).is_ok() {
-                    draft = preset.to_owned();
+                if button
+                    .on_hover_text(format!("{preset_primary} / {preset_secondary}"))
+                    .clicked()
+                    && state
+                        .set_dns_servers(preset_primary, preset_secondary)
+                        .is_ok()
+                {
+                    primary = preset_primary.to_owned();
+                    secondary = preset_secondary.to_owned();
                     if persist_settings(state) {
-                        state.notify(ToastKind::Success, "TUN DNS server saved");
+                        state.notify(ToastKind::Success, "DNS resolvers saved");
                     }
                 }
             }
         });
-        ui.data_mut(|data| data.insert_temp(draft_id, draft));
+        ui.data_mut(|data| data.insert_temp(primary_id, primary));
+        ui.data_mut(|data| data.insert_temp(secondary_id, secondary));
         ui.add_space(6.0);
         ui.label(
-            RichText::new(format!("Active server: {}", state.settings.tun_dns_server))
-                .monospace()
-                .size(10.0)
-                .color(CYAN),
+            RichText::new(format!(
+                "Active resolvers: {} / {}",
+                state.settings.primary_dns, state.settings.secondary_dns
+            ))
+            .monospace()
+            .size(10.0)
+            .color(CYAN),
         );
     });
 }
