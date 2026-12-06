@@ -12,6 +12,7 @@ use slipstream_ffi::picoquic::{
     picoquic_stop_sending, picoquic_stream_data_consumed,
 };
 use slipstream_ffi::{abort_stream_bidi, SLIPSTREAM_FILE_CANCEL_ERROR, SLIPSTREAM_INTERNAL_ERROR};
+use socket2::SockRef;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,7 +25,20 @@ use tracing::{debug, error, info, warn};
 const STREAM_READ_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_TCP_RCVBUF_BYTES: usize = 256 * 1024;
 const CLIENT_WRITE_COALESCE_DEFAULT_BYTES: usize = 256 * 1024;
+/// Loopback sockets need enough buffer to absorb a multi-megabit download
+/// burst while the local relay is between `read` calls. Without this an
+/// application that briefly stops reading makes the writer see EPIPE and the
+/// whole QUIC stream is reset.
+const LOOPBACK_SOCKET_BUFFER_BYTES: usize = 256 * 1024;
 static INVARIANT_REPORTER: InvariantReporter = InvariantReporter::new(1_000_000);
+
+/// Apply low-latency, high-buffer settings to one accepted loopback stream.
+pub(super) fn tune_loopback_stream(stream: &TokioTcpStream) {
+    let _ = stream.set_nodelay(true);
+    let socket = SockRef::from(stream);
+    let _ = socket.set_recv_buffer_size(LOOPBACK_SOCKET_BUFFER_BYTES);
+    let _ = socket.set_send_buffer_size(LOOPBACK_SOCKET_BUFFER_BYTES);
+}
 
 pub(crate) struct ClientState {
     ready: bool,
@@ -97,7 +111,7 @@ pub(crate) struct ClientBacklogSummary {
 }
 
 pub(crate) mod acceptor {
-    use super::Command;
+    use super::{tune_loopback_stream, Command};
     use slipstream_ffi::picoquic::{picoquic_cnx_t, slipstream_get_max_streams_bidir_remote};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -324,7 +338,7 @@ pub(crate) mod acceptor {
                         drop(stream);
                         return true;
                     };
-                    let _ = stream.set_nodelay(true);
+                    tune_loopback_stream(&stream);
                     if command_tx
                         .send(Command::NewStream {
                             stream,
@@ -1253,7 +1267,7 @@ pub(crate) fn handle_command(
                 drop(stream);
                 return;
             }
-            let _ = stream.set_nodelay(true);
+            tune_loopback_stream(&stream);
             #[cfg(test)]
             let forced_failure = test_hooks::take_mark_active_stream_failure();
             #[cfg(not(test))]

@@ -1363,7 +1363,7 @@ async fn prepare_route(
     }
 
     let mut profile = profile;
-    let tun_server = if mode == ConnectionMode::Tun {
+    let (tun_server, tun_bypass_ips) = if mode == ConnectionMode::Tun {
         log(
             events,
             LogLevel::Info,
@@ -1389,10 +1389,15 @@ async fn prepare_route(
                 profile.address
             ),
         );
+        let bypass_ips = if profile.protocol.is_slipstream() {
+            tun_mode::bypass_ipv4_addresses(server_ip, &profile.slipstream_resolvers)
+        } else {
+            vec![server_ip]
+        };
         profile = tun_mode::pin_server_ip(&profile, server_ip);
-        Some(server_ip)
+        (Some(server_ip), bypass_ips)
     } else {
-        None
+        (None, Vec::new())
     };
 
     let outbound_bind = match tun_server {
@@ -1594,11 +1599,17 @@ async fn prepare_route(
                 log(events, LogLevel::Error, "TUN", message.clone());
                 return Err(PrepareError::Failed(message));
             };
-            tun_mode::start_privileged_worker(server_ip, tun_options(network), password, sink)
-                .await
-                .map(tun_mode::TunSession::Privileged)
+            tun_mode::start_privileged_worker(
+                server_ip,
+                &tun_bypass_ips,
+                tun_options(network),
+                password,
+                sink,
+            )
+            .await
+            .map(tun_mode::TunSession::Privileged)
         } else {
-            tun_mode::start(server_ip, tun_options(network), sink)
+            tun_mode::start(server_ip, &tun_bypass_ips, tun_options(network), sink)
                 .await
                 .map(tun_mode::TunSession::Direct)
                 .map_err(tun_mode::TunWorkerError::Failed)

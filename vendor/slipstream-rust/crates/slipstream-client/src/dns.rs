@@ -11,7 +11,6 @@ mod response;
 // smaller constants.
 pub(crate) const CLIENT_PACKET_LOOP_SEND_MAX: usize = 16;
 pub(crate) const CLIENT_PACKET_LOOP_RECV_MAX: usize = 24;
-pub(crate) const CLIENT_MAX_POLL_BURST: usize = 32;
 
 pub(crate) use debug::maybe_report_debug;
 pub(crate) use path::{add_paths, refresh_resolver_path, resolver_mode_to_c};

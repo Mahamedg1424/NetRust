@@ -4,7 +4,7 @@ use slipstream_dns::{build_qname, encode_query, QueryParams, CLASS_IN, RR_TXT};
 use slipstream_ffi::picoquic::{
     picoquic_cnx_t, picoquic_current_time, picoquic_prepare_packet_ex, slipstream_request_poll,
 };
-use slipstream_ffi::{ClientConfig, ResolverMode};
+use slipstream_ffi::ClientConfig;
 use std::collections::HashMap;
 use tokio::net::UdpSocket as TokioUdpSocket;
 use tracing::warn;
@@ -12,22 +12,28 @@ use tracing::warn;
 use super::path::refresh_resolver_path;
 use super::resolver::{sockaddr_storage_to_socket_addr, ResolverState, SocketFamily};
 
-const AUTHORITATIVE_POLL_TIMEOUT_US: u64 = 5_000_000;
+// A DNS round trip on a slow mobile link is well under one second. Two
+// seconds is late enough to avoid counting a merely slow response as loss and
+// early enough that AIMD can react before a rate-limited resolver hides the
+// path for the whole idle timeout.
+const DNS_QUERY_TIMEOUT_US: u64 = 2_000_000;
 
-pub(crate) fn expire_inflight_polls(inflight_poll_ids: &mut HashMap<u16, u64>, now: u64) {
+/// Remove queries older than the DNS timeout and report how many were lost.
+pub(crate) fn expire_inflight_polls(inflight_poll_ids: &mut HashMap<u16, u64>, now: u64) -> usize {
     if inflight_poll_ids.is_empty() {
-        return;
+        return 0;
     }
-    let expire_before = now.saturating_sub(AUTHORITATIVE_POLL_TIMEOUT_US);
+    let expire_before = now.saturating_sub(DNS_QUERY_TIMEOUT_US);
     let mut expired = Vec::new();
     for (id, sent_at) in inflight_poll_ids.iter() {
         if *sent_at <= expire_before {
             expired.push(*id);
         }
     }
-    for id in expired {
-        inflight_poll_ids.remove(&id);
+    for id in &expired {
+        inflight_poll_ids.remove(id);
     }
+    expired.len()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -46,6 +52,15 @@ pub(crate) async fn send_poll_queries(
     }
     let mut remaining_count = *remaining;
     *remaining = 0;
+    // The AIMD window is the hard ceiling for queries in flight on this path.
+    // Leave the rest as demand and send it when responses free capacity.
+    let allowance = resolver
+        .dns_window
+        .available(resolver.inflight_poll_ids.len());
+    if remaining_count > allowance {
+        *remaining = remaining_count - allowance;
+        remaining_count = allowance;
+    }
 
     while remaining_count > 0 {
         let current_time = unsafe { picoquic_current_time() };
@@ -79,11 +94,11 @@ pub(crate) async fn send_poll_queries(
                 "Failed preparing poll packet ret={}; keeping the client alive",
                 ret
             );
-            *remaining = remaining_count;
+            *remaining = (*remaining).saturating_add(remaining_count);
             break;
         }
         if send_length == 0 || addr_to.ss_family == 0 {
-            *remaining = remaining_count;
+            *remaining = (*remaining).saturating_add(remaining_count);
             break;
         }
 
@@ -115,14 +130,12 @@ pub(crate) async fn send_poll_queries(
         if let Err(err) = udp.send_to(&packet, dest).await {
             if is_transient_udp_error(&err) {
                 remaining_count = remaining_count.saturating_add(1);
-                *remaining = remaining_count;
+                *remaining = (*remaining).saturating_add(remaining_count);
                 break;
             }
             return Err(ClientError::new(err.to_string()));
         }
-        if resolver.mode == ResolverMode::Authoritative {
-            resolver.inflight_poll_ids.insert(poll_id, current_time);
-        }
+        resolver.inflight_poll_ids.insert(poll_id, current_time);
     }
 
     Ok(())

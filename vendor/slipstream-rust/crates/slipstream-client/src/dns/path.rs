@@ -7,7 +7,7 @@ use slipstream_ffi::picoquic::{
 use slipstream_ffi::ResolverMode;
 use tracing::{info, warn};
 
-use super::resolver::{reset_resolver_path, ResolverState};
+use super::resolver::{reset_resolver_path, ResolverState, PATH_RECOVERY_MISSES};
 
 const PATH_PROBE_INITIAL_DELAY_US: u64 = 250_000;
 const PATH_PROBE_MAX_DELAY_US: u64 = 10_000_000;
@@ -24,6 +24,7 @@ pub(crate) fn refresh_resolver_path(
         let path_id = unsafe { slipstream_get_path_id_from_unique(cnx, unique_path_id) };
         if path_id >= 0 {
             resolver.added = true;
+            resolver.path_failures = 0;
             if resolver.path_id != path_id {
                 resolver.path_id = path_id;
             }
@@ -34,6 +35,14 @@ pub(crate) fn refresh_resolver_path(
     let peer = &resolver.storage as *const _ as *const slipstream_ffi::sockaddr;
     let path_id = unsafe { slipstream_find_path_id_by_addr(cnx, peer) };
     if path_id < 0 {
+        // A promotion or packet reordering can hide the path for one or two
+        // loop iterations. Do not declare it dead and restart the resolver
+        // state on the first miss: rate-limited resolvers recover quickly, and
+        // a premature reset throws away active streams.
+        resolver.path_failures = resolver.path_failures.saturating_add(1);
+        if resolver.added && resolver.path_failures < PATH_RECOVERY_MISSES {
+            return false;
+        }
         if resolver.added || resolver.path_id >= 0 {
             reset_resolver_path(resolver);
         }
@@ -41,6 +50,7 @@ pub(crate) fn refresh_resolver_path(
     }
 
     resolver.added = true;
+    resolver.path_failures = 0;
     if resolver.path_id != path_id {
         resolver.path_id = path_id;
     }
@@ -102,6 +112,9 @@ pub(crate) fn add_paths(
         };
         if ret == 0 && path_id >= 0 {
             resolver.added = true;
+            resolver.path_failures = 0;
+            resolver.probe_attempts = 0;
+            resolver.next_probe_at = 0;
             resolver.path_id = path_id;
             info!("Added path {}", resolver.addr);
             continue;

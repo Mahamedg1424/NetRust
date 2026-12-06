@@ -5,6 +5,68 @@ const PACING_GAIN_BASE: f64 = 1.0;
 const PACING_GAIN_PROBE: f64 = 1.25;
 const PACING_GAIN_EPSILON: f64 = 0.05;
 
+/// DNS query window used before any response or loss has been observed.
+pub(crate) const DNS_AIMD_INITIAL_WINDOW: usize = 8;
+/// Never stop polling entirely: two queries keep the resolver path warm.
+pub(crate) const DNS_AIMD_MIN_WINDOW: usize = 2;
+/// Cap burst-driven growth so a fast resolver is not flooded either.
+pub(crate) const DNS_AIMD_MAX_WINDOW: usize = 32;
+
+/// Additive-increase / multiplicative-decrease window for poll queries that
+/// are in flight on one resolver path.
+///
+/// A recursive resolver rate-limits when it sees too many simultaneous
+/// queries. Growing by one query per window of clean responses is deliberately
+/// gentle; halving on a timeout backs off in one step. The window is also the
+/// hard ceiling for response-triggered follow-up polls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DnsAimdWindow {
+    window: usize,
+    responses_since_increase: usize,
+}
+
+impl Default for DnsAimdWindow {
+    fn default() -> Self {
+        Self {
+            window: DNS_AIMD_INITIAL_WINDOW,
+            responses_since_increase: 0,
+        }
+    }
+}
+
+impl DnsAimdWindow {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn window(self) -> usize {
+        self.window
+    }
+
+    /// Record one clean DNS response and grow the window by one query after a
+    /// full window of successes (roughly one additive increase per RTT).
+    pub(crate) fn on_response(&mut self) -> usize {
+        self.responses_since_increase = self.responses_since_increase.saturating_add(1);
+        if self.responses_since_increase >= self.window {
+            self.responses_since_increase = 0;
+            self.window = (self.window + 1).min(DNS_AIMD_MAX_WINDOW);
+        }
+        self.window
+    }
+
+    /// Halve the window after a timeout or path loss, never below the floor.
+    pub(crate) fn on_loss(&mut self) -> usize {
+        self.responses_since_increase = 0;
+        self.window = (self.window / 2).max(DNS_AIMD_MIN_WINDOW);
+        self.window
+    }
+
+    /// Queries this path may still send before it reaches the window.
+    pub(crate) fn available(self, in_flight: usize) -> usize {
+        self.window.saturating_sub(in_flight)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct PacingBudgetSnapshot {
     pub(crate) pacing_rate: u64,
@@ -99,5 +161,45 @@ pub(crate) fn inflight_packet_estimate(bytes_in_transit: u64, mtu: u32) -> usize
         usize::MAX
     } else {
         packets as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aimd_grows_additively_per_window_of_responses() {
+        let mut window = DnsAimdWindow::new();
+        assert_eq!(window.window(), DNS_AIMD_INITIAL_WINDOW);
+        for _ in 1..DNS_AIMD_INITIAL_WINDOW {
+            assert_eq!(window.on_response(), DNS_AIMD_INITIAL_WINDOW);
+        }
+        assert_eq!(window.on_response(), DNS_AIMD_INITIAL_WINDOW + 1);
+        assert_eq!(window.window(), DNS_AIMD_INITIAL_WINDOW + 1);
+    }
+
+    #[test]
+    fn aimd_halves_on_loss_and_respects_the_floor() {
+        let mut window = DnsAimdWindow::new();
+        assert_eq!(window.on_loss(), DNS_AIMD_INITIAL_WINDOW / 2);
+        while window.window() > DNS_AIMD_MIN_WINDOW {
+            window.on_loss();
+        }
+        assert_eq!(window.on_loss(), DNS_AIMD_MIN_WINDOW);
+        assert_eq!(window.on_loss(), DNS_AIMD_MIN_WINDOW);
+    }
+
+    #[test]
+    fn aimd_never_exceeds_the_maximum_and_counts_available_capacity() {
+        let mut window = DnsAimdWindow::new();
+        for _ in 0..(DNS_AIMD_MAX_WINDOW * DNS_AIMD_MAX_WINDOW) {
+            window.on_response();
+        }
+        assert_eq!(window.window(), DNS_AIMD_MAX_WINDOW);
+        assert_eq!(window.available(0), DNS_AIMD_MAX_WINDOW);
+        assert_eq!(window.available(DNS_AIMD_MAX_WINDOW - 1), 1);
+        assert_eq!(window.available(DNS_AIMD_MAX_WINDOW), 0);
+        assert_eq!(window.available(usize::MAX), 0);
     }
 }

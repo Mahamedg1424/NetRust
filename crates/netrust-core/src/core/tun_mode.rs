@@ -1,9 +1,9 @@
 //! L3 TUN-to-SOCKS5 bridge and route lifecycle for TUN mode.
 //!
 //! The ordinary loopback SOCKS5 listener is still owned by the engine. TUN
-//! mode creates a TUN device, pins the tunnel server to the physical gateway
-//! with a /32 host route, and then points the two /1 halves of the IPv4 default
-//! range at the TUN device. Windows also installs an on-link /24 for the virtual
+//! mode creates a TUN device, pins the tunnel server and every configured
+//! Slipstream resolver to the physical gateway with a /32 host route, and then
+//! points the two /1 halves of the IPv4 default range at the TUN device. Windows also installs an on-link /24 for the virtual
 //! peer gateway and a physical multicast bypass. When IPv6 leak blocking is
 //! enabled (the default) the two IPv6 /1 halves are pointed at the TUN device
 //! and tun2proxy drops IPv6, so nothing escapes; when it is disabled the TUN
@@ -269,11 +269,46 @@ fn unbracket(host: &str) -> &str {
         .unwrap_or(host)
 }
 
+/// IPv4 endpoints that must stay on the physical interface while TUN mode is
+/// active: the tunnel server first, then every configured Slipstream resolver.
+/// Non-IPv4 and unparseable entries are ignored, and duplicates are removed.
+pub fn bypass_ipv4_addresses(server_ip: Ipv4Addr, resolvers: &[String]) -> Vec<Ipv4Addr> {
+    let mut addresses = vec![server_ip];
+    for resolver in resolvers {
+        let Ok(address) = crate::core::slipstream::parse_resolver(resolver) else {
+            continue;
+        };
+        let IpAddr::V4(ip) = address.ip() else {
+            continue;
+        };
+        if !addresses.contains(&ip) {
+            addresses.push(ip);
+        }
+    }
+    addresses
+}
+
+/// Build the final bypass list with the server first and every duplicate
+/// removed, so the same address never receives two `/32` routes.
+fn normalise_bypass_ips(server_ip: Ipv4Addr, bypass_ips: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+    let mut addresses = vec![server_ip];
+    for ip in bypass_ips {
+        if !addresses.contains(ip) {
+            addresses.push(*ip);
+        }
+    }
+    addresses
+}
+
 /// Command line for the process that runs as root and owns only the TUN bridge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkerOptions {
     pub socks_port: u16,
     pub server_host: String,
+    /// IPv4 endpoints whose traffic must bypass the TUN. The worker prepends
+    /// the resolved server and drops duplicates, so this may repeat the server
+    /// address.
+    pub bypass_ips: Vec<Ipv4Addr>,
     pub dns_server: Ipv4Addr,
     pub bypass_lan: bool,
     pub block_ipv6: bool,
@@ -308,7 +343,7 @@ impl Default for TunOptions {
 }
 
 /// Parse `--tun-worker --socks-port <port> --server-host <host> --dns-server <ipv4>
-/// --bypass-lan <bool> --block-ipv6 <bool>`.
+/// --bypass-ip <ipv4>... --bypass-lan <bool> --block-ipv6 <bool>`.
 ///
 /// `Ok(None)` means the ordinary GUI should start. Arguments are only
 /// validated when the worker flag is present so a desktop launcher can pass
@@ -342,6 +377,7 @@ where
     let mut worker = false;
     let mut socks_port = None;
     let mut server_host = None;
+    let mut bypass_ips = Vec::new();
     let mut dns_server = None;
     let mut bypass_lan = None;
     let mut block_ipv6 = None;
@@ -415,6 +451,17 @@ where
                     .ok_or_else(|| String::from("--block-quic requires a value"))?;
                 block_quic = Some(parse_worker_bool("--block-quic", value)?);
             }
+            "--bypass-ip" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| String::from("--bypass-ip requires a value"))?;
+                bypass_ips.push(
+                    value
+                        .parse::<Ipv4Addr>()
+                        .map_err(|_| format!("invalid --bypass-ip value: {value}"))?,
+                );
+            }
             "--server-host" => {
                 if server_host.is_some() {
                     return Err(String::from("--server-host was supplied more than once"));
@@ -440,6 +487,7 @@ where
         socks_port: socks_port.ok_or_else(|| String::from("--tun-worker requires --socks-port"))?,
         server_host: server_host
             .ok_or_else(|| String::from("--tun-worker requires --server-host"))?,
+        bypass_ips,
         dns_server: dns_server.unwrap_or(DNS_ADDRESS),
         bypass_lan: bypass_lan.unwrap_or(true),
         block_ipv6: block_ipv6.unwrap_or(true),
@@ -471,6 +519,7 @@ pub async fn run_worker(options: WorkerOptions) -> Result<(), String> {
     let server_ip = resolve_host_ipv4(options.server_host.trim(), 443).await?;
     let runtime = start(
         server_ip,
+        &options.bypass_ips,
         TunOptions {
             socks_port: options.socks_port,
             dns_server: options.dns_server,
@@ -701,6 +750,7 @@ const WORKER_START_TIMEOUT: Duration = Duration::from_secs(30);
 /// Launch this executable through sudo and wait for its `TUN_READY` line.
 pub async fn start_privileged_worker(
     server_ip: Ipv4Addr,
+    bypass_ips: &[Ipv4Addr],
     options: TunOptions,
     password: &str,
     logs: LogSink,
@@ -735,7 +785,11 @@ pub async fn start_privileged_worker(
         .arg("--socks-port")
         .arg(options.socks_port.to_string())
         .arg("--server-host")
-        .arg(server_ip.to_string())
+        .arg(server_ip.to_string());
+    for ip in bypass_ips {
+        command.arg("--bypass-ip").arg(ip.to_string());
+    }
+    command
         .arg("--dns-server")
         .arg(options.dns_server.to_string())
         .arg("--bypass-lan")
@@ -1087,11 +1141,11 @@ impl Drop for TunRuntime {
 }
 
 struct RouteGuard {
-    server_ip: Ipv4Addr,
+    bypass_ips: Vec<Ipv4Addr>,
+    bypass_owned: Vec<bool>,
     layout: TunLayout,
     options: TunOptions,
     physical: PhysicalRoute,
-    bypass_owned: bool,
     lan_owned: [bool; LAN_BYPASS.len()],
     subnet_owned: bool,
     multicast_owned: bool,
@@ -1107,7 +1161,7 @@ struct RouteGuard {
 
 impl RouteGuard {
     fn install(
-        server_ip: Ipv4Addr,
+        bypass_ips: Vec<Ipv4Addr>,
         layout: TunLayout,
         options: TunOptions,
         physical: PhysicalRoute,
@@ -1130,12 +1184,13 @@ impl RouteGuard {
                 format!("Set {TUN_NAME} (IF {index}) IPv4 MTU to {TUN_MTU}."),
             );
         }
+        let bypass_owned = vec![false; bypass_ips.len()];
         let mut guard = Self {
-            server_ip,
+            bypass_ips,
+            bypass_owned,
             layout,
             options,
             physical,
-            bypass_owned: false,
             lan_owned: [false; LAN_BYPASS.len()],
             subnet_owned: false,
             multicast_owned: false,
@@ -1148,7 +1203,7 @@ impl RouteGuard {
             dns_override: false,
             logs,
         };
-        guard.add_bypass()?;
+        guard.add_bypasses()?;
         if options.bypass_lan {
             for (index, cidr) in LAN_BYPASS.iter().enumerate() {
                 guard.lan_owned[index] = guard.add_lan(cidr)?;
@@ -1212,28 +1267,31 @@ impl RouteGuard {
         self.dns_override = platform_enable_dns(DNS_ADDRESS, &self.logs);
     }
 
-    fn add_bypass(&mut self) -> Result<(), String> {
-        let owned = platform_add_bypass(self.server_ip, &self.physical)?;
-        self.bypass_owned = owned;
-        if owned {
-            emit(
-                &self.logs,
-                LogLevel::Success,
-                format!(
-                    "Installed server bypass {}/32 via {}.",
-                    self.server_ip,
-                    self.physical.describe()
-                ),
-            );
-        } else {
-            emit(
-                &self.logs,
-                LogLevel::Info,
-                format!(
-                    "Server route {}/32 already exists; leaving it untouched.",
-                    self.server_ip
-                ),
-            );
+    /// Pin the tunnel server and every Slipstream resolver to the physical
+    /// gateway before the split defaults pull all other IPv4 traffic into the
+    /// TUN. A resolver left without a /32 would loop back into `netrust0` and
+    /// its DNS/QUIC datagrams would time out.
+    fn add_bypasses(&mut self) -> Result<(), String> {
+        for index in 0..self.bypass_ips.len() {
+            let ip = self.bypass_ips[index];
+            let owned = platform_add_bypass(ip, &self.physical)?;
+            self.bypass_owned[index] = owned;
+            if owned {
+                emit(
+                    &self.logs,
+                    LogLevel::Success,
+                    format!(
+                        "Installed server bypass {ip}/32 via {}.",
+                        self.physical.describe()
+                    ),
+                );
+            } else {
+                emit(
+                    &self.logs,
+                    LogLevel::Info,
+                    format!("Server route {ip}/32 already exists; leaving it untouched."),
+                );
+            }
         }
         Ok(())
     }
@@ -1446,28 +1504,31 @@ impl RouteGuard {
                 removed = true;
             }
         }
-        if self.bypass_owned {
-            self.bypass_owned = false;
+        for index in 0..self.bypass_ips.len() {
+            if !self.bypass_owned[index] {
+                continue;
+            }
+            self.bypass_owned[index] = false;
+            let ip = self.bypass_ips[index];
             emit(
                 &self.logs,
                 LogLevel::Info,
                 format!(
-                    "Removing server bypass {}/32 via {}.",
-                    self.server_ip,
+                    "Removing server bypass {ip}/32 via {}.",
                     self.physical.describe()
                 ),
             );
-            if let Err(error) = platform_remove_bypass(self.server_ip, &self.physical) {
+            if let Err(error) = platform_remove_bypass(ip, &self.physical) {
                 emit(
                     &self.logs,
                     LogLevel::Warn,
-                    format!("Could not remove the server bypass: {error}"),
+                    format!("Could not remove the server bypass {ip}: {error}"),
                 );
             } else {
                 emit(
                     &self.logs,
                     LogLevel::Success,
-                    "Server bypass route removed.",
+                    format!("Server bypass route {ip} removed."),
                 );
             }
             removed = true;
@@ -1725,11 +1786,13 @@ fn select_layout_with(probe: impl Fn(&str) -> Result<bool, String>, logs: &LogSi
     }
 }
 
-/// Start the TUN device, install the /32 bypass, on-link subnet, multicast
-/// bypass and /1 split routes, then run tun2proxy into the already-bound
-/// loopback SOCKS5 port.
+/// Start the TUN device, install a /32 bypass for the tunnel server and every
+/// Slipstream resolver, then the on-link subnet, multicast bypass and /1 split
+/// routes, and finally run tun2proxy into the already-bound loopback SOCKS5
+/// port.
 pub async fn start(
     server_ip: Ipv4Addr,
+    bypass_ips: &[Ipv4Addr],
     options: TunOptions,
     logs: LogSink,
 ) -> Result<TunRuntime, String> {
@@ -1796,8 +1859,9 @@ pub async fn start(
     );
 
     let route_logs = logs.clone();
+    let bypass_ips = normalise_bypass_ips(server_ip, bypass_ips);
     let routes = tokio::task::spawn_blocking(move || {
-        RouteGuard::install(server_ip, layout, options, physical, route_logs)
+        RouteGuard::install(bypass_ips, layout, options, physical, route_logs)
     })
     .await
     .map_err(|error| format!("TUN route setup task failed: {error}"))?
@@ -3228,11 +3292,44 @@ mod tests {
             "10808",
             "--server-host",
             "203.0.113.7",
+            "--bypass-ip",
+            "8.8.8.8",
+            "--bypass-ip",
+            "9.9.9.9",
         ])
         .expect("worker arguments should parse")
         .expect("worker mode should be selected");
         assert_eq!(options.socks_port, 10808);
         assert_eq!(options.server_host, "203.0.113.7");
+        assert_eq!(
+            options.bypass_ips,
+            vec![Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(9, 9, 9, 9)]
+        );
+    }
+
+    #[test]
+    fn slipstream_resolvers_join_the_primary_bypass() {
+        let server = Ipv4Addr::new(203, 0, 113, 7);
+        let resolvers = vec![
+            String::from("8.8.8.8"),
+            String::from("9.9.9.9:53"),
+            String::from("8.8.8.8:53"),
+            String::from("203.0.113.7"),
+            String::from("2001:4860:4860::8888"),
+            String::from("dns.google"),
+        ];
+        assert_eq!(
+            bypass_ipv4_addresses(server, &resolvers),
+            vec![server, Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(9, 9, 9, 9)],
+            "the server and each unique IPv4 resolver get one /32 bypass"
+        );
+        assert_eq!(
+            normalise_bypass_ips(
+                server,
+                &[Ipv4Addr::new(9, 9, 9, 9), server, Ipv4Addr::new(9, 9, 9, 9),]
+            ),
+            vec![server, Ipv4Addr::new(9, 9, 9, 9)]
+        );
     }
 
     #[test]
@@ -3532,7 +3629,8 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
     fn teardown_without_owned_ipv6_state_touches_nothing() {
         let logs: LogSink = Arc::new(|_, _| {});
         let mut guard = RouteGuard {
-            server_ip: Ipv4Addr::new(203, 0, 113, 7),
+            bypass_ips: vec![Ipv4Addr::new(203, 0, 113, 7)],
+            bypass_owned: vec![false],
             layout: PREFERRED_LAYOUT,
             options: TunOptions::default(),
             physical: PhysicalRoute {
@@ -3541,7 +3639,6 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
                 interface_index: None,
                 local_ip: Ipv4Addr::UNSPECIFIED,
             },
-            bypass_owned: false,
             lan_owned: [false; LAN_BYPASS.len()],
             subnet_owned: false,
             multicast_owned: false,
@@ -3617,6 +3714,7 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
         let logs: LogSink = Arc::new(|_, message| eprintln!("{message}"));
         let runtime = start(
             Ipv4Addr::new(203, 0, 113, 7),
+            &[],
             TunOptions {
                 socks_port: listener_port,
                 ..TunOptions::default()
@@ -3674,6 +3772,7 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
         let server = Ipv4Addr::new(203, 0, 113, 7);
         let runtime = start(
             server,
+            &[],
             TunOptions {
                 socks_port: 9,
                 ..TunOptions::default()

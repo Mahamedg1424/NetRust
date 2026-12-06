@@ -339,7 +339,19 @@ pub async fn run_client(config: &ClientConfig<'_>) -> Result<i32, ClientError> {
         let mut zero_send_with_streams = 0u64;
         let mut last_flow_block_log_at = 0u64;
         let mut quic_ready_signaled = false;
-        let idle_poll_interval_us = config.idle_poll_interval_ms.saturating_mul(1000);
+        // Once the downlink goes quiet, fall back to the configured keep-alive
+        // cadence so a server push is still discovered promptly. When keep-alive
+        // is disabled, the explicit idle poll interval remains authoritative.
+        let configured_keep_alive_us = (config.keep_alive_interval as u64).saturating_mul(1000);
+        let idle_poll_interval_us = if configured_keep_alive_us > 0 {
+            config
+                .idle_poll_interval_ms
+                .saturating_mul(1000)
+                .min(configured_keep_alive_us)
+                .max(1)
+        } else {
+            config.idle_poll_interval_ms.saturating_mul(1000)
+        };
         let mut last_active_at: u64 = 0;
         let mut last_idle_poll_at: u64 = 0;
 
@@ -383,8 +395,16 @@ pub async fn run_client(config: &ClientConfig<'_>) -> Result<i32, ClientError> {
             drain_path_events(cnx, &mut resolvers, state_ptr);
 
             for resolver in resolvers.iter_mut() {
-                if resolver.mode == ResolverMode::Authoritative {
-                    expire_inflight_polls(&mut resolver.inflight_poll_ids, current_time);
+                let expired = expire_inflight_polls(&mut resolver.inflight_poll_ids, current_time);
+                if expired > 0 {
+                    resolver.dns_window.on_loss();
+                    if resolver.debug.enabled {
+                        debug!(
+                            "dns AIMD loss: {} queries timed out; window={}",
+                            expired,
+                            resolver.dns_window.window()
+                        );
+                    }
                 }
             }
 
@@ -659,7 +679,10 @@ pub async fn run_client(config: &ClientConfig<'_>) -> Result<i32, ClientError> {
                         // even when BBR's pacing estimate is conservative.
                         let demand_polls = resolver.pending_polls;
                         resolver.pending_polls = 0;
-                        let mut poll_deficit = pacing_deficit.max(demand_polls);
+                        let capacity = resolver
+                            .dns_window
+                            .available(resolver.inflight_poll_ids.len());
+                        let mut poll_deficit = pacing_deficit.max(demand_polls).min(capacity);
                         // Idle throttling: suppress polls until interval elapses, then allow 1
                         if is_idle && poll_deficit > 0 {
                             let now_for_idle = unsafe { picoquic_current_time() };
@@ -671,6 +694,10 @@ pub async fn run_client(config: &ClientConfig<'_>) -> Result<i32, ClientError> {
                                 poll_deficit = 1;
                             }
                         }
+                        poll_deficit = poll_deficit.min(capacity);
+                        // Keep the demand that the window could not carry this
+                        // loop; the response that queued it is already counted.
+                        resolver.pending_polls = demand_polls.saturating_sub(poll_deficit);
                         if poll_deficit > 0 && resolver.debug.enabled {
                             debug!(
                                 "cc_state: {} cwnd={} in_transit={} rtt_us={} flow_blocked={} deficit={} idle={}",
@@ -697,6 +724,12 @@ pub async fn run_client(config: &ClientConfig<'_>) -> Result<i32, ClientError> {
                                 &mut send_buf,
                             )
                             .await?;
+                            // Unsent polls stay queued for the next loop instead
+                            // of being discarded when the AIMD window is full.
+                            resolver.pending_polls = resolver
+                                .pending_polls
+                                .saturating_add(to_send)
+                                .min(resolver.dns_window.window());
                             if is_idle {
                                 last_idle_poll_at = unsafe { picoquic_current_time() };
                             }
@@ -705,8 +738,14 @@ pub async fn run_client(config: &ClientConfig<'_>) -> Result<i32, ClientError> {
                     ResolverMode::Recursive => {
                         resolver.last_pacing_snapshot = None;
                         if resolver.pending_polls > 0 {
+                            let capacity = resolver
+                                .dns_window
+                                .available(resolver.inflight_poll_ids.len());
+                            let mut effective_polls = resolver
+                                .pending_polls
+                                .min(capacity)
+                                .min(path_poll_burst_max(resolver));
                             // Idle throttling: suppress polls until interval elapses, then allow 1
-                            let mut effective_polls = resolver.pending_polls;
                             if is_idle && effective_polls > 0 {
                                 let now_for_idle = unsafe { picoquic_current_time() };
                                 if now_for_idle.saturating_sub(last_idle_poll_at)
@@ -714,46 +753,28 @@ pub async fn run_client(config: &ClientConfig<'_>) -> Result<i32, ClientError> {
                                 {
                                     effective_polls = 0;
                                 } else {
-                                    effective_polls = 1;
+                                    effective_polls = 1.min(capacity);
                                 }
                             }
-                            if effective_polls == 0 {
-                                // Discard accumulated demand-driven polls while idle-throttled
-                                resolver.pending_polls = 0;
-                            } else {
-                                let burst_max = path_poll_burst_max(resolver);
-                                if effective_polls > burst_max {
-                                    let mut to_send = burst_max;
-                                    send_poll_queries(
-                                        cnx,
-                                        &udp,
-                                        config,
-                                        &mut local_addr_storage,
-                                        &mut dns_id,
-                                        resolver,
-                                        &mut to_send,
-                                        &mut send_buf,
-                                    )
-                                    .await?;
-                                    resolver.pending_polls = resolver
-                                        .pending_polls
-                                        .saturating_sub(burst_max)
-                                        .saturating_add(to_send);
-                                } else {
-                                    let mut pending = effective_polls;
-                                    send_poll_queries(
-                                        cnx,
-                                        &udp,
-                                        config,
-                                        &mut local_addr_storage,
-                                        &mut dns_id,
-                                        resolver,
-                                        &mut pending,
-                                        &mut send_buf,
-                                    )
-                                    .await?;
-                                    resolver.pending_polls = pending;
-                                }
+                            if effective_polls > 0 {
+                                resolver.pending_polls =
+                                    resolver.pending_polls.saturating_sub(effective_polls);
+                                let mut to_send = effective_polls;
+                                send_poll_queries(
+                                    cnx,
+                                    &udp,
+                                    config,
+                                    &mut local_addr_storage,
+                                    &mut dns_id,
+                                    resolver,
+                                    &mut to_send,
+                                    &mut send_buf,
+                                )
+                                .await?;
+                                // `send_poll_queries` leaves the unsent budget in
+                                // `to_send`; keep it as demand for the next loop.
+                                resolver.pending_polls =
+                                    resolver.pending_polls.saturating_add(to_send);
                                 if is_idle {
                                     last_idle_poll_at = unsafe { picoquic_current_time() };
                                 }

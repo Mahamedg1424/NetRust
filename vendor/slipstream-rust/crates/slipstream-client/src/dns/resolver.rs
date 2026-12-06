@@ -1,6 +1,7 @@
 use crate::error::ClientError;
-use crate::pacing::{PacingBudgetSnapshot, PacingPollBudget};
+use crate::pacing::{DnsAimdWindow, PacingBudgetSnapshot, PacingPollBudget};
 use slipstream_core::{normalize_dual_stack_addr, resolve_host_port};
+use slipstream_ffi::picoquic::picoquic_current_time;
 use slipstream_ffi::{socket_addr_to_storage, ResolverMode, ResolverSpec};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -68,6 +69,12 @@ pub(crate) struct ResolverState {
     pub(crate) next_probe_at: u64,
     pub(crate) pending_polls: usize,
     pub(crate) inflight_poll_ids: HashMap<u16, u64>,
+    /// AIMD ceiling for DNS queries in flight on this resolver path.
+    pub(crate) dns_window: DnsAimdWindow,
+    /// Consecutive refreshes that could not find the picoquic path. A few
+    /// misses are allowed so path promotion/reordering does not look like a
+    /// dead resolver.
+    pub(crate) path_failures: u32,
     pub(crate) pacing_budget: Option<PacingPollBudget>,
     pub(crate) last_pacing_snapshot: Option<PacingBudgetSnapshot>,
     pub(crate) debug: DebugMetrics,
@@ -123,6 +130,8 @@ pub(crate) fn resolve_resolvers(
             next_probe_at: 0,
             pending_polls: 0,
             inflight_poll_ids: HashMap::new(),
+            dns_window: DnsAimdWindow::new(),
+            path_failures: 0,
             pacing_budget: match resolver.mode {
                 ResolverMode::Authoritative => Some(PacingPollBudget::new(mtu)),
                 ResolverMode::Recursive => None,
@@ -134,10 +143,23 @@ pub(crate) fn resolve_resolvers(
     Ok(resolved)
 }
 
+/// Consecutive path-refresh misses tolerated before a resolver path is
+/// declared unavailable and re-probed from scratch.
+pub(crate) const PATH_RECOVERY_MISSES: u32 = 4;
+const PATH_RECOVERY_INITIAL_BACKOFF_US: u64 = 250_000;
+const PATH_RECOVERY_MAX_BACKOFF_US: u64 = 4_000_000;
+
 pub(crate) fn reset_resolver_path(resolver: &mut ResolverState) {
+    let attempts = resolver.probe_attempts.max(1);
+    let shift = attempts.saturating_sub(1).min(4);
+    let backoff = PATH_RECOVERY_INITIAL_BACKOFF_US
+        .saturating_mul(1u64 << shift)
+        .min(PATH_RECOVERY_MAX_BACKOFF_US);
+    let now = unsafe { picoquic_current_time() };
     warn!(
-        "Path for resolver {} became unavailable; resetting state",
-        resolver.addr
+        "Path for resolver {} became unavailable; backing off {}ms before re-probing",
+        resolver.addr,
+        backoff / 1000
     );
     resolver.added = false;
     resolver.path_id = -1;
@@ -145,9 +167,12 @@ pub(crate) fn reset_resolver_path(resolver: &mut ResolverState) {
     resolver.local_addr_storage = None;
     resolver.pending_polls = 0;
     resolver.inflight_poll_ids.clear();
+    // The path loss is congestion evidence: halve the DNS window instead of
+    // re-flooding the resolver with the initial burst on the next probe.
+    resolver.dns_window.on_loss();
     resolver.last_pacing_snapshot = None;
-    resolver.probe_attempts = 0;
-    resolver.next_probe_at = 0;
+    resolver.path_failures = 0;
+    resolver.next_probe_at = now.saturating_add(backoff);
 }
 
 pub(crate) fn sockaddr_storage_to_socket_addr(

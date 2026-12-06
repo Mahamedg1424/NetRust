@@ -1608,6 +1608,8 @@ mod tests {
                 port: 3000 + index,
                 shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                cooldown_until_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             })
             .collect();
         let pool = UpstreamTunnelPool {
@@ -1626,11 +1628,13 @@ mod tests {
             "each dial must advance to the next worker port"
         );
 
-        // A worker whose daemon is restarting is skipped while siblings are up.
+        // A worker whose daemon is restarting is tried only after every
+        // healthy sibling, so a normal dial never starts there.
         pool.workers[1].healthy.store(false, Ordering::Relaxed);
         let order = pool.worker_attempt_order();
-        assert_eq!(order.len(), 2);
-        assert!(!order.contains(&1));
+        assert_eq!(order.len(), 3);
+        assert_eq!(order[2], 1, "unhealthy workers are the last resort");
+        assert!(!order[..2].contains(&1));
 
         // If every worker reports unhealthy, all are still tried in rotation.
         for worker in &pool.workers {
@@ -1638,6 +1642,43 @@ mod tests {
         }
         let order = pool.worker_attempt_order();
         assert_eq!(order.len(), pool.workers.len());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn worker_pool_prefers_least_loaded_and_defers_cooldown() {
+        let loads = [
+            WorkerLoad {
+                healthy: true,
+                active: 2,
+                cooldown_until_ms: 0,
+            },
+            WorkerLoad {
+                healthy: true,
+                active: 0,
+                cooldown_until_ms: 0,
+            },
+            WorkerLoad {
+                healthy: true,
+                active: 1,
+                cooldown_until_ms: 0,
+            },
+            WorkerLoad {
+                healthy: true,
+                active: 0,
+                cooldown_until_ms: 9_000,
+            },
+        ];
+        assert_eq!(
+            worker_attempt_order(&loads, 1_000, 0),
+            vec![1, 2, 0, 3],
+            "least active healthy worker wins; a cooling worker is last"
+        );
+        assert_eq!(
+            worker_attempt_order(&loads, 10_000, 0),
+            vec![1, 3, 2, 0],
+            "an expired cooldown returns the worker to the least-loaded order"
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1653,6 +1694,8 @@ mod tests {
                 port: 3000 + index as u16,
                 shutdown: Arc::clone(shutdown),
                 healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                cooldown_until_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             })
             .collect();
         let pool = UpstreamTunnelPool {
@@ -2608,6 +2651,10 @@ struct UpstreamWorker {
     shutdown: Arc<std::sync::atomic::AtomicBool>,
     /// Cleared by the worker thread while its daemon is between runs.
     healthy: Arc<std::sync::atomic::AtomicBool>,
+    /// Streams currently owned by this worker's loopback daemon.
+    active: Arc<std::sync::atomic::AtomicUsize>,
+    /// Unix-epoch millisecond deadline before which new dials prefer other workers.
+    cooldown_until_ms: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// The independent upstream daemons for one Slipstream profile.
@@ -2629,50 +2676,73 @@ impl Drop for UpstreamTunnelPool {
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkerLoad {
+    healthy: bool,
+    active: usize,
+    cooldown_until_ms: u64,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
 impl UpstreamTunnelPool {
-    /// Round-robin start point, then every healthy worker in rotation.
+    /// Least-loaded healthy worker first, then the rest in rotation for
+    /// failover. The round-robin cursor only breaks ties so equal workers keep
+    /// sharing work evenly.
     fn worker_attempt_order(&self) -> Vec<usize> {
         if self.workers.is_empty() {
             return Vec::new();
         }
         let start = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
-        let healthy: Vec<bool> = self
+        let now = unix_millis();
+        let loads: Vec<WorkerLoad> = self
             .workers
             .iter()
-            .map(|worker| worker.healthy.load(Ordering::Relaxed))
+            .map(|worker| WorkerLoad {
+                healthy: worker.healthy.load(Ordering::Relaxed),
+                active: worker.active.load(Ordering::Relaxed),
+                cooldown_until_ms: worker.cooldown_until_ms.load(Ordering::Relaxed),
+            })
             .collect();
-        worker_attempt_order(&healthy, start)
+        worker_attempt_order(&loads, now, start)
     }
 }
 
-/// Order workers for one dial: round-robin from `start`, preferring healthy
-/// workers but falling back to every worker when none currently reports
-/// healthy (they may already be restarting their daemon).
+/// Order workers for one dial: least active healthy worker first, round-robin
+/// as the tie-break. A worker in failure cooldown is deferred while any healthy
+/// sibling exists, but is still tried when every worker is unavailable.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-fn worker_attempt_order(healthy: &[bool], start: usize) -> Vec<usize> {
-    let count = healthy.len();
+fn worker_attempt_order(loads: &[WorkerLoad], now_ms: u64, start: usize) -> Vec<usize> {
+    let count = loads.len();
     if count == 0 {
         return Vec::new();
     }
     let start = start % count;
-    let mut order = Vec::with_capacity(count);
-    for offset in 0..count {
-        let index = (start + offset) % count;
-        if healthy[index] {
-            order.push(index);
-        }
-    }
-    if order.is_empty() {
-        for offset in 0..count {
-            order.push((start + offset) % count);
-        }
-    }
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by_key(|&index| {
+        let load = loads[index];
+        let available = load.healthy && load.cooldown_until_ms <= now_ms;
+        (!available, load.active, (index + count - start) % count)
+    });
     order
 }
 
 /// One worker per unique resolver; the pool never exceeds this many.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 const MAX_SLIPSTREAM_WORKERS: usize = 6;
+
+/// New streams prefer another worker for this long after a failed dial. The
+/// current dial still fails over immediately to the next worker.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const WORKER_FAILURE_COOLDOWN_MS: u64 = 2_000;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn ephemeral_loopback_port() -> std::io::Result<u16> {
@@ -3129,6 +3199,8 @@ async fn start_upstream_pool(
                 port,
                 shutdown,
                 healthy,
+                active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                cooldown_until_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             });
         } else {
             shutdown.store(true, Ordering::Relaxed);
@@ -3305,6 +3377,62 @@ const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 // handshake; 5s aborted mid-handshake and caused stream resets.
 const UPSTREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Loopback sockets carry every proxied byte. A 256 KiB send/receive buffer
+/// absorbs download bursts while the relay is scheduled elsewhere; the default
+/// Windows buffer is much smaller and caused `tcp write error` resets.
+const LOOPBACK_SOCKET_BUFFER_BYTES: usize = 256 * 1024;
+
+fn tune_loopback_socket(stream: &tokio::net::TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let socket = socket2::SockRef::from(stream);
+    let _ = socket.set_recv_buffer_size(LOOPBACK_SOCKET_BUFFER_BYTES);
+    let _ = socket.set_send_buffer_size(LOOPBACK_SOCKET_BUFFER_BYTES);
+}
+
+/// A loopback stream that decrements its worker's active count when dropped.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+struct WorkerStream {
+    inner: tokio::net::TcpStream,
+    active: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl AsyncRead for WorkerStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        AsyncRead::poll_read(Pin::new(&mut self.inner), cx, buf)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl AsyncWrite for WorkerStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        AsyncWrite::poll_write(Pin::new(&mut self.inner), cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_flush(Pin::new(&mut self.inner), cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_shutdown(Pin::new(&mut self.inner), cx)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl Drop for WorkerStream {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// Open one proxied connection through the upstream daemon's loopback listener.
 ///
 /// The bool in the error marks a failure that may succeed on a second attempt
@@ -3313,13 +3441,13 @@ const UPSTREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// unsupported method — is reported as-is and never restarts the daemon.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 async fn open_upstream_stream(
-    port: u16,
+    worker: &UpstreamWorker,
     target: &Target,
     config: &SlipstreamConfig,
-) -> Result<tokio::net::TcpStream, (bool, ConnectError)> {
+) -> Result<WorkerStream, (bool, ConnectError)> {
     let mut stream = match tokio::time::timeout(
         UPSTREAM_CONNECT_TIMEOUT,
-        tokio::net::TcpStream::connect(("127.0.0.1", port)),
+        tokio::net::TcpStream::connect(("127.0.0.1", worker.port)),
     )
     .await
     {
@@ -3343,7 +3471,7 @@ async fn open_upstream_stream(
             ));
         }
     };
-    let _ = stream.set_nodelay(true);
+    tune_loopback_socket(&stream);
     match tokio::time::timeout(
         UPSTREAM_HANDSHAKE_TIMEOUT,
         socks5_connect(
@@ -3356,7 +3484,13 @@ async fn open_upstream_stream(
     )
     .await
     {
-        Ok(Ok(())) => Ok(stream),
+        Ok(Ok(())) => {
+            worker.active.fetch_add(1, Ordering::Relaxed);
+            Ok(WorkerStream {
+                inner: stream,
+                active: Arc::clone(&worker.active),
+            })
+        }
         Ok(Err(error)) => {
             let retryable = matches!(
                 error.kind(),
@@ -3390,23 +3524,27 @@ impl OutboundConnector for SlipstreamConnector {
         {
             let pool = self.upstream_tunnel().await?;
             let mut last_error = None;
-            // Each pass dials every healthy worker in round-robin order, so one
-            // failed worker fails over to its siblings. A single-worker pool
-            // keeps the original three attempts; a larger pool needs at most
-            // two passes before giving up. Only a refused dial is retried: a
-            // SOCKS5-level reset belongs to this one stream and is reported
-            // as-is instead of restarting a worker.
+            // Each pass dials workers least-loaded first, so one failed dial
+            // fails over immediately to the next healthy sibling. A
+            // single-worker pool keeps the original three attempts; a larger
+            // pool needs at most two passes before giving up. A retryable dial
+            // or SOCKS5 transport failure is retried; an auth rejection is
+            // reported as-is instead of restarting a worker.
             let passes = if pool.workers.len() > 1 { 2 } else { 3 };
             for pass in 0..passes {
                 for index in pool.worker_attempt_order() {
                     let worker = &pool.workers[index];
-                    match open_upstream_stream(worker.port, target, &self.config).await {
+                    match open_upstream_stream(worker, target, &self.config).await {
                         Ok(stream) => return Ok(Box::new(stream)),
                         Err((retryable, error)) => {
                             last_error = Some(error);
                             if !retryable {
                                 return Err(last_error.take().expect("slipstream error"));
                             }
+                            worker.cooldown_until_ms.store(
+                                unix_millis().saturating_add(WORKER_FAILURE_COOLDOWN_MS),
+                                Ordering::Relaxed,
+                            );
                         }
                     }
                 }
@@ -3632,6 +3770,7 @@ impl SlipstreamSshConnector {
                 let Ok((mut socket, _)) = accepted else {
                     break;
                 };
+                tune_loopback_socket(&socket);
                 // One QUIC stream per accepted SSH connection.
                 let Ok(mut tunnel) = core.connect(&inner).await else {
                     continue;

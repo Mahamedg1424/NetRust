@@ -224,8 +224,9 @@ models ---> std, serde, serde_json
 - Every network operation has a timeout. No proxy listener, SSH session, or relay task survives
   engine exit. TUN mode installs a route guard whose drop path removes only routes it created:
   LAN bypasses for `10.0.0.0/8`, `172.16.0.0/12`, and `192.168.0.0/16`, the two IPv4 split
-  defaults, the two IPv6 `/1` blackholes (Windows and Linux), and the temporary server `/32`
-  bypass. A sudo worker is stopped with `STOP\n` on stdin; after closing the lifecycle pipe,
+  defaults, the two IPv6 `/1` blackholes (Windows and Linux), and every temporary `/32`
+  bypass installed for the tunnel server and the Slipstream resolvers. A sudo worker is
+  stopped with `STOP\n` on stdin; after closing the lifecycle pipe,
   abnormal teardown waits up to 1,500 ms for the worker task to exit and run EOF cleanup before
   falling back to `kill_on_drop` and a Linux process-group kill.
 
@@ -1059,6 +1060,7 @@ executable through sudo as a headless worker:
 
 ```text
 sudo -S -p "" <current_exe> --tun-worker --socks-port <local_port> --server-host <pinned_ipv4> \
+    --bypass-ip <resolver_ipv4> [--bypass-ip <resolver_ipv4> ...] \
     --dns-server <tun_dns_server> --bypass-lan <true|false> --block-ipv6 <true|false> \
     --block-quic <true|false>
 ```
@@ -1093,8 +1095,10 @@ A password is never passed in argv or written to a log.
   the connector to that IPv4 address. The original hostname is retained for TLS SNI and the
   WebSocket Host header so certificate and virtual-host checks still use the configured name.
 - Detect the physical IPv4 default gateway, its interface index, and its local source address.
-  Install `<server>/32 via <gateway> dev <interface>` first (unless an exact route already
-  exists), then, only while `bypass_lan` is enabled, LAN bypass routes for `10.0.0.0/8`,
+  Install a `/32 via <gateway> dev <interface>` host route for the pinned server and for every
+  unique IPv4 address in the active Slipstream profile's `slipstream_resolvers` list (port and
+  duplicate entries are ignored) before the split defaults, unless an exact route already
+  exists. Then, only while `bypass_lan` is enabled, install LAN bypass routes for `10.0.0.0/8`,
   `172.16.0.0/12`, and `192.168.0.0/16` via that gateway so local services remain reachable,
   then `0.0.0.0/1` and `128.0.0.0/1` through the TUN device. With `bypass_lan` disabled the
   tunnel is a full tunnel for private ranges too, and the skipped bypasses are logged. The `/32` TUN address avoids a wider connected route shadowing the LAN
@@ -1353,12 +1357,14 @@ A password is never passed in argv or written to a log.
   ephemeral `127.0.0.1` port obtained by binding and dropping a `TcpListener`. Every worker's
   `ClientConfig::resolvers` contains exactly its assigned resolver, so each resolver gets a
   separate picoquic connection and congestion window instead of sharing one across all resolvers
-  (which reordered packets across paths and capped aggregate throughput). `connect()` round-robins
-  outbound dials across the pool, runs the RFC 1928/1929 SOCKS5 greeting, optional username/password
+  (which reordered packets across paths and capped aggregate throughput). `connect()` picks the
+  least-loaded healthy worker (an `AtomicUsize` counts open loopback streams), chooses round-robin
+  order among equal workers, runs the RFC 1928/1929 SOCKS5 greeting, optional username/password
   auth, and `CONNECT` (profile `socks_user`/`socks_pass`) over the chosen worker's stream, and hands
-  the stream to the proxy or TUN layer. An unhealthy worker (daemon between restarts) is skipped
-  while siblings are available; a failed dial fails over to the next worker in rotation, and only a
-  rejected SOCKS5 handshake is reported without failover. The server dials the target it was
+  the stream to the proxy or TUN layer. A worker in a 2 s dial-failure cooldown, and an unhealthy
+  worker between daemon restarts, are tried only after every healthy sibling, so a normal dial
+  never starts on a failing port. A failed dial fails over immediately to the next worker, and
+  only a rejected SOCKS5 handshake is reported without failover. The server dials the target it was
   configured with, so no destination header is added, and no child process is started. The local
   client never parses SOCKS5: it relays raw bytes, and only the server-side target can accept or
   reject the RFC 1929 credentials.
@@ -1374,6 +1380,15 @@ A password is never passed in argv or written to a log.
   with the target, so resolver selection, connection state, and every per-stream reset reason appear
   in the Logs page. Events from other crates and DEBUG chatter are filtered out. picoquic's C logger
   is not wired to `tracing`, so its internal packet traces stay unavailable.
+- **Resolver pacing and path recovery.** Each resolver path owns an AIMD window for poll queries
+  in flight: it starts at 8, grows by one after a full window of clean responses, halves on a 2 s
+  query timeout, and never leaves 2..=32. Response-triggered follow-up polls are capped by that
+  window, so an active download keeps draining without bursting a recursive resolver into
+  rate-limiting; when the path is idle the poll cadence falls back to the configured keep-alive.
+  A path refresh must miss four consecutive times before the resolver state is marked unavailable.
+  The reset schedules a re-probe after 250 ms and halves the DNS window; failed re-probes back off
+  from 250 ms to 1 s and pause for 60 s after three attempts. This keeps a transient `0x433` idle
+  timeout or a path promotion from discarding every live stream.
 - **Resilience.** Each worker's `run_client` run owns its listener, so its engine thread wraps the
   run in `catch_unwind`, reports every `Err` or panic through the profile's UI log sink, clears its
   health flag, and starts a new run on the same port after a 1 s pause until shutdown is requested;
@@ -1385,11 +1400,15 @@ A password is never passed in argv or written to a log.
   (`TCP_TABLE_OWNER_PID_LISTENER`) through the IP Helper API on Windows. Every accepted connection
   becomes a QUIC stream, so a probe that connects and immediately closes resets a fresh stream and
   must not be used.
+- **Loopback stream buffering.** The dial side and the upstream daemon's accepted socket both set
+  `TCP_NODELAY` and 256 KiB `SO_RCVBUF`/`SO_SNDBUF` through `socket2`; the engine relay and the
+  SSH bridge copy with 64 KiB buffers. A download burst therefore queues in the kernel instead of
+  making the daemon's writer fail with `tcp write error ... queued=...` and resetting the stream.
 - **Stream failures never restart the daemon.** `connect()` keeps one tunnel and never replaces it,
   because dropping the handle stops that daemon's listener and every concurrent stream. A refused
-  loopback dial is retried (3 attempts, 250 ms apart) while the daemon rebinds, a reset or timeout
-  is retried once more, and a SOCKS5 auth rejection is reported immediately. The dial and the
-  SOCKS5 exchange have their own 3 s / 5 s deadlines: the client accepts new streams only while its
+  loopback dial is retried across the healthy pool (two passes with multiple workers, three passes
+  for a single worker, 250 ms apart) while the daemon rebinds, and a SOCKS5 auth rejection is
+  reported immediately. The dial and the SOCKS5 exchange have their own 3 s / 15 s deadlines: the client accepts new streams only while its
   QUIC connection is ready, so a request made during a reconnect waits in the listener backlog and
   must fail visibly instead of hanging. A stream reset therefore surfaces as one failed request with
   the engine's own reason in the log, never as `ECONNREFUSED` for the connections that follow.
