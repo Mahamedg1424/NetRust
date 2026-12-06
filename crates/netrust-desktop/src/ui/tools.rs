@@ -1,36 +1,48 @@
-//! Tools page: host checker, platform-aware TUN control, and the
-//! NetMod-compatible payload generator.
+//! Tools page: host checker, bulk link tester, platform-aware TUN control,
+//! and the NetMod-compatible payload generator.
+
+use std::sync::mpsc::{self, TryRecvError};
+use std::time::Duration;
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, Response, RichText, Stroke, Ui, vec2,
 };
 
-use crate::models::{AppState, ConnectionMode, ConnectionStatus, HostCheckMode, HostCheckResult};
+use crate::core::bulk_tester::{
+    self, BulkEntry, BulkTestEvent, BulkTestHandle, BulkTestOptions, GeoEvent, GeoLookupHandle,
+    ProbeStatus,
+};
+use crate::models::{
+    AppState, ConnectionMode, ConnectionStatus, HostCheckMode, HostCheckResult, Profile,
+};
 use crate::ui::{
-    ACCENT, ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, BORDER, CARD_ALT, COPY, CYAN, FAINT, GLOBE,
-    GREEN, MAGNIFYING_GLASS, MUTED, RED, SHIELD_CHECK, TERMINAL, TERMINAL_WINDOW, TEXT, WRENCH,
-    card, chip, field_label, icon_text, page_heading_with_icon, persist_settings, secondary_button,
-    text_input, tun_privilege_hint, tun_privilege_label,
+    ACCENT, ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, BORDER, CARD_ALT, CLIPBOARD_TEXT, COPY, CYAN,
+    FAINT, FOLDER, GLOBE, GREEN, INPUT, LIGHTNING, MAGNIFYING_GLASS, MUTED, RED, SHIELD_CHECK,
+    TERMINAL, TERMINAL_WINDOW, TEXT, TRASH, WRENCH, X, card, chip, field_label, icon_text,
+    page_heading_with_icon, persist_settings, secondary_button, text_input, tun_privilege_hint,
+    tun_privilege_label,
 };
 
-pub fn show(ui: &mut Ui, state: &mut AppState) {
+pub(crate) fn show(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
     egui::ScrollArea::vertical()
         .id_salt("tools_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            show_inner(ui, state);
+            show_inner(ui, state, bulk);
             ui.add_space(12.0);
         });
 }
 
-fn show_inner(ui: &mut Ui, state: &mut AppState) {
+fn show_inner(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
     page_heading_with_icon(
         ui,
         WRENCH,
         "Tools",
-        "Validate routing, switch TUN mode, and compose the HTTP payload NetMod expects.",
+        "Validate routing, switch TUN mode, compose payloads, and bulk-test server links.",
     );
+    ui.add_space(18.0);
+    bulk_tester_card(ui, state, bulk);
     ui.add_space(18.0);
     let gap = 16.0;
     let left_width = ((ui.available_width() - gap) * 0.57).max(360.0);
@@ -553,6 +565,771 @@ fn action_button(ui: &mut Ui, label: &str, color: Color32) -> Response {
     )
 }
 
+/// UI state for the Bulk Server Tester.
+///
+/// Worker handles and event receivers stay on the desktop side so
+/// netrust-core models keeps its documented dependency boundary.
+pub(crate) struct BulkToolsUi {
+    input: String,
+    deduplicate: bool,
+    max_ping_ms: u32,
+    group: String,
+    entries: Vec<BulkEntry>,
+    errors: Vec<String>,
+    skipped: usize,
+    duplicates: usize,
+    testing: bool,
+    tested: usize,
+    working: usize,
+    dead: usize,
+    geo_pending: bool,
+    geo_total: usize,
+    geo_resolved: usize,
+    status: Option<String>,
+    paste_pending: bool,
+    test_handle: Option<BulkTestHandle>,
+    test_events: Option<mpsc::Receiver<BulkTestEvent>>,
+    geo_handle: Option<GeoLookupHandle>,
+    geo_events: Option<mpsc::Receiver<GeoEvent>>,
+}
+
+impl Default for BulkToolsUi {
+    fn default() -> Self {
+        Self {
+            input: String::new(),
+            deduplicate: true,
+            max_ping_ms: 300,
+            group: String::from("Tested"),
+            entries: Vec::new(),
+            errors: Vec::new(),
+            skipped: 0,
+            duplicates: 0,
+            testing: false,
+            tested: 0,
+            working: 0,
+            dead: 0,
+            geo_pending: false,
+            geo_total: 0,
+            geo_resolved: 0,
+            status: None,
+            paste_pending: false,
+            test_handle: None,
+            test_events: None,
+            geo_handle: None,
+            geo_events: None,
+        }
+    }
+}
+
+impl BulkToolsUi {
+    fn parse(&mut self) {
+        if self.testing {
+            return;
+        }
+        self.cancel_geo();
+        self.test_handle = None;
+        self.test_events = None;
+        self.testing = false;
+        self.tested = 0;
+        self.working = 0;
+        self.dead = 0;
+
+        if self.input.trim().is_empty() {
+            self.entries.clear();
+            self.errors.clear();
+            self.skipped = 0;
+            self.duplicates = 0;
+            self.status = Some(String::from("Paste at least one proxy link first."));
+            return;
+        }
+
+        let report = bulk_tester::parse_bulk_links(&self.input, self.deduplicate);
+        self.entries = report.entries;
+        self.errors = report.errors.iter().map(|error| error.describe()).collect();
+        self.skipped = report.skipped;
+        self.duplicates = report.duplicates;
+        let mut status = format!("Parsed {} server(s)", self.entries.len());
+        if report.duplicates > 0 {
+            let _ = std::fmt::Write::write_fmt(
+                &mut status,
+                format_args!("; {} duplicate(s) removed", report.duplicates),
+            );
+        }
+        if !self.errors.is_empty() {
+            let _ = std::fmt::Write::write_fmt(
+                &mut status,
+                format_args!("; {} invalid line(s)", self.errors.len()),
+            );
+        }
+        self.status = Some(status);
+        self.start_geo();
+    }
+
+    fn start_test(&mut self) {
+        if self.testing || self.entries.is_empty() {
+            return;
+        }
+        for entry in &mut self.entries {
+            entry.status = ProbeStatus::Pending;
+        }
+        self.tested = 0;
+        self.working = 0;
+        self.dead = 0;
+        let total = self.entries.len();
+        let (handle, receiver) =
+            bulk_tester::spawn_bulk_test(self.entries.clone(), BulkTestOptions::default());
+        self.test_handle = Some(handle);
+        self.test_events = Some(receiver);
+        self.testing = true;
+        self.status = Some(format!(
+            "Testing {total} server(s) with up to {} concurrent probes...",
+            bulk_tester::DEFAULT_PROBE_CONCURRENCY
+        ));
+    }
+
+    fn cancel_test(&mut self) {
+        if let Some(handle) = &self.test_handle {
+            handle.cancel();
+            self.status = Some(String::from("Cancelling the probe batch..."));
+        }
+    }
+
+    fn poll(&mut self) {
+        if let Some(receiver) = self.test_events.take() {
+            let mut keep = true;
+            for _ in 0..512 {
+                match receiver.try_recv() {
+                    Ok(BulkTestEvent::Testing { index }) => {
+                        if let Some(entry) = self.entries.get_mut(index) {
+                            entry.status = ProbeStatus::Testing;
+                        }
+                    }
+                    Ok(BulkTestEvent::Result { index, status }) => {
+                        match &status {
+                            ProbeStatus::Working(_) => {
+                                self.working = self.working.saturating_add(1);
+                            }
+                            ProbeStatus::Dead(_) => {
+                                self.dead = self.dead.saturating_add(1);
+                            }
+                            ProbeStatus::Pending | ProbeStatus::Testing => {}
+                        }
+                        self.tested = self.tested.saturating_add(1);
+                        if let Some(entry) = self.entries.get_mut(index) {
+                            entry.status = status;
+                        }
+                    }
+                    Ok(BulkTestEvent::Finished { cancelled, error }) => {
+                        keep = false;
+                        self.testing = false;
+                        self.test_handle = None;
+                        self.recount();
+                        self.status = Some(match error {
+                            Some(error) => format!("Probe worker failed: {error}"),
+                            None if cancelled => String::from("Probe batch cancelled."),
+                            None => format!(
+                                "Tested {} server(s): {} working, {} dead.",
+                                self.tested, self.working, self.dead
+                            ),
+                        });
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        keep = false;
+                        self.testing = false;
+                        self.test_handle = None;
+                        self.recount();
+                        break;
+                    }
+                }
+            }
+            if keep {
+                self.test_events = Some(receiver);
+            }
+        }
+
+        if let Some(receiver) = self.geo_events.take() {
+            let mut keep = true;
+            for _ in 0..512 {
+                match receiver.try_recv() {
+                    Ok(GeoEvent::Resolved { host, ip, info }) => {
+                        self.geo_resolved = self.geo_resolved.saturating_add(1);
+                        for entry in &mut self.entries {
+                            if entry.profile.address.eq_ignore_ascii_case(&host) {
+                                entry.country_code = info.code.clone();
+                                entry.country = info.country.clone();
+                                entry.resolved_ip = ip;
+                            }
+                        }
+                    }
+                    Ok(GeoEvent::Finished { .. }) => {
+                        keep = false;
+                        self.geo_pending = false;
+                        self.geo_handle = None;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        keep = false;
+                        self.geo_pending = false;
+                        self.geo_handle = None;
+                        break;
+                    }
+                }
+            }
+            if keep {
+                self.geo_events = Some(receiver);
+            }
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.testing || self.geo_pending
+    }
+
+    fn total(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn sort_by_ping(&mut self) {
+        bulk_tester::sort_entries_by_ping(&mut self.entries);
+        self.status = Some(String::from(
+            "Sorted by ping: working servers first, dead and untested last.",
+        ));
+    }
+
+    fn clean(&mut self) {
+        let removed = bulk_tester::clean_entries(&mut self.entries, self.max_ping_ms);
+        self.recount();
+        self.status = Some(format!(
+            "Removed {removed} dead or slower-than-{}-ms server(s).",
+            self.max_ping_ms
+        ));
+    }
+
+    fn rename_by_country(&mut self) {
+        bulk_tester::rename_entries_by_country(&mut self.entries);
+        self.status = Some(format!(
+            "Renamed {} server(s) from their country codes.",
+            self.entries.len()
+        ));
+    }
+
+    fn working_profiles(&self) -> Vec<Profile> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.status.is_working())
+            .map(|entry| entry.profile.clone())
+            .collect()
+    }
+
+    fn working_uris(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.status.is_working())
+            .map(|entry| entry.uri.clone())
+            .collect()
+    }
+
+    fn working_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.status.is_working())
+            .count()
+    }
+
+    fn remove(&mut self, index: usize) {
+        if index < self.entries.len() {
+            self.entries.remove(index);
+            self.recount();
+            self.status = Some(String::from("Removed one server from the results."));
+        }
+    }
+
+    fn start_geo(&mut self) {
+        self.cancel_geo();
+        let hosts: Vec<String> = self
+            .entries
+            .iter()
+            .map(|entry| entry.profile.address.clone())
+            .collect();
+        if hosts.is_empty() {
+            return;
+        }
+        let total = hosts
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        let (handle, receiver) = bulk_tester::spawn_geo_lookup(hosts);
+        self.geo_handle = Some(handle);
+        self.geo_events = Some(receiver);
+        self.geo_pending = true;
+        self.geo_total = total;
+        self.geo_resolved = 0;
+    }
+
+    fn cancel_geo(&mut self) {
+        if let Some(handle) = self.geo_handle.take() {
+            handle.cancel();
+        }
+        self.geo_events = None;
+        self.geo_pending = false;
+        self.geo_total = 0;
+        self.geo_resolved = 0;
+    }
+
+    fn recount(&mut self) {
+        let mut working = 0usize;
+        let mut dead = 0usize;
+        for entry in &self.entries {
+            match &entry.status {
+                ProbeStatus::Working(_) => working = working.saturating_add(1),
+                ProbeStatus::Dead(_) => dead = dead.saturating_add(1),
+                ProbeStatus::Pending | ProbeStatus::Testing => {}
+            }
+        }
+        self.working = working;
+        self.dead = dead;
+        self.tested = working.saturating_add(dead);
+    }
+}
+
+fn bulk_tester_card(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
+    bulk.poll();
+    if bulk.is_busy() {
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
+    card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(GLOBE).size(11.0).color(ACCENT_BRIGHT));
+            field_label(ui, "BULK SERVER TESTER");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                chip(ui, "RTT + GEO", FAINT);
+            });
+        });
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new("Bulk Server Tester & Importer")
+                .size(18.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.label(
+            RichText::new(
+                "Paste share links, probe them concurrently, filter by real tunnel RTT, then import the survivors into a group.",
+            )
+            .size(11.5)
+            .color(MUTED),
+        );
+        ui.add_space(10.0);
+
+        field_label(ui, "SERVER LINKS");
+        Frame::new()
+            .fill(INPUT)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::same(8))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut bulk.input)
+                        .desired_rows(5)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text("vless://...\nvmess://...\n# comment lines are ignored"),
+                );
+            });
+        ui.add_space(8.0);
+
+        let mut paste = false;
+        let mut clear = false;
+        let mut parse = false;
+        ui.horizontal_wrapped(|ui| {
+            if bulk_action(ui, icon_text(CLIPBOARD_TEXT, "Paste"), false, true).clicked() {
+                paste = true;
+            }
+            if bulk_action(ui, icon_text(TRASH, "Clear"), false, true).clicked() {
+                clear = true;
+            }
+            if bulk_action(
+                ui,
+                icon_text(MAGNIFYING_GLASS, "Parse Links"),
+                true,
+                !bulk.testing,
+            )
+            .clicked()
+            {
+                parse = true;
+            }
+            ui.checkbox(&mut bulk.deduplicate, "Remove Duplicates");
+            ui.label(
+                RichText::new(format!(
+                    "{} parsed · {} comments · {} duplicate(s)",
+                    bulk.total(),
+                    bulk.skipped,
+                    bulk.duplicates
+                ))
+                .size(10.5)
+                .color(FAINT),
+            );
+        });
+        if paste {
+            bulk.paste_pending = true;
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        }
+        if clear {
+            bulk.input.clear();
+            bulk.paste_pending = false;
+        }
+        if parse {
+            bulk.parse();
+        }
+        if bulk.paste_pending {
+            let pasted = ui.ctx().input(|input| {
+                input.events.iter().find_map(|event| match event {
+                    egui::Event::Paste(text) if !text.trim().is_empty() => Some(text.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(text) = pasted {
+                if bulk.input.trim().is_empty() {
+                    bulk.input = text;
+                } else {
+                    bulk.input.push('\n');
+                    bulk.input.push_str(&text);
+                }
+                bulk.paste_pending = false;
+            }
+        }
+
+        if let Some(status) = &bulk.status {
+            ui.add_space(6.0);
+            ui.label(RichText::new(status.as_str()).size(11.0).color(MUTED));
+        }
+        if !bulk.errors.is_empty() {
+            ui.add_space(6.0);
+            Frame::new()
+                .fill(RED.gamma_multiply(0.07))
+                .stroke(Stroke::new(1.0, RED.gamma_multiply(0.28)))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    for error in bulk.errors.iter().take(3) {
+                        ui.label(RichText::new(error.as_str()).size(10.5).color(RED));
+                    }
+                    if bulk.errors.len() > 3 {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} more invalid line(s)",
+                                bulk.errors.len() - 3
+                            ))
+                            .size(10.0)
+                            .color(FAINT),
+                        );
+                    }
+                });
+        }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        let geo_busy = bulk.geo_pending;
+        let has_entries = !bulk.entries.is_empty();
+        ui.horizontal_wrapped(|ui| {
+            if bulk.testing {
+                if bulk_action(ui, icon_text(X, "Cancel"), false, true).clicked() {
+                    bulk.cancel_test();
+                }
+                ui.spinner();
+                ui.label(
+                    RichText::new(format!("{} / {}", bulk.tested, bulk.total()))
+                        .monospace()
+                        .size(11.0)
+                        .color(AMBER),
+                );
+                ui.label(
+                    RichText::new(format!("{} working · {} dead", bulk.working, bulk.dead))
+                        .size(10.5)
+                        .color(MUTED),
+                );
+            } else if bulk_action(ui, icon_text(LIGHTNING, "Test All"), true, has_entries).clicked()
+            {
+                bulk.start_test();
+            }
+            if bulk_action(ui, "Sort by Ping", false, has_entries && !bulk.testing).clicked() {
+                bulk.sort_by_ping();
+            }
+            ui.label(RichText::new("Max Ping").size(10.5).color(MUTED));
+            ui.add(
+                egui::DragValue::new(&mut bulk.max_ping_ms)
+                    .range(1..=10_000)
+                    .speed(10.0)
+                    .suffix(" ms"),
+            );
+            if bulk_action(
+                ui,
+                "Clean Dead & > Max Ping",
+                false,
+                has_entries && !bulk.testing,
+            )
+            .clicked()
+            {
+                bulk.clean();
+            }
+        });
+        if geo_busy {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new(format!(
+                        "Resolving countries {}/{}...",
+                        bulk.geo_resolved, bulk.geo_total
+                    ))
+                    .size(10.5)
+                    .color(AMBER),
+                );
+            });
+        }
+
+        ui.add_space(8.0);
+        let mut create_group = false;
+        let group_name = bulk.group.trim().to_owned();
+        let can_create = !group_name.is_empty() && bulk.working_count() > 0 && !bulk.testing;
+        ui.horizontal_wrapped(|ui| {
+            if bulk_action(
+                ui,
+                icon_text(GLOBE, "Rename by Country"),
+                false,
+                has_entries && !geo_busy && !bulk.testing,
+            )
+            .on_disabled_hover_text(if geo_busy {
+                "Wait for the country lookup to finish"
+            } else {
+                "Parse links first"
+            })
+            .clicked()
+            {
+                bulk.rename_by_country();
+            }
+            if bulk_action(
+                ui,
+                icon_text(COPY, "Copy Working"),
+                false,
+                has_entries && !bulk.testing,
+            )
+            .clicked()
+            {
+                let uris = bulk.working_uris();
+                if uris.is_empty() {
+                    state.notify(
+                        crate::models::ToastKind::Warning,
+                        "No working servers to copy",
+                    );
+                } else {
+                    ui.ctx().copy_text(uris.join("\n"));
+                    state.notify(
+                        crate::models::ToastKind::Success,
+                        format!("Copied {} working link(s)", uris.len()),
+                    );
+                }
+            }
+            ui.label(RichText::new("Group").size(10.5).color(MUTED));
+            ui.add(
+                egui::TextEdit::singleline(&mut bulk.group)
+                    .desired_width(140.0)
+                    .hint_text("Tested"),
+            );
+            let create = ui.add_enabled(
+                can_create,
+                egui::Button::new(icon_text(FOLDER, "Create Group"))
+                    .fill(if can_create { ACCENT } else { CARD_ALT })
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(vec2(0.0, 30.0)),
+            );
+            let create = if can_create {
+                create.on_hover_text("Save every working server into this group")
+            } else {
+                create.on_disabled_hover_text("Test at least one working server first")
+            };
+            if create.clicked() {
+                create_group = true;
+            }
+        });
+        if create_group {
+            let profiles = bulk.working_profiles();
+            let count = state.add_profiles_to_group(profiles, &group_name);
+            if count > 0 {
+                crate::ui::persist_profiles(state);
+                state.notify(
+                    crate::models::ToastKind::Success,
+                    format!("Added {count} server(s) to group {group_name}"),
+                );
+            } else {
+                state.notify(
+                    crate::models::ToastKind::Warning,
+                    "No working servers were imported",
+                );
+            }
+        }
+
+        ui.add_space(10.0);
+        if bulk.entries.is_empty() {
+            Frame::new()
+                .fill(CARD_ALT)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Parsed servers, their country, and ping results appear here.",
+                        )
+                        .size(11.0)
+                        .color(FAINT),
+                    );
+                });
+        } else {
+            let mut remove = None;
+            Frame::new()
+                .fill(INPUT)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(9))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("bulk_results")
+                        .auto_shrink([false, false])
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("bulk_results_grid")
+                                .num_columns(7)
+                                .striped(true)
+                                .spacing([6.0, 4.0])
+                                .show(ui, |ui| {
+                                    for (label, width) in [
+                                        ("#", 16.0),
+                                        ("COUNTRY", 68.0),
+                                        ("NAME", 100.0),
+                                        ("HOST:PORT", 106.0),
+                                        ("PROTOCOL", 48.0),
+                                        ("PING", 50.0),
+                                        ("", 18.0),
+                                    ] {
+                                        ui.add_sized(
+                                            vec2(width, 14.0),
+                                            egui::Label::new(
+                                                RichText::new(label).size(9.5).color(FAINT),
+                                            )
+                                            .truncate(),
+                                        );
+                                    }
+                                    ui.end_row();
+
+                                    for (index, entry) in bulk.entries.iter().enumerate() {
+                                        table_cell(
+                                            ui,
+                                            16.0,
+                                            &(index + 1).to_string(),
+                                            MUTED,
+                                            false,
+                                        );
+                                        table_cell(
+                                            ui,
+                                            68.0,
+                                            &format!("{} {}", entry.country_code, entry.country),
+                                            MUTED,
+                                            false,
+                                        );
+                                        table_cell(ui, 100.0, &entry.profile.name, TEXT, false);
+                                        table_cell(
+                                            ui,
+                                            106.0,
+                                            &entry.profile.endpoint(),
+                                            FAINT,
+                                            true,
+                                        );
+                                        table_cell(
+                                            ui,
+                                            48.0,
+                                            entry.profile.protocol.label(),
+                                            CYAN,
+                                            false,
+                                        );
+                                        let (text, color) = ping_style(&entry.status);
+                                        let cell = table_cell(ui, 50.0, &text, color, true);
+                                        if let ProbeStatus::Dead(reason) = &entry.status {
+                                            let _ = cell.on_hover_text(reason);
+                                        }
+                                        if ui
+                                            .add_enabled(!bulk.testing, egui::Button::new("×"))
+                                            .clicked()
+                                        {
+                                            remove = Some(index);
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                });
+            if let Some(index) = remove {
+                bulk.remove(index);
+            }
+        }
+    });
+    // A parse, probe, or country lookup can start after the check at the top of
+    // this frame; keep the progress spinners and counters advancing.
+    if bulk.is_busy() {
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
+}
+
+fn bulk_action(ui: &mut Ui, label: impl Into<String>, accent: bool, enabled: bool) -> Response {
+    let (fill, text, stroke) = if accent {
+        (
+            ACCENT,
+            Color32::WHITE,
+            Stroke::new(1.0, ACCENT_BRIGHT.gamma_multiply(0.55)),
+        )
+    } else {
+        (CARD_ALT, TEXT, Stroke::new(1.0, BORDER))
+    };
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(label.into()).size(11.5).strong().color(text))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(7))
+            .min_size(vec2(0.0, 30.0)),
+    )
+}
+
+fn table_cell(ui: &mut Ui, width: f32, text: &str, color: Color32, monospace: bool) -> Response {
+    let mut rich = RichText::new(text).size(10.5).color(color);
+    if monospace {
+        rich = rich.monospace();
+    }
+    ui.add_sized(vec2(width, 16.0), egui::Label::new(rich).truncate())
+        .on_hover_text(text)
+}
+
+fn ping_style(status: &ProbeStatus) -> (String, Color32) {
+    match status {
+        ProbeStatus::Pending => (String::from("—"), FAINT),
+        ProbeStatus::Testing => (String::from("Testing"), AMBER),
+        ProbeStatus::Working(milliseconds) if *milliseconds < 150 => {
+            (format!("{milliseconds} ms"), GREEN)
+        }
+        ProbeStatus::Working(milliseconds) if *milliseconds <= 350 => {
+            (format!("{milliseconds} ms"), AMBER)
+        }
+        ProbeStatus::Working(milliseconds) => (format!("{milliseconds} ms"), RED),
+        ProbeStatus::Dead(_) => (String::from("Dead"), RED),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,6 +1341,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut state = AppState::new();
         state.apply_settings(AppSettings::default());
+        let mut bulk = BulkToolsUi::default();
         let mut used = egui::Rect::NOTHING;
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
@@ -573,7 +1351,7 @@ mod tests {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
-                    show(ui, &mut state);
+                    show(ui, &mut state, &mut bulk);
                     used = ui.min_rect();
                 });
         });
@@ -600,6 +1378,46 @@ mod tests {
             used.height(),
             size.y
         );
+    }
+
+    #[test]
+    fn bulk_results_table_renders_country_ping_and_remove() {
+        let size = vec2(900.0, 700.0);
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.apply_settings(AppSettings::default());
+        let mut bulk = BulkToolsUi::default();
+        let mut report = bulk_tester::parse_bulk_links(
+            "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443#One\n\
+             vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.org:443#Two",
+            false,
+        );
+        assert_eq!(report.entries.len(), 2);
+        report.entries[0].country_code = String::from("DE");
+        report.entries[0].country = String::from("Germany");
+        report.entries[0].status = ProbeStatus::Working(90);
+        report.entries[1].country_code = String::from("US");
+        report.entries[1].country = String::from("United States");
+        report.entries[1].status = ProbeStatus::Dead(String::from("connect timeout"));
+        bulk.entries = report.entries;
+
+        let mut used = egui::Rect::NOTHING;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    show(ui, &mut state, &mut bulk);
+                    used = ui.min_rect();
+                });
+        });
+        assert!(used.width() <= size.x + 1.0, "bulk table widened the page");
+        assert!(!bulk.testing);
+        let mut textures = output.textures_delta;
+        textures.clear();
     }
 
     #[test]

@@ -15,6 +15,7 @@ pub mod models;
 pub mod parser;
 pub mod storage;
 
+pub use core::bulk_tester;
 pub use core::socket_protect::{
     NoopSocketProtector, SocketProtector, install_socket_protector, socket_protector,
 };

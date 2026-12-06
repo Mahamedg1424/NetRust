@@ -4,6 +4,7 @@
 //! the dedicated Tokio runtime; blocking work must use a bounded
 //! `spawn_blocking` boundary.
 
+pub mod bulk_tester;
 pub mod dns;
 pub mod dns_cache;
 pub mod host_checker;

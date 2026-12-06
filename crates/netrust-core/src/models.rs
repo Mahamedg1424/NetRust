@@ -2325,6 +2325,32 @@ impl AppState {
         }
     }
 
+    /// Append profiles produced by a bulk tool, assigning fresh IDs and one
+    /// group. Returns how many were added.
+    ///
+    /// The first profile becomes selected so Home and the Profiles page show
+    /// the new group immediately after the caller persists the list.
+    pub fn add_profiles_to_group(&mut self, mut profiles: Vec<Profile>, group: &str) -> usize {
+        if profiles.is_empty() {
+            return 0;
+        }
+        for profile in &mut profiles {
+            profile.id = self.allocate_profile_id();
+            profile.set_group(group);
+        }
+        let count = profiles.len();
+        let group_name = profiles[0].group_name().to_owned();
+        self.selected_profile_id = Some(profiles[0].id);
+        self.profiles.extend(profiles);
+        self.bump_profile_revision();
+        self.push_log(
+            LogLevel::Success,
+            "PROFILES",
+            format!("Added {count} bulk-tested profile(s) to group {group_name}"),
+        );
+        count
+    }
+
     /// Open the QR export modal for a profile, replacing any previous one.
     pub fn show_qr(&mut self, profile_id: u64, title: String, uri: String) {
         self.qr_request = Some(QrRequest {

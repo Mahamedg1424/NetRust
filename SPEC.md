@@ -97,8 +97,11 @@ These rules are requirements, not suggestions. Any change requires a SPEC update
 ```
 
 The GUI thread is the only thread allowed to touch egui types. The engine thread is the only
-thread allowed to perform network, process, or blocking persistence work. `models` is the shared
-vocabulary between them; it contains data, not behavior that performs I/O.
+long-lived thread allowed to perform network, process, or blocking persistence work. The bulk
+tester is the one bounded exception: `core::bulk_tester` starts short-lived named worker threads
+with their own Tokio runtimes for one probe or GeoIP batch, reports progress over an
+`std::sync::mpsc` channel, and exits when the batch ends. `models` is the shared vocabulary
+between them; it contains data, not behavior that performs I/O.
 
 ### 2.2 GUI framework and renderer
 
@@ -186,14 +189,15 @@ The engine never sends raw credentials, UUIDs, passwords, or full URIs.
 
 ```text
 main -----> ui, core, models, parser
-ui -------> core (EngineHandle/EngineEvent and SystemProxyController), models
+ui -------> core (EngineHandle/EngineEvent, SystemProxyController, bulk_tester workers), models
 parser ---> models
-core -----> models
+core -----> models, parser
 models ---> std, serde, serde_json
 ```
 
-- `ui` uses only the engine command/event boundary from `core`; it must not call connectors or
-  touch sockets directly. `core` must not depend on `egui`/`eframe`.
+- `ui` uses the engine command/event boundary and the `bulk_tester` worker entry points from
+  `core`; it must not call connectors or touch sockets directly. `core` must not depend on
+  `egui`/`eframe`.
 - `parser` is pure and has no network, process, or filesystem access.
 - `models` has no dependency on the other application modules.
 - Platform-specific code stays inside the relevant `core` module and behind `cfg` blocks.
@@ -221,6 +225,9 @@ models ---> std, serde, serde_json
 - New commands are rejected after shutdown begins.
 - Resource stop order is the reverse of start order. The listener and TUN bridge stop before
   route/DNS teardown, and route commands run on `spawn_blocking`.
+- Bulk probe and GeoIP batches use an `AtomicBool` cancellation flag. **Cancel** stops
+  scheduling new probes; in-flight probes finish within their 5-second deadline so connector
+  teardown still runs. A cancelled batch reports `cancelled` and its worker exits.
 - Every network operation has a timeout. No proxy listener, SSH session, or relay task survives
   engine exit. TUN mode installs a route guard whose drop path removes only routes it created:
   LAN bypasses for `10.0.0.0/8`, `172.16.0.0/12`, and `192.168.0.0/16`, the two IPv4 split
@@ -281,6 +288,7 @@ netrust/                       Cargo workspace, resolver = "2"
 |   |           |-- tun_dns.rs       TUN DNS-over-TCP interceptor and A/AAAA policy filter
 |   |           |-- dns_cache.rs     bounded TTL cache for intercepted DNS answers
 |   |           |-- tun_sniff.rs     TLS SNI / HTTP Host sniffing for raw TUN destinations
+|   |           |-- bulk_tester.rs   concurrent link probing, GeoIP, country renaming
 |   |           `-- host_checker.rs  bounded DNS/TCP checks
 |   |-- netrust-ffi/           UniFFI bridge for Android (cdylib + lib)
 |   |   |-- Cargo.toml          `cli` feature enables the binding generator
@@ -300,7 +308,7 @@ netrust/                       Cargo workspace, resolver = "2"
 |               |-- dashboard.rs status, active profile, traffic summary
 |               |-- profiles.rs import, edit, validation, activation
 |               |-- routing.rs ordered routing rules, default strategy, presets
-|               |-- tools.rs   host checker, SSH tunnel, TUN controls
+|               |-- tools.rs   host checker, bulk link tester, SSH tunnel, TUN controls
 |               |-- settings.rs network, DNS, sudo, and app-behavior settings
 |               |-- tray.rs    system tray (ksni on Linux, tray-icon on Windows)
 |               `-- logs.rs    filterable, virtualized log viewer
@@ -729,6 +737,17 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
   listener instead of a duplicate engine, and a probe instance is shut down immediately after its
   one measurement. Test All and Ping Group run at most four probes concurrently, and leaving the
   owning page, selecting another profile, or pressing Cancel aborts the in-flight batch.
+- Bulk link tester: paste one share link per line, optionally deduplicate, parse, and probe
+  every entry concurrently (10 in flight, 5-second deadline each) with the real in-process tunnel
+  probe. The card shows `tested / total` with working/dead counts and a **Cancel** action;
+  **Sort by Ping** orders working rows fastest-first; **Clean Dead & > Max Ping** removes failed
+  rows and anything slower than the editable cap (default 300 ms). **Rename by Country** writes
+  ASCII tags such as `[DE] DE-01 (110ms)` into the profile name and its URI (fragment for
+  URL-shaped links, `ps` for VMess). **Copy Working** copies only successful links and
+  **Create Group** persists them into the named group. The results table shows country, name,
+  host:port, protocol, and a color-coded ping, with a per-row remove action. Parsing also resolves
+  unique hosts and queries `ip-api.com/batch` in chunks of at most 100 IPs (4-second deadline);
+  failures leave the country as `UN` / `Unknown` instead of failing the batch.
 - Payload generator: `Keep-Alive`, `Forward Host`, `Online Host`, and `Split` share one aligned
   two-column grid, and `Copy Payload` sits next to `Apply to Selected Profile`, which writes the
   preview into the selected profile's stored payload.
@@ -1502,6 +1521,28 @@ run a real outbound handshake probe -> spawn proxy ingress -> publish `Connected
 the reverse. If any step fails, already-started resources are torn down and one sanitized `Failed`
 event reports the first actionable error.
 
+### 7.11 `bulk_tester.rs` - bulk link analysis and GeoIP
+
+- Parsing reuses `parser::parse_uri`; blank lines and `#` comments are skipped, invalid lines are
+  reported by line number, and deduplication (optional, default on) keeps the first entry for the
+  same protocol, address, port, credential, legacy username, SNI, path, transport, and security.
+- The probe worker owns one dedicated thread with its own Tokio runtime and a semaphore bound
+  (default 10). Each entry runs `xray_engine::probe_profile_latency` with a 5-second outer
+  deadline and reports `Working(ms)` or `Dead(reason)`; cancellation is an `AtomicBool` that
+  stops scheduling new probes and lets in-flight probes finish. Results cross back to the UI
+  through one `std::sync::mpsc` channel whose messages are bounded by the entry count; there is
+  no GUI dependency in core.
+- Country lookup resolves each unique host, deduplicates IPs, and sends only the IP strings to
+  `POST http://ip-api.com/batch?fields=query,countryCode,country,status` in chunks of at most 100.
+  One chunk has a 4-second deadline; any resolution or API failure degrades that host to
+  `UN` / `Unknown`. No profile URI, credential, or name is sent.
+- Renaming assigns per-country sequences (`[JP] JP-01 (90ms)`) in table order, updates the
+  profile name, and rewrites the link with `export`-equivalent rules: percent-encoded `#fragment`
+  for URL-shaped schemes and base64 JSON `ps` for `vmess://`. Tags stay ASCII so Windows does not
+  render missing flag glyphs.
+- Pure helpers (dedup key, sort, filter, rename) are covered by unit tests, including fragment
+  round-trip and VMess `ps` round-trip through the parser.
+
 ## 8. Security and Privacy
 
 netrust handles credentials and listens on the user's machine. Safe defaults are mandatory.
@@ -1521,7 +1562,8 @@ netrust handles credentials and listens on the user's machine. Safe defaults are
   child; the password travels only on stdin. The loopback proxy itself starts no other child
   process.
 - **Untrusted URIs:** size limits, strict validation, no decompression bombs, no plugin commands,
-  and no automatic network access during parsing.
+  and no network access inside the parser. The bulk tester's country lookup starts only from the
+  explicit **Parse Links** action and sends resolved IP addresses, never URIs or credentials.
 - **TLS:** certificate validation is on by default. Insecure mode is per-profile, explicit, and
   visibly marked.
 - **SSH:** host-key verification is mandatory; trust on first use requires a user action.
@@ -1530,8 +1572,9 @@ netrust handles credentials and listens on the user's machine. Safe defaults are
   bridge. Windows TUN requires an Administrator launch, enforced by the embedded
   `requireAdministrator` manifest on `netrust.exe`.
 - **Privacy:** no telemetry, analytics, or remote logging. The app contacts only the configured
-  endpoint and its own loopback listener; the startup handshake probe reuses that endpoint and
-  never a third-party host.
+  endpoint, its own loopback listener, and (after the explicit bulk-parse action) `ip-api.com`
+  for country lookup; the startup handshake probe reuses the configured endpoint and never a
+  third-party host.
 - **Supply chain:** commit `Cargo.lock`, review new dependencies, and run `cargo deny` or
   `cargo audit` in release CI. BoringSSL is vendored and compiled by `boring-sys`.
 
@@ -1737,6 +1780,10 @@ or enabling additional transports requires a spec update.
 - URI parsing: valid, malformed, oversized, wrong scheme, bad Base64, invalid ports/ids, IPv6,
   percent encoding, security downgrade attempts, and redaction of secret fields.
 - QR export: every supported protocol's `export_uri` output encodes into a non-empty QR matrix.
+- Bulk tester: blank/comment skipping, invalid-line numbers, endpoint deduplication across
+  transport/security/SNI/path changes, stable ping sort, dead and over-cap filtering, ASCII
+  country tags with per-country sequences, and fragment plus VMess `ps` renaming that reparses
+  through `parser::parse_uri`.
 - Delay test: a local mock tunnel returning `204` reports a real tunnel RTT, while a
   `503` reply or a failed handshake reports `error` with the reason.
 - Routing mode: switching to TUN persists across a settings reload, schema 1-3 files keep every

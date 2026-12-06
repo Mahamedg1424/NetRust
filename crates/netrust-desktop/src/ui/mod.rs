@@ -115,6 +115,8 @@ pub struct NetrustApp {
     /// Page rendered by the previous frame, used to cancel work that only
     /// belongs to the page being left.
     last_page: Page,
+    /// Bulk server tester input, results, and background workers.
+    bulk_tools: tools::BulkToolsUi,
 }
 
 impl NetrustApp {
@@ -247,6 +249,7 @@ impl NetrustApp {
             window_hidden: false,
             restore_nudge_frames: 0,
             last_page: initial_page,
+            bulk_tools: tools::BulkToolsUi::default(),
         }
     }
 
@@ -727,7 +730,7 @@ impl eframe::App for NetrustApp {
                         Page::Home => dashboard::show(ui, &mut self.state),
                         Page::Profiles => profiles::show(ui, &mut self.state),
                         Page::Routing => routing::show(ui, &mut self.state),
-                        Page::Tools => tools::show(ui, &mut self.state),
+                        Page::Tools => tools::show(ui, &mut self.state, &mut self.bulk_tools),
                         Page::Logs => logs::show(ui, &mut self.state),
                         Page::Settings => settings::show(ui, &mut self.state),
                     });
