@@ -5,3 +5,7 @@
 -dontwarn java.awt.**
 -keep class com.netrust.app.NetRustVpnService { *; }
 -keep class com.netrust.app.NetRustTileService { *; }
+# Shizuku's provider and binder wrapper are loaded from the manifest and the
+# hidden test-network path is reached reflectively.
+-keep class rikka.shizuku.** { *; }
+-keep class org.lsposed.hiddenapibypass.** { *; }

@@ -37,6 +37,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,6 +67,7 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
+    val hotspot by NetRustState.hotspot.collectAsState()
     // The first frame must not touch disk: profiles arrive from a background
     // read once composition is on screen.
     var profiles by remember { mutableStateOf<List<SavedProfile>>(emptyList()) }
@@ -144,6 +146,28 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                 )
             }
+        }
+        if (snapshot.connected && hotspot.active) {
+            Spacer(Modifier.height(10.dp))
+            Surface(
+                color = NetRustGreen.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(50),
+            ) {
+                Text(
+                    text = ltr("Hotspot Bridge: Active (No Proxy)"),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = NetRustGreen,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                )
+            }
+            Text(
+                text = "If you turn Wi-Fi off before enabling Hotspot, Wireless Debugging can pause unless Shizuku was started over USB ADB.",
+                fontSize = 10.sp,
+                color = NetRustMuted,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(top = 6.dp, start = 12.dp, end = 12.dp),
+            )
         }
         Spacer(Modifier.height(20.dp))
 

@@ -16,6 +16,7 @@ import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import com.netrust.app.ui.EngineHolder
+import com.netrust.app.ui.HotspotStore
 import com.netrust.app.ui.NetRustState
 import com.netrust.app.ui.ProfileStore
 import com.netrust.app.ui.RoutingStore
@@ -53,6 +54,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     companion object {
         const val ACTION_START = "com.netrust.app.action.START"
         const val ACTION_STOP = "com.netrust.app.action.STOP"
+        const val ACTION_SYNC_HOTSPOT = "com.netrust.app.action.SYNC_HOTSPOT"
 
         private const val EXTRA_PROFILE_JSON = "profile_json"
         private const val EXTRA_PROFILE_ID = "profile_id"
@@ -144,6 +146,13 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
         fun stopIntent(context: Context): Intent =
             Intent(context, NetRustVpnService::class.java).setAction(ACTION_STOP)
+
+        /**
+         * Ask a live service to start or stop the hotspot bridge after the
+         * Shizuku toggle changed. Never starts the VPN by itself.
+         */
+        fun hotspotSyncIntent(context: Context): Intent =
+            Intent(context, NetRustVpnService::class.java).setAction(ACTION_SYNC_HOTSPOT)
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -162,6 +171,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     private var connectJob: Job? = null
     @Volatile
     private var reconnectJob: Job? = null
+    @Volatile
+    private var hotspotJob: Job? = null
 
     /**
      * Monotonic connection generation. Bumped at the start of every accepted
@@ -216,6 +227,17 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
     override fun onCreate() {
         super.onCreate()
+        // `TestNetworkManager`, `ITestNetworkManager`, and LinkAddress's
+        // package-private constructor are hidden framework APIs. The Shizuku
+        // wrapper provides the privilege; HiddenApiBypass only lifts the
+        // reflection blocklist for the `android.net` namespace.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            runCatching {
+                org.lsposed.hiddenapibypass.HiddenApiBypass.addHiddenApiExemptions(
+                    "Landroid/net/",
+                )
+            }
+        }
         createNotificationChannel()
         EngineHolder.attach(this)
     }
@@ -224,6 +246,19 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         super.onStartCommand(intent, flags, startId)
         if (intent?.action == ACTION_STOP) {
             stopVpn()
+            return Service.START_NOT_STICKY
+        }
+        if (intent?.action == ACTION_SYNC_HOTSPOT) {
+            // The Settings switch changed while the tunnel is up. Start or
+            // stop only the secondary bridge; the main VPN is untouched.
+            val token = generation.get()
+            if (!stopping && isRunning && token > 0L) {
+                if (HotspotStore.enabled(this)) {
+                    startHotspotBridge(token)
+                } else {
+                    stopHotspotBridge()
+                }
+            }
             return Service.START_NOT_STICKY
         }
 
@@ -480,6 +515,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 ProfileStore.markConnected(this@NetRustVpnService, lastProfileId)
                 updateNotification()
                 startMeter(token)
+                if (HotspotStore.enabled(this@NetRustVpnService)) {
+                    startHotspotBridge(token, settings)
+                }
                 NetRustTileService.requestTileRefresh(this@NetRustVpnService)
             } finally {
                 // Before detachFd the descriptor is ours to close; afterwards the
@@ -565,6 +603,67 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         meterDownloadBps = 0L
     }
 
+    /**
+     * Start the Shizuku test-network bridge for the live engine.
+     *
+     * Shizuku must be alive, authorized, and Android must be 11+. Any failure
+     * is logged and leaves the main VPN connected; the Settings card keeps the
+     * Retry / Grant Permission affordance visible.
+     */
+    private fun startHotspotBridge(
+        token: Long,
+        settings: com.netrust.app.ui.AppSettings? = null,
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            NetRustState.publishHotspot(false)
+            NetRustState.log(
+                "warn",
+                "HOTSPOT",
+                "Shizuku hotspot requires Android 11 or newer.",
+            )
+            return
+        }
+        if (stopping || !isRunning || token != generation.get()) return
+        hotspotJob?.cancel()
+        hotspotJob = scope.launch {
+            try {
+                if (stopping || !isRunning || token != generation.get()) return@launch
+                val dnsSettings = settings ?: SettingsStore.load(this@NetRustVpnService)
+                if (ShizukuHotspotManager.isActive) {
+                    NetRustState.publishHotspot(
+                        true,
+                        "Hotspot Bridge: Active (No Proxy)",
+                    )
+                    return@launch
+                }
+                val engine = EngineHolder.active()
+                    ?: error("The native engine is not available.")
+                val port = engine.activeListenerPort().toInt()
+                check(port > 0) { "The local proxy listener is not ready yet." }
+                ShizukuHotspotManager.start(
+                    this@NetRustVpnService,
+                    port,
+                    dnsSettings.primaryDns,
+                    dnsSettings.secondaryDns,
+                )
+            } catch (error: Throwable) {
+                NetRustState.publishHotspot(false)
+                NetRustState.log(
+                    "warn",
+                    "HOTSPOT",
+                    "Hotspot bridge not started: ${describeThrowable(error)}",
+                )
+            }
+        }
+    }
+
+    /** Stop only the secondary hotspot bridge, keeping the VPN connected. */
+    private fun stopHotspotBridge() {
+        hotspotJob?.cancel()
+        hotspotJob = null
+        runCatching { ShizukuHotspotManager.stop() }
+    }
+
     private fun stopVpn() {
         // Publish the stop before touching the engine: every stale coroutine
         // observes the new generation, and the UI reflects the disconnect
@@ -584,6 +683,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         }
         reconnectJob?.cancel()
         connectJob?.cancel()
+        stopHotspotBridge()
         stopMeter()
         NetRustTileService.requestTileRefresh(this)
         scope.launch {
@@ -641,6 +741,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         }
         reconnectJob?.cancel()
         connectJob?.cancel()
+        stopHotspotBridge()
         stopMeter()
         NetRustState.log("error", "VPN", message)
         NetRustState.stats(0uL, 0uL, "error")
@@ -683,6 +784,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         }
         reconnectJob?.cancel()
         connectJob?.cancel()
+        stopHotspotBridge()
         stopMeter()
         NetRustState.log("warn", "VPN", "Another VPN app replaced NetRust's tunnel.")
         NetRustTileService.requestTileRefresh(this)
@@ -807,6 +909,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         }
         reconnectJob?.cancel()
         connectJob?.cancel()
+        // The test network outlives this Service object otherwise, leaving a
+        // dead upstream on the tethering stack after the VPN key disappears.
+        stopHotspotBridge()
         stopMeter()
         NetRustTileService.requestTileRefresh(this)
         runCatching { stopForeground(Service.STOP_FOREGROUND_REMOVE) }
@@ -878,6 +983,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 // "connected" from the dying engine must not republish the
                 // tunnel before the reconnect loop replaces it.
                 engineStarted = false
+                // The secondary bridge points at a listener that is going
+                // away; the reconnect path starts a fresh one on success.
+                stopHotspotBridge()
                 // Stop the launch coroutine before it can report "connected"
                 // after the engine has already failed.
                 connectJob?.cancel()

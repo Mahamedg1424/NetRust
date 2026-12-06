@@ -195,23 +195,22 @@ pub struct BulkParseReport {
 /// dial the same endpoint with the same settings collapse to the first one.
 pub fn parse_bulk_links(text: &str, deduplicate: bool) -> BulkParseReport {
     let mut report = BulkParseReport::default();
-    for (index, raw) in text.lines().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            report.skipped += 1;
-            continue;
-        }
-        match parser::parse_uri(line) {
-            Ok(profile) => report
-                .entries
-                .push(BulkEntry::new(profile, line.to_owned())),
+    report.skipped = text
+        .lines()
+        .filter(|line| {
+            let line = line.trim();
+            line.is_empty() || line.starts_with('#')
+        })
+        .count();
+    for (line, link) in parser::split_link_lines(text) {
+        match parser::parse_uri(&link) {
+            Ok(profile) => report.entries.push(BulkEntry::new(profile, link)),
             Err(message) => {
                 report.error_count = report.error_count.saturating_add(1);
                 if report.errors.len() < MAX_BULK_ERROR_DETAILS {
-                    report.errors.push(parser::BulkImportError {
-                        line: index + 1,
-                        message,
-                    });
+                    report
+                        .errors
+                        .push(parser::BulkImportError { line, message });
                 }
             }
         }

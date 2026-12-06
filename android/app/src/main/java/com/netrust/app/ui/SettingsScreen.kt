@@ -35,6 +35,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,12 +53,17 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.netrust.app.NetRustVpnService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import rikka.shizuku.Shizuku
 import java.util.Locale
 
 private val LOG_LEVELS = listOf("debug", "info", "warn", "error")
+
+/** Request code for the Shizuku runtime permission dialog. */
+private const val SHIZUKU_PERMISSION_REQUEST = 4001
 
 /** Settings tab: TUN parameters, split tunneling, logging, reconnect. */
 @Composable
@@ -80,6 +86,10 @@ fun SettingsScreen() {
     var lanPassword by remember { mutableStateOf("") }
     var lanAddresses by remember { mutableStateOf<List<LanAddress>>(emptyList()) }
     var lanRefresh by remember { mutableStateOf(0) }
+    var hotspotEnabled by remember { mutableStateOf(false) }
+    var shizukuStatus by remember { mutableStateOf(ShizukuHotspotStatus.RequiresAndroid11) }
+    var hotspotNote by remember { mutableStateOf<String?>(null) }
+    var hotspotRequestPending by remember { mutableStateOf(false) }
     var logExpanded by remember { mutableStateOf(false) }
     var showApps by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -97,7 +107,123 @@ fun SettingsScreen() {
         lanPort = initial.lanPort.toString()
         lanUsername = initial.lanUsername
         lanPassword = initial.lanPassword
+        val hotspot = withContext(Dispatchers.IO) {
+            HotspotStore.enabled(context) to detectShizukuHotspotStatus(context)
+        }
+        // A persisted ON switch is only honoured while Shizuku is actually
+        // authorized; an unavailable service must never leave the UI claiming
+        // the bridge can run.
+        hotspotEnabled = hotspot.first &&
+            hotspot.second == ShizukuHotspotStatus.Authorized
+        if (hotspot.first && !hotspotEnabled) {
+            HotspotStore.setEnabled(context, false)
+        }
+        shizukuStatus = hotspot.second
         loaded = true
+    }
+
+    // Shizuku's binder comes and goes with the service process; keep the card
+    // honest without requiring the user to leave and re-enter Settings.
+    DisposableEffect(Unit) {
+        val binderReceived = Shizuku.OnBinderReceivedListener {
+            shizukuStatus = detectShizukuHotspotStatus(context)
+        }
+        val binderDead = Shizuku.OnBinderDeadListener {
+            hotspotRequestPending = false
+            shizukuStatus = detectShizukuHotspotStatus(context)
+        }
+        val permissionResult =
+            Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
+                if (requestCode == SHIZUKU_PERMISSION_REQUEST) {
+                    hotspotRequestPending = false
+                    if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                        shizukuStatus = ShizukuHotspotStatus.Authorized
+                        HotspotStore.setEnabled(context, true)
+                        hotspotEnabled = true
+                        hotspotNote = null
+                        if (NetRustState.snapshot.value.connected) {
+                            runCatching {
+                                context.startService(NetRustVpnService.hotspotSyncIntent(context))
+                            }
+                        }
+                    } else {
+                        hotspotEnabled = false
+                        hotspotNote = "Grant Shizuku Permission"
+                    }
+                }
+            }
+        val registered = runCatching {
+            Shizuku.addBinderReceivedListenerSticky(binderReceived)
+            Shizuku.addBinderDeadListener(binderDead)
+            Shizuku.addRequestPermissionResultListener(permissionResult)
+            true
+        }.getOrDefault(false)
+        onDispose {
+            if (registered) {
+                runCatching { Shizuku.removeBinderReceivedListener(binderReceived) }
+                runCatching { Shizuku.removeBinderDeadListener(binderDead) }
+                runCatching { Shizuku.removeRequestPermissionResultListener(permissionResult) }
+            }
+        }
+    }
+
+    fun refreshShizukuStatus(): ShizukuHotspotStatus {
+        val status = detectShizukuHotspotStatus(context)
+        shizukuStatus = status
+        return status
+    }
+
+    /** Ask a live VPN service to start or stop only the hotspot bridge. */
+    fun syncHotspotBridge() {
+        if (NetRustState.snapshot.value.connected) {
+            runCatching {
+                context.startService(NetRustVpnService.hotspotSyncIntent(context))
+            }
+        }
+    }
+
+    /** Toggle ON path: validate Shizuku, request permission, persist, start. */
+    fun enableHotspot() {
+        when (refreshShizukuStatus()) {
+            ShizukuHotspotStatus.RequiresAndroid11 -> {
+                hotspotEnabled = false
+                hotspotNote = "Requires Android 11+"
+            }
+            ShizukuHotspotStatus.NotInstalled -> {
+                hotspotEnabled = false
+                hotspotNote = "Shizuku Not Installed"
+            }
+            ShizukuHotspotStatus.ServiceStopped -> {
+                hotspotEnabled = false
+                hotspotNote = "Shizuku Service Stopped"
+            }
+            ShizukuHotspotStatus.PermissionRequired -> {
+                hotspotEnabled = false
+                hotspotRequestPending = true
+                hotspotNote = "Grant Shizuku permission to bridge the hotspot."
+                runCatching {
+                    Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST)
+                }.onFailure {
+                    hotspotRequestPending = false
+                    hotspotNote = "Grant Shizuku Permission"
+                }
+            }
+            ShizukuHotspotStatus.Authorized -> {
+                hotspotRequestPending = false
+                hotspotNote = null
+                HotspotStore.setEnabled(context, true)
+                hotspotEnabled = true
+                syncHotspotBridge()
+            }
+        }
+    }
+
+    fun disableHotspot() {
+        hotspotRequestPending = false
+        hotspotNote = null
+        HotspotStore.setEnabled(context, false)
+        hotspotEnabled = false
+        syncHotspotBridge()
     }
 
     LaunchedEffect(allowLan, lanRefresh) {
@@ -348,6 +474,126 @@ fun SettingsScreen() {
                         color = NetRustMuted,
                     )
                 }
+            }
+        }
+
+        Surface(color = NetRustSurface, shape = RoundedCornerShape(18.dp)) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    "SHIZUKU HOTSPOT BRIDGE",
+                    fontSize = 10.sp,
+                    letterSpacing = 1.2.sp,
+                    color = NetRustMuted,
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Route hotspot traffic through the VPN", fontSize = 14.sp)
+                        Text(
+                            "Android 11+. Creates a privileged test network through Shizuku; " +
+                                "needs no root and works while the VPN is connected.",
+                            fontSize = 11.sp,
+                            color = NetRustMuted,
+                        )
+                    }
+                    Switch(
+                        checked = hotspotEnabled,
+                        onCheckedChange = { enabled ->
+                            if (enabled) enableHotspot() else disableHotspot()
+                        },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                            checkedTrackColor = NetRustBlue,
+                            uncheckedTrackColor = NetRustSurfaceHigh,
+                            uncheckedBorderColor = MaterialTheme.colorScheme.outline,
+                        ),
+                    )
+                }
+                val statusText = when (shizukuStatus) {
+                    ShizukuHotspotStatus.RequiresAndroid11 -> "Requires Android 11+"
+                    ShizukuHotspotStatus.NotInstalled -> "Shizuku Not Installed"
+                    ShizukuHotspotStatus.ServiceStopped -> "Shizuku Service Stopped"
+                    ShizukuHotspotStatus.PermissionRequired -> "Permission Required"
+                    ShizukuHotspotStatus.Authorized -> "Authorized (Ready)"
+                }
+                Text(
+                    statusText,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (shizukuStatus == ShizukuHotspotStatus.Authorized) {
+                        NetRustGreen
+                    } else {
+                        NetRustOrange
+                    },
+                )
+                hotspotNote?.let { note ->
+                    Text(note, fontSize = 11.sp, color = NetRustMuted)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (shizukuStatus == ShizukuHotspotStatus.PermissionRequired) {
+                        OutlinedButton(
+                            onClick = {
+                                hotspotRequestPending = true
+                                hotspotNote = "Grant Shizuku Permission"
+                                runCatching {
+                                    Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST)
+                                }.onFailure {
+                                    hotspotRequestPending = false
+                                }
+                            },
+                            enabled = !hotspotRequestPending,
+                        ) {
+                            Text(
+                                if (hotspotRequestPending) {
+                                    "Waiting for Shizuku…"
+                                } else {
+                                    "Grant Shizuku Permission"
+                                },
+                            )
+                        }
+                    }
+                    if (shizukuStatus == ShizukuHotspotStatus.NotInstalled) {
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(
+                                            Intent.ACTION_VIEW,
+                                            android.net.Uri.parse(
+                                                "https://shizuku.rikka.app/download/",
+                                            ),
+                                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                    )
+                                }
+                            },
+                        ) { Text("Get Shizuku") }
+                    }
+                    if (shizukuStatus == ShizukuHotspotStatus.ServiceStopped) {
+                        OutlinedButton(
+                            onClick = {
+                                val launch = context.packageManager
+                                    .getLaunchIntentForPackage("moe.shizuku.privileged.api")
+                                if (launch != null) {
+                                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    runCatching { context.startActivity(launch) }
+                                }
+                            },
+                        ) { Text("Open Shizuku") }
+                    }
+                    if (shizukuStatus == ShizukuHotspotStatus.RequiresAndroid11) {
+                        Text(
+                            "The test-network API used by the bridge does not exist " +
+                                "before Android 11 (API 30).",
+                            fontSize = 10.sp,
+                            color = NetRustMuted,
+                        )
+                    }
+                }
+                Text(
+                    "If you turn Wi-Fi off before enabling Hotspot, Wireless Debugging " +
+                        "can pause unless Shizuku was started over USB ADB.",
+                    fontSize = 10.sp,
+                    color = NetRustMuted,
+                )
             }
         }
 

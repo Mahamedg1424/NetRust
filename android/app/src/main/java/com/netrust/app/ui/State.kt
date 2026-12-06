@@ -2,6 +2,8 @@ package com.netrust.app.ui
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -9,6 +11,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import org.json.JSONArray
 import org.json.JSONObject
+import rikka.shizuku.Shizuku
 import uniffi.netrust_ffi.AndroidVpnHost
 import uniffi.netrust_ffi.NetRustEngine
 import java.lang.ref.WeakReference
@@ -46,10 +49,19 @@ data class VpnSnapshot(
     val active: Boolean get() = state != "disconnected"
 }
 
+/** Live Shizuku hotspot bridge status shown on the Home screen. */
+data class HotspotBridgeState(
+    val active: Boolean = false,
+    val detail: String = "",
+)
+
 /** Process-wide observable state. Rust callbacks write; Compose collects. */
 object NetRustState {
     private val _snapshot = MutableStateFlow(VpnSnapshot())
     val snapshot: StateFlow<VpnSnapshot> = _snapshot.asStateFlow()
+
+    private val _hotspot = MutableStateFlow(HotspotBridgeState())
+    val hotspot: StateFlow<HotspotBridgeState> = _hotspot.asStateFlow()
 
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
@@ -112,8 +124,13 @@ object NetRustState {
         _logs.value = emptyList()
     }
 
+    fun publishHotspot(active: Boolean, detail: String = "") {
+        _hotspot.value = HotspotBridgeState(active = active, detail = detail)
+    }
+
     fun reset() {
         _snapshot.value = VpnSnapshot()
+        _hotspot.value = HotspotBridgeState()
     }
 }
 
@@ -331,6 +348,47 @@ object SelectionStore {
         if (prefs.getLong(KEY_LAST_CONNECTED, -1L) == id) editor.remove(KEY_LAST_CONNECTED)
         editor.apply()
     }
+}
+
+/** Persisted Shizuku hotspot toggle; intentionally in `netrust_prefs`. */
+object HotspotStore {
+    private const val PREFS = "netrust_prefs"
+    private const val KEY_SHIZUKU_HOTSPOT = "shizuku_hotspot"
+
+    private fun prefs(context: Context): SharedPreferences =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun enabled(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_SHIZUKU_HOTSPOT, false)
+
+    fun setEnabled(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_SHIZUKU_HOTSPOT, enabled).apply()
+    }
+}
+
+/** Real-time Shizuku availability shown by the hotspot Settings card. */
+enum class ShizukuHotspotStatus {
+    RequiresAndroid11,
+    NotInstalled,
+    ServiceStopped,
+    PermissionRequired,
+    Authorized,
+}
+
+fun detectShizukuHotspotStatus(context: Context): ShizukuHotspotStatus {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+        return ShizukuHotspotStatus.RequiresAndroid11
+    }
+    val installed = runCatching {
+        context.packageManager.getPackageInfo("moe.shizuku.privileged.api", 0)
+    }.isSuccess
+    if (!installed) return ShizukuHotspotStatus.NotInstalled
+    val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
+    if (!binderAlive) return ShizukuHotspotStatus.ServiceStopped
+    val granted = runCatching {
+        Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+    }.getOrDefault(false)
+    return if (granted) ShizukuHotspotStatus.Authorized else ShizukuHotspotStatus.PermissionRequired
 }
 
 /** Persistent profile list; credentials stay in app-private storage. */

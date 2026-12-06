@@ -63,14 +63,17 @@ pub fn parse_profiles(text: &str) -> BulkImport {
             report.skipped += 1;
             continue;
         }
-        // A pasted line can still be a wrapped URI; `parse_uri` picks the
-        // scheme-bearing line, and a truly malformed line fails here.
-        match parse_uri(line) {
-            Ok(profile) => report.profiles.push(profile),
-            Err(message) => report.errors.push(BulkImportError {
-                line: index + 1,
-                message,
-            }),
+        // Split a line that contains several links only at recognized scheme
+        // boundaries. Splitting on whitespace would cut a `#remark` such as
+        // `#e& By RA3D` in half.
+        for link in split_links_on_line(line) {
+            match parse_uri(link) {
+                Ok(profile) => report.profiles.push(profile),
+                Err(message) => report.errors.push(BulkImportError {
+                    line: index + 1,
+                    message,
+                }),
+            }
         }
     }
     report
@@ -89,56 +92,141 @@ pub fn parse_uri(input: &str) -> Result<Profile, String> {
         return Err(String::from("URI contains a NUL byte"));
     }
 
-    let candidate = input
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && has_supported_scheme(line))
+    let candidate = split_link_text(input)
+        .into_iter()
+        .next()
         .ok_or_else(|| String::from("No supported proxy URI found in clipboard"))?;
+    let candidate = candidate.as_str();
 
-    let lower = candidate.to_ascii_lowercase();
+    // The fragment is split off before the URL/query parser runs. Remarks are
+    // free-form text and may contain raw `&`, spaces, or emoji; the fragment
+    // must never be mistaken for another query parameter.
+    let (main, fragment) = match candidate.split_once('#') {
+        Some((main, fragment)) => (sanitize_uri_main(main), Some(fragment)),
+        None => (sanitize_uri_main(candidate), None),
+    };
+
+    let lower = main.to_ascii_lowercase();
     if lower.starts_with("vmess://") {
-        return parse_vmess(candidate);
+        return parse_vmess(&main, fragment);
     }
     if lower.starts_with("ss://") {
-        return parse_shadowsocks_uri(candidate);
+        return parse_shadowsocks_uri(&main, fragment);
     }
     if lower.starts_with("slipstream+ssh://") {
-        return parse_slipstream_uri(candidate, true);
+        return parse_slipstream_uri(&main, fragment, true);
     }
     if lower.starts_with("slipstream://") {
-        return parse_slipstream_uri(candidate, false);
+        return parse_slipstream_uri(&main, fragment, false);
     }
 
-    let url = Url::parse(candidate).map_err(|error| format!("Invalid URI: {error}"))?;
+    let url = Url::parse(&main).map_err(|error| format!("Invalid URI: {error}"))?;
     match url.scheme().to_ascii_lowercase().as_str() {
-        "vless" => parse_vless(url),
-        "trojan" => parse_trojan(url),
-        "ssh" => parse_ssh(url),
-        "socks5" | "socks" => parse_socks(url, false),
-        "http" => parse_socks(url, true),
+        "vless" => parse_vless(url, fragment),
+        "trojan" => parse_trojan(url, fragment),
+        "ssh" => parse_ssh(url, fragment),
+        "socks5" | "socks" => parse_socks(url, fragment, false),
+        "http" => parse_socks(url, fragment, true),
         scheme => Err(format!("Unsupported URI scheme: {scheme}")),
     }
 }
 
-fn has_supported_scheme(line: &str) -> bool {
-    let lower = line.to_ascii_lowercase();
-    [
-        "vless://",
-        "vmess://",
-        "trojan://",
-        "ssh://",
-        "ss://",
-        "slipstream://",
-        "slipstream+ssh://",
-        "socks5://",
-        "socks://",
-        "http://",
-    ]
-    .iter()
-    .any(|prefix| lower.starts_with(prefix))
+/// Scheme prefixes recognized while splitting pasted text.
+///
+/// `ssr://` and `https://` are boundaries even though the parser does not
+/// create profiles for them: a pasted block may mix supported and unsupported
+/// links, and an unsupported segment should be reported instead of swallowed
+/// into the previous link's remark.
+const LINK_SCHEMES: [&str; 11] = [
+    "vless://",
+    "vmess://",
+    "trojan://",
+    "slipstream+ssh://",
+    "slipstream://",
+    "socks5://",
+    "socks://",
+    "ssr://",
+    "ss://",
+    "https://",
+    "http://",
+];
+
+/// Extract every supported link from pasted text.
+///
+/// Lines are the primary separator. A line containing several links is split
+/// only where another recognized scheme starts, never on whitespace, so a
+/// remark such as `#e& By RA3D` survives intact.
+pub fn split_link_text(text: &str) -> Vec<String> {
+    split_link_lines(text)
+        .into_iter()
+        .map(|(_, link)| link)
+        .collect()
 }
 
-fn parse_vless(url: Url) -> Result<Profile, String> {
+/// Same as [`split_link_text`], keeping the 1-based source line for errors.
+pub fn split_link_lines(text: &str) -> Vec<(usize, String)> {
+    let mut links = Vec::new();
+    for (index, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        links.extend(
+            split_links_on_line(line)
+                .into_iter()
+                .map(|link| (index + 1, link.to_owned())),
+        );
+    }
+    links
+}
+
+/// Split one line at recognized scheme starts, dropping prose before the first
+/// link. A line with no recognized scheme is returned whole so the caller can
+/// report a useful parse error.
+fn split_links_on_line(line: &str) -> Vec<&str> {
+    let lower = line.to_ascii_lowercase();
+    let mut starts = Vec::new();
+    for scheme in LINK_SCHEMES {
+        for (index, _) in lower.match_indices(scheme) {
+            let preceded_by_space = index == 0
+                || line[..index]
+                    .chars()
+                    .next_back()
+                    .is_some_and(char::is_whitespace);
+            if preceded_by_space {
+                starts.push(index);
+            }
+        }
+    }
+    starts.sort_unstable();
+    starts.dedup();
+    if starts.is_empty() {
+        return vec![line];
+    }
+    let mut links = Vec::with_capacity(starts.len());
+    for (position, start) in starts.iter().enumerate() {
+        let end = starts.get(position + 1).copied().unwrap_or(line.len());
+        let link = line[*start..end].trim();
+        if !link.is_empty() {
+            links.push(link);
+        }
+    }
+    links
+}
+
+/// Remove accidental whitespace from the pre-fragment URI.
+///
+/// Share links sometimes arrive with a line break or spaces around `?`, `&`,
+/// and `=`. Those characters can never appear literally in a valid authority
+/// and are almost always wrapping damage; the fragment is handled separately so
+/// a remark keeps its spaces.
+fn sanitize_uri_main(raw: &str) -> String {
+    raw.chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .collect()
+}
+
+fn parse_vless(url: Url, fragment: Option<&str>) -> Result<Profile, String> {
     let address = url_host(&url, "VLESS")?;
     let credential = normalize_connection_id(
         Protocol::Vless,
@@ -165,7 +253,7 @@ fn parse_vless(url: Url) -> Result<Profile, String> {
     let mut profile = Profile::new(
         0,
         Protocol::Vless,
-        profile_name(&url, Protocol::Vless, &address)?,
+        profile_name(fragment, Protocol::Vless, &address)?,
         address,
         port,
     );
@@ -187,14 +275,14 @@ fn parse_vless(url: Url) -> Result<Profile, String> {
         profile.grpc_mode = normalize_grpc_mode(&first_query(&query, &["mode"]));
     }
     profile.flow = normalize_vless_flow(&first_query(&query, &["flow"]));
-    profile.alpn = first_query(&query, &["alpn"]);
+    profile.alpn = normalize_alpn(&first_query(&query, &["alpn"]));
     profile.custom_payload = first_query(&query, &["payload"]);
     apply_mux_query(&mut profile, &query);
     validate_reality_profile(&profile)?;
     Ok(profile)
 }
 
-fn parse_trojan(url: Url) -> Result<Profile, String> {
+fn parse_trojan(url: Url, fragment: Option<&str>) -> Result<Profile, String> {
     let address = url_host(&url, "Trojan")?;
     let credential = decode_component(url.username(), "Trojan password")?;
     if credential.is_empty() {
@@ -233,7 +321,7 @@ fn parse_trojan(url: Url) -> Result<Profile, String> {
     let mut profile = Profile::new(
         0,
         Protocol::Trojan,
-        profile_name(&url, Protocol::Trojan, &address)?,
+        profile_name(fragment, Protocol::Trojan, &address)?,
         address,
         port,
     );
@@ -249,14 +337,14 @@ fn parse_trojan(url: Url) -> Result<Profile, String> {
     normalize_http_path(&mut profile);
     profile.host = host;
     apply_xhttp_query(&mut profile, &query);
-    profile.flow = first_query(&query, &["flow"]);
-    profile.alpn = first_query(&query, &["alpn"]);
+    profile.flow = normalize_vless_flow(&first_query(&query, &["flow"]));
+    profile.alpn = normalize_alpn(&first_query(&query, &["alpn"]));
     profile.custom_payload = first_query(&query, &["payload"]);
     apply_mux_query(&mut profile, &query);
     Ok(profile)
 }
 
-fn parse_ssh(url: Url) -> Result<Profile, String> {
+fn parse_ssh(url: Url, fragment: Option<&str>) -> Result<Profile, String> {
     let address = url_host(&url, "SSH")?;
     let username = decode_component(url.username(), "SSH username")?;
     if username.is_empty() {
@@ -271,7 +359,7 @@ fn parse_ssh(url: Url) -> Result<Profile, String> {
     let mut profile = Profile::new(
         0,
         Protocol::Ssh,
-        profile_name(&url, Protocol::Ssh, &address)?,
+        profile_name(fragment, Protocol::Ssh, &address)?,
         address,
         port,
     );
@@ -282,7 +370,7 @@ fn parse_ssh(url: Url) -> Result<Profile, String> {
     Ok(profile)
 }
 
-fn parse_socks(url: Url, is_http: bool) -> Result<Profile, String> {
+fn parse_socks(url: Url, fragment: Option<&str>, is_http: bool) -> Result<Profile, String> {
     let protocol = if is_http {
         Protocol::Http
     } else {
@@ -300,7 +388,7 @@ fn parse_socks(url: Url, is_http: bool) -> Result<Profile, String> {
     let mut profile = Profile::new(
         0,
         protocol,
-        profile_name(&url, protocol, &address)?,
+        profile_name(fragment, protocol, &address)?,
         address,
         port,
     );
@@ -309,14 +397,11 @@ fn parse_socks(url: Url, is_http: bool) -> Result<Profile, String> {
     Ok(profile)
 }
 
-fn parse_vmess(input: &str) -> Result<Profile, String> {
-    let (_, payload_and_fragment) = input
+fn parse_vmess(input: &str, fragment: Option<&str>) -> Result<Profile, String> {
+    let (_, payload) = input
         .split_once("://")
         .ok_or_else(|| String::from("VMess URI is malformed"))?;
-    let (payload, fragment) = match payload_and_fragment.split_once('#') {
-        Some((payload, fragment)) => (payload.trim(), Some(fragment)),
-        None => (payload_and_fragment.trim(), None),
-    };
+    let payload = payload.trim();
     if payload.is_empty() {
         return Err(String::from("VMess URI is empty"));
     }
@@ -350,7 +435,9 @@ fn parse_vmess(input: &str) -> Result<Profile, String> {
     let credential = normalize_connection_id(Protocol::Vmess, &credential)?;
 
     let fallback_name = match fragment {
-        Some(fragment) if !fragment.trim().is_empty() => decode_component(fragment, "remark")?,
+        Some(fragment) if !fragment.trim().is_empty() => {
+            decode_component(fragment.trim(), "remark")?
+        }
         _ => format!("VMESS | {address}"),
     };
     let name = json_string(&value, "ps")
@@ -407,8 +494,8 @@ fn parse_vmess(input: &str) -> Result<Profile, String> {
             profile.host = profile.sni.clone();
         }
     }
-    profile.flow = json_string(&value, "flow").unwrap_or_default();
-    profile.alpn = json_string(&value, "alpn").unwrap_or_default();
+    profile.flow = normalize_vless_flow(&json_string(&value, "flow").unwrap_or_default());
+    profile.alpn = normalize_alpn(&json_string(&value, "alpn").unwrap_or_default());
     profile.mux_enabled = json_flag(&value, "mux");
     if let Some(raw) = json_string(&value, "mux_concurrency")
         && let Ok(value) = raw.trim().parse::<u16>()
@@ -425,12 +512,12 @@ fn parse_vmess(input: &str) -> Result<Profile, String> {
 /// uses the user info as the auth token; the SSH variant instead carries
 /// `sshuser:password` there. Unknown query keys are ignored so SlipNet files
 /// with extra parameters still import.
-fn parse_slipstream_uri(input: &str, ssh: bool) -> Result<Profile, String> {
+fn parse_slipstream_uri(input: &str, fragment: Option<&str>, ssh: bool) -> Result<Profile, String> {
     let url = Url::parse(input).map_err(|error| format!("Invalid URI: {error}"))?;
     let address = url_host(&url, "Slipstream")?;
     let port = url_port(&url, 53, "Slipstream")?;
     let query = query_map(&url);
-    let name = profile_name(&url, Protocol::Slipstream, &address)?;
+    let name = profile_name(fragment, Protocol::Slipstream, &address)?;
 
     let mut profile = Profile::new(
         0,
@@ -496,7 +583,7 @@ fn parse_slipstream_uri(input: &str, ssh: bool) -> Result<Profile, String> {
     profile.slipstream_cert_pin = first_query(&query, &["pin", "cert"]);
     profile.allow_insecure = query_flag(&query, &["insecure", "allowinsecure"]);
     profile.sni = first_query(&query, &["sni", "servername"]);
-    profile.alpn = first_query(&query, &["alpn"]);
+    profile.alpn = normalize_alpn(&first_query(&query, &["alpn"]));
 
     let username = decode_component(url.username(), "Slipstream user info")?;
     let password = match url.password() {
@@ -610,8 +697,11 @@ fn normalize_http_path(profile: &mut Profile) {
     ) {
         return;
     }
-    let decoded = percent_decode_str(&profile.path).decode_utf8_lossy();
-    let path = decoded.trim();
+    // The URL query layer already decodes one layer. Decode up to two more so
+    // `path=%252f` (query `%2f`) and a literal double-encoded path both
+    // collapse to `/` without touching an ordinary path.
+    let path = decode_percent_layers(&profile.path, 2);
+    let path = path.trim();
     profile.path = if path.is_empty() {
         if profile.transport == Transport::Xhttp {
             String::from("/")
@@ -623,6 +713,29 @@ fn normalize_http_path(profile: &mut Profile) {
     } else {
         format!("/{path}")
     };
+}
+
+/// Decode up to `passes` percent-encoding layers, stopping when a pass makes no
+/// change. Mirrors what share-link generators do when they encode a value more
+/// than once.
+fn decode_percent_layers(raw: &str, passes: usize) -> String {
+    let mut decoded = raw.trim().to_owned();
+    for _ in 0..passes {
+        let next = percent_decode_str(&decoded)
+            .decode_utf8_lossy()
+            .into_owned();
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+    decoded
+}
+
+/// Normalize an ALPN list: decode an extra share-link layer and trim the outer
+/// whitespace. Xray splits the stored string on commas itself.
+fn normalize_alpn(raw: &str) -> String {
+    decode_percent_layers(raw, 2).trim().to_owned()
 }
 
 fn transport_from_query(
@@ -661,9 +774,15 @@ fn security_from_name(raw: &str, fallback: Security, context: &str) -> Result<Se
     }
 }
 
-fn profile_name(url: &Url, protocol: Protocol, address: &str) -> Result<String, String> {
-    match url.fragment() {
-        Some(fragment) if !fragment.trim().is_empty() => decode_component(fragment, "remark"),
+fn profile_name(
+    fragment: Option<&str>,
+    protocol: Protocol,
+    address: &str,
+) -> Result<String, String> {
+    match fragment {
+        Some(fragment) if !fragment.trim().is_empty() => {
+            decode_component(fragment.trim(), "remark")
+        }
         _ => Ok(format!("{} | {address}", protocol.label())),
     }
 }
@@ -769,13 +888,15 @@ fn json_flag(value: &Value, key: &str) -> bool {
 ///
 /// The cipher method is stored in `username` and the password in `credential`,
 /// which is exactly what [`export_uri`] writes back.
-fn parse_shadowsocks_uri(input: &str) -> Result<Profile, String> {
+fn parse_shadowsocks_uri(input: &str, fragment: Option<&str>) -> Result<Profile, String> {
     let body = input
         .get(5..)
         .ok_or_else(|| String::from("invalid Shadowsocks URI"))?;
-    let (body, name) = match body.split_once('#') {
-        Some((body, fragment)) => (body, decode_component(fragment, "Shadowsocks name")?),
-        None => (body, String::new()),
+    let name = match fragment {
+        Some(fragment) if !fragment.trim().is_empty() => {
+            decode_component(fragment.trim(), "Shadowsocks name")?
+        }
+        _ => String::new(),
     };
 
     // `legacy` marks the fully Base64-encoded form, whose credential text is
@@ -2081,5 +2202,35 @@ mod tests {
         assert_eq!(reparsed.transport, Transport::Xhttp);
         assert_eq!(reparsed.xhttp_mode, profile.xhttp_mode);
         assert_eq!(reparsed.xhttp_extra, profile.xhttp_extra);
+    }
+
+    #[test]
+    fn tolerant_share_links_normalize_fragment_query_and_path() {
+        let raw_fragment = "vless://767145c2-4bbc-427b-8d57-a23d91c531fa@www.nagwa.com:2096/?security=tls&encryption=none&headerType=none&type=ws&path=%252f&sni=www.nagwa.com.khartoshtop.qzz.io&flow=none&host=www.nagwa.com.khartoshtop.qzz.io&fp=chrome&alpn=http%2f1.1#e& By RA3D";
+        let encoded_fragment = "vless://767145c2-4bbc-427b-8d57-a23d91c531fa@www.nagwa.com:2096?security=tls&type=ws&sni=www.nagwa.com.khartoshtop.qzz.io&host=www.nagwa.com.khartoshtop.qzz.io&path=%2F&fp=chrome&alpn=http%2F1.1#e%26%20By%20RA3D";
+        for uri in [raw_fragment, encoded_fragment] {
+            let profile = parse_uri(uri).expect("tolerant share link parses");
+            assert_eq!(profile.name, "e& By RA3D");
+            assert_eq!(profile.path, "/");
+            assert_eq!(profile.alpn, "http/1.1");
+            assert_eq!(profile.sni, "www.nagwa.com.khartoshtop.qzz.io");
+            assert!(profile.flow.is_empty(), "flow=none must map to no flow");
+            assert_eq!(profile.host, "www.nagwa.com.khartoshtop.qzz.io");
+            assert_eq!(profile.transport, Transport::Ws);
+        }
+    }
+
+    #[test]
+    fn multiple_links_on_one_line_split_only_at_scheme_boundaries() {
+        let text = "vless://id@one.example:443?security=tls#e& By RA3D trojan://secret@two.example:443#Second";
+        let links = split_link_text(text);
+        assert_eq!(links.len(), 2);
+        assert!(links[0].ends_with("#e& By RA3D"));
+        assert!(links[1].starts_with("trojan://"));
+
+        let report = parse_profiles(text);
+        assert_eq!(report.profiles.len(), 2);
+        assert_eq!(report.profiles[0].name, "e& By RA3D");
+        assert_eq!(report.profiles[1].name, "Second");
     }
 }

@@ -291,6 +291,7 @@ netrust/                       Cargo workspace, resolver = "2"
 |   |           |-- xray_engine.rs   OutboundConnector, VLESS/VMess/SOCKS5/HTTP engine
 |   |           |-- system_proxy.rs  desktop system-proxy integration
 |   |           |-- tun_mode.rs      TUN adapter, route lifecycle, sudo worker, Android fd attach
+|   |           |-- hotspot.rs       secondary tun2proxy bridge for the Shizuku test network
 |   |           |-- tun_dns.rs       TUN DNS-over-TCP interceptor and A/AAAA policy filter
 |   |           |-- dns_cache.rs     bounded TTL cache for intercepted DNS answers
 |   |           |-- tun_sniff.rs     TLS SNI / HTTP Host sniffing for raw TUN destinations
@@ -327,6 +328,7 @@ netrust/                       Cargo workspace, resolver = "2"
 |       |   |-- MainActivity.kt         VPN consent and start/stop intents
 |       |   |-- NetRustVpnService.kt    VpnService.Builder, TUN fd, foreground notification
 |       |   |-- NetRustTileService.kt   Quick Settings one-tap toggle
+|       |   |-- ShizukuHotspotManager.kt  privileged test-network TUN for hotspot sharing
 |       |   `-- ui/                     theme, engine holder, stores, three screens
 |       `-- res/                        strings, palette, adaptive icon
 `-- vendor/                    patched path dependencies (ipstack, slipstream-rust)
@@ -364,9 +366,10 @@ adds no dependency to the core or desktop crates. Exported surface:
   dns_server, ipv6_leak_block, block_quic_udp)`,
   `start_vpn_with_mtu(..., dns_server, dns_server_secondary, mtu, ...)`, and
   `start_vpn_with_lan(...)` (adds `allow_lan`, `lan_port`, `lan_username`, `lan_password`),
-  `stop_vpn()`,
-  `parse_profile_uri(uri) -> json`, `test_profile_ping(profile_json) -> u32`, and
-  `default_gemini_ipv4_rules_json()`. `start_vpn` accepts a share URI or already-normalized
+  `stop_vpn()`, `active_listener_port() -> u16`,
+  `start_hotspot_tun(tun_fd, local_socks_port, primary_dns, secondary_dns)`,
+  `stop_hotspot_tun()`, `parse_profile_uri(uri) -> json`,
+  `test_profile_ping(profile_json) -> u32`, and `default_gemini_ipv4_rules_json()`. `start_vpn` accepts a share URI or already-normalized
   profile JSON; empty routing JSON means the default policy; rule patterns are validated
   against the core limits. `test_profile_ping` measures the profile directly through the
   protected connector, because Android's local listener answers HTTP `CONNECT` with 502.
@@ -394,6 +397,15 @@ ownership and closes it on stop; hosts must pass `ParcelFileDescriptor.detachFd(
 close the descriptor themselves. The MTU must match `VpnService.Builder.setMtu`, so the
 Android interface, `tun` device buffer, and tun2proxy all agree (1280–1500).
 
+`start_hotspot_tun` is a second, independent bridge for Shizuku's test-network descriptor. It
+wraps `tun_fd` in an `OwnedFd` before any fallible work, validates the port against
+`MIN_LOCAL_PORT..=65535`, and parses both DNS strings (empty means the defaults). It replaces
+an already-running hotspot runtime only after the new one attaches, and it never touches the
+primary session's listener or TUN. `stop_hotspot_tun` is idempotent; `stop_vpn` and
+`Drop for NetRustEngine` call it too, so a host that stops only the VPN cannot leave the test
+device behind. `active_listener_port` reports the live mixed-listener port (the ephemeral
+loopback port when LAN sharing is off), which is what the hotspot bridge targets.
+
 Android has no usable system resolver inside the engine process, so `core::dns::resolve` sends
 protected A/AAAA queries to `1.1.1.1` and `8.8.8.8` over the installed `SocketProtector`, with
 literal and non-Android system-lookup fast paths. Every core TCP/UDP dial guards its descriptor
@@ -411,9 +423,10 @@ VpnService descriptor. Bindings are generated from the compiled cdylib with the 
 
 A Gradle Kotlin DSL project with `minSdk = 26`, `targetSdk = 35`, Compose and Material 3 (no
 networking, DI, image, or analytics libraries). Package `com.netrust.app`. The checked-in Gradle
-8.10.2 wrapper plus AGP 8.7.3/Kotlin 2.0.21 build the APK; JNA (`net.java.dev.jna:jna:5.14.0@aar`)
-is the only non-Compose runtime dependency because UniFFI's Kotlin bindings use JNA as their
-native call layer.
+8.10.2 wrapper plus AGP 8.7.3/Kotlin 2.0.21 build the APK. Runtime dependencies are
+Compose/Material 3, JNA (`net.java.dev.jna:jna:5.14.0@aar`) for UniFFI's Kotlin bindings,
+Shizuku (`dev.rikka.shizuku:api:13.1.5` and `provider:13.1.5`) for the privileged hotspot
+bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network classes.
 
 - `NetRustVpnService` is a foreground `VpnService`. It builds `VpnService.Builder` with
   `10.0.0.2/32`, a `0.0.0.0/0` route (or a public-address complement on Android 12 and
@@ -437,6 +450,12 @@ native call layer.
   totals to Home and the speed notification. It also handles `onRevoke`. `MainActivity`
   requests VPN consent, notification permission, and the start/stop intents. The service
   applies `SettingsStore` (DNS pair, MTU, bypass apps, auto-reconnect) on start.
+  It also owns the optional Shizuku hotspot bridge: `shizukuHotspot` is persisted in
+  `netrust_prefs` (default false), the bridge starts after `connected` when the flag is set,
+  `ACTION_SYNC_HOTSPOT` starts or stops only the secondary bridge when the Settings switch
+  changes, and `stopVpn`, `fail`, `onRevoke`, and `onDestroy` always stop it. A reconnect
+  stops the old bridge before the engine stops and starts a fresh one after the replacement
+  connects, so the bridge never points at a dead listener.
   Starts are strictly single-flight: duplicate consent-result `ACTION_START` deliveries for the
   same profile and policy are ignored, `Builder.establish()` and the `ParcelFileDescriptor`
   tracking happen atomically under the service lifecycle lock, and `detachFd` transfers the
@@ -455,11 +474,22 @@ native call layer.
   by level and can copy or clear them. Settings persists the primary/secondary DNS pair,
   MTU (1280–1500), per-app bypass, log level, auto-reconnect, LAN sharing
   (`allowLan`, `lanPort` clamped to `1024..=65535`, `lanUsername`, `lanPassword`), and
-  renders detected Wi-Fi/hotspot IPv4 addresses with a one-tap `Copy IP:Port`; DNS preset
-  chips save immediately. Home shows a `LAN Sharing: <ip>:<port>` copy badge while the
-  tunnel is connected with LAN sharing enabled. Home has the glowing circular power control,
+  the Shizuku hotspot switch, and renders detected Wi-Fi/hotspot IPv4 addresses with a
+  one-tap `Copy IP:Port`; DNS preset chips save immediately. The Shizuku card shows one
+  live status - `Requires Android 11+`, `Shizuku Not Installed`, `Shizuku Service
+  Stopped`, `Permission Required`, or `Authorized (Ready)`. Turning it on with missing
+  permission keeps the switch off and calls `Shizuku.requestPermission(4001)`; a grant
+  persists the flag and starts the bridge immediately while connected, and a denial leaves
+  the switch off with a `Grant Shizuku Permission` retry. Binder-received, binder-dead, and
+  permission-result listeners are registered while Settings is composed and removed in
+  `onDispose`. Home shows a `LAN Sharing: <ip>:<port>` copy badge while the tunnel is
+  connected with LAN sharing enabled. Home has the glowing circular power control,
   large live upload/download speed cards with tabular
-  digits and a `Total: …` subtitle, active profile selector, and a ping test; Profiles imports
+  digits and a `Total: …` subtitle, active profile selector, and a ping test. While the
+  tunnel is connected and the Shizuku bridge is active, Home adds a green
+  `Hotspot Bridge: Active (No Proxy)` badge and a note that turning Wi-Fi off before
+  enabling Hotspot can pause Wireless Debugging unless Shizuku was started over USB ADB.
+  Profiles imports
   from the clipboard (`vless://`, `ss://`, `trojan://`, `slipstream://`, and the other core
   parser schemes), lists latency badges, and supports select/delete. The selected and
   last-connected profile IDs are stored under `netrust_prefs`, so a cold start or Quick
@@ -978,6 +1008,20 @@ security is unsafe.
 - Validate hostnames/IPs, port ranges, enum values, and required fields. VLESS/VMess ids are
   any non-empty string up to 30 bytes, plus canonical 32/36-character UUIDs.
 - Percent-decode exactly once using the `url` crate; never hand-roll URL parsing.
+- Split pasted text by lines first, never by whitespace. A line that contains several links is
+  split only where another recognized scheme starts (`vless://`, `vmess://`, `trojan://`,
+  `ss://`, `ssr://`, `socks://`, `socks5://`, `http://`, `https://`, and both
+  `slipstream://` forms). A fragment remark such as `#e& By RA3D` is therefore never cut
+  apart, and prose before the first link is ignored.
+- Split the fragment off before `Url::parse`. Remarks are free-form text and may carry raw
+  `&`, spaces, or emoji, which URL parsing would reject or absorb into the query. The remark
+  string is percent-decoded once; `+` stays literal because fragments are not form data.
+  Query and authority whitespace is removed first, so a link wrapped between `host:port` and
+  `?query` still parses, and both `host:port/?query` and `host:port?query` are accepted.
+- Normalize transport paths with up to two extra percent-decode passes (`%252f` ->
+  `%2f` -> `/`) and guarantee one leading slash. Treat `flow=none` and an empty flow as no
+  flow. Decode ALPN one extra layer (`http%2f1.1` -> `http/1.1`) and trim surrounding
+  whitespace.
 - TLS certificate verification is on by default. `allowInsecure` is accepted only as an explicit
   per-profile opt-in and is surfaced as a warning in the UI.
 - Reject plugin names, transport names, and executable paths that are not on the supported lists.
@@ -992,6 +1036,12 @@ decompression-free Base64 size limits; and credentials that must not appear in `
 Canonical export tests must show that non-secret fields survive a parse/export/parse round trip for
 `vless://`, `vmess://`, `trojan://`, `ssh://`, `socks5://`, `http://`, and both `ss://` forms
 (SIP002 and legacy Base64).
+
+Tolerant-import fixtures cover both share-link spellings of the same node: a raw `#e& By RA3D`
+fragment with `host:port/?query` and `path=%252f`, and an encoded `#e%26%20By%20RA3D`
+fragment with `host:port?query` and `path=%2F`. Each must yield `name = "e& By RA3D"`,
+`alpn = "http/1.1"`, `path = "/"`, the expected SNI, and no flow. One fixture pastes two links
+on one line separated only by a space before `trojan://` and asserts both profiles survive.
 
 ## 7. Core Modules
 
@@ -1333,6 +1383,41 @@ A password is never passed in argv or written to a log.
   protocol/flow that can carry datagrams; otherwise the local UDP association is refused and
   TCP still works.
 - Logging must not expose packet contents or credentials.
+
+### 7.4.1 Android Shizuku hotspot bridge (`hotspot.rs`)
+
+Android's tethering stack can route hotspot clients through a network created by the hidden
+`ITestNetworkManager` service. NetRust uses that mechanism to make the phone's hotspot exit
+through the active VPN without root:
+
+- The app registers Shizuku's provider (`${applicationId}.shizuku`,
+  `multiprocess=false`, `exported=true`, `android.permission.INTERACT_ACROSS_USERS_FULL`),
+  the `moe.shizuku.manager.permission.API` permission, and a `<queries>` entry for
+  `moe.shizuku.privileged.api`. Gradle adds `dev.rikka.shizuku:api:13.1.5`,
+  `dev.rikka.shizuku:provider:13.1.5`, and `hiddenapibypass`; the service passes
+  `Landroid/net/` to `HiddenApiBypass.addHiddenApiExemptions` so the reflection blocklist
+  does not hide the test-network classes.
+- `ShizukuHotspotManager` wraps `ServiceManager.getService("test_network")` in
+  `ShizukuBinderWrapper`, casts it through `ITestNetworkManager$Stub.asInterface`, and
+  constructs `TestNetworkManager`. It calls
+  `createTunInterface([LinkAddress(10.215.173.1, 30)])`, registers a
+  `NetworkCallback` for `TRANSPORT_TEST` without `NET_CAPABILITY_NOT_VPN`, waits for the
+  interface to appear, calls `setupTestNetwork(iface, binder)`, detaches the returned
+  `ParcelFileDescriptor`, and passes the raw fd to `startHotspotTun`. The network is kept
+  alive by a local `Binder` token for as long as the bridge runs.
+- `stop()` is idempotent: it calls `stopHotspotTun`, unregisters the callback,
+  `teardownTestNetwork`, closes any undispatched descriptor, and clears the token. Failures
+  in any step are collected with `runCatching` so one bad handle cannot block the rest.
+- The bridge is independent of the primary VpnService tunnel. `NetRustVpnService` starts it
+  after the engine reports `connected` when `shizuku_hotspot` is persisted, reacts to the
+  Settings switch through `ACTION_SYNC_HOTSPOT`, and always stops it in `stopVpn`, `fail`,
+  `onRevoke`, and `onDestroy`. A reconnect stops the bridge before the old engine stops and
+  starts a fresh one only after the replacement session is connected.
+- Core `hotspot::start` owns the second tun2proxy task on its own two-worker runtime. It
+  forwards TCP, UDP, and DNS-over-TCP to `socks5://127.0.0.1:<active_listener_port>`, keeps
+  IPv6 disabled, reports failures through the normal `HOTSPOT` log tag, and aborts within
+  500 ms on stop so the kernel test device is released. The primary `tun0` bridge, routes,
+  and DNS interceptor are untouched.
 
 ### 7.5 `system_proxy.rs` - desktop proxy integration
 

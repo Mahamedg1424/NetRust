@@ -8,6 +8,7 @@ import androidx.compose.ui.graphics.Color
 
 /** NetRust brand palette: electric blue for the tunnel, amber for warnings. */
 val NetRustBlue = Color(0xFF1E88E5)
+val NetRustGreen = Color(0xFF43A047)
 val NetRustOrange = Color(0xFFF57C00)
 val NetRustBackground = Color(0xFF0B1220)
 val NetRustSurface = Color(0xFF111A2B)

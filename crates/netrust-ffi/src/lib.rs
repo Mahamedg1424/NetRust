@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, Instant};
 
+use netrust_core::core::hotspot::HotspotTunRuntime;
 use netrust_core::core::socket_protect::SocketProtector;
 use netrust_core::core::tun_mode::{LogSink, TUN_MTU, TunOptions};
 use netrust_core::core::xray_engine::{
@@ -169,6 +170,8 @@ pub struct NetRustEngine {
     starting: AtomicBool,
     /// Loopback port of the active mixed listener, `0` while stopped.
     active_port: AtomicU32,
+    /// Secondary tun2proxy bridge for the Shizuku test-network hotspot.
+    hotspot: Mutex<Option<HotspotTunRuntime>>,
     /// Counters shared with the engine route; polled by the Android meter.
     traffic: Arc<TrafficCounters>,
 }
@@ -258,6 +261,7 @@ impl NetRustEngine {
             stop_requested: AtomicBool::new(false),
             starting: AtomicBool::new(false),
             active_port: AtomicU32::new(0),
+            hotspot: Mutex::new(None),
             traffic: Arc::new(TrafficCounters::default()),
         })
     }
@@ -269,6 +273,103 @@ impl NetRustEngine {
     pub fn traffic_snapshot(&self) -> EngineTrafficStats {
         let (tx_bytes, rx_bytes) = self.traffic.snapshot();
         EngineTrafficStats { tx_bytes, rx_bytes }
+    }
+
+    /// Port the live mixed listener is bound to, or `0` while stopped.
+    ///
+    /// The Shizuku hotspot bridge points tun2proxy at this exact port. Reading
+    /// it back from the engine is required when LAN sharing is off because the
+    /// loopback listener then uses an ephemeral port rather than the saved LAN
+    /// port.
+    pub fn active_listener_port(&self) -> u16 {
+        u16::try_from(self.active_port.load(Ordering::Acquire)).unwrap_or_default()
+    }
+
+    /// Attach the Shizuku test-network TUN descriptor to a second tun2proxy
+    /// bridge.
+    ///
+    /// `tun_fd` must come from `TestNetworkInterface.getFileDescriptor()` and
+    /// the host must detach it exactly once. `local_socks_port` is normally
+    /// [`Self::active_listener_port`]. The bridge uses `primary_dns` for
+    /// DNS-over-TCP interception and logs `secondary_dns` for diagnostics.
+    /// Calling this while a hotspot bridge is already running replaces it.
+    pub fn start_hotspot_tun(
+        &self,
+        tun_fd: i32,
+        local_socks_port: u16,
+        primary_dns: String,
+        secondary_dns: String,
+    ) -> Result<(), FfiError> {
+        if tun_fd < 0 {
+            return Err(FfiError::InvalidArgument {
+                message: format!("tun_fd must be a test-network descriptor, got {tun_fd}"),
+            });
+        }
+        if !(MIN_LOCAL_PORT..=u16::MAX).contains(&local_socks_port) {
+            return Err(FfiError::InvalidArgument {
+                message: format!(
+                    "local_socks_port must be between {MIN_LOCAL_PORT} and 65535, got {local_socks_port}"
+                ),
+            });
+        }
+        let primary = parse_dns(&primary_dns, DEFAULT_TUN_DNS)?;
+        let secondary = parse_dns(&secondary_dns, DEFAULT_TUN_DNS_SECONDARY)?;
+
+        #[cfg(unix)]
+        {
+            // SAFETY: the host detaches the descriptor exactly once and hands
+            // it to this method. Wrapping it before any fallible work closes it
+            // on every error path instead of leaking a kernel handle.
+            let descriptor =
+                unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(tun_fd) };
+            let log_host = Arc::clone(&self.host);
+            let logs: LogSink = Arc::new(move |level, message| {
+                log_host.on_log(
+                    log_level_label(level).to_owned(),
+                    String::from("HOTSPOT"),
+                    message,
+                );
+            });
+            let runtime = netrust_core::core::hotspot::start(
+                descriptor,
+                local_socks_port,
+                primary,
+                secondary,
+                logs,
+            )
+            .map_err(|message| FfiError::Tun { message })?;
+            let mut slot = self
+                .hotspot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(previous) = slot.take() {
+                previous.stop();
+            }
+            *slot = Some(runtime);
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (tun_fd, primary, secondary);
+            Err(FfiError::Unsupported {
+                message: String::from("the Shizuku hotspot TUN bridge requires an Android build"),
+            })
+        }
+    }
+
+    /// Stop the Shizuku hotspot bridge and close its test-network descriptor.
+    ///
+    /// Idempotent and independent of the primary VPN session: the main
+    /// VpnService tunnel keeps running.
+    pub fn stop_hotspot_tun(&self) {
+        let runtime = self
+            .hotspot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(runtime) = runtime {
+            runtime.stop();
+        }
     }
 
     /// Establish the outbound profile, then attach the VpnService TUN
@@ -466,6 +567,10 @@ impl NetRustEngine {
         // Publish the request first: the Android service has already told the
         // user the tunnel is going away, and a dialing start must lose.
         self.stop_requested.store(true, Ordering::Release);
+        // The hotspot bridge shares the engine but not the VpnService
+        // descriptor; releasing it here prevents a testtun device being left
+        // behind when the host only calls stop_vpn.
+        self.stop_hotspot_tun();
         let session = {
             let _lifecycle = self
                 .lifecycle
@@ -726,6 +831,7 @@ impl Drop for NetRustEngine {
     /// Best-effort teardown. Hosts should call `stop_vpn` for ordered shutdown;
     /// dropping the object only signals workers and releases the resources.
     fn drop(&mut self) {
+        self.stop_hotspot_tun();
         let session = self
             .session
             .lock()

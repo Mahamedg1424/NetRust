@@ -68,6 +68,13 @@ dependencies {
     // UniFFI's generated Kotlin bindings use JNA for the native call layer.
     implementation("net.java.dev.jna:jna:5.14.0@aar")
 
+    // Privileged test-network creation for the transparent hotspot bridge.
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
+    // `ITestNetworkManager`, `TestNetworkManager`, and LinkAddress's
+    // package-private constructor are hidden framework APIs.
+    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:4.3")
+
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
