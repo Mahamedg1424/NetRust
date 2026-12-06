@@ -67,9 +67,10 @@ use slipstream_ffi::{
         picoquic_enable_keep_alive, picoquic_enable_path_callbacks,
         picoquic_enable_path_callbacks_default, picoquic_get_next_wake_delay,
         picoquic_prepare_next_packet_ex, picoquic_set_callback, picoquic_set_default_idle_timeout,
-        slipstream_has_ready_stream, slipstream_is_flow_blocked, slipstream_mixed_cc_algorithm,
-        slipstream_set_cc_override, slipstream_set_default_path_mode,
-        PICOQUIC_CONNECTION_ID_MAX_SIZE, PICOQUIC_MAX_PACKET_SIZE,
+        picoquic_set_default_multipath_option, slipstream_has_ready_stream,
+        slipstream_is_flow_blocked, slipstream_mixed_cc_algorithm, slipstream_set_cc_override,
+        slipstream_set_default_path_mode, PICOQUIC_CONNECTION_ID_MAX_SIZE,
+        PICOQUIC_MAX_PACKET_SIZE,
     },
     socket_addr_to_storage, take_crypto_errors, ClientConfig, QuicGuard, ResolverMode,
 };
@@ -85,7 +86,9 @@ use tracing::{debug, error, info, warn};
 const SLIPSTREAM_ALPN: &str = "picoquic_sample";
 const SLIPSTREAM_SNI: &str = "test.example.com";
 const DNS_WAKE_DELAY_MAX_US: i64 = 10_000_000;
-const DNS_POLL_SLICE_US: u64 = 50_000;
+// Active transfers wake at least every 15 ms so a slow resolver response
+// cannot leave the demand window idle.
+const DNS_POLL_SLICE_US: u64 = 15_000;
 const RECONNECT_SLEEP_MIN_MS: u64 = 250;
 const RECONNECT_SLEEP_MAX_MS: u64 = 5_000;
 const FLOW_BLOCKED_LOG_INTERVAL_US: u64 = 1_000_000;
@@ -267,6 +270,10 @@ pub async fn run_client(config: &ClientConfig<'_>) -> Result<i32, ClientError> {
                 Some(name) => configure_quic(quic, name.as_ptr(), mtu),
                 None => configure_quic_with_custom(quic, mixed_cc, mtu),
             }
+            // Keep multipath negotiation explicitly enabled even if a future
+            // common-config change drops it: secondary resolver paths must be
+            // eligible for packet scheduling, not just probed.
+            picoquic_set_default_multipath_option(quic, 1);
             if config.idle_timeout_ms > 0 {
                 picoquic_set_default_idle_timeout(quic, config.idle_timeout_ms);
                 info!("QUIC idle timeout set to {}ms", config.idle_timeout_ms);

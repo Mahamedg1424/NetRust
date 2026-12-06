@@ -11,6 +11,10 @@ use super::resolver::{reset_resolver_path, ResolverState};
 
 const PATH_PROBE_INITIAL_DELAY_US: u64 = 250_000;
 const PATH_PROBE_MAX_DELAY_US: u64 = 10_000_000;
+/// After this many consecutive failures, stop retrying for a full minute so a
+/// dead resolver cannot keep spraying probe packets at every loop iteration.
+const PATH_PROBE_MAX_ATTEMPTS: u32 = 3;
+const PATH_PROBE_DEAD_DELAY_US: u64 = 60_000_000;
 
 pub(crate) fn refresh_resolver_path(
     cnx: *mut picoquic_cnx_t,
@@ -69,6 +73,15 @@ pub(crate) fn add_paths(
             continue;
         }
         if resolver.next_probe_at > now {
+            continue;
+        }
+        if resolver.probe_attempts >= PATH_PROBE_MAX_ATTEMPTS {
+            resolver.next_probe_at = now.saturating_add(PATH_PROBE_DEAD_DELAY_US);
+            resolver.probe_attempts = 0;
+            warn!(
+                "Path {} still unreachable after {} attempts; pausing probes for 60s",
+                resolver.addr, PATH_PROBE_MAX_ATTEMPTS
+            );
             continue;
         }
         if resolver.mode != default_mode {

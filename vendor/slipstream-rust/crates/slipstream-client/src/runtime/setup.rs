@@ -98,6 +98,16 @@ fn bind_udp_socket_addr(addr: SocketAddr) -> Result<TokioUdpSocket, ClientError>
     let sock_addr = SockAddr::from(addr);
     socket.bind(&sock_addr).map_err(map_io)?;
 
+    // DNS-tunnel bursts arrive in large, bursty groups. The OS defaults are
+    // often 212 KiB; raise both directions so 190 ms+ paths do not drop polls.
+    const UDP_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+    if let Err(err) = socket.set_recv_buffer_size(UDP_BUFFER_BYTES) {
+        warn!("Failed to raise UDP receive buffer: {}", err);
+    }
+    if let Err(err) = socket.set_send_buffer_size(UDP_BUFFER_BYTES) {
+        warn!("Failed to raise UDP send buffer: {}", err);
+    }
+
     // CRITICAL: On Android, protect the UDP socket BEFORE setting non-blocking
     // and converting to tokio. This prevents the VPN from capturing DNS queries
     // to the resolver, which would create a routing loop.

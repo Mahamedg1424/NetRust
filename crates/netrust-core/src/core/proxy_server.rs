@@ -1570,6 +1570,12 @@ async fn bridge(
     let copy_result =
         tokio::io::copy_bidirectional_with_sizes(local, &mut counted, RELAY_BUFFER, RELAY_BUFFER)
             .await;
+    // copy_bidirectional half-closes each side as the peer reaches EOF. If the
+    // tunnel errored mid-transfer, still close the local write side gracefully
+    // instead of leaving a reset to be inferred by the browser/OS.
+    if copy_result.is_err() {
+        let _ = local.shutdown().await;
+    }
     let up = counters.up.load(Ordering::Relaxed);
     let down = counters.down.load(Ordering::Relaxed);
 

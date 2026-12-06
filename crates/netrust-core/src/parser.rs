@@ -1741,6 +1741,28 @@ mod tests {
     }
 
     #[test]
+    fn slipstream_keep_alive_clamps_to_ten_ms_with_fifty_ms_default() {
+        let slow = parse_uri(
+            "slipstream://token@t.example.com:53?domain=tunnel.example.com&keepalive=1#Slow",
+        )
+        .expect("slipstream uri");
+        assert_eq!(
+            slow.slipstream_keep_alive_ms,
+            crate::models::MIN_SLIPSTREAM_KEEP_ALIVE_MS
+        );
+        assert_eq!(crate::models::MIN_SLIPSTREAM_KEEP_ALIVE_MS, 10);
+        assert_eq!(crate::models::DEFAULT_SLIPSTREAM_KEEP_ALIVE_MS, 50);
+
+        let default =
+            parse_uri("slipstream://token@t.example.com:53?domain=tunnel.example.com#Def")
+                .expect("slipstream uri");
+        assert_eq!(
+            default.slipstream_keep_alive_ms,
+            crate::models::DEFAULT_SLIPSTREAM_KEEP_ALIVE_MS
+        );
+    }
+
+    #[test]
     fn slipstream_ssh_uris_carry_inner_ssh_credentials() {
         let uri =
             "slipstream+ssh://deploy:p%40ss@t.example.com:53?domain=tunnel.example.com#Bastion";

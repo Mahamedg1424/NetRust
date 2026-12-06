@@ -1492,6 +1492,43 @@ mod tests {
     }
 
     #[test]
+    fn slipstream_timeout_and_multipath_defaults_are_safe() {
+        assert!(
+            UPSTREAM_HANDSHAKE_TIMEOUT >= Duration::from_secs(15),
+            "the upstream SOCKS5/TLS handshake must survive high-RTT tunnels"
+        );
+        let config = SlipstreamConfig {
+            domain: String::from("example.com"),
+            resolvers: vec![
+                SocketAddr::from(([8, 8, 8, 8], 53)),
+                SocketAddr::from(([9, 9, 9, 9], 53)),
+            ],
+            server: SocketAddr::from(([1, 1, 1, 1], 53)),
+            server_name: String::from("example.com"),
+            alpn: DEFAULT_SLIPSTREAM_ALPN
+                .iter()
+                .map(|v| (*v).to_owned())
+                .collect(),
+            insecure: true,
+            cert_pin: String::new(),
+            congestion: String::from("bbr"),
+            keep_alive: Duration::from_millis(crate::models::MIN_SLIPSTREAM_KEEP_ALIVE_MS),
+            authoritative: false,
+            token: String::new(),
+            bind_ip: None,
+            socks_username: String::new(),
+            socks_password: String::new(),
+            disable_gso: true,
+        };
+        let resolvers = upstream_resolvers(&config);
+        assert_eq!(resolvers.len(), 2, "both resolvers must become paths");
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let upstream = upstream_client_config(&config, 34567, &resolvers, &flag);
+        assert_eq!(upstream.keep_alive_interval, 10);
+        assert_eq!(upstream.resolvers.len(), 2);
+    }
+
+    #[test]
     fn parses_resolver_endpoints() {
         assert_eq!(
             parse_resolver("8.8.8.8:53").expect("ipv4"),
@@ -2847,7 +2884,9 @@ const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// connection made during a reconnect waits in the listener backlog; the
 /// timeout turns that wait into one clear error instead of a stuck request.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-const UPSTREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+// High-RTT Slipstream tunnels need room for SOCKS5 auth plus the inner TLS
+// handshake; 5s aborted mid-handshake and caused stream resets.
+const UPSTREAM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Open one proxied connection through the upstream daemon's loopback listener.
 ///

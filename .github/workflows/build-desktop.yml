@@ -323,11 +323,22 @@ jobs:
           }
           Get-ChildItem -Path "target/release/build" -Directory -Filter "slipstream-ffi*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
 
+      - name: Initialize MSVC environment
+        # bindgen/libclang and cl.exe need the MSVC + Windows SDK include and
+        # library directories; without this INCLUDE only contained the
+        # picoquic directory and libclang could not find the UCRT headers
+        # (stdlib.h). Run this before the INCLUDE augmentation below.
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
       - name: Expose picoquic compatibility headers to MSVC
         # picotls.h includes "wincompat.h" by quoted name from its own include
         # directory. build_picoquic.sh adds the picoquic include directory to
         # CMAKE_C_FLAGS/CXX_FLAGS for the CMake subprojects; INCLUDE also
         # covers direct cl.exe invocations in picotls-core/picotls-openssl.
+        # This prepends to the SDK INCLUDE initialized by msvc-dev-cmd; it must
+        # never replace it, or bindgen loses stdlib.h and friends.
         shell: pwsh
         run: |
           $picoquicInclude = Join-Path $env:GITHUB_WORKSPACE "vendor\slipstream-rust\vendor\picoquic\picoquic"

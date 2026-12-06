@@ -38,8 +38,9 @@ pub const TYPE_AAAA: u16 = 28;
 /// Largest DNS message the interceptor accepts or relays (RFC 1035 limit).
 const MAX_MESSAGE: usize = 65_535;
 /// Bound on one upstream exchange so a blackholed resolver never wedges a
-/// browser's lookup for the engine's whole lifetime.
-const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(5);
+/// browser's lookup for the engine's whole lifetime. Slipstream adds the
+/// resolver RTT and a TLS-over-DNS handshake on top, so allow 10s.
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
 /// Reads sound one framed message per syscall in the common case.
 const READ_CHUNK: usize = 4 * 1024;
 

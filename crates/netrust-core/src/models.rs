@@ -1091,7 +1091,7 @@ pub struct Profile {
     /// `bbr` (default) or `cubic`.
     #[serde(default = "default_slipstream_congestion")]
     pub slipstream_congestion: String,
-    /// QUIC keep-alive interval in milliseconds (`100..=10000`).
+    /// QUIC keep-alive interval in milliseconds (`10..=10000`).
     #[serde(default = "default_slipstream_keep_alive")]
     pub slipstream_keep_alive_ms: u64,
     /// Send DNS-framed packets straight to `address:port` instead of a resolver.
@@ -1117,9 +1117,9 @@ pub const DEFAULT_PROFILE_GROUP: &str = "Default";
 /// Default Slipstream congestion controller.
 pub const DEFAULT_SLIPSTREAM_CONGESTION: &str = "bbr";
 /// Default Slipstream QUIC keep-alive in milliseconds.
-pub const DEFAULT_SLIPSTREAM_KEEP_ALIVE_MS: u64 = 400;
+pub const DEFAULT_SLIPSTREAM_KEEP_ALIVE_MS: u64 = 50;
 /// Lowest accepted Slipstream keep-alive.
-pub const MIN_SLIPSTREAM_KEEP_ALIVE_MS: u64 = 100;
+pub const MIN_SLIPSTREAM_KEEP_ALIVE_MS: u64 = 10;
 /// Highest accepted Slipstream keep-alive.
 pub const MAX_SLIPSTREAM_KEEP_ALIVE_MS: u64 = 10_000;
 

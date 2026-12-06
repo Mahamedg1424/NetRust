@@ -218,45 +218,74 @@ fn default_build_dirs(root: &Path) -> Vec<PathBuf> {
 }
 
 pub(crate) fn resolve_picoquic_libs(dir: &Path) -> Option<PicoquicLibs> {
-    if let Some(libs) = resolve_picoquic_libs_single_dir(dir) {
-        return Some(PicoquicLibs {
-            search_dirs: vec![dir.to_path_buf()],
-            libs,
-        });
+    // Multi-config generators (Visual Studio) place the libraries under a
+    // configuration subdirectory (Release/, Debug/, ...) instead of directly
+    // in the build tree, so search both the tree root and its config dirs.
+    let picoquic_dirs = library_dirs(dir);
+    for candidate in &picoquic_dirs {
+        if let Some(libs) = resolve_picoquic_libs_single_dir(candidate) {
+            return Some(PicoquicLibs {
+                search_dirs: vec![candidate.clone()],
+                libs,
+            });
+        }
     }
 
     let mut picotls_dirs = vec![dir.join("_deps").join("picotls-build")];
     if let Some(parent) = dir.parent() {
         picotls_dirs.push(parent.join("_deps").join("picotls-build"));
     }
-    for picotls_dir in picotls_dirs {
-        if let Some(libs) = resolve_picoquic_libs_split(dir, &picotls_dir) {
-            let mut search_dirs = vec![dir.to_path_buf()];
-            if picotls_dir != dir && !search_dirs.contains(&picotls_dir) {
-                search_dirs.push(picotls_dir);
+    for picotls_root in picotls_dirs {
+        for picotls_dir in library_dirs(&picotls_root) {
+            for picoquic_dir in &picoquic_dirs {
+                if let Some(libs) = resolve_picoquic_libs_split(picoquic_dir, &picotls_dir) {
+                    let mut search_dirs = vec![picoquic_dir.clone()];
+                    if *picoquic_dir != picotls_dir && !search_dirs.contains(&picotls_dir) {
+                        search_dirs.push(picotls_dir.clone());
+                    }
+                    return Some(PicoquicLibs { search_dirs, libs });
+                }
             }
-            return Some(PicoquicLibs { search_dirs, libs });
         }
     }
 
     if let Some(parent) = dir.parent() {
-        if let Some(libs) = resolve_picoquic_libs_split(parent, dir) {
-            return Some(PicoquicLibs {
-                search_dirs: vec![parent.to_path_buf(), dir.to_path_buf()],
-                libs,
-            });
-        }
+        let mut ancestors = vec![parent];
         if let Some(grandparent) = parent.parent() {
-            if let Some(libs) = resolve_picoquic_libs_split(grandparent, dir) {
-                return Some(PicoquicLibs {
-                    search_dirs: vec![grandparent.to_path_buf(), dir.to_path_buf()],
-                    libs,
-                });
+            ancestors.push(grandparent);
+        }
+        for picoquic_root in ancestors {
+            for picoquic_dir in library_dirs(picoquic_root) {
+                for picotls_dir in library_dirs(dir) {
+                    if let Some(libs) = resolve_picoquic_libs_split(&picoquic_dir, &picotls_dir) {
+                        let mut search_dirs = vec![picoquic_dir.clone()];
+                        if picoquic_dir != picotls_dir {
+                            search_dirs.push(picotls_dir);
+                        }
+                        return Some(PicoquicLibs { search_dirs, libs });
+                    }
+                }
             }
         }
     }
 
     None
+}
+
+/// Candidate directories that may hold the built libraries: the directory
+/// itself plus Visual Studio's per-configuration output subdirectories.
+fn library_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if dir.is_dir() {
+        dirs.push(dir.to_path_buf());
+    }
+    for config in ["Release", "RelWithDebInfo", "Debug", "MinSizeRel"] {
+        let candidate = dir.join(config);
+        if candidate.is_dir() {
+            dirs.push(candidate);
+        }
+    }
+    dirs
 }
 
 fn has_picoquic_internal_header(dir: &Path) -> bool {
@@ -306,13 +335,18 @@ fn resolve_picoquic_libs_split(
 }
 
 fn find_lib_variant<'a>(dir: &Path, underscored: &'a str, hyphenated: &'a str) -> Option<&'a str> {
-    let underscored_path = dir.join(format!("lib{}.a", underscored));
-    if underscored_path.exists() {
-        return Some(underscored);
-    }
-    let hyphen_path = dir.join(format!("lib{}.a", hyphenated));
-    if hyphen_path.exists() {
-        return Some(hyphenated);
+    // Unix toolchains emit `lib<name>.a`; MSVC emits `<target>.lib` without
+    // the `lib` prefix (e.g. `picoquic-core.lib`).
+    let variants = [
+        (format!("lib{}.a", underscored), underscored),
+        (format!("lib{}.a", hyphenated), hyphenated),
+        (format!("{}.lib", underscored), underscored),
+        (format!("{}.lib", hyphenated), hyphenated),
+    ];
+    for (file, name) in variants {
+        if dir.join(file).exists() {
+            return Some(name);
+        }
     }
     None
 }
