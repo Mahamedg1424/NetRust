@@ -9,10 +9,10 @@
 //!
 //! The wire format is one Base32 DNS query per raw QUIC datagram. The
 //! `[chunk_id][seq][total]` chunk helpers remain for unit tests of the framing
-//! layer but are not used by the transport. The `quinn`/`rustls` endpoint and
-//! the custom `AsyncUdpSocket` bridge that would use it are not wired into the
-//! engine yet (see SPEC.md 7.9), so both Slipstream protocols are rejected by
-//! the connector builder with an explicit error.
+//! layer but are not used by the transport. Linux and Windows drive the
+//! vendored picoquic client; Android and other targets use the in-process
+//! `quinn`/`rustls` endpoint over the custom `AsyncUdpSocket` bridge. Both
+//! Slipstream protocols are wired into the connector builder (see SPEC.md 7.9).
 
 #![allow(dead_code)] // see the module note above
 
@@ -2005,12 +2005,34 @@ impl DnsQuicSocket {
             Some(ip) => SocketAddr::new(std::net::IpAddr::V4(ip), 0),
             None => SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
         };
-        let std_socket = std::net::UdpSocket::bind(bind)?;
+        let std_socket = std::net::UdpSocket::bind(bind).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot bind the Slipstream UDP socket on {bind}: {error}"),
+            )
+        })?;
         // The DNS tunnel's QUIC socket leaves through the physical network;
-        // protect it before it starts sending on a mobile VPN host.
-        crate::core::socket_protect::guard_socket(&std_socket)?;
-        std_socket.set_nonblocking(true)?;
-        let socket = tokio::net::UdpSocket::from_std(std_socket)?;
+        // protect it before it starts sending on a mobile VPN host. Without
+        // this, every resolver packet loops back into tun0 and the QUIC
+        // handshake fails with no useful diagnostic.
+        crate::core::socket_protect::guard_socket(&std_socket).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("VpnService.protect rejected the Slipstream UDP socket: {error}"),
+            )
+        })?;
+        std_socket.set_nonblocking(true).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot make the Slipstream UDP socket non-blocking: {error}"),
+            )
+        })?;
+        let socket = tokio::net::UdpSocket::from_std(std_socket).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot register the Slipstream UDP socket: {error}"),
+            )
+        })?;
         let local = socket.local_addr()?;
 
         let (out_tx, out_rx) = mpsc::unbounded_channel();
@@ -3333,7 +3355,7 @@ impl SlipstreamConnector {
         let socket = DnsQuicSocket::start(&self.config, SocketRole::Client).map_err(|error| {
             ConnectError::new(
                 "slipstream socket",
-                format!("cannot bind the Slipstream UDP socket: {error}"),
+                format!("cannot start the Slipstream DNS socket: {error}"),
             )
         })?;
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
@@ -3373,6 +3395,13 @@ const QUIC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Deadline for dialling the loopback listener.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Deadline for the SOCKS5 exchange inside a raw QUIC stream on mobile and
+/// other non-desktop targets. The QUIC stream opens before the server's
+/// upstream SOCKS5 listener is ready, so an unbounded `CONNECT` could hang the
+/// Android latency probe or forwarder forever.
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+const SLIPSTREAM_SOCKS_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Deadline for the SOCKS5 exchange that runs after the loopback dial.
 ///
@@ -3574,26 +3603,34 @@ impl OutboundConnector for SlipstreamConnector {
                     ConnectError::new("slipstream stream", format!("cannot open: {error}"))
                 })?;
             // Upstream Slipstream pipes raw bytes: the server dials its own
-            // configured target (typically a SOCKS5 listener), so there is no
-            // custom destination header on the stream.
+            // configured target (its SOCKS5 listener), so there is no custom
+            // destination header on the stream. Always run the RFC 1928
+            // greeting and CONNECT, even without credentials, to match the
+            // desktop daemon path and the server's expected byte stream.
             let mut stream = SlipStreamStream { send, recv };
-            if !self.config.socks_username.is_empty() {
-                // Optional upstream SOCKS5 hop inside the QUIC stream.
+            timeout(
+                SLIPSTREAM_SOCKS_TIMEOUT,
                 socks5_connect(
                     &mut stream,
                     &target.host,
                     target.port,
                     &self.config.socks_username,
                     &self.config.socks_password,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                ConnectError::new(
+                    "slipstream socks5",
+                    "upstream SOCKS5 handshake timed out waiting for the tunnel",
                 )
-                .await
-                .map_err(|error| {
-                    ConnectError::new(
-                        "slipstream socks5",
-                        format!("upstream SOCKS5 handshake failed: {error}"),
-                    )
-                })?;
-            }
+            })?
+            .map_err(|error| {
+                ConnectError::new(
+                    "slipstream socks5",
+                    format!("upstream SOCKS5 handshake failed: {error}"),
+                )
+            })?;
             Ok(Box::new(stream))
         }
     }

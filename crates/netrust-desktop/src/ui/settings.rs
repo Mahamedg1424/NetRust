@@ -17,11 +17,12 @@ use crate::ui::{
 };
 
 /// Quick-pick resolver pairs offered next to the TUN DNS fields.
-const DNS_PRESETS: [(&str, &str, &str); 4] = [
+const DNS_PRESETS: [(&str, &str, &str); 5] = [
     ("Cloudflare", "1.1.1.1", "1.0.0.1"),
     ("Google", "8.8.8.8", "8.8.4.4"),
     ("Quad9", "9.9.9.9", "149.112.112.112"),
     ("AdGuard", "94.140.14.14", "94.140.15.15"),
+    ("Gcore", "95.85.95.85", "2.56.220.2"),
 ];
 
 pub fn show(ui: &mut Ui, state: &mut AppState) {
@@ -424,7 +425,7 @@ fn dns_card(ui: &mut Ui, state: &mut AppState) {
             ui.add_space(8.0);
             let response = ui
                 .allocate_ui_with_layout(
-                    vec2(150.0, 32.0),
+                    vec2(164.0, 32.0),
                     Layout::left_to_right(Align::Center),
                     |ui| text_input(ui, &mut primary, "1.1.1.1"),
                 )
@@ -436,9 +437,9 @@ fn dns_card(ui: &mut Ui, state: &mut AppState) {
             ui.add_space(8.0);
             let response = ui
                 .allocate_ui_with_layout(
-                    vec2(150.0, 32.0),
+                    vec2(164.0, 32.0),
                     Layout::left_to_right(Align::Center),
-                    |ui| text_input(ui, &mut secondary, "8.8.8.8"),
+                    |ui| text_input(ui, &mut secondary, "1.0.0.1"),
                 )
                 .inner;
             commit |=
@@ -489,7 +490,7 @@ fn dns_card(ui: &mut Ui, state: &mut AppState) {
                         },
                     ))
                     .corner_radius(CornerRadius::same(6))
-                    .min_size(vec2(96.0, 26.0)),
+                    .min_size(vec2(132.0, 26.0)),
                 );
                 if button
                     .on_hover_text(format!("{preset_primary} / {preset_secondary}"))

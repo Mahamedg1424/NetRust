@@ -373,6 +373,12 @@ adds no dependency to the core or desktop crates. Exported surface:
   profile JSON; empty routing JSON means the default policy; rule patterns are validated
   against the core limits. `test_profile_ping` measures the profile directly through the
   protected connector, because Android's local listener answers HTTP `CONNECT` with 502.
+  Slipstream and Slipstream + SSH profiles use the same temporary connector as a VPN start
+  and get DNS-over-QUIC budgets (12 s handshake, 6 s request) instead of the 3.5 s TCP
+  budget. The connector opens a protected, ephemeral UDP socket, runs the QUIC handshake and
+  the always-on RFC 1928 SOCKS5 `CONNECT`, then is shut down before the call returns. Probe
+  start and failure are written to the Android log as `SLIPSTREAM` entries with the protocol
+  label and sanitized error text; endpoints, tokens, and credentials are never logged.
 - Flat error enum `FfiError` (`InvalidProfile`, `InvalidRouting`, `InvalidArgument`,
   `AlreadyRunning`, `Cancelled`, `Engine`, `Tun`, `Timeout`, `Unsupported`, `Probe`). Messages
   never include profile URIs, UUIDs, keys, or passwords. Parsing runs inside `catch_unwind`, so
@@ -407,7 +413,7 @@ device behind. `active_listener_port` reports the live mixed-listener port (the 
 loopback port when LAN sharing is off), which is what the hotspot bridge targets.
 
 Android has no usable system resolver inside the engine process, so `core::dns::resolve` sends
-protected A/AAAA queries to `1.1.1.1` and `8.8.8.8` over the installed `SocketProtector`, with
+protected A/AAAA queries to `1.1.1.1` and `1.0.0.1` over the installed `SocketProtector`, with
 literal and non-Android system-lookup fast paths. Every core TCP/UDP dial guards its descriptor
 before `connect` except the SSH outbound, whose `russh-extra` client opens its own TCP stream
 without a connector hook; that dial only stays inside the physical network because the Android
@@ -431,7 +437,7 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 - `NetRustVpnService` is a foreground `VpnService`. It builds `VpnService.Builder` with
   `10.0.0.2/32`, a `0.0.0.0/0` route (or a public-address complement on Android 12 and
   older while LAN sharing is on), the persisted primary/secondary DNS and MTU (defaults
-  `1.1.1.1`/`8.8.8.8`/1500), and `addDisallowedApplication(packageName)` so its own sockets
+  `1.1.1.1`/`1.0.0.1`/1500), and `addDisallowedApplication(packageName)` so its own sockets
   never enter the tunnel. Persisted bypass apps are added as additional disallowed packages.
   The selected MTU and resolver pair are passed to `startVpnWithLan`, so the `tun` device
   buffer, tun2proxy MTU, and Android interface agree. With LAN sharing on it passes
@@ -470,12 +476,22 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   protocol-specific inputs for VLESS, VMess, Trojan, Shadowsocks, SSH, SOCKS5, HTTP, Slipstream,
   and Slipstream + SSH (including XHTTP mode/extra when the transport is XHTTP), and switching
   between Fields and Raw JSON round-trips the same profile JSON without dropping hidden fields.
+  The edit dialog keys its form, raw draft, and tab state strictly by `profile.id`; background
+  list refreshes (latency badges, profile reloads) and recompositions never recreate or
+  rehydrate the active form. Rehydration runs once when the dialog opens and only again when
+  the user explicitly switches Raw JSON back to Fields. Protocol recognition folds case and
+  non-alphanumerics, so `Slipstream`, `slipstream`, `SlipstreamSsh`, `Slipstream+SSH`, and
+  `slipstream_ssh` all open the dedicated form instead of falling back to VLESS. The
+  Slipstream fields include the tunnel domain, SNI/QUIC server name, resolver list, congestion
+  control, keep-alive, authoritative mode, MTU, GSO, certificate/SPKI pin, upstream SOCKS5
+  credentials, and the outer auth token; Save writes the exact serde field names Rust expects.
   Routing exposes each rule's pattern and add/edit/delete controls. Logs filters engine events
   by level and can copy or clear them. Settings persists the primary/secondary DNS pair,
   MTU (1280–1500), per-app bypass, log level, auto-reconnect, LAN sharing
   (`allowLan`, `lanPort` clamped to `1024..=65535`, `lanUsername`, `lanPassword`), and
   the Shizuku hotspot switch, and renders detected Wi-Fi/hotspot IPv4 addresses with a
-  one-tap `Copy IP:Port`; DNS preset chips save immediately. The Shizuku card shows one
+  one-tap `Copy IP:Port`; DNS preset chips (Cloudflare, Google, Quad9, AdGuard, Gcore)
+  save immediately and default to `1.1.1.1` / `1.0.0.1`. The Shizuku card shows one
   live status - `Requires Android 11+`, `Shizuku Not Installed`, `Shizuku Service
   Stopped`, `Permission Required`, or `Authorized (Ready)`. Turning it on with missing
   permission keeps the switch off and calls `Shizuku.requestPermission(4001)`; a grant
@@ -485,13 +501,15 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `onDispose`. Home shows a `LAN Sharing: <ip>:<port>` copy badge while the tunnel is
   connected with LAN sharing enabled. Home has the glowing circular power control,
   large live upload/download speed cards with tabular
-  digits and a `Total: …` subtitle, active profile selector, and a ping test. While the
+  digits and a `Total: …` subtitle, active profile selector, and a ping test that works for
+  Slipstream and Slipstream + SSH through the same protected temporary connector. While the
   tunnel is connected and the Shizuku bridge is active, Home adds a green
   `Hotspot Bridge: Active (No Proxy)` badge and a note that turning Wi-Fi off before
   enabling Hotspot can pause Wireless Debugging unless Shizuku was started over USB ADB.
   Profiles imports
-  from the clipboard (`vless://`, `ss://`, `trojan://`, `slipstream://`, and the other core
-  parser schemes), lists latency badges, and supports select/delete. The selected and
+  from the clipboard (`vless://`, `ss://`, `trojan://`, `slipstream://`,
+  `slipstream+ssh://`, and the other core parser schemes), lists latency badges, and
+  supports select/delete. The selected and
   last-connected profile IDs are stored under `netrust_prefs`, so a cold start or Quick
   Settings tile launch restores the last working profile, then falls back to the legacy
   selection key and finally the first row. `SavedProfile` exposes the ISO `countryCode` parsed from the saved
@@ -541,8 +559,8 @@ required even if names evolve.
 | `username` | Proxy username for SOCKS5/HTTP, Shadowsocks method (for example `aes-256-gcm`), or the legacy SSH login name. |
 | `mux_enabled`, `mux_concurrency` | Per-profile multiplexing switch and stream limit (`1..=128`, default `8`); both are `#[serde(default)]` so older `profiles.json` files still load. The pool reuses idle carriers for 60 s and caps a carrier at `mux_concurrency` concurrent streams. |
 | `reality_public_key`, `reality_short_id`, `reality_spider_x` | REALITY X25519 server public key (base64/base64url), short ID (0-16 hex digits, zero-padded to 8 bytes), and optional `spiderX` fallback prefix; all `#[serde(default)]` for older profile files. Import and connector build both reject a missing/invalid key or an oversized or non-hex short ID, and require a non-empty SNI for `security = reality`. |
-| `transport` for Slipstream | `quic` (serialized `"quic"`, badge `QUIC`). Slipstream and Slipstream + SSH always normalize to `transport = quic`, `security = none`, and `allow_insecure = true` (the QUIC handshake owns TLS internally); legacy `profiles.json` rows saved as `Transport::Tcp` / `Security::Tls` migrate on load, and the editor shows the transport locked (`quic`, or `quic + ssh`) with `none` security and no separate SNI/ALPN/fingerprint/REALITY fields. |
-| `slipstream_socks_username`, `slipstream_socks_password` | Optional upstream SOCKS5 credentials for the Slipstream tunnel: when the username is non-empty, an RFC 1928/1929 greeting, username/password auth, and `CONNECT` handshake run inside the opened QUIC stream before it is handed to the proxy/TUN layer. |
+| `transport` for Slipstream | `quic` (serialized `"quic"`, badge `QUIC`). Slipstream and Slipstream + SSH always normalize to `transport = quic`, `security = none`, and `allow_insecure = true` (the QUIC handshake owns TLS internally); legacy `profiles.json` rows saved as `Transport::Tcp` / `Security::Tls` migrate on load, and the editor shows the transport locked (`quic`, or `quic + ssh`) with `none` security, a dedicated SNI/QUIC server-name field, and no separate ALPN/fingerprint/REALITY controls. |
+| `slipstream_socks_username`, `slipstream_socks_password` | Optional upstream SOCKS5 credentials for the Slipstream tunnel. The RFC 1928 greeting and `CONNECT` handshake always run inside the opened QUIC stream before it is handed to the proxy/TUN layer; a non-empty username selects RFC 1929 username/password auth, otherwise the client offers no-auth. |
 | `slipstream_disable_gso` | Disable UDP segmentation offload (`-gso`, default `true`), applied through `TransportConfig::enable_segmentation_offload(!disable_gso)`. |
 | `slipstream_domain`, `slipstream_resolvers`, `slipstream_congestion`, `slipstream_keep_alive_ms`, `slipstream_authoritative`, `slipstream_cert_pin` | Slipstream (DNS-over-QUIC) settings: authoritative tunnel domain, resolver `ip:port` list (empty means dial `address:port` directly), `bbr`/`cubic`, keep-alive in ms (`10..=10000`), direct-UDP authoritative mode, and an optional certificate/SPKI pin. All are `#[serde(default)]`, so existing `profiles.json` files keep loading. |
 | `mtu` | Optional Slipstream QUIC MTU (`512..=1400`), `#[serde(default)]` so older files load with `None`. `None` selects the 1200-byte runtime default; the transport caps the effective value at the largest datagram one DNS QNAME can carry for the tunnel domain, because each QUIC datagram must fit a single query. Invalid values are rejected by `SlipstreamConfig::from_profile` and the editor. |
@@ -628,12 +646,12 @@ load and every new field falls back to its default: `minimize_to_tray_on_close =
 `default_route_action = "proxy_auto"`, an empty rule list, `block_quic_udp = true`,
 `allow_lan = false`, `lan_port = 10808`, and no LAN credentials. A schema 4
 `tun_dns_server` value migrates into
-`primary_dns`; the secondary defaults to `8.8.8.8`. Routing keys are additive inside schema 4,
+`primary_dns`; the secondary defaults to `1.0.0.1`. Routing keys are additive inside schema 4,
 so a file written before they existed loads with no rules and keeps the dual-stack behaviour.
 `normalize()` drops rules whose pattern is blank or whose CIDR cannot be parsed, so a
 hand-edited typo can never widen a match. Settings are normalized on load: `local_socks_port`
 and `lan_port` must be `1024..=65535`, and both resolvers must parse as IPv4 or IPv6
-literals, otherwise the defaults `10808`, `10808`, `1.1.1.1`, and `8.8.8.8` are used and the
+literals, otherwise the defaults `10808`, `10808`, `1.1.1.1`, and `1.0.0.1` are used and the
 corrected values are written back on the next save. The selected/last-connected IDs are only advisory; `restore_profiles`
 ignores an ID whose profile no longer exists and falls back to the last connected profile,
 then the first row. Writes are atomic: write
@@ -913,9 +931,12 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
      another device connected to the same Wi-Fi network or hotspot, set Manual Proxy (HTTP or
      SOCKS5) to the IP and Port above. No Administrator rights required.*
   3. **DNS Configuration:** the TUN primary and secondary upstream resolvers (`primary_dns` /
-     `secondary_dns`, validated IPv4 or IPv6, defaults `1.1.1.1` / `8.8.8.8`) with Cloudflare
+     `secondary_dns`, validated IPv4 or IPv6, defaults `1.1.1.1` / `1.0.0.1`) with Cloudflare
      (`1.1.1.1` / `1.0.0.1`), Google (`8.8.8.8` / `8.8.4.4`), Quad9 (`9.9.9.9` /
-     `149.112.112.112`), and AdGuard (`94.140.14.14` / `94.140.15.15`) preset pairs. The OS
+     `149.112.112.112`), AdGuard (`94.140.14.14` / `94.140.15.15`), and Gcore
+     (`95.85.95.85` / `2.56.220.2`) preset pairs. The primary and secondary fields are 164 px
+     wide so every IPv4 preset, including `95.85.95.85` and `149.112.112.112`, stays fully
+     visible. The OS
      resolver is pointed at the intercepted `198.18.0.1`; intercepted queries are forwarded to
      the primary over DNS-over-TCP through the tunnel, and retried against the secondary when the
      primary connection or exchange fails.
@@ -1342,7 +1363,7 @@ A password is never passed in argv or written to a log.
   for a `ProxyIpv6Only` rule are answered with an empty `NOERROR` (0 answers) so the browser uses
   only the permitted family; every other query is forwarded over DNS-over-TCP to `primary_dns`
   (default `1.1.1.1`, validated as an IPv4 or IPv6 address) **through the tunnel**, retrying
-  `secondary_dns` (default `8.8.8.8`) when the primary connection or exchange fails, so answers
+  `secondary_dns` (default `1.0.0.1`) when the primary connection or exchange fails, so answers
   are real records and no lookup leaks. Under `ProxyAuto` both `A` and `AAAA` answers are relayed
   unchanged. Whether tun2proxy strips IPv6 records from relayed answers follows the leak-block
   switch: `ipv6_enabled(true)` when IPv6 is forwarded, `ipv6_enabled(false)` when it is
@@ -1545,7 +1566,12 @@ through the active VPN without root:
   (defaulting to the single upstream value `picoquic_sample`), an accept-any verifier for
   `allow_insecure`, and a
   SHA-256 leaf-certificate pin when `slipstream_cert_pin` is set (hex or base64; SPKI pins need
-  an X.509 parser and are not supported yet). QUIC is configured with the profile's keep-alive
+  an X.509 parser and are not supported yet). On non-desktop targets the socket binds an
+  ephemeral local port, calls `SocketProtector::protect_fd` through `VpnService.protect`
+  before the first QUIC packet, and always runs the RFC 1928 SOCKS5 greeting plus `CONNECT`
+  (no-auth or RFC 1929) inside the stream under a 10-second deadline, matching the desktop
+  daemon path. A rejected protect call, bind failure, or QUIC handshake failure is returned
+  with the socket, protect, or handshake phase in the message. QUIC is configured with the profile's keep-alive
   interval, a 30 s idle timeout, a BBR, Cubic, or `dcubic` congestion controller (dcubic maps to
   quinn's Cubic controller, the closest available implementation), and UDP segmentation offload
   disabled by default (`slipstream_disable_gso`), controlled through

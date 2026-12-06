@@ -67,8 +67,16 @@ const LATENCY_PROBE_PATH: &str = "/generate_204";
 /// Upper bound for building the probe transport (TCP + TLS/QUIC + protocol
 /// setup). Handshake time is setup cost and is never part of the reported RTT.
 const DELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(3_500);
+/// Slipstream handshakes are DNS-framed QUIC exchanges through a recursive
+/// resolver, so they take several round trips and routinely exceed the TCP
+/// 3.5-second budget. Keep this below the FFI `PING_TIMEOUT` while leaving
+/// the connector's own 10-second QUIC handshake room to finish.
+const SLIPSTREAM_DELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
 /// Upper bound for the warm-up plus the timed request/response exchange.
 const DELAY_RTT_TIMEOUT: Duration = Duration::from_millis(2_500);
+/// Slipstream RTT exchanges also cross the DNS tunnel, so a single request
+/// needs more than the direct TCP 2.5-second budget.
+const SLIPSTREAM_DELAY_RTT_TIMEOUT: Duration = Duration::from_secs(6);
 /// Upper bound for an explicit connector shutdown after a measurement, so a
 /// probe instance (notably the Slipstream QUIC daemon) can never linger.
 const DELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -925,7 +933,17 @@ async fn real_delay(profile: &Profile, via_listener: Option<u16>) -> Result<u32,
     }
     let connector =
         build_connector_with(profile, None, Arc::new(TrafficCounters::default()), None)?;
-    let result = measure_tunnel_rtt(connector.as_ref()).await;
+    // Slipstream is DNS-over-QUIC: its handshake and steady-state exchanges
+    // need a larger budget than a direct TCP/TLS profile.
+    let (handshake_timeout, rtt_timeout) = if profile.protocol.is_slipstream() {
+        (
+            SLIPSTREAM_DELAY_HANDSHAKE_TIMEOUT,
+            SLIPSTREAM_DELAY_RTT_TIMEOUT,
+        )
+    } else {
+        (DELAY_HANDSHAKE_TIMEOUT, DELAY_RTT_TIMEOUT)
+    };
+    let result = measure_tunnel_rtt(connector.as_ref(), handshake_timeout, rtt_timeout).await;
     // Never let a probe instance (notably the Slipstream QUIC daemon) outlive
     // its single measurement.
     let _ = timeout(DELAY_SHUTDOWN_TIMEOUT, connector.shutdown()).await;
@@ -935,14 +953,23 @@ async fn real_delay(profile: &Profile, via_listener: Option<u16>) -> Result<u32,
 /// Connect through a freshly built connector, then time one request over the
 /// established stream. `connect` performs the full protocol handshake and the
 /// warm-up request finishes the origin connection setup; neither is measured.
-async fn measure_tunnel_rtt(connector: &dyn OutboundConnector) -> Result<u32, String> {
+async fn measure_tunnel_rtt(
+    connector: &dyn OutboundConnector,
+    handshake_timeout: Duration,
+    rtt_timeout: Duration,
+) -> Result<u32, String> {
     let target =
         Target::new(LATENCY_PROBE_HOST, LATENCY_PROBE_PORT).map_err(|error| error.to_string())?;
-    let mut stream = timeout(DELAY_HANDSHAKE_TIMEOUT, connector.connect(&target))
+    let mut stream = timeout(handshake_timeout, connector.connect(&target))
         .await
-        .map_err(|_| String::from("tunnel handshake timed out after 3.5 seconds"))?
+        .map_err(|_| {
+            format!(
+                "tunnel handshake timed out after {:.1} seconds",
+                handshake_timeout.as_secs_f64()
+            )
+        })?
         .map_err(|error| format!("tunnel handshake failed: {error}"))?;
-    timed_probe_rtt(&mut stream).await
+    timed_probe_rtt(&mut stream, rtt_timeout).await
 }
 
 /// Measure RTT through the already-open loopback listener of the active route.
@@ -950,7 +977,7 @@ async fn measure_listener_rtt(port: u16) -> Result<u32, String> {
     let mut stream = timeout(DELAY_HANDSHAKE_TIMEOUT, open_loopback_probe(port))
         .await
         .map_err(|_| String::from("active listener handshake timed out after 3.5 seconds"))??;
-    timed_probe_rtt(&mut stream).await
+    timed_probe_rtt(&mut stream, DELAY_RTT_TIMEOUT).await
 }
 
 /// Dial the loopback proxy and CONNECT to the probe target. The tunnel is
@@ -992,11 +1019,11 @@ async fn open_loopback_probe(port: u16) -> Result<TcpStream, String> {
 /// Time two `generate_204` exchanges on an established stream: the first warms
 /// the origin connection, the second one is the reported RTT. Both share one
 /// budget, so a slow handshake can never stretch the probe past its deadline.
-async fn timed_probe_rtt<S>(stream: &mut S) -> Result<u32, String>
+async fn timed_probe_rtt<S>(stream: &mut S, rtt_timeout: Duration) -> Result<u32, String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let deadline = Instant::now() + DELAY_RTT_TIMEOUT;
+    let deadline = Instant::now() + rtt_timeout;
     let warmup_started = Instant::now();
     let warmup = probe_exchange(stream, true, deadline).await?;
     let warmup_ms = elapsed_ms(warmup_started);
@@ -4082,9 +4109,13 @@ mod tests {
             }
         }
 
-        let delay = measure_tunnel_rtt(&SlowHandshake(LocalHttpConnector(address)))
-            .await
-            .expect("a 204 reply must count as a successful measurement");
+        let delay = measure_tunnel_rtt(
+            &SlowHandshake(LocalHttpConnector(address)),
+            DELAY_HANDSHAKE_TIMEOUT,
+            DELAY_RTT_TIMEOUT,
+        )
+        .await
+        .expect("a 204 reply must count as a successful measurement");
         assert!(
             delay < 600,
             "the 900 ms handshake must not be part of the RTT: {delay} ms"
@@ -4099,6 +4130,35 @@ mod tests {
         let timed = requests.recv().await.expect("timed request");
         assert!(timed.starts_with("GET /generate_204"), "{timed}");
         server.abort();
+    }
+
+    #[test]
+    fn slipstream_probe_uses_quic_budgets_and_the_real_connector() {
+        assert!(SLIPSTREAM_DELAY_HANDSHAKE_TIMEOUT > DELAY_HANDSHAKE_TIMEOUT);
+        assert!(SLIPSTREAM_DELAY_RTT_TIMEOUT > DELAY_RTT_TIMEOUT);
+
+        let mut profile = Profile::new(
+            91,
+            Protocol::Slipstream,
+            "slipstream probe",
+            "198.51.100.7",
+            53,
+        );
+        profile.slipstream_domain = String::from("tunnel.example.com");
+        profile.slipstream_resolvers = vec![String::from("1.1.1.1:53")];
+        let connector = build_connector(&profile, None)
+            .expect("a Slipstream profile must build the real probe connector");
+        let description = connector.describe();
+        assert!(description.contains("Slipstream"), "{description}");
+
+        let mut ssh = profile;
+        ssh.protocol = Protocol::SlipstreamSsh;
+        ssh.ssh_username = String::from("deploy");
+        ssh.ssh_password = String::from("secret");
+        let connector = build_connector(&ssh, None)
+            .expect("Slipstream + SSH must use the same probe connector path");
+        let description = connector.describe();
+        assert!(description.contains("Slipstream"), "{description}");
     }
 
     #[test]
@@ -4128,9 +4188,13 @@ mod tests {
         let address =
             mock_http_server(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
                 .await;
-        let error = measure_tunnel_rtt(&LocalHttpConnector(address))
-            .await
-            .expect_err("a 503 reply must not count as latency");
+        let error = measure_tunnel_rtt(
+            &LocalHttpConnector(address),
+            DELAY_HANDSHAKE_TIMEOUT,
+            DELAY_RTT_TIMEOUT,
+        )
+        .await
+        .expect_err("a 503 reply must not count as latency");
         assert!(error.contains("503"), "{error}");
 
         struct FailingConnector;
@@ -4149,9 +4213,13 @@ mod tests {
             }
         }
 
-        let error = measure_tunnel_rtt(&FailingConnector)
-            .await
-            .expect_err("a failed handshake must not report a delay");
+        let error = measure_tunnel_rtt(
+            &FailingConnector,
+            DELAY_HANDSHAKE_TIMEOUT,
+            DELAY_RTT_TIMEOUT,
+        )
+        .await
+        .expect_err("a failed handshake must not report a delay");
         assert!(error.contains("handshake"), "{error}");
     }
 
@@ -4161,9 +4229,13 @@ mod tests {
             b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         )
         .await;
-        let delay = measure_tunnel_rtt(&LocalHttpConnector(address))
-            .await
-            .expect("a close-after-warm-up origin must still report a delay");
+        let delay = measure_tunnel_rtt(
+            &LocalHttpConnector(address),
+            DELAY_HANDSHAKE_TIMEOUT,
+            DELAY_RTT_TIMEOUT,
+        )
+        .await
+        .expect("a close-after-warm-up origin must still report a delay");
         assert!(delay < 2_000, "warm-up fallback latency was {delay} ms");
     }
 

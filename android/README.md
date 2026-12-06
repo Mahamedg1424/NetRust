@@ -46,7 +46,7 @@ JNA fail at the first engine call with a `dlopen failed` `UnsatisfiedLinkError`.
   log level, and auto-reconnect. The service applies DNS/MTU/bypass to the
   `VpnService.Builder` and passes the MTU to Rust so the interface and TUN
   buffers agree.
-- Android traffic resolves through `netrust-core`'s protected 1.1.1.1/8.8.8.8
+- Android traffic resolves through `netrust-core`'s protected 1.1.1.1/1.0.0.1
   fallback; every engine TCP/UDP socket is protected before dialing.
 - The TUN descriptor from `ParcelFileDescriptor.detachFd()` is owned by the Rust
   bridge after `startVpnWithMtu`; the service must not close it.

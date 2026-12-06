@@ -39,7 +39,10 @@ uniffi::setup_scaffolding!();
 /// How long `start_vpn` waits for the engine to report `Connected`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 /// How long the latency probe may take end to end.
-const PING_TIMEOUT: Duration = Duration::from_secs(20);
+///
+/// Slipstream can spend 12 s on the DNS-framed QUIC handshake, 10 s on the
+/// upstream SOCKS5 exchange, and 6 s on the warm-up plus timed request.
+const PING_TIMEOUT: Duration = Duration::from_secs(30);
 /// Cadence at which the event pump drains the engine channel.
 const EVENT_POLL: Duration = Duration::from_millis(80);
 /// Upper bound for tearing the TUN bridge down during `stop_vpn`.
@@ -381,7 +384,7 @@ impl NetRustEngine {
     /// `routing_json` is `{"default_action": ..., "rules": [...]}` and may be
     /// empty for an all-proxy policy. `dns_server` is the primary resolver the
     /// host put into the `VpnService.Builder` (empty means `1.1.1.1`). The
-    /// secondary resolver is left at its default (`8.8.8.8`).
+    /// secondary resolver is left at its default (`1.0.0.1`).
     ///
     /// Returns once the engine reports `Connected` and the TUN bridge is
     /// attached. Android-only.
@@ -627,6 +630,16 @@ impl NetRustEngine {
     /// for Android latency checks.
     pub fn test_profile_ping(&self, profile_json: String) -> Result<u32, FfiError> {
         let profile = parse_profile(&profile_json)?;
+        if profile.protocol.is_slipstream() {
+            self.host.on_log(
+                String::from("info"),
+                String::from("SLIPSTREAM"),
+                format!(
+                    "Probing {} through the DNS-framed QUIC tunnel; the QUIC handshake is not counted in the latency.",
+                    profile.protocol.label()
+                ),
+            );
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_all()
@@ -635,16 +648,29 @@ impl NetRustEngine {
                 message: format!("failed to create the probe runtime: {error}"),
             })?;
         runtime.block_on(async {
-            match tokio::time::timeout(PING_TIMEOUT, probe_profile_latency(&profile, None)).await {
-                Ok(Ok(milliseconds)) => Ok(milliseconds),
-                Ok(Err(message)) => Err(FfiError::Probe { message }),
-                Err(_) => Err(FfiError::Timeout {
-                    message: format!(
-                        "the latency probe did not finish within {} seconds",
-                        PING_TIMEOUT.as_secs()
-                    ),
-                }),
+            let result =
+                match tokio::time::timeout(PING_TIMEOUT, probe_profile_latency(&profile, None))
+                    .await
+                {
+                    Ok(Ok(milliseconds)) => Ok(milliseconds),
+                    Ok(Err(message)) => Err(FfiError::Probe { message }),
+                    Err(_) => Err(FfiError::Timeout {
+                        message: format!(
+                            "the latency probe did not finish within {} seconds",
+                            PING_TIMEOUT.as_secs()
+                        ),
+                    }),
+                };
+            if let Err(error) = &result
+                && profile.protocol.is_slipstream()
+            {
+                self.host.on_log(
+                    String::from("error"),
+                    String::from("SLIPSTREAM"),
+                    format!("Latency probe failed: {error}"),
+                );
             }
+            result
         })
     }
 
@@ -690,6 +716,20 @@ impl NetRustEngine {
         } else {
             free_loopback_port()?
         };
+        let slipstream_label = profile
+            .protocol
+            .is_slipstream()
+            .then_some(profile.protocol.label());
+        if let Some(label) = slipstream_label {
+            self.host.on_log(
+                String::from("info"),
+                String::from("SLIPSTREAM"),
+                format!(
+                    "Starting {label} over DNS-framed QUIC (domain {}); upstream UDP is protected through VpnService.protect.",
+                    profile.slipstream_domain.trim()
+                ),
+            );
+        }
         let mut engine = EngineHandle::spawn_with_traffic(Arc::clone(&self.traffic));
         let network = NetworkOptions {
             local_port,
@@ -703,11 +743,32 @@ impl NetRustEngine {
         };
         if !engine.connect(profile, ConnectionMode::Proxy, network, routing, None) {
             engine.shutdown();
+            if slipstream_label.is_some() {
+                self.host.on_log(
+                    String::from("error"),
+                    String::from("SLIPSTREAM"),
+                    String::from(
+                        "The engine rejected the Slipstream profile before dialing; check the tunnel domain and resolver list.",
+                    ),
+                );
+            }
             return Err(FfiError::Engine {
                 message: String::from("the engine rejected the profile before dialing"),
             });
         }
-        let mut engine = await_connected(engine, &self.host, &self.stop_requested)?;
+        let mut engine = match await_connected(engine, &self.host, &self.stop_requested) {
+            Ok(engine) => engine,
+            Err(error) => {
+                if slipstream_label.is_some() {
+                    self.host.on_log(
+                        String::from("error"),
+                        String::from("SLIPSTREAM"),
+                        format!("Slipstream startup failed: {error}"),
+                    );
+                }
+                return Err(error);
+            }
+        };
         if self.stop_requested.load(Ordering::Acquire) {
             engine.shutdown();
             return Err(cancelled_startup());
@@ -1378,6 +1439,40 @@ mod tests {
             )
             .expect_err("a username without a password must be rejected");
         assert!(matches!(error, FfiError::InvalidArgument { .. }));
+    }
+
+    #[test]
+    fn start_vpn_accepts_slipstream_profile_json_before_the_platform_boundary() {
+        if cfg!(target_os = "android") {
+            return;
+        }
+        let engine = engine();
+        let mut profile = Profile::new(
+            41,
+            Protocol::Slipstream,
+            "Slipstream JSON",
+            "198.51.100.7",
+            53,
+        );
+        profile.slipstream_domain = String::from("tunnel.example.com");
+        profile.slipstream_resolvers = vec![String::from("1.1.1.1:53")];
+        let json = serde_json::to_string(&profile).expect("Slipstream profile JSON");
+        let error = engine
+            .start_vpn_with_mtu(
+                json,
+                String::new(),
+                7,
+                String::from("1.1.1.1"),
+                String::from("1.0.0.1"),
+                1500,
+                false,
+                false,
+            )
+            .expect_err("host builds cannot attach a VpnService descriptor");
+        assert!(
+            matches!(&error, FfiError::Unsupported { .. }),
+            "the Slipstream profile must reach the platform boundary: {error:?}"
+        );
     }
 
     #[test]

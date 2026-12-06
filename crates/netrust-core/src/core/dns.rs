@@ -23,7 +23,7 @@ use crate::core::socket_protect;
 const DNS_PORT: u16 = 53;
 const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 const SYSTEM_TIMEOUT: Duration = Duration::from_millis(750);
-const DNS_SERVERS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
+const DNS_SERVERS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)];
 /// Overall budget for the explicit fallback, so a dead resolver pair cannot
 /// stall a dial for the full per-query timeout four times over.
 const DNS_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);

@@ -46,6 +46,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -70,7 +71,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 private val PROFILE_SCHEMES = listOf(
-    "vless://", "vmess://", "trojan://", "ss://", "socks5://", "slipstream://",
+    "vless://", "vmess://", "trojan://", "ss://", "socks5://", "slipstream+ssh://",
+    "slipstream://",
 )
 
 /** Profiles tab: batch import, select, ping, edit, and delete. */
@@ -384,12 +386,17 @@ fun ProfilesScreen() {
         )
     }
     editing?.let { profile ->
-        ProfileEditDialog(
-            profile = profile,
-            groups = groups,
-            onDismiss = { editing = null },
-            onSave = { name, json -> saveEdit(profile, name, json) },
-        )
+        // The dialog owns the form state for exactly one profile id. Parent
+        // refreshes (latency ticks, background list reloads) must not recreate
+        // the form or rehydrate it from the saved JSON.
+        key(profile.id) {
+            ProfileEditDialog(
+                profile = profile,
+                groups = groups,
+                onDismiss = { editing = null },
+                onSave = { name, json -> saveEdit(profile, name, json) },
+            )
+        }
     }
     if (creating) {
         CreateProfileDialog(
@@ -504,6 +511,25 @@ private enum class EditorProtocol(
 }
 
 private val EDITOR_PROTOCOLS = EditorProtocol.entries.toList()
+
+/**
+ * Recognize every protocol spelling a saved profile may carry.
+ *
+ * Rust serializes `Protocol` as `Slipstream` / `SlipstreamSsh`, while imports,
+ * hand-edited raw JSON, and older builds may use `slipstream`, `Slipstream+SSH`,
+ * or `slipstream_ssh`. Folding non-alphanumerics keeps every spelling on the
+ * dedicated form instead of silently falling back to VLESS.
+ */
+private fun parseEditorProtocol(raw: String): EditorProtocol {
+    val key = raw.trim().lowercase().filter(Char::isLetterOrDigit)
+    return EDITOR_PROTOCOLS.firstOrNull {
+        it.json.lowercase().filter(Char::isLetterOrDigit) == key
+    } ?: when (key) {
+        "slipstream", "slipstreamquic", "quicslipstream" -> EditorProtocol.Slipstream
+        "slipstreamssh", "slipstreamandssh" -> EditorProtocol.SlipstreamSsh
+        else -> EditorProtocol.Vless
+    }
+}
 
 private val SHADOWSOCKS_METHODS = listOf(
     "aes-128-gcm",
@@ -756,9 +782,7 @@ private class ProfileFormState(
     /** Load a saved profile (or a raw-JSON draft) into the shared fields. */
     fun hydrate(root: JSONObject) {
         val rawProtocol = root.stringValue("protocol")
-        protocol = EDITOR_PROTOCOLS.firstOrNull {
-            it.json.equals(rawProtocol, ignoreCase = true)
-        } ?: EditorProtocol.Vless
+        protocol = parseEditorProtocol(rawProtocol)
         name = root.stringValue("name").ifBlank { fallbackName }
         group = root.stringValue("group").ifBlank { fallbackGroup }
         address = root.stringValue("address")
@@ -768,7 +792,8 @@ private class ProfileFormState(
         credential = root.stringValue("credential")
         proxyUsername = root.stringValue("username")
         sshUsername = root.stringValue("ssh_username")
-        if (protocol == EditorProtocol.Ssh && sshUsername.isBlank()) {
+        // Both SSH variants can carry the login name in the legacy column.
+        if (protocol.ssh && sshUsername.isBlank()) {
             sshUsername = root.stringValue("username")
         }
         sshPassword = root.stringValue("ssh_password")
@@ -1039,6 +1064,9 @@ private class ProfileFormState(
             root.put("xhttp_extra", xhttpExtra.trim())
         }
         if (protocol.slipstream) {
+            // The QUIC handshake uses this name when it is set; blank means
+            // the tunnel domain. Keep it beside the other Slipstream fields.
+            root.put("sni", sni.trim())
             val resolverList = resolverDraft(slipResolvers)
             val keepAlive = slipKeepAlive.toLongOrNull() ?: 50L
             val mtu = if (slipMtuAuto) {
@@ -1310,6 +1338,15 @@ private fun ProfileFormFields(
             onValueChange = { form.slipDomain = it },
             label = { Text("Tunnel domain") },
             placeholder = { Text("t.example.com") },
+            singleLine = true,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            value = form.sni,
+            onValueChange = { form.sni = it },
+            label = { Text("SNI / QUIC server name (optional)") },
+            placeholder = { Text("tunnel.example.com") },
             singleLine = true,
             textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
             modifier = Modifier.fillMaxWidth(),
@@ -1856,7 +1893,7 @@ private fun LatencyBadge(latencyMs: Int?) {
 /** Best-effort "protocol address:port" line; credentials are never shown. */
 private fun profileSubtitle(profile: SavedProfile): String = runCatching {
     val json = JSONObject(profile.json)
-    val protocol = json.optString("protocol")
+    val protocol = parseEditorProtocol(json.optString("protocol")).label.uppercase()
     val transport = when (json.optString("transport")) {
         "Tcp" -> "TCP"
         "Ws" -> "WS"
@@ -1869,7 +1906,7 @@ private fun profileSubtitle(profile: SavedProfile): String = runCatching {
     val address = json.optString("address")
     val port = json.optInt("port", 0)
     val endpoint = if (port > 0) "$address:$port" else address
-    listOf(protocol.uppercase(), transport, endpoint)
+    listOf(protocol, transport, endpoint)
         .filter { it.isNotBlank() }
         .joinToString("  ")
 }.getOrDefault("")

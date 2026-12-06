@@ -743,6 +743,7 @@ val DNS_PRESETS = listOf(
     DnsPreset("Google", "8.8.8.8", "8.8.4.4"),
     DnsPreset("Quad9", "9.9.9.9", "149.112.112.112"),
     DnsPreset("AdGuard", "94.140.14.14", "94.140.15.15"),
+    DnsPreset("Gcore", "95.85.95.85", "2.56.220.2"),
 )
 
 /**
@@ -781,7 +782,7 @@ object SettingsStore {
     private const val KEY_LAN_USERNAME = "lan_username"
     private const val KEY_LAN_PASSWORD = "lan_password"
     const val DEFAULT_DNS = "1.1.1.1"
-    const val DEFAULT_DNS_SECONDARY = "8.8.8.8"
+    const val DEFAULT_DNS_SECONDARY = "1.0.0.1"
     const val DEFAULT_MTU = 1500
     const val MIN_MTU = 1280
     const val MAX_MTU = 1500

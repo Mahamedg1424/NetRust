@@ -242,7 +242,7 @@ fun SettingsScreen() {
             return
         }
         if (!isDnsLiteral(secondary)) {
-            error = "Secondary DNS must be an IPv4 or IPv6 address, for example 8.8.8.8."
+            error = "Secondary DNS must be an IPv4 or IPv6 address, for example 1.0.0.1."
             return
         }
         error = null
@@ -271,7 +271,7 @@ fun SettingsScreen() {
             return
         }
         if (!isDnsLiteral(secondaryDns.trim())) {
-            error = "Secondary DNS must be an IPv4 or IPv6 address, for example 8.8.8.8."
+            error = "Secondary DNS must be an IPv4 or IPv6 address, for example 1.0.0.1."
             return
         }
         val portValue = lanPort.toIntOrNull()
@@ -347,7 +347,12 @@ fun SettingsScreen() {
                     label = { Text("Secondary DNS") },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                    supportingText = { Text("Fallback when the primary fails", fontSize = 10.sp) },
+                    supportingText = {
+                        Text(
+                            "Default ${SettingsStore.DEFAULT_DNS_SECONDARY}; fallback when the primary fails",
+                            fontSize = 10.sp,
+                        )
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Row(

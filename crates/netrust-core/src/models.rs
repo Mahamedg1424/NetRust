@@ -37,7 +37,7 @@ pub const MIN_LOCAL_PORT: u16 = 1024;
 /// `VpnService.Builder`.
 pub const DEFAULT_TUN_DNS: &str = "1.1.1.1";
 /// Default fallback resolver used when the primary DNS server cannot answer.
-pub const DEFAULT_TUN_DNS_SECONDARY: &str = "8.8.8.8";
+pub const DEFAULT_TUN_DNS_SECONDARY: &str = "1.0.0.1";
 /// Maximum in-flight steady-state RTT probes for one Test All batch.
 ///
 /// Four keeps a group finishing in a couple of waves while limiting how much
@@ -118,7 +118,7 @@ pub struct AppSettings {
     /// Primary resolver used by the TUN DNS interceptor and the Android
     /// `VpnService.Builder` (`1.1.1.1` by default).
     pub primary_dns: String,
-    /// Fallback resolver used when the primary resolver fails (`8.8.8.8` by
+    /// Fallback resolver used when the primary resolver fails (`1.0.0.1` by
     /// default).
     pub secondary_dns: String,
     /// Profile selected on the last run, restored on startup.
@@ -545,7 +545,18 @@ pub enum Protocol {
     Ssh,
     Socks5,
     Http,
+    #[serde(alias = "slipstream", alias = "SLIPSTREAM")]
     Slipstream,
+    /// `Slipstream + SSH`; alternate spellings keep profiles written by older
+    /// Android builds and hand-edited JSON loadable.
+    #[serde(
+        alias = "slipstream_ssh",
+        alias = "slipstream+ssh",
+        alias = "slipstreamssh",
+        alias = "SLIPSTREAMSSH",
+        alias = "Slipstream+SSH",
+        alias = "Slipstream + SSH"
+    )]
     SlipstreamSsh,
 }
 
@@ -3690,6 +3701,25 @@ mod tests {
         assert!(profile.group.is_none());
         profile.set_group("   ");
         assert!(profile.group.is_none());
+    }
+
+    #[test]
+    fn default_dns_pair_is_cloudflare() {
+        let settings = AppSettings::default();
+        assert_eq!(settings.primary_dns, "1.1.1.1");
+        assert_eq!(settings.secondary_dns, "1.0.0.1");
+        assert_eq!(DEFAULT_TUN_DNS, "1.1.1.1");
+        assert_eq!(DEFAULT_TUN_DNS_SECONDARY, "1.0.0.1");
+
+        let gcore: IpAddr = "95.85.95.85".parse().expect("Gcore primary");
+        let gcore_secondary: IpAddr = "2.56.220.2".parse().expect("Gcore secondary");
+        let mut settings = AppSettings {
+            primary_dns: String::from("95.85.95.85"),
+            secondary_dns: String::from("2.56.220.2"),
+            ..AppSettings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.validated_dns_pair(), (gcore, gcore_secondary));
     }
 
     #[test]
