@@ -464,6 +464,9 @@ pub enum Transport {
     Ws,
     Grpc,
     Http2,
+    /// Xray XHTTP / SplitHTTP transport (`type=xhttp`, `type=splithttp`).
+    #[serde(alias = "xhttp", alias = "splithttp")]
+    Xhttp,
     /// DNS-over-QUIC transport used by the Slipstream protocols. It is not
     /// offered in the transport selector for the other protocols.
     #[serde(rename = "quic")]
@@ -471,7 +474,7 @@ pub enum Transport {
 }
 
 impl Transport {
-    pub const ALL: [Self; 4] = [Self::Tcp, Self::Ws, Self::Grpc, Self::Http2];
+    pub const ALL: [Self; 5] = [Self::Tcp, Self::Ws, Self::Grpc, Self::Http2, Self::Xhttp];
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -479,6 +482,7 @@ impl Transport {
             Self::Ws => "ws",
             Self::Grpc => "grpc",
             Self::Http2 => "h2",
+            Self::Xhttp => "xhttp",
             Self::Quic => "quic",
         }
     }
@@ -489,6 +493,7 @@ impl Transport {
             Self::Ws => "WS",
             Self::Grpc => "GRPC",
             Self::Http2 => "HTTP2",
+            Self::Xhttp => "XHTTP",
             Self::Quic => "QUIC",
         }
     }
@@ -496,6 +501,21 @@ impl Transport {
     /// Transport caption for the Slipstream editor: `quic` or `quic + ssh`.
     pub const fn slipstream_caption(ssh: bool) -> &'static str {
         if ssh { "quic + ssh" } else { "quic" }
+    }
+}
+
+/// XHTTP modes accepted by Xray-core. `auto` lets the server pick, and the
+/// client maps it to `packet-up` (or `stream-one` when only HTTP/1.1 is
+/// available).
+pub const XHTTP_MODES: [&str; 4] = ["auto", "packet-up", "stream-one", "stream-up"];
+
+/// Normalize an XHTTP `mode=` value; empty and unknown values mean `auto`.
+pub fn normalize_xhttp_mode(raw: &str) -> String {
+    let mode = raw.trim().to_ascii_lowercase();
+    if XHTTP_MODES.contains(&mode.as_str()) {
+        mode
+    } else {
+        String::from("auto")
     }
 }
 
@@ -1063,6 +1083,15 @@ pub struct Profile {
     pub path: String,
     #[serde(default)]
     pub host: String,
+    /// XHTTP mode: `auto`, `packet-up`, `stream-one`, or `stream-up`.
+    /// `None` behaves as `auto`; older profiles load with the field absent.
+    #[serde(default)]
+    pub xhttp_mode: Option<String>,
+    /// Raw URL-decoded JSON from an XHTTP `extra=` query parameter
+    /// (`xmux`, `xPaddingBytes`, `scMaxEachPostBytes`, `scMinIntervalMs`,
+    /// `scMaxBufferedPosts`). Stored verbatim so a round-trip preserves it.
+    #[serde(default)]
+    pub xhttp_extra: Option<String>,
     /// Explicit HTTP/2 `:authority` for the gRPC transport (`authority=` in a
     /// VLESS URI). Empty means "derive it from `sni`, then `address`"; editors
     /// that do not expose gRPC authority leave it empty.
@@ -1182,6 +1211,8 @@ impl std::fmt::Debug for Profile {
             .field("reality_spider_x", &self.reality_spider_x)
             .field("path", &self.path)
             .field("host", &self.host)
+            .field("xhttp_mode", &self.xhttp_mode)
+            .field("xhttp_extra", &self.xhttp_extra)
             .field("flow", &self.flow)
             .field("alpn", &self.alpn)
             .field("custom_payload", &self.custom_payload)
@@ -1232,6 +1263,8 @@ impl Profile {
             reality_spider_x: String::new(),
             path: String::new(),
             host: String::new(),
+            xhttp_mode: None,
+            xhttp_extra: None,
             grpc_authority: String::new(),
             grpc_mode: String::new(),
             flow: String::new(),
@@ -1329,6 +1362,15 @@ impl Profile {
         } else {
             format!("{}:{}", self.address, self.port)
         }
+    }
+
+    /// Effective XHTTP mode: an absent or blank field means `auto`.
+    pub fn xhttp_mode_value(&self) -> &str {
+        self.xhttp_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|mode| !mode.is_empty())
+            .unwrap_or("auto")
     }
 
     pub fn summary(&self) -> String {

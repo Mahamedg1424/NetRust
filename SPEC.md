@@ -99,9 +99,9 @@ These rules are requirements, not suggestions. Any change requires a SPEC update
 The GUI thread is the only thread allowed to touch egui types. The engine thread is the only
 long-lived thread allowed to perform network, process, or blocking persistence work. The bulk
 tester is the one bounded exception: `core::bulk_tester` starts short-lived named worker threads
-with their own Tokio runtimes for one probe or GeoIP batch, reports progress over an
-`std::sync::mpsc` channel, and exits when the batch ends. `models` is the shared vocabulary
-between them; it contains data, not behavior that performs I/O.
+with their own Tokio runtimes for one probe batch and its per-entry exit-country lookups,
+reports progress over an `std::sync::mpsc` channel, and exits when the batch ends. `models` is
+the shared vocabulary between them; it contains data, not behavior that performs I/O.
 
 ### 2.2 GUI framework and renderer
 
@@ -225,9 +225,10 @@ models ---> std, serde, serde_json
 - New commands are rejected after shutdown begins.
 - Resource stop order is the reverse of start order. The listener and TUN bridge stop before
   route/DNS teardown, and route commands run on `spawn_blocking`.
-- Bulk probe and GeoIP batches use an `AtomicBool` cancellation flag. **Cancel** stops
-  scheduling new probes; in-flight probes finish within their 5-second deadline so connector
-  teardown still runs. A cancelled batch reports `cancelled` and its worker exits.
+- Bulk probe batches use an `AtomicBool` cancellation flag. **Cancel** stops scheduling new
+  probes; in-flight probes finish within their 5-second deadline so connector teardown still
+  runs, and an exit-country lookup is skipped when cancellation is observed before it starts. A
+  cancelled batch reports `cancelled` and its worker exits.
 - Every network operation has a timeout. No proxy listener, SSH session, or relay task survives
   engine exit. TUN mode installs a route guard whose drop path removes only routes it created:
   LAN bypasses for `10.0.0.0/8`, `172.16.0.0/12`, and `192.168.0.0/16`, the two IPv4 split
@@ -484,7 +485,7 @@ required even if names evolve.
 | `mtu` | Optional Slipstream QUIC MTU (`512..=1400`), `#[serde(default)]` so older files load with `None`. `None` selects the 1200-byte runtime default; the transport caps the effective value at the largest datagram one DNS QNAME can carry for the tunnel domain, because each QUIC datagram must fit a single query. Invalid values are rejected by `SlipstreamConfig::from_profile` and the editor. |
 | `ssh_username`, `ssh_password` | SSH login name and password. Empty `ssh_username` falls back to `username` on old files. |
 | `ssh_private_key_path`, `ssh_key_passphrase` | OpenSSH/PEM key and optional passphrase; used instead of the password when the path is set. |
-| `transport` | TCP, WebSocket, gRPC, or HTTP/2 as supported by the engine. |
+| `transport` | TCP, WebSocket, gRPC, HTTP/2, or XHTTP as supported by the engine. XHTTP stores `mode` (`auto`, `packet-up`, `stream-one`, `stream-up`) in `xhttp_mode` and the URL-decoded `extra=` JSON in `xhttp_extra`; both are `#[serde(default)]` so existing `profiles.json` files load unchanged. |
 | `grpc_authority` | Optional gRPC HTTP/2 `:authority` (`authority=` on a VLESS URI); `#[serde(default)]`, so old files load. Empty derives it from `sni`, then `address`. Any `:port` is stripped: Xray sends the bare hostname. |
 | `grpc_mode` | Xray gRPC `mode=`: empty/`gun` uses `/{serviceName}/Tun`, `multi` uses `/{serviceName}/TunMulti`; `#[serde(default)]`. |
 | `security` | None, TLS, or Reality with SNI/ALPN/fingerprint fields. |
@@ -683,7 +684,8 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
   for Trojan, AEAD cipher dropdown plus password for Shadowsocks, username plus an auth-type
   selector and password/key path for SSH, optional username and password for SOCKS5/HTTP),
   **Transport & TLS Security** (transport, security, SNI, ALPN, fingerprint, REALITY key/short
-  id/spiderX, WS/gRPC/H2 host and path, allow-insecure), and **Multiplexing** (enable Mux plus a
+  id/spiderX, WS/gRPC/H2 host and path, XHTTP host/path plus a mode selector and optional
+  `extra` JSON, allow-insecure), and **Multiplexing** (enable Mux plus a
   `1..=128` concurrency `DragValue`). The scroll area shrinks with the window so the modal fits a
   1000x640 desktop without clipping its footer, and validation messages render in a footer
   banner outside the scroll area so they stay visible wherever the form is scrolled.
@@ -758,10 +760,14 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
   lines collapse into one clickable count bar instead of a tall error block. Names are reduced to
   printable ASCII so flag emojis and decorative symbols never render as replacement boxes. Parsed
   rows show `—` for country and `—` for ping until **Test All** starts; the probe then shows
-  `...` per row before settling on a millisecond value or `Dead`. **Test All** also resolves unique
-  hosts and queries `ip-api.com/batch` in chunks of at most 100 IPs (4-second deadline), falling
-  back to one `https://ipwho.is/{ip}` lookup per unresolved public IP when port 80 or the batch
-  endpoint fails. Failures leave the country as `UN` / `Unknown` instead of failing the batch.
+  `...` per row before settling on a millisecond value or `Dead`. After a successful probe, the
+  same tunnel fetches `http://1.1.1.1/cdn-cgi/trace` (3.5-second deadline) so the row shows the true
+  exit country, not the entry relay's country; `loc=` is the ISO alpha-2 code and `ip=` the exit
+  address. The trace request is plain HTTP inside the tunnel and stays below ip-api.com's
+  45-request/minute limit during concurrent scans. If the trace fails or answers `XX`, the tunnel
+  tries `http://ip-api.com/json/?fields=status,countryCode,country,query`. Only if both tunneled
+  requests fail does the entry host's own IP answer through a direct `ip-api.com` fallback
+  (4-second deadline).
 - Payload generator: `Keep-Alive`, `Forward Host`, `Online Host`, and `Split` share one aligned
   two-column grid, and `Copy Payload` sits next to `Apply to Selected Profile`, which writes the
   preview into the selected profile's stored payload.
@@ -872,8 +878,8 @@ a round-trippable profile.
 | Scheme | Input shape | Notes |
 |---|---|---|
 | `vmess://` | Base64 of the v2rayN JSON object | URL-safe and standard base64, padded or unpadded; JSON field validation; `allowInsecure` accepts a boolean, `1`, or `"1"`/`"true"`. |
-| `vless://` | URL with relaxed id user info and query parameters | TLS/Reality, TCP/WebSocket, SNI, ALPN, fingerprint, `pbk`/`sid`/`spx` REALITY parameters, flow, and an explicit `insecure`/`allowInsecure` override. |
-| `trojan://` | URL with password user info and query parameters | TLS is mandatory (the adapter always performs a TLS handshake); SNI, ALPN, `tcp`, and insecure override only when explicit. |
+| `vless://` | URL with relaxed id user info and query parameters | TLS/Reality, TCP/WebSocket/gRPC/H2/XHTTP, SNI, ALPN, fingerprint, `pbk`/`sid`/`spx` REALITY parameters, flow, and an explicit `insecure`/`allowInsecure` override. XHTTP accepts `type=xhttp`/`splithttp`, `mode`, `path` (default `/`), `host` (falling back to `sni`), and URL-decoded `extra` JSON. |
+| `trojan://` | URL with password user info and query parameters | `tcp` requires TLS and the adapter always performs that handshake; `xhttp` honors explicit `security` and accepts `mode`/`path`/`host`/`extra`. SNI, ALPN, and insecure override only when explicit. |
 | `ss://` | `ss://base64(method:password)@host:port#name`, `ss://method:password@host:port#name`, or legacy `ss://base64(method:password@host:port)#name` | AEAD methods only (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`, `xchacha20-ietf-poly1305`, `2022-blake3-*`); the method is stored in `username`, the password in `credential`, and SIP003 `plugin=` parameters are rejected. |
 | `mux query` | `mux=1&mux_concurrency=8` on any query-bearing scheme, or `mux`/`mux_concurrency` in the VMess JSON | Round-trips through `export_uri`; omitted while mux is disabled. |
 | `slipstream://` | `slipstream://[user@]host:port?domain=...&resolvers=...&cc=bbr|cubic|dcubic&mtu=1300&sni=...&alpn=...&insecure=1&keepalive=400&socks_user=...&socks_pass=...&gso=0#name` | Optional `user` is the auth token (`credential`). Query keys: `domain`, `resolvers` (comma separated), `cc` (`bbr`/`cubic`), `mtu` (`512..=1400`, exported when set), `sni`, `alpn`, `insecure`, `keepalive` (ms), `auth`/`token`, `pin`, `authoritative`. | `slipstream+ssh://` | `slipstream+ssh://sshuser[:password]@host:53?domain=...&...` | The QUIC+TLS outer tunnel carries an inner SSH session; the inner SSH port is fixed at `22` until the transport lands and can carry a configurable endpoint.
@@ -998,7 +1004,15 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
   `meow-transport` with SNI, ALPN, browser fingerprint, REALITY public key, and short ID.
   WebSocket uses the configured `Host` and decoded path, and is layered after TLS when both are
   present; gRPC uses `path` as the service name and h2 uses `path` plus `host` as the authority
-  candidates, both layered after TLS. gRPC matches Xray gun exactly: `:path` is
+  candidates, both layered after TLS. XHTTP (SplitHTTP) is layered after TLS/REALITY when the
+  profile has either and otherwise runs plain HTTP. Its `:authority` and `Host` come from
+  `host`, then `sni`, then `address`. Over HTTP/2, `mode=stream-one` sends one bidirectional
+  POST; `stream-up` opens a GET downlink plus a streamed POST uplink; `packet-up` opens
+  `GET {path}/{session}` and sends numbered `POST {path}/{session}/{seq}` chunks.
+  `mode=auto` selects `packet-up` over h2 and `stream-one` over HTTP/1.1. HTTP/1.1 carries
+  `stream-one` only, using one chunked POST for both directions. `xhttp_extra` supplies
+  `xPaddingBytes`, `scMaxEachPostBytes`, and `scMinPostsIntervalMs`; every value is clamped to
+  a bounded range before use. The XHTTP layer shares the h2 session between profile streams. gRPC matches Xray gun exactly: `:path` is
   `/{serviceName}/Tun` (`TunMulti` for `mode=multi`, case-sensitive, leading/trailing slashes
   normalized), `:authority` is the bare hostname from a non-empty `grpc_authority`, then `sni`,
   then `address`, with any `:port` stripped and IPv6 bracketed. A Cloudflare/CDN edge routes
@@ -1030,9 +1044,11 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
   without mux support (SSH, SOCKS5, HTTP) fall back to single streams; both cases log once at
   debug level so the behaviour stays discoverable without noise. Multiplexing never changes the
   credential or TLS configuration of the underlying adapter.
-- Accept `tcp`, `ws`, `grpc`, and `h2` transports for VLESS and VMess. Trojan and Shadowsocks
-  only support `tcp`; a profile that pairs them with another transport is rejected with a clear
-  error, and the profile editor reports the same restriction before saving. Shadowsocks does not
+- Accept `tcp`, `ws`, `grpc`, `h2`, and `xhttp` transports for VLESS and VMess. Trojan
+  supports `tcp` through its meow adapter and `xhttp` through the chain-backed route, which
+  writes the standard SHA-224/CRLF/SOCKS5 Trojan header after the transport chain is open.
+  Shadowsocks only supports `tcp`. A profile that pairs a protocol with another transport is
+  rejected with a clear error, and the profile editor reports the same restriction before saving. Shadowsocks does not
   use TLS, so a Shadowsocks profile with `security` other than `none` is rejected rather than
   silently downgraded. An unknown Shadowsocks method fails at connector build time with the
   adapter's own cipher error.
@@ -1549,12 +1565,16 @@ event reports the first actionable error.
   `Dead(reason)` immediately, so an open TCP port cannot produce a false working ping. Results
   cross back to the UI through one `std::sync::mpsc` channel whose messages are bounded by the
   entry count; there is no GUI dependency in core.
-- Country lookup starts only when **Test All** runs. It resolves each unique host, deduplicates
-  IPs, and sends only the IP strings to
-  `POST http://ip-api.com/batch?fields=query,countryCode,country,status` in chunks of at most 100.
-  One chunk has a 4-second deadline. Any public IP the batch endpoint did not resolve is retried
-  against `https://ipwho.is/{ip}` (4-second deadline, four concurrent lookups). If both fail, the
-  host stays `UN` / `Unknown`. No profile URI, credential, or name is sent.
+- Exit-country lookup starts only when **Test All** runs and only for an entry that just probed
+  `Working`. The lookup builds a second connector for that same profile and sends
+  `GET /cdn-cgi/trace` with `Host: 1.1.1.1` through the tunnel with a 3.5-second budget, so a
+  multi-hop bridge reports the country where traffic actually exits rather than the entry relay's
+  IP. It reads `loc=` (ISO 3166-1 alpha-2, mapped to English from a built-in 249-entry table) plus
+  `ip=`. If the trace fails or returns `XX`, the tunnel falls back to
+  `GET http://ip-api.com/json/?fields=status,countryCode,country,query`. Only when both tunneled
+  requests fail does the entry host's own address get a direct `ip-api.com` lookup (4-second
+  deadline), and that entry IP is recorded as the exit IP. No profile URI, credential, or name is
+  sent to either service.
 - `sanitize_display_name` reduces pasted names to printable ASCII, dropping regional-indicator
   flags, variation selectors, emoji, replacement/box sources, and other non-Latin symbols. It
   collapses whitespace and punctuation runs; parsing substitutes `host:port` when nothing usable
@@ -1589,8 +1609,9 @@ netrust handles credentials and listens on the user's machine. Safe defaults are
   child; the password travels only on stdin. The loopback proxy itself starts no other child
   process.
 - **Untrusted URIs:** size limits, strict validation, no decompression bombs, no plugin commands,
-  and no network access inside the parser. The bulk tester's country lookup starts only from the
-  explicit **Test All** action and sends resolved IP addresses, never URIs or credentials.
+  and no network access inside the parser. The bulk tester's exit-country lookup starts only after
+  the explicit **Test All** action and runs inside that entry's own proxy tunnel, so the GeoIP
+  service receives the exit address rather than the local host; no URI or credential is sent.
 - **TLS:** certificate validation is on by default. Insecure mode is per-profile, explicit, and
   visibly marked.
 - **SSH:** host-key verification is mandatory; trust on first use requires a user action.
@@ -1599,9 +1620,10 @@ netrust handles credentials and listens on the user's machine. Safe defaults are
   bridge. Windows TUN requires an Administrator launch, enforced by the embedded
   `requireAdministrator` manifest on `netrust.exe`.
 - **Privacy:** no telemetry, analytics, or remote logging. The app contacts only the configured
-  endpoint, its own loopback listener, and (after the explicit **Test All** action) `ip-api.com`
-  plus the `ipwho.is` HTTPS fallback for country lookup; the startup handshake probe reuses the
-  configured endpoint and never a third-party host.
+  endpoint, its own loopback listener, and (after the explicit **Test All** action)
+  `1.1.1.1/cdn-cgi/trace` through the working tunnel plus `ip-api.com` as a tunneled fallback and
+  a direct entry-IP `ip-api.com` last resort for country lookup; the startup handshake probe
+  reuses the configured endpoint and never a third-party host.
 - **Supply chain:** commit `Cargo.lock`, review new dependencies, and run `cargo deny` or
   `cargo audit` in release CI. BoringSSL is vendored and compiled by `boring-sys`.
 

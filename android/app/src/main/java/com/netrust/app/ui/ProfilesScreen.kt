@@ -521,6 +521,7 @@ private val TRANSPORT_OPTIONS = listOf(
     TransportOption("WS", "Ws"),
     TransportOption("gRPC", "Grpc"),
     TransportOption("HTTP/2", "Http2"),
+    TransportOption("XHTTP", "Xhttp"),
 )
 private val QUIC_TRANSPORT = TransportOption("QUIC", "quic")
 
@@ -704,6 +705,8 @@ private fun CreateProfileDialog(
     var sni by remember { mutableStateOf("") }
     var host by remember { mutableStateOf("") }
     var path by remember { mutableStateOf("") }
+    var xhttpMode by remember { mutableStateOf("auto") }
+    var xhttpExtra by remember { mutableStateOf("") }
     var allowInsecure by remember { mutableStateOf(false) }
     var slipDomain by remember { mutableStateOf("") }
     var slipResolvers by remember { mutableStateOf("") }
@@ -730,6 +733,11 @@ private fun CreateProfileDialog(
             allowInsecure = true
         } else {
             if (transport.json == QUIC_TRANSPORT.json) transport = TRANSPORT_OPTIONS[0]
+            if (next == EditorProtocol.Trojan &&
+                transport.json != "Tcp" && transport.json != "Xhttp"
+            ) {
+                transport = TRANSPORT_OPTIONS[0]
+            }
             if (next == EditorProtocol.Trojan) security = SECURITY_OPTIONS[1]
             if (next == EditorProtocol.Shadowsocks) security = SECURITY_OPTIONS[0]
         }
@@ -822,15 +830,31 @@ private fun CreateProfileDialog(
 
         val effectiveTransport = when {
             isSlip -> QUIC_TRANSPORT.json
-            isSsh || protocol == EditorProtocol.Shadowsocks || protocol == EditorProtocol.Trojan -> "Tcp"
+            isSsh || protocol == EditorProtocol.Shadowsocks -> "Tcp"
             protocol == EditorProtocol.Socks5 || protocol == EditorProtocol.Http -> "Tcp"
+            protocol == EditorProtocol.Trojan ->
+                if (transport.json == "Xhttp") "Xhttp" else "Tcp"
             else -> transport.json
         }
         val effectiveSecurity = when {
             isSlip || isSsh || protocol == EditorProtocol.Shadowsocks ||
                 protocol == EditorProtocol.Socks5 || protocol == EditorProtocol.Http -> "None"
-            protocol == EditorProtocol.Trojan -> "Tls"
+            protocol == EditorProtocol.Trojan ->
+                if (transport.json == "Xhttp") security.json else "Tls"
             else -> security.json
+        }
+        if (effectiveTransport == "Xhttp") {
+            if (xhttpMode !in listOf("auto", "packet-up", "stream-one", "stream-up")) {
+                localError = "XHTTP mode must be auto, packet-up, stream-one, or stream-up."
+                return null
+            }
+            if (xhttpExtra.isNotBlank()) {
+                val parsed = runCatching { JSONObject(xhttpExtra) }.getOrNull()
+                if (parsed == null) {
+                    localError = "XHTTP extra must be a JSON object."
+                    return null
+                }
+            }
         }
         val sshToken = if (isSsh) sshPassword else ""
         val sshUser = if (isSsh) sshUsername.trim() else ""
@@ -871,6 +895,8 @@ private fun CreateProfileDialog(
             .put("reality_spider_x", "")
             .put("path", path.trim())
             .put("host", host.trim())
+            .put("xhttp_mode", if (effectiveTransport == "Xhttp") xhttpMode else "auto")
+            .put("xhttp_extra", if (effectiveTransport == "Xhttp") xhttpExtra.trim() else "")
             .put("grpc_authority", "")
             .put("grpc_mode", "")
             .put("flow", "")
@@ -1145,23 +1171,29 @@ private fun CreateProfileDialog(
                 if (!protocol.slipstream && !protocol.ssh &&
                     protocol != EditorProtocol.Shadowsocks
                 ) {
-                    if (protocol != EditorProtocol.Trojan &&
-                        protocol != EditorProtocol.Socks5 &&
+                    if (protocol != EditorProtocol.Socks5 &&
                         protocol != EditorProtocol.Http
                     ) {
+                        val transportChoices = if (protocol == EditorProtocol.Trojan) {
+                            TRANSPORT_OPTIONS.filter { it.json == "Tcp" || it.json == "Xhttp" }
+                        } else {
+                            TRANSPORT_OPTIONS
+                        }
                         ChoicePicker(
                             label = "Transport",
                             selected = transport.label,
-                            options = TRANSPORT_OPTIONS.map { it.label },
+                            options = transportChoices.map { it.label },
                         ) { selected ->
-                            TRANSPORT_OPTIONS.firstOrNull { it.label == selected }?.let { transport = it }
+                            transportChoices.firstOrNull { it.label == selected }?.let { transport = it }
                         }
-                        ChoicePicker(
-                            label = "Security",
-                            selected = security.label,
-                            options = SECURITY_OPTIONS.map { it.label },
-                        ) { selected ->
-                            SECURITY_OPTIONS.firstOrNull { it.label == selected }?.let { security = it }
+                        if (protocol != EditorProtocol.Trojan || transport.json == "Xhttp") {
+                            ChoicePicker(
+                                label = "Security",
+                                selected = security.label,
+                                options = SECURITY_OPTIONS.map { it.label },
+                            ) { selected ->
+                                SECURITY_OPTIONS.firstOrNull { it.label == selected }?.let { security = it }
+                            }
                         }
                     }
                     OutlinedTextField(
@@ -1188,6 +1220,22 @@ private fun CreateProfileDialog(
                         textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (transport.json == "Xhttp") {
+                        ChoicePicker(
+                            label = "XHTTP mode",
+                            selected = xhttpMode,
+                            options = listOf("auto", "packet-up", "stream-one", "stream-up"),
+                        ) { selected -> xhttpMode = selected }
+                        OutlinedTextField(
+                            value = xhttpExtra,
+                            onValueChange = { xhttpExtra = it },
+                            label = { Text("XHTTP extra JSON (optional)") },
+                            placeholder = { Text("{\"xPaddingBytes\":\"100-1000\"}") },
+                            minLines = 2,
+                            textStyle = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                     ToggleRow(
                         title = "Allow insecure TLS",
                         detail = "Skip certificate and hostname verification",
@@ -1619,8 +1667,19 @@ private fun LatencyBadge(latencyMs: Int?) {
 private fun profileSubtitle(profile: SavedProfile): String = runCatching {
     val json = JSONObject(profile.json)
     val protocol = json.optString("protocol")
+    val transport = when (json.optString("transport")) {
+        "Tcp" -> "TCP"
+        "Ws" -> "WS"
+        "Grpc" -> "gRPC"
+        "Http2" -> "HTTP/2"
+        "Xhttp" -> "XHTTP"
+        "quic" -> "QUIC"
+        else -> ""
+    }
     val address = json.optString("address")
     val port = json.optInt("port", 0)
     val endpoint = if (port > 0) "$address:$port" else address
-    listOf(protocol.uppercase(), endpoint).filter { it.isNotBlank() }.joinToString("  ")
+    listOf(protocol.uppercase(), transport, endpoint)
+        .filter { it.isNotBlank() }
+        .joinToString("  ")
 }.getOrDefault("")

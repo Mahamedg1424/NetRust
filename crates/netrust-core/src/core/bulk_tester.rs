@@ -3,11 +3,12 @@
 //!
 //! The module is UI-free: it parses and deduplicates pasted links, runs the
 //! engine's real in-process latency probe with a bounded worker pool, resolves
-//! unique hosts to IPs, queries ip-api.com in chunks, and rewrites profile
-//! names plus their URI fragment (or VMess ps) without a GUI dependency.
+//! each working entry's exit country through that same outbound tunnel, and
+//! rewrites profile names plus their URI fragment (or VMess ps) without a GUI
+//! dependency.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, mpsc};
@@ -28,26 +29,20 @@ use crate::parser;
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default number of probes that may be in flight at once.
 pub const DEFAULT_PROBE_CONCURRENCY: usize = 10;
-/// Largest number of IPs one ip-api.com/batch request may carry.
-pub const GEOIP_BATCH_SIZE: usize = 100;
-/// Deadline for one GeoIP batch request.
-pub const GEOIP_TIMEOUT: Duration = Duration::from_secs(4);
-/// Host that answers the batch country lookup.
-const GEOIP_HOST: &str = "ip-api.com";
-/// Requested fields plus the endpoint path; keep the response small.
-const GEOIP_PATH: &str = "/batch?fields=query,countryCode,country,status";
+/// Deadline for the exit-country request through a working tunnel.
+const GEOIP_TUNNEL_TIMEOUT: Duration = Duration::from_millis(3_500);
+/// ip-api.com endpoint fetched through the working tunnel.
+const GEOIP_TUNNEL_HOST: &str = "ip-api.com";
+const GEOIP_TUNNEL_PATH: &str = "/json/?fields=status,countryCode,country,query";
+/// Cloudflare trace endpoint used when the tunneled ip-api request is blocked.
+const GEOIP_TRACE_HOST: &str = "1.1.1.1";
+const GEOIP_TRACE_PATH: &str = "/cdn-cgi/trace";
 /// Upper bound for one GeoIP response body.
-const GEOIP_MAX_RESPONSE: u64 = 1024 * 1024;
-/// Upper bound for one DNS lookup during the country pass.
+const GEOIP_MAX_RESPONSE: usize = 256 * 1024;
+/// Deadline for the direct entry-IP fallback when both tunnel lookups fail.
+const GEOIP_DIRECT_TIMEOUT: Duration = Duration::from_secs(4);
+/// Upper bound for one DNS lookup during the direct fallback.
 const GEOIP_DNS_TIMEOUT: Duration = Duration::from_secs(2);
-/// Concurrent hostname resolutions for the country pass.
-const GEOIP_RESOLVE_CONCURRENCY: usize = 10;
-/// Host for the per-IP HTTPS fallback when the batch endpoint is unreachable.
-const GEOIP_FALLBACK_HOST: &str = "ipwho.is";
-/// Deadline for one HTTPS fallback lookup.
-const GEOIP_FALLBACK_TIMEOUT: Duration = Duration::from_secs(4);
-/// Concurrent per-IP fallback lookups.
-const GEOIP_FALLBACK_CONCURRENCY: usize = 4;
 
 /// Characters escaped in a URI fragment so a renamed profile always parses
 /// back to the same display name.
@@ -101,9 +96,12 @@ pub struct BulkEntry {
     pub profile: Profile,
     pub uri: String,
     pub status: ProbeStatus,
+    /// Exit-node country reported from inside the working tunnel.
     pub country_code: String,
     pub country: String,
-    pub resolved_ip: Option<IpAddr>,
+    /// Exit IP reported by the tunnel, or the entry IP when only the direct
+    /// fallback answered.
+    pub exit_ip: Option<IpAddr>,
 }
 
 impl BulkEntry {
@@ -121,11 +119,11 @@ impl BulkEntry {
             profile,
             uri,
             status: ProbeStatus::Pending,
-            // Country stays empty until Test All starts the GeoIP lookup, so a
-            // freshly parsed row never shows a misleading default country.
+            // Country stays empty until Test All resolves it through a working
+            // tunnel, so a freshly parsed row never shows a misleading default.
             country_code: String::new(),
             country: String::new(),
-            resolved_ip: None,
+            exit_ip: None,
         }
     }
 }
@@ -181,7 +179,7 @@ pub struct BulkParseReport {
 /// Parse one proxy URI per line, ignoring blanks and comment lines.
 ///
 /// Deduplication compares the protocol, server address, port, credential,
-/// legacy username, SNI, path, transport, and security so two links that would
+/// legacy username, SNI, path, transport, security, and XHTTP mode/extra so two links that would
 /// dial the same endpoint with the same settings collapse to the first one.
 pub fn parse_bulk_links(text: &str, deduplicate: bool) -> BulkParseReport {
     let mut report = BulkParseReport::default();
@@ -219,7 +217,7 @@ pub fn deduplicate_entries(entries: &mut Vec<BulkEntry>) -> usize {
 
 fn dedup_key(profile: &Profile) -> String {
     format!(
-        "{:?}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{:?}",
+        "{:?}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{:?}\u{1f}{:?}\u{1f}{}\u{1f}{}",
         profile.protocol,
         profile.address.trim().to_ascii_lowercase(),
         profile.port,
@@ -229,6 +227,8 @@ fn dedup_key(profile: &Profile) -> String {
         profile.path.trim(),
         profile.transport,
         profile.security,
+        profile.xhttp_mode_value(),
+        profile.xhttp_extra.as_deref().unwrap_or_default(),
     )
 }
 
@@ -404,6 +404,10 @@ pub enum BulkTestEvent {
     Result {
         index: usize,
         status: ProbeStatus,
+        /// Exit country resolved through the tunnel after a successful probe.
+        /// `None` for dead entries or when every lookup failed.
+        country: Option<CountryInfo>,
+        exit_ip: Option<IpAddr>,
     },
     Finished {
         cancelled: bool,
@@ -487,10 +491,22 @@ async fn run_bulk_test(
             break;
         }
         let task_sender = sender.clone();
+        let task_cancel = Arc::clone(&cancel);
         let timeout = options.timeout;
         tasks.spawn(async move {
             let status = probe_entry(&entry.profile, timeout).await;
-            let _ = task_sender.send(BulkTestEvent::Result { index, status });
+            let (country, exit_ip) =
+                if status.is_working() && !task_cancel.load(AtomicOrdering::SeqCst) {
+                    lookup_exit_country(&entry.profile).await
+                } else {
+                    (None, None)
+                };
+            let _ = task_sender.send(BulkTestEvent::Result {
+                index,
+                status,
+                country,
+                exit_ip,
+            });
             drop(permit);
         });
     }
@@ -539,183 +555,67 @@ fn short_reason(reason: &str) -> String {
     short
 }
 
-/// Cancellation handle for a country lookup.
-#[derive(Clone, Debug)]
-pub struct GeoLookupHandle {
-    cancel: Arc<AtomicBool>,
-}
-
-impl GeoLookupHandle {
-    pub fn cancel(&self) {
-        self.cancel.store(true, AtomicOrdering::SeqCst);
-    }
-}
-
-/// One resolved host or the end of the lookup.
-#[derive(Clone, Debug)]
-pub enum GeoEvent {
-    Resolved {
-        host: String,
-        ip: Option<IpAddr>,
-        info: CountryInfo,
-    },
-    Finished {
-        cancelled: bool,
-    },
-}
-
-/// Resolve unique hosts and query ip-api.com/batch in chunks of 100.
+/// Resolve the true exit country for one working entry.
 ///
-/// Name-resolution or API failures degrade to UN/Unknown instead of failing
-/// the batch.
-pub fn spawn_geo_lookup(hosts: Vec<String>) -> (GeoLookupHandle, mpsc::Receiver<GeoEvent>) {
-    let cancel = Arc::new(AtomicBool::new(false));
-    let handle = GeoLookupHandle {
-        cancel: Arc::clone(&cancel),
-    };
-    let (sender, receiver) = mpsc::channel();
-    let failure_sender = sender.clone();
-    let spawned = std::thread::Builder::new()
-        .name(String::from("netrust-bulk-geoip"))
-        .spawn(move || {
-            let runtime = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(runtime) => runtime,
-                Err(_) => {
-                    let _ = sender.send(GeoEvent::Finished { cancelled: false });
-                    return;
-                }
-            };
-            runtime.block_on(run_geo_lookup(hosts, cancel, sender));
-        });
-    if spawned.is_err() {
-        let _ = failure_sender.send(GeoEvent::Finished { cancelled: false });
+/// Multi-hop bridges answer the GeoIP request from their exit node, so the
+/// country matches where traffic actually leaves rather than the relay IP the
+/// host machine sees. The Cloudflare trace endpoint is tried first: it is one
+/// plain HTTP request with no inner TLS, and its volume stays clear of
+/// ip-api.com's 45-request/minute free limit during a 10-worker scan. ip-api
+/// is the fallback when the trace fails or answers `XX`. Only when both
+/// tunneled lookups fail does the entry host's own IP answer.
+async fn lookup_exit_country(profile: &Profile) -> (Option<CountryInfo>, Option<IpAddr>) {
+    if let Some((country, ip)) = fetch_trace_through_tunnel(profile).await {
+        return (Some(country), ip);
     }
-    (handle, receiver)
+    if let Some((country, ip)) = fetch_geo_through_tunnel(profile).await {
+        return (Some(country), ip);
+    }
+    fetch_entry_country(profile).await
 }
 
-async fn run_geo_lookup(
-    hosts: Vec<String>,
-    cancel: Arc<AtomicBool>,
-    sender: mpsc::Sender<GeoEvent>,
-) {
-    let unique: BTreeSet<String> = hosts
-        .into_iter()
-        .map(|host| host.trim().to_owned())
-        .filter(|host| !host.is_empty())
-        .collect();
-    if unique.is_empty() {
-        let _ = sender.send(GeoEvent::Finished { cancelled: false });
-        return;
-    }
-
-    let resolved = resolve_hosts(&unique, &cancel).await;
-    if cancel.load(AtomicOrdering::SeqCst) {
-        let _ = sender.send(GeoEvent::Finished { cancelled: true });
-        return;
-    }
-
-    let ips: Vec<IpAddr> = resolved
-        .values()
-        .flatten()
-        .copied()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    let mut countries: HashMap<IpAddr, CountryInfo> = HashMap::new();
-    for chunk in ips.chunks(GEOIP_BATCH_SIZE) {
-        if cancel.load(AtomicOrdering::SeqCst) {
-            break;
-        }
-        let queries: Vec<String> = chunk.iter().map(IpAddr::to_string).collect();
-        match tokio::time::timeout(GEOIP_TIMEOUT, fetch_geo_batch(&queries)).await {
-            Ok(Ok(records)) => {
-                for record in records {
-                    if let Ok(ip) = record.query.parse::<IpAddr>() {
-                        countries.insert(ip, record.country_info());
-                    }
-                }
-            }
-            // The API is advisory: one failed chunk moves on to the HTTPS
-            // fallback instead of holding the UI on a retry loop.
-            Ok(Err(_)) | Err(_) => break,
-        }
-    }
-
-    // ip-api.com is HTTP-only on its free tier. Some networks block port 80,
-    // so look up any public IP that the batch endpoint did not resolve.
-    let missing: Vec<IpAddr> = ips
-        .iter()
-        .copied()
-        .filter(|ip| is_public_ip(*ip))
-        .filter(|ip| countries.get(ip).is_none_or(|info| info.code == "UN"))
-        .collect();
-    if !missing.is_empty() && !cancel.load(AtomicOrdering::SeqCst) {
-        countries.extend(fetch_geo_fallback(&missing, &cancel).await);
-    }
-
-    for (host, ip) in &resolved {
-        let info = (*ip)
-            .and_then(|ip| countries.get(&ip).cloned())
-            .unwrap_or_default();
-        let _ = sender.send(GeoEvent::Resolved {
-            host: host.clone(),
-            ip: *ip,
-            info,
-        });
-    }
-    let _ = sender.send(GeoEvent::Finished {
-        cancelled: cancel.load(AtomicOrdering::SeqCst),
-    });
+async fn fetch_geo_through_tunnel(profile: &Profile) -> Option<(CountryInfo, Option<IpAddr>)> {
+    let response = super::xray_engine::tunnel_http_get(
+        profile,
+        GEOIP_TUNNEL_HOST,
+        80,
+        GEOIP_TUNNEL_PATH,
+        GEOIP_MAX_RESPONSE,
+        GEOIP_TUNNEL_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    let payload = decode_http_response(response).ok()?;
+    let record: GeoRecord = serde_json::from_slice(&payload).ok()?;
+    let country = record.country_info()?;
+    Some((country, record.exit_ip()))
 }
 
-async fn resolve_hosts(
-    hosts: &BTreeSet<String>,
-    cancel: &AtomicBool,
-) -> BTreeMap<String, Option<IpAddr>> {
-    let mut resolved = BTreeMap::new();
-    let mut tasks = tokio::task::JoinSet::new();
-    let semaphore = Arc::new(Semaphore::new(GEOIP_RESOLVE_CONCURRENCY));
-    for host in hosts {
-        let permit_source = Arc::clone(&semaphore);
-        let host = host.clone();
-        tasks.spawn(async move {
-            let _permit = permit_source.acquire_owned().await.ok();
-            let ip = resolve_host(&host).await;
-            (host, ip)
-        });
-    }
-    while let Some(joined) = tasks.join_next().await {
-        if cancel.load(AtomicOrdering::SeqCst) {
-            tasks.abort_all();
-            while tasks.join_next().await.is_some() {}
-            break;
-        }
-        if let Ok((host, ip)) = joined {
-            resolved.insert(host, ip);
-        }
-    }
-    resolved
+async fn fetch_trace_through_tunnel(profile: &Profile) -> Option<(CountryInfo, Option<IpAddr>)> {
+    let response = super::xray_engine::tunnel_http_get(
+        profile,
+        GEOIP_TRACE_HOST,
+        80,
+        GEOIP_TRACE_PATH,
+        GEOIP_MAX_RESPONSE,
+        GEOIP_TUNNEL_TIMEOUT,
+    )
+    .await
+    .ok()?;
+    let payload = decode_http_response(response).ok()?;
+    let trace = TraceRecord::parse(&payload)?;
+    let name = country_name(&trace.code)?;
+    Some((
+        CountryInfo {
+            code: trace.code,
+            country: name.to_owned(),
+        },
+        trace.ip,
+    ))
 }
 
-async fn resolve_host(host: &str) -> Option<IpAddr> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(ip);
-    }
-    let lookup = super::dns::resolve(host, 0);
-    let addresses = tokio::time::timeout(GEOIP_DNS_TIMEOUT, lookup)
-        .await
-        .ok()?
-        .ok()?;
-    addresses
-        .iter()
-        .map(|address| address.ip())
-        .find(IpAddr::is_ipv4)
-        .or_else(|| addresses.first().map(|address| address.ip()))
-}
-
+/// One ip-api.com JSON reply. The tunnel lookup returns the exit IP in
+/// `query`, which becomes the row's exit IP.
 #[derive(Debug, Deserialize)]
 struct GeoRecord {
     #[serde(default)]
@@ -729,194 +629,370 @@ struct GeoRecord {
 }
 
 impl GeoRecord {
-    fn country_info(&self) -> CountryInfo {
-        let code = normalize_country_code(&self.country_code);
-        if self.status.eq_ignore_ascii_case("success") && code != "UN" {
-            CountryInfo {
-                code,
-                country: if self.country.trim().is_empty() {
-                    String::from("Unknown")
-                } else {
-                    self.country.trim().to_owned()
-                },
-            }
-        } else {
-            CountryInfo::default()
-        }
-    }
-}
-
-fn is_public_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            !(ip.is_private()
-                || ip.is_loopback()
-                || ip.is_link_local()
-                || ip.is_broadcast()
-                || ip.is_documentation()
-                || ip.is_unspecified())
-        }
-        IpAddr::V6(ip) => {
-            !(ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local())
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-struct IpWhoRecord {
-    #[serde(default)]
-    success: bool,
-    #[serde(default, rename = "country_code")]
-    country_code: String,
-    #[serde(default)]
-    country: String,
-}
-
-impl IpWhoRecord {
     fn country_info(&self) -> Option<CountryInfo> {
-        if !self.success {
+        if !self.status.eq_ignore_ascii_case("success") {
             return None;
         }
         let code = normalize_country_code(&self.country_code);
         if code == "UN" {
             return None;
         }
+        let name = self.country.trim();
         Some(CountryInfo {
-            code,
-            country: if self.country.trim().is_empty() {
-                String::from("Unknown")
+            code: code.clone(),
+            country: if name.is_empty() {
+                country_name(&code).unwrap_or("Unknown").to_owned()
             } else {
-                self.country.trim().to_owned()
+                name.to_owned()
             },
         })
     }
+
+    fn exit_ip(&self) -> Option<IpAddr> {
+        self.query.trim().parse().ok()
+    }
 }
 
-/// Per-IP HTTPS fallback used when the batch endpoint fails or returns nothing.
-async fn fetch_geo_fallback(
-    ips: &[IpAddr],
-    cancel: &Arc<AtomicBool>,
-) -> HashMap<IpAddr, CountryInfo> {
-    let semaphore = Arc::new(Semaphore::new(GEOIP_FALLBACK_CONCURRENCY));
-    let mut tasks = tokio::task::JoinSet::new();
-    for ip in ips.iter().copied() {
-        let permit_source = Arc::clone(&semaphore);
-        tasks.spawn(async move {
-            let _permit = permit_source.acquire_owned().await.ok()?;
-            let info = tokio::time::timeout(GEOIP_FALLBACK_TIMEOUT, fetch_geo_ip(ip))
-                .await
-                .ok()??;
-            Some((ip, info))
-        });
-    }
-
-    let mut countries = HashMap::new();
-    while let Some(joined) = tasks.join_next().await {
-        if cancel.load(AtomicOrdering::SeqCst) {
-            tasks.abort_all();
-            while tasks.join_next().await.is_some() {}
-            break;
-        }
-        if let Ok(Some((ip, info))) = joined {
-            countries.insert(ip, info);
-        }
-    }
-    countries
+/// Parsed subset of the Cloudflare trace response: `loc=` plus the public
+/// source address in `ip=`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TraceRecord {
+    code: String,
+    ip: Option<IpAddr>,
 }
 
-async fn fetch_geo_ip(ip: IpAddr) -> Option<CountryInfo> {
-    let addresses = tokio::time::timeout(
-        GEOIP_DNS_TIMEOUT,
-        super::dns::resolve(GEOIP_FALLBACK_HOST, 443),
-    )
-    .await
-    .ok()?
-    .ok()?;
+impl TraceRecord {
+    fn parse(body: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(body).ok()?;
+        let mut code = None;
+        let mut ip = None;
+        for line in text.lines() {
+            if let Some(value) = line.strip_prefix("loc=") {
+                let normalized = normalize_country_code(value.trim());
+                if normalized != "UN" {
+                    code = Some(normalized);
+                }
+            } else if let Some(value) = line.strip_prefix("ip=") {
+                ip = value.trim().parse::<IpAddr>().ok();
+            }
+        }
+        Some(Self { code: code?, ip })
+    }
+}
+
+/// Map an ISO 3166-1 alpha-2 code to its English country name.
+fn country_name(code: &str) -> Option<&'static str> {
+    const NAMES: &[(&str, &str)] = &[
+        ("AD", "Andorra"),
+        ("AE", "United Arab Emirates"),
+        ("AF", "Afghanistan"),
+        ("AG", "Antigua and Barbuda"),
+        ("AI", "Anguilla"),
+        ("AL", "Albania"),
+        ("AM", "Armenia"),
+        ("AO", "Angola"),
+        ("AQ", "Antarctica"),
+        ("AR", "Argentina"),
+        ("AS", "American Samoa"),
+        ("AT", "Austria"),
+        ("AU", "Australia"),
+        ("AW", "Aruba"),
+        ("AX", "Aland Islands"),
+        ("AZ", "Azerbaijan"),
+        ("BA", "Bosnia and Herzegovina"),
+        ("BB", "Barbados"),
+        ("BD", "Bangladesh"),
+        ("BE", "Belgium"),
+        ("BF", "Burkina Faso"),
+        ("BG", "Bulgaria"),
+        ("BH", "Bahrain"),
+        ("BI", "Burundi"),
+        ("BJ", "Benin"),
+        ("BL", "Saint Barthelemy"),
+        ("BM", "Bermuda"),
+        ("BN", "Brunei"),
+        ("BO", "Bolivia"),
+        ("BQ", "Caribbean Netherlands"),
+        ("BR", "Brazil"),
+        ("BS", "Bahamas"),
+        ("BT", "Bhutan"),
+        ("BV", "Bouvet Island"),
+        ("BW", "Botswana"),
+        ("BY", "Belarus"),
+        ("BZ", "Belize"),
+        ("CA", "Canada"),
+        ("CC", "Cocos (Keeling) Islands"),
+        ("CD", "DR Congo"),
+        ("CF", "Central African Republic"),
+        ("CG", "Republic of the Congo"),
+        ("CH", "Switzerland"),
+        ("CI", "Ivory Coast"),
+        ("CK", "Cook Islands"),
+        ("CL", "Chile"),
+        ("CM", "Cameroon"),
+        ("CN", "China"),
+        ("CO", "Colombia"),
+        ("CR", "Costa Rica"),
+        ("CU", "Cuba"),
+        ("CV", "Cape Verde"),
+        ("CW", "Curacao"),
+        ("CX", "Christmas Island"),
+        ("CY", "Cyprus"),
+        ("CZ", "Czechia"),
+        ("DE", "Germany"),
+        ("DJ", "Djibouti"),
+        ("DK", "Denmark"),
+        ("DM", "Dominica"),
+        ("DO", "Dominican Republic"),
+        ("DZ", "Algeria"),
+        ("EC", "Ecuador"),
+        ("EE", "Estonia"),
+        ("EG", "Egypt"),
+        ("EH", "Western Sahara"),
+        ("ER", "Eritrea"),
+        ("ES", "Spain"),
+        ("ET", "Ethiopia"),
+        ("FI", "Finland"),
+        ("FJ", "Fiji"),
+        ("FK", "Falkland Islands"),
+        ("FM", "Micronesia"),
+        ("FO", "Faroe Islands"),
+        ("FR", "France"),
+        ("GA", "Gabon"),
+        ("GB", "United Kingdom"),
+        ("GD", "Grenada"),
+        ("GE", "Georgia"),
+        ("GF", "French Guiana"),
+        ("GG", "Guernsey"),
+        ("GH", "Ghana"),
+        ("GI", "Gibraltar"),
+        ("GL", "Greenland"),
+        ("GM", "Gambia"),
+        ("GN", "Guinea"),
+        ("GP", "Guadeloupe"),
+        ("GQ", "Equatorial Guinea"),
+        ("GR", "Greece"),
+        ("GS", "South Georgia and the South Sandwich Islands"),
+        ("GT", "Guatemala"),
+        ("GU", "Guam"),
+        ("GW", "Guinea-Bissau"),
+        ("GY", "Guyana"),
+        ("HK", "Hong Kong"),
+        ("HM", "Heard Island and McDonald Islands"),
+        ("HN", "Honduras"),
+        ("HR", "Croatia"),
+        ("HT", "Haiti"),
+        ("HU", "Hungary"),
+        ("ID", "Indonesia"),
+        ("IE", "Ireland"),
+        ("IL", "Israel"),
+        ("IM", "Isle of Man"),
+        ("IN", "India"),
+        ("IO", "British Indian Ocean Territory"),
+        ("IQ", "Iraq"),
+        ("IR", "Iran"),
+        ("IS", "Iceland"),
+        ("IT", "Italy"),
+        ("JE", "Jersey"),
+        ("JM", "Jamaica"),
+        ("JO", "Jordan"),
+        ("JP", "Japan"),
+        ("KE", "Kenya"),
+        ("KG", "Kyrgyzstan"),
+        ("KH", "Cambodia"),
+        ("KI", "Kiribati"),
+        ("KM", "Comoros"),
+        ("KN", "Saint Kitts and Nevis"),
+        ("KP", "North Korea"),
+        ("KR", "South Korea"),
+        ("KW", "Kuwait"),
+        ("KY", "Cayman Islands"),
+        ("KZ", "Kazakhstan"),
+        ("LA", "Laos"),
+        ("LB", "Lebanon"),
+        ("LC", "Saint Lucia"),
+        ("LI", "Liechtenstein"),
+        ("LK", "Sri Lanka"),
+        ("LR", "Liberia"),
+        ("LS", "Lesotho"),
+        ("LT", "Lithuania"),
+        ("LU", "Luxembourg"),
+        ("LV", "Latvia"),
+        ("LY", "Libya"),
+        ("MA", "Morocco"),
+        ("MC", "Monaco"),
+        ("MD", "Moldova"),
+        ("ME", "Montenegro"),
+        ("MF", "Saint Martin"),
+        ("MG", "Madagascar"),
+        ("MH", "Marshall Islands"),
+        ("MK", "North Macedonia"),
+        ("ML", "Mali"),
+        ("MM", "Myanmar"),
+        ("MN", "Mongolia"),
+        ("MO", "Macau"),
+        ("MP", "Northern Mariana Islands"),
+        ("MQ", "Martinique"),
+        ("MR", "Mauritania"),
+        ("MS", "Montserrat"),
+        ("MT", "Malta"),
+        ("MU", "Mauritius"),
+        ("MV", "Maldives"),
+        ("MW", "Malawi"),
+        ("MX", "Mexico"),
+        ("MY", "Malaysia"),
+        ("MZ", "Mozambique"),
+        ("NA", "Namibia"),
+        ("NC", "New Caledonia"),
+        ("NE", "Niger"),
+        ("NF", "Norfolk Island"),
+        ("NG", "Nigeria"),
+        ("NI", "Nicaragua"),
+        ("NL", "Netherlands"),
+        ("NO", "Norway"),
+        ("NP", "Nepal"),
+        ("NR", "Nauru"),
+        ("NU", "Niue"),
+        ("NZ", "New Zealand"),
+        ("OM", "Oman"),
+        ("PA", "Panama"),
+        ("PE", "Peru"),
+        ("PF", "French Polynesia"),
+        ("PG", "Papua New Guinea"),
+        ("PH", "Philippines"),
+        ("PK", "Pakistan"),
+        ("PL", "Poland"),
+        ("PM", "Saint Pierre and Miquelon"),
+        ("PN", "Pitcairn Islands"),
+        ("PR", "Puerto Rico"),
+        ("PS", "Palestine"),
+        ("PT", "Portugal"),
+        ("PW", "Palau"),
+        ("PY", "Paraguay"),
+        ("QA", "Qatar"),
+        ("RE", "Reunion"),
+        ("RO", "Romania"),
+        ("RS", "Serbia"),
+        ("RU", "Russia"),
+        ("RW", "Rwanda"),
+        ("SA", "Saudi Arabia"),
+        ("SB", "Solomon Islands"),
+        ("SC", "Seychelles"),
+        ("SD", "Sudan"),
+        ("SE", "Sweden"),
+        ("SG", "Singapore"),
+        ("SH", "Saint Helena"),
+        ("SI", "Slovenia"),
+        ("SJ", "Svalbard and Jan Mayen"),
+        ("SK", "Slovakia"),
+        ("SL", "Sierra Leone"),
+        ("SM", "San Marino"),
+        ("SN", "Senegal"),
+        ("SO", "Somalia"),
+        ("SR", "Suriname"),
+        ("SS", "South Sudan"),
+        ("ST", "Sao Tome and Principe"),
+        ("SV", "El Salvador"),
+        ("SX", "Sint Maarten"),
+        ("SY", "Syria"),
+        ("SZ", "Eswatini"),
+        ("TC", "Turks and Caicos Islands"),
+        ("TD", "Chad"),
+        ("TF", "French Southern Territories"),
+        ("TG", "Togo"),
+        ("TH", "Thailand"),
+        ("TJ", "Tajikistan"),
+        ("TK", "Tokelau"),
+        ("TL", "Timor-Leste"),
+        ("TM", "Turkmenistan"),
+        ("TN", "Tunisia"),
+        ("TO", "Tonga"),
+        ("TR", "Turkey"),
+        ("TT", "Trinidad and Tobago"),
+        ("TV", "Tuvalu"),
+        ("TW", "Taiwan"),
+        ("TZ", "Tanzania"),
+        ("UA", "Ukraine"),
+        ("UG", "Uganda"),
+        ("UM", "United States Minor Outlying Islands"),
+        ("US", "United States"),
+        ("UY", "Uruguay"),
+        ("UZ", "Uzbekistan"),
+        ("VA", "Vatican City"),
+        ("VC", "Saint Vincent and the Grenadines"),
+        ("VE", "Venezuela"),
+        ("VG", "British Virgin Islands"),
+        ("VI", "U.S. Virgin Islands"),
+        ("VN", "Vietnam"),
+        ("VU", "Vanuatu"),
+        ("WF", "Wallis and Futuna"),
+        ("WS", "Samoa"),
+        ("YE", "Yemen"),
+        ("YT", "Mayotte"),
+        ("ZA", "South Africa"),
+        ("ZM", "Zambia"),
+        ("ZW", "Zimbabwe"),
+    ];
+    NAMES
+        .iter()
+        .find_map(|(candidate, name)| (*candidate == code).then_some(*name))
+}
+
+/// Direct fallback used only after the working tunnel answered but both
+/// tunneled GeoIP endpoints failed. Looks up the entry host's own address.
+async fn fetch_entry_country(profile: &Profile) -> (Option<CountryInfo>, Option<IpAddr>) {
+    let Some(ip) = resolve_entry_ip(&profile.address).await else {
+        return (None, None);
+    };
+    let country = tokio::time::timeout(GEOIP_DIRECT_TIMEOUT, fetch_direct_geo(ip))
+        .await
+        .ok()
+        .flatten();
+    (country, Some(ip))
+}
+
+async fn resolve_entry_ip(host: &str) -> Option<IpAddr> {
+    let host = host.trim();
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    let addresses = tokio::time::timeout(GEOIP_DNS_TIMEOUT, super::dns::resolve(host, 0))
+        .await
+        .ok()?
+        .ok()?;
+    addresses
+        .iter()
+        .map(|address| address.ip())
+        .find(IpAddr::is_ipv4)
+        .or_else(|| addresses.first().map(|address| address.ip()))
+}
+
+async fn fetch_direct_geo(ip: IpAddr) -> Option<CountryInfo> {
+    let addresses = super::dns::resolve(GEOIP_TUNNEL_HOST, 80).await.ok()?;
     let address = addresses
         .iter()
         .copied()
         .find(|address| address.is_ipv4())
         .or_else(|| addresses.first().copied())?;
-    let stream = TcpStream::connect(address).await.ok()?;
+    let mut stream = TcpStream::connect(address).await.ok()?;
     let _ = stream.set_nodelay(true);
-    let config = meow_transport::tls::TlsConfig::new(GEOIP_FALLBACK_HOST.to_owned());
-    let layer = meow_transport::tls::TlsLayer::new(&config).ok()?;
-    let mut stream = layer.connect_typed(stream).await.ok()?;
-
+    let path = format!("/json/{ip}?fields=status,countryCode,country,query");
     let request = format!(
-        "GET /{ip} HTTP/1.1\r\nHost: {GEOIP_FALLBACK_HOST}\r\nUser-Agent: netrust/{}\r\n\
+        "GET {path} HTTP/1.1\r\nHost: {GEOIP_TUNNEL_HOST}\r\nUser-Agent: netrust/{}\r\n\
          Accept: application/json\r\nConnection: close\r\n\r\n",
         env!("CARGO_PKG_VERSION"),
     );
     stream.write_all(request.as_bytes()).await.ok()?;
     stream.flush().await.ok()?;
-
     let mut response = Vec::new();
     (&mut stream)
-        .take(GEOIP_MAX_RESPONSE)
+        .take(GEOIP_MAX_RESPONSE as u64)
         .read_to_end(&mut response)
         .await
         .ok()?;
     let payload = decode_http_response(response).ok()?;
-    let record: IpWhoRecord = serde_json::from_slice(&payload).ok()?;
+    let record: GeoRecord = serde_json::from_slice(&payload).ok()?;
     record.country_info()
-}
-
-async fn fetch_geo_batch(queries: &[String]) -> Result<Vec<GeoRecord>, String> {
-    let body = serde_json::to_vec(queries)
-        .map_err(|error| format!("could not encode the GeoIP request: {error}"))?;
-    let addresses = super::dns::resolve(GEOIP_HOST, 80)
-        .await
-        .map_err(|error| format!("could not resolve {GEOIP_HOST}: {error}"))?;
-    let address = addresses
-        .iter()
-        .copied()
-        .find(|address| address.is_ipv4())
-        .or_else(|| addresses.first().copied())
-        .ok_or_else(|| format!("no address for {GEOIP_HOST}"))?;
-    let response = http_post(address, GEOIP_PATH, &body).await?;
-    serde_json::from_slice::<Vec<GeoRecord>>(&response)
-        .map_err(|error| format!("invalid GeoIP response: {error}"))
-}
-
-async fn http_post(
-    address: std::net::SocketAddr,
-    path: &str,
-    body: &[u8],
-) -> Result<Vec<u8>, String> {
-    let mut stream = TcpStream::connect(address)
-        .await
-        .map_err(|error| format!("GeoIP connect failed: {error}"))?;
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {GEOIP_HOST}\r\nUser-Agent: netrust/{}\r\n\
-         Content-Type: application/json\r\nAccept: application/json\r\n\
-         Content-Length: {}\r\nConnection: close\r\n\r\n",
-        env!("CARGO_PKG_VERSION"),
-        body.len(),
-    );
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|error| format!("GeoIP request write failed: {error}"))?;
-    stream
-        .write_all(body)
-        .await
-        .map_err(|error| format!("GeoIP body write failed: {error}"))?;
-    stream
-        .flush()
-        .await
-        .map_err(|error| format!("GeoIP request flush failed: {error}"))?;
-
-    let mut response = Vec::new();
-    (&mut stream)
-        .take(GEOIP_MAX_RESPONSE)
-        .read_to_end(&mut response)
-        .await
-        .map_err(|error| format!("GeoIP response read failed: {error}"))?;
-    decode_http_response(response)
 }
 
 fn decode_http_response(response: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -1024,21 +1100,48 @@ mod tests {
     }
 
     #[test]
-    fn ipwho_records_map_country_fields_and_reject_failures() {
-        let record: IpWhoRecord =
-            serde_json::from_str(r#"{"success":true,"country_code":"DE","country":"Germany"}"#)
-                .expect("fixture should parse");
+    fn ip_api_records_map_exit_country_fields_and_reject_failures() {
+        let record: GeoRecord = serde_json::from_str(
+            r#"{"status":"success","countryCode":"AT","country":"Austria","query":"203.0.113.7"}"#,
+        )
+        .expect("fixture should parse");
         assert_eq!(
             record.country_info(),
             Some(CountryInfo {
-                code: String::from("DE"),
-                country: String::from("Germany"),
+                code: String::from("AT"),
+                country: String::from("Austria"),
             })
         );
-        let failed: IpWhoRecord =
-            serde_json::from_str(r#"{"success":false,"message":"reserved range"}"#)
+        assert_eq!(
+            record.exit_ip(),
+            Some("203.0.113.7".parse().expect("valid IP"))
+        );
+        let failed: GeoRecord =
+            serde_json::from_str(r#"{"status":"fail","message":"reserved range"}"#)
                 .expect("failure fixture should parse");
         assert_eq!(failed.country_info(), None);
+    }
+
+    #[test]
+    fn cloudflare_trace_parses_location_and_exit_ip() {
+        let trace = TraceRecord::parse(
+            b"fl=1f2\nh=1.1.1.1\nip=203.0.113.9\nts=1\nvisit_scheme=https\n\
+              uag=netrust\ncolo=VIE\nloc=AT\ntls=TLSv1.3\n",
+        )
+        .expect("trace fixture should parse");
+        assert_eq!(trace.code, "AT");
+        assert_eq!(trace.ip, Some("203.0.113.9".parse().expect("valid IP")));
+        assert_eq!(country_name(&trace.code), Some("Austria"));
+    }
+
+    #[test]
+    fn iso_codes_map_to_english_country_names() {
+        assert_eq!(country_name("DE"), Some("Germany"));
+        assert_eq!(country_name("SG"), Some("Singapore"));
+        assert_eq!(country_name("RU"), Some("Russia"));
+        assert_eq!(country_name("US"), Some("United States"));
+        assert_eq!(country_name("GB"), Some("United Kingdom"));
+        assert_eq!(country_name("ZZ"), None);
     }
 
     #[test]

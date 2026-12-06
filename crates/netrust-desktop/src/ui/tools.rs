@@ -9,8 +9,7 @@ use eframe::egui::{
 };
 
 use crate::core::bulk_tester::{
-    self, BulkEntry, BulkTestEvent, BulkTestHandle, BulkTestOptions, GeoEvent, GeoLookupHandle,
-    ProbeStatus,
+    self, BulkEntry, BulkTestEvent, BulkTestHandle, BulkTestOptions, ProbeStatus,
 };
 use crate::models::{
     AppState, ConnectionMode, ConnectionStatus, HostCheckMode, HostCheckResult, Profile,
@@ -584,15 +583,10 @@ pub(crate) struct BulkToolsUi {
     tested: usize,
     working: usize,
     dead: usize,
-    geo_pending: bool,
-    geo_total: usize,
-    geo_resolved: usize,
     status: Option<String>,
     paste_pending: bool,
     test_handle: Option<BulkTestHandle>,
     test_events: Option<mpsc::Receiver<BulkTestEvent>>,
-    geo_handle: Option<GeoLookupHandle>,
-    geo_events: Option<mpsc::Receiver<GeoEvent>>,
 }
 
 impl Default for BulkToolsUi {
@@ -612,15 +606,10 @@ impl Default for BulkToolsUi {
             tested: 0,
             working: 0,
             dead: 0,
-            geo_pending: false,
-            geo_total: 0,
-            geo_resolved: 0,
             status: None,
             paste_pending: false,
             test_handle: None,
             test_events: None,
-            geo_handle: None,
-            geo_events: None,
         }
     }
 }
@@ -675,10 +664,12 @@ impl BulkToolsUi {
         }
         for entry in &mut self.entries {
             entry.status = ProbeStatus::Pending;
+            entry.country_code.clear();
+            entry.country.clear();
+            entry.exit_ip = None;
         }
-        // Country lookup belongs to the explicit probe action: parsed rows stay
-        // blank until Test All runs and never show a guessed default country.
-        self.start_geo();
+        // Country resolution is part of each successful probe: parsed rows stay
+        // blank until Test All resolves the exit node through the tunnel.
         self.tested = 0;
         self.working = 0;
         self.dead = 0;
@@ -711,7 +702,12 @@ impl BulkToolsUi {
                             entry.status = ProbeStatus::Testing;
                         }
                     }
-                    Ok(BulkTestEvent::Result { index, status }) => {
+                    Ok(BulkTestEvent::Result {
+                        index,
+                        status,
+                        country,
+                        exit_ip,
+                    }) => {
                         match &status {
                             ProbeStatus::Working(_) => {
                                 self.working = self.working.saturating_add(1);
@@ -724,6 +720,11 @@ impl BulkToolsUi {
                         self.tested = self.tested.saturating_add(1);
                         if let Some(entry) = self.entries.get_mut(index) {
                             entry.status = status;
+                            if let Some(country) = country {
+                                entry.country_code = country.code;
+                                entry.country = country.country;
+                            }
+                            entry.exit_ip = exit_ip;
                         }
                     }
                     Ok(BulkTestEvent::Finished { cancelled, error }) => {
@@ -754,43 +755,10 @@ impl BulkToolsUi {
                 self.test_events = Some(receiver);
             }
         }
-
-        if let Some(receiver) = self.geo_events.take() {
-            let mut keep = true;
-            for _ in 0..512 {
-                match receiver.try_recv() {
-                    Ok(GeoEvent::Resolved { host, ip, info }) => {
-                        self.geo_resolved = self.geo_resolved.saturating_add(1);
-                        for entry in &mut self.entries {
-                            if entry.profile.address.eq_ignore_ascii_case(&host) {
-                                entry.country_code = info.code.clone();
-                                entry.country = info.country.clone();
-                                entry.resolved_ip = ip;
-                            }
-                        }
-                    }
-                    Ok(GeoEvent::Finished { .. }) => {
-                        keep = false;
-                        self.geo_pending = false;
-                        self.geo_handle = None;
-                    }
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        keep = false;
-                        self.geo_pending = false;
-                        self.geo_handle = None;
-                        break;
-                    }
-                }
-            }
-            if keep {
-                self.geo_events = Some(receiver);
-            }
-        }
     }
 
     fn is_busy(&self) -> bool {
-        self.testing || self.geo_pending
+        self.testing
     }
 
     fn total(&self) -> usize {
@@ -850,39 +818,6 @@ impl BulkToolsUi {
             self.recount();
             self.status = Some(String::from("Removed one server from the results."));
         }
-    }
-
-    fn start_geo(&mut self) {
-        self.cancel_geo();
-        let hosts: Vec<String> = self
-            .entries
-            .iter()
-            .map(|entry| entry.profile.address.clone())
-            .collect();
-        if hosts.is_empty() {
-            return;
-        }
-        let total = hosts
-            .iter()
-            .cloned()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len();
-        let (handle, receiver) = bulk_tester::spawn_geo_lookup(hosts);
-        self.geo_handle = Some(handle);
-        self.geo_events = Some(receiver);
-        self.geo_pending = true;
-        self.geo_total = total;
-        self.geo_resolved = 0;
-    }
-
-    fn cancel_geo(&mut self) {
-        if let Some(handle) = self.geo_handle.take() {
-            handle.cancel();
-        }
-        self.geo_events = None;
-        self.geo_pending = false;
-        self.geo_total = 0;
-        self.geo_resolved = 0;
     }
 
     fn recount(&mut self) {
@@ -1078,7 +1013,6 @@ fn bulk_tester_card(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
         ui.separator();
         ui.add_space(8.0);
 
-        let geo_busy = bulk.geo_pending;
         let has_entries = !bulk.entries.is_empty();
         ui.horizontal_wrapped(|ui| {
             if bulk.testing {
@@ -1122,21 +1056,6 @@ fn bulk_tester_card(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
                 bulk.clean();
             }
         });
-        if geo_busy {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(
-                    RichText::new(format!(
-                        "Resolving countries {}/{}...",
-                        bulk.geo_resolved, bulk.geo_total
-                    ))
-                    .size(10.5)
-                    .color(AMBER),
-                );
-            });
-        }
-
         ui.add_space(8.0);
         let mut create_group = false;
         let group_name = bulk.group.trim().to_owned();
@@ -1150,10 +1069,10 @@ fn bulk_tester_card(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
                 ui,
                 icon_text(GLOBE, "Rename by Country"),
                 false,
-                has_entries && has_country && !geo_busy && !bulk.testing,
+                has_entries && has_country && !bulk.testing,
             )
-            .on_disabled_hover_text(if geo_busy {
-                "Wait for the country lookup to finish"
+            .on_disabled_hover_text(if bulk.testing {
+                "Wait for Test All to resolve exit countries"
             } else if has_entries {
                 "Run Test All to resolve countries first"
             } else {

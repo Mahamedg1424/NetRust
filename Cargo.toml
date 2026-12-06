@@ -5,6 +5,7 @@ members = ["crates/netrust-core", "crates/netrust-desktop", "crates/netrust-ffi"
 # workspace members: they are built only through the root `[patch]` table.
 exclude = [
     "crates/quinn-proto",
+    "vendor/meow-transport",
     "vendor/slipstream-rust/crates/slipstream-core",
     "vendor/slipstream-rust/crates/slipstream-ffi",
     "vendor/slipstream-rust/crates/slipstream-client",

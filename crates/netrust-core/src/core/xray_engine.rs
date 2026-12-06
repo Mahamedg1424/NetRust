@@ -30,8 +30,10 @@ use meow_transport::grpc::{GrpcConfig, GrpcLayer};
 use meow_transport::h2::{H2Config, H2Layer};
 use meow_transport::tls::{RealityConfig, TlsConfig, TlsLayer};
 use meow_transport::ws::{WsConfig, WsLayer};
+use meow_transport::xhttp::{XhttpConfig, XhttpLayer};
 use percent_encoding::percent_decode_str;
 use sha1::{Digest, Sha1};
+use sha2::Sha224;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
@@ -826,6 +828,63 @@ pub async fn probe_profile_latency(
     real_delay(profile, via_listener).await
 }
 
+/// Fetch one HTTP resource through a profile's real outbound tunnel.
+///
+/// The bulk tester uses this for its exit-country lookup: multi-hop bridges
+/// answer from the exit node, so the geo service sees the exit IP rather than
+/// the entry relay. The dial uses `connect_service` so a profile's routing
+/// rules cannot block the fixed GeoIP endpoints. A temporary connector is
+/// built for the request and shut down before returning, even when the
+/// request fails or times out.
+pub(crate) async fn tunnel_http_get(
+    profile: &Profile,
+    host: &str,
+    port: u16,
+    path: &str,
+    max_response: usize,
+    budget: Duration,
+) -> Result<Vec<u8>, String> {
+    let connector =
+        build_connector_with(profile, None, Arc::new(TrafficCounters::default()), None)?;
+    let exchange = timeout(budget, async {
+        let target =
+            Target::new(host, port).map_err(|error| format!("invalid tunnel target: {error}"))?;
+        let mut stream = connector
+            .connect_service(&target)
+            .await
+            .map_err(|error| format!("tunnel handshake failed: {error}"))?;
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: netrust/{}\r\n\
+             Accept: */*\r\nConnection: close\r\n\r\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|error| format!("tunnel request write failed: {error}"))?;
+        stream
+            .flush()
+            .await
+            .map_err(|error| format!("tunnel request flush failed: {error}"))?;
+        let mut response = Vec::new();
+        (&mut stream)
+            .take(max_response as u64)
+            .read_to_end(&mut response)
+            .await
+            .map_err(|error| format!("tunnel response read failed: {error}"))?;
+        Ok::<Vec<u8>, String>(response)
+    })
+    .await;
+    let _ = timeout(DELAY_SHUTDOWN_TIMEOUT, connector.shutdown()).await;
+    match exchange {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "tunnel request timed out after {} ms",
+            budget.as_millis()
+        )),
+    }
+}
+
 async fn real_delay(profile: &Profile, via_listener: Option<u16>) -> Result<u32, String> {
     if let Some(port) = via_listener {
         return measure_listener_rtt(port).await;
@@ -1444,7 +1503,10 @@ async fn prepare_route(
         Arc::new(move |level, message| log(&events, level, target, message)) as ssh_tunnel::LogSink
     });
     if profile.mux_enabled {
-        if matches!(profile.transport, Transport::Grpc | Transport::Http2) {
+        if matches!(
+            profile.transport,
+            Transport::Grpc | Transport::Http2 | Transport::Xhttp
+        ) {
             log(
                 events,
                 LogLevel::Debug,
@@ -1690,8 +1752,7 @@ fn build_connector_with(
             .map(|route| Arc::new(route) as Arc<dyn OutboundConnector>),
         Protocol::Http => build_http_connector(profile, bind_ip)
             .map(|route| Arc::new(route) as Arc<dyn OutboundConnector>),
-        Protocol::Trojan => build_trojan_connector(profile, bind_ip)
-            .map(|route| Arc::new(route) as Arc<dyn OutboundConnector>),
+        Protocol::Trojan => build_trojan_connector(profile, bind_ip),
         Protocol::Shadowsocks => build_shadowsocks_connector(profile, bind_ip)
             .map(|route| Arc::new(route) as Arc<dyn OutboundConnector>),
         Protocol::Slipstream => {
@@ -1705,14 +1766,18 @@ fn build_connector_with(
     }
 }
 
-/// Trojan owns its TLS handshake inside the adapter, so only `tcp` is valid.
+/// Trojan owns its TLS handshake inside the adapter, so only `tcp` is valid
+/// there. XHTTP uses a transport chain and a hand-built Trojan header.
 fn build_trojan_connector(
     profile: &Profile,
     bind_ip: Option<Ipv4Addr>,
-) -> Result<MeowRoute, String> {
+) -> Result<Arc<dyn OutboundConnector>, String> {
+    if profile.transport == Transport::Xhttp {
+        return build_trojan_xhttp_connector(profile, bind_ip);
+    }
     if profile.transport != Transport::Tcp {
         return Err(format!(
-            "Trojan only supports the tcp transport; {} is not supported",
+            "Trojan only supports the tcp or xhttp transport; {} is not supported",
             profile.transport.label()
         ));
     }
@@ -1746,11 +1811,133 @@ fn build_trojan_connector(
     if let Some(options) = mux_options_for(profile) {
         adapter = adapter.with_mux(options);
     }
-    Ok(MeowRoute {
+    Ok(Arc::new(MeowRoute {
         adapter: Arc::new(adapter),
         label: String::from("Trojan tcp tls"),
         handshake_limiter: Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY)),
-    })
+    }))
+}
+
+/// Trojan over XHTTP. The adapter has no pluggable transport chain, so this
+/// route dials the server, applies TLS/REALITY plus XHTTP, then writes the
+/// standard Trojan request header (SHA-224 password hex, CRLF, SOCKS5 target).
+fn build_trojan_xhttp_connector(
+    profile: &Profile,
+    bind_ip: Option<Ipv4Addr>,
+) -> Result<Arc<dyn OutboundConnector>, String> {
+    let password = profile.credential.trim();
+    if password.is_empty() {
+        return Err(String::from("Trojan requires a password"));
+    }
+    let chain = build_transport_chain(profile)?;
+    let mut hasher = Sha224::new();
+    hasher.update(password.as_bytes());
+    let hex_password = hex_encode(&hasher.finalize());
+    Ok(Arc::new(TrojanChainRoute {
+        chain,
+        server: profile.address.clone(),
+        port: profile.port,
+        hex_password,
+        dialer: dialer_for(bind_ip),
+        handshake_limiter: Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY)),
+        label: format!(
+            "Trojan {} {}",
+            profile.transport.display(),
+            profile.security.display()
+        ),
+    }))
+}
+
+struct TrojanChainRoute {
+    chain: TransportChain,
+    server: String,
+    port: u16,
+    hex_password: String,
+    dialer: Arc<dyn TcpDialer>,
+    handshake_limiter: Arc<Semaphore>,
+    label: String,
+}
+
+impl TrojanChainRoute {
+    fn header(&self, target: &Target) -> Result<Vec<u8>, ConnectError> {
+        let mut header = Vec::with_capacity(self.hex_password.len() + 18 + target.host.len());
+        header.extend_from_slice(self.hex_password.as_bytes());
+        header.extend_from_slice(b"\r\n");
+        header.push(0x01);
+        match target.host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(address)) => {
+                header.push(0x01);
+                header.extend_from_slice(&address.octets());
+            }
+            Ok(IpAddr::V6(address)) => {
+                header.push(0x04);
+                header.extend_from_slice(&address.octets());
+            }
+            Err(_) => {
+                let host = target.host.as_bytes();
+                let length = u8::try_from(host.len()).map_err(|_| {
+                    ConnectError::new(
+                        "protocol handshake",
+                        "Trojan target hostname exceeds 255 bytes",
+                    )
+                })?;
+                header.push(0x03);
+                header.push(length);
+                header.extend_from_slice(host);
+            }
+        }
+        header.extend_from_slice(&target.port.to_be_bytes());
+        header.extend_from_slice(b"\r\n");
+        Ok(header)
+    }
+}
+
+#[async_trait]
+impl OutboundConnector for TrojanChainRoute {
+    async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+        let _permit = self
+            .handshake_limiter
+            .acquire()
+            .await
+            .map_err(|_| ConnectError::new("protocol handshake", "handshake limiter closed"))?;
+        let raw = timeout(
+            CONNECT_TIMEOUT,
+            self.dialer.dial(&self.server, self.port, false),
+        )
+        .await
+        .map_err(|_| {
+            ConnectError::new(
+                "protocol handshake",
+                format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
+            )
+        })?
+        .map_err(|error| ConnectError::new("protocol handshake", error.to_string()))?;
+        let mut stream = self
+            .chain
+            .connect(raw)
+            .await
+            .map_err(|error| ConnectError::new("protocol handshake", error.to_string()))?;
+        let header = self.header(target)?;
+        stream
+            .write_all(&header)
+            .await
+            .map_err(|error| ConnectError::new("protocol handshake", error.to_string()))?;
+        Ok(Box::new(stream))
+    }
+
+    fn describe(&self) -> String {
+        self.label.clone()
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        output.push(char::from(HEX[usize::from(byte >> 4)]));
+        output.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    output
 }
 
 /// Shadowsocks owns its AEAD cipher. The method lives in `username` and the
@@ -1818,7 +2005,10 @@ fn mux_options_for(profile: &Profile) -> Option<MuxOptions> {
     if !profile.mux_enabled {
         return None;
     }
-    if matches!(profile.transport, Transport::Grpc | Transport::Http2) {
+    if matches!(
+        profile.transport,
+        Transport::Grpc | Transport::Http2 | Transport::Xhttp
+    ) {
         return None;
     }
     let concurrency = profile
@@ -1853,7 +2043,7 @@ fn build_meow_connector(
     // Shadowsocks are handled by their own builders, which accept tcp only.
     if !matches!(
         profile.transport,
-        Transport::Tcp | Transport::Ws | Transport::Grpc | Transport::Http2
+        Transport::Tcp | Transport::Ws | Transport::Grpc | Transport::Http2 | Transport::Xhttp
     ) {
         return Err(format!(
             "{} over {} is not supported",
@@ -2020,6 +2210,12 @@ fn build_transport_chain(profile: &Profile) -> Result<TransportChain, String> {
             config.skip_cert_verify = true;
         }
         config.alpn = parse_alpn(&profile.alpn)?;
+        // Xray's XHTTP client offers h2 first and falls back to HTTP/1.1;
+        // without an explicit ALPN list the TLS layer advertises nothing and
+        // the h2 handshake would fail even though both peers support it.
+        if profile.transport == Transport::Xhttp && config.alpn.is_empty() {
+            config.alpn = vec![String::from("h2"), String::from("http/1.1")];
+        }
         let fingerprint = profile.fingerprint.trim();
         config.fingerprint = if !fingerprint.is_empty() {
             Some(fingerprint.to_owned())
@@ -2093,7 +2289,141 @@ fn build_transport_chain(profile: &Profile) -> Result<TransportChain, String> {
         chain.push(Box::new(layer));
     }
 
+    if profile.transport == Transport::Xhttp {
+        let extra = parse_xhttp_extra(profile.xhttp_extra.as_deref())?;
+        let path = {
+            let path = profile.path.trim();
+            if path.is_empty() {
+                String::from("/")
+            } else if path.starts_with('/') {
+                path.to_owned()
+            } else {
+                format!("/{path}")
+            }
+        };
+        let scheme = if profile.security == Security::None {
+            "http"
+        } else {
+            "https"
+        };
+        chain.push(Box::new(XhttpLayer::new(XhttpConfig {
+            path,
+            hosts: vec![transport_authority(profile)],
+            scheme: String::from(scheme),
+            extra_headers: Vec::new(),
+            mode: profile.xhttp_mode_value().to_owned(),
+            no_grpc_header: false,
+            x_padding_bytes: extra.padding,
+            http1: xhttp_uses_http1(profile),
+            max_post_bytes: extra.max_post_bytes,
+            min_post_interval_ms: extra.min_post_interval_ms,
+        })));
+    }
+
     Ok(chain)
+}
+
+#[derive(Clone, Copy)]
+struct XhttpExtraParams {
+    padding: Option<(usize, usize)>,
+    max_post_bytes: usize,
+    min_post_interval_ms: u64,
+}
+
+impl Default for XhttpExtraParams {
+    fn default() -> Self {
+        Self {
+            padding: Some((100, 1000)),
+            max_post_bytes: 1_000_000,
+            min_post_interval_ms: 30,
+        }
+    }
+}
+
+/// Parse the XHTTP `extra=` JSON. Unknown keys are ignored, matching Xray;
+/// malformed JSON is a profile error so the UI shows the bad field instead of
+/// silently using defaults.
+fn parse_xhttp_extra(raw: Option<&str>) -> Result<XhttpExtraParams, String> {
+    let mut params = XhttpExtraParams::default();
+    let Some(raw) = raw.map(str::trim).filter(|raw| !raw.is_empty()) else {
+        return Ok(params);
+    };
+    let value: serde_json::Value = serde_json::from_str(raw)
+        .map_err(|error| format!("XHTTP extra is not valid JSON: {error}"))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| String::from("XHTTP extra must be a JSON object"))?;
+    if let Some(value) = object.get("xPaddingBytes").and_then(json_range) {
+        let max = value.1.min(meow_transport::xhttp::MAX_X_PADDING_BYTES);
+        let min = value.0.min(max);
+        params.padding = Some((min, max));
+    }
+    if let Some(value) = object.get("scMaxEachPostBytes").and_then(json_range) {
+        params.max_post_bytes = value.1.clamp(
+            meow_transport::xhttp::MIN_POST_BYTES,
+            meow_transport::xhttp::MAX_POST_BYTES,
+        );
+    }
+    if let Some(value) = object.get("scMinPostsIntervalMs").and_then(json_range) {
+        params.min_post_interval_ms = value.0.min(5_000) as u64;
+    }
+    Ok(params)
+}
+
+fn json_range(value: &serde_json::Value) -> Option<(usize, usize)> {
+    match value {
+        serde_json::Value::Number(number) => {
+            let value = usize::try_from(number.as_u64()?).ok()?;
+            Some((value, value))
+        }
+        serde_json::Value::String(text) => {
+            let text = text.trim();
+            if let Some((from, to)) = text.split_once('-') {
+                let from = from.trim().parse::<usize>().ok()?;
+                let to = to.trim().parse::<usize>().ok()?;
+                Some((from.min(to), from.max(to)))
+            } else {
+                let value = text.parse::<usize>().ok()?;
+                Some((value, value))
+            }
+        }
+        serde_json::Value::Object(object) => {
+            let from = object.get("from").and_then(json_usize)?;
+            let to = object.get("to").and_then(json_usize).unwrap_or(from);
+            Some((from.min(to), from.max(to)))
+        }
+        _ => None,
+    }
+}
+
+fn json_usize(value: &serde_json::Value) -> Option<usize> {
+    match value {
+        serde_json::Value::Number(number) => usize::try_from(number.as_u64()?).ok(),
+        serde_json::Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Xray uses HTTP/2 whenever TLS/REALITY is present unless ALPN explicitly
+/// offers only HTTP/1.1; plain h2c profiles stay on HTTP/1.1.
+fn xhttp_uses_http1(profile: &Profile) -> bool {
+    match profile.security {
+        Security::None => true,
+        Security::Reality => false,
+        Security::Tls => {
+            let mut has_h2 = false;
+            let mut has_h1 = false;
+            for protocol in profile.alpn.split(',') {
+                let protocol = protocol.trim();
+                if protocol.eq_ignore_ascii_case("h2") {
+                    has_h2 = true;
+                } else if protocol.eq_ignore_ascii_case("http/1.1") {
+                    has_h1 = true;
+                }
+            }
+            has_h1 && !has_h2
+        }
+    }
 }
 
 /// Direct dialer that pins every outbound TCP/UDP socket to the physical

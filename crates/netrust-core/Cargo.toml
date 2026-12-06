@@ -27,6 +27,7 @@ meow-transport = { version = "0.30", default-features = false, features = [
     "tls",
     "ws",
     "reality",
+    "xhttp",
 ] }
 percent-encoding = "2.3"
 # Native QUIC + TLS for the Slipstream tunnel. The `ring` crypto provider is

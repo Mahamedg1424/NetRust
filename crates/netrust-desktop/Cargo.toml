@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 netrust-core = { path = "../netrust-core", version = "0.27.0" }
 base64 = { workspace = true }
+serde_json = { workspace = true }
 # Matrix-only QR encoder for the profile export modal: the matrix is painted
 # directly with egui, so the QR path compiles no image codec. `image` below is
 # used only for the embedded application icon.

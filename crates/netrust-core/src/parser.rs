@@ -181,8 +181,11 @@ fn parse_vless(url: Url) -> Result<Profile, String> {
     profile.path = first_query(&query, &["path", "servicename"]);
     normalize_http_path(&mut profile);
     profile.host = host;
+    apply_xhttp_query(&mut profile, &query);
     profile.grpc_authority = first_query(&query, &["authority"]);
-    profile.grpc_mode = normalize_grpc_mode(&first_query(&query, &["mode"]));
+    if profile.transport != Transport::Xhttp {
+        profile.grpc_mode = normalize_grpc_mode(&first_query(&query, &["mode"]));
+    }
     profile.flow = normalize_vless_flow(&first_query(&query, &["flow"]));
     profile.alpn = first_query(&query, &["alpn"]);
     profile.custom_payload = first_query(&query, &["payload"]);
@@ -209,7 +212,14 @@ fn parse_trojan(url: Url) -> Result<Profile, String> {
     let port = url_port(&url, 443, "Trojan")?;
     let query = query_map(&url);
     let transport = transport_from_query(&query, "Trojan")?;
-    let security = security_from_query(&query, Security::Tls, "Trojan")?;
+    // Xray defaults XHTTP to plain HTTP unless the link names TLS/REALITY;
+    // the adapter-backed tcp transport still requires TLS.
+    let default_security = if transport == Transport::Xhttp {
+        Security::None
+    } else {
+        Security::Tls
+    };
+    let security = security_from_query(&query, default_security, "Trojan")?;
     let host = first_query(&query, &["host", "hostheader"]);
     let mut sni = first_query(&query, &["sni", "servername", "peer"]);
     if sni.is_empty() && security != Security::None {
@@ -238,6 +248,7 @@ fn parse_trojan(url: Url) -> Result<Profile, String> {
     profile.path = first_query(&query, &["path", "servicename"]);
     normalize_http_path(&mut profile);
     profile.host = host;
+    apply_xhttp_query(&mut profile, &query);
     profile.flow = first_query(&query, &["flow"]);
     profile.alpn = first_query(&query, &["alpn"]);
     profile.custom_payload = first_query(&query, &["payload"]);
@@ -387,6 +398,15 @@ fn parse_vmess(input: &str) -> Result<Profile, String> {
     profile.path = json_string(&value, "path").unwrap_or_default();
     normalize_http_path(&mut profile);
     profile.host = host;
+    if profile.transport == Transport::Xhttp {
+        profile.xhttp_mode = Some(crate::models::normalize_xhttp_mode(
+            &json_string(&value, "mode").unwrap_or_default(),
+        ));
+        profile.xhttp_extra = json_extra_string(&value, "extra");
+        if profile.host.trim().is_empty() {
+            profile.host = profile.sni.clone();
+        }
+    }
     profile.flow = json_string(&value, "flow").unwrap_or_default();
     profile.alpn = json_string(&value, "alpn").unwrap_or_default();
     profile.mux_enabled = json_flag(&value, "mux");
@@ -514,6 +534,30 @@ fn apply_mux_query(profile: &mut Profile, query: &HashMap<String, String>) {
     }
 }
 
+/// Read XHTTP `mode=` and `extra=` query values. The URL layer already
+/// percent-decodes `extra`, so the stored string is the raw JSON object.
+fn apply_xhttp_query(profile: &mut Profile, query: &HashMap<String, String>) {
+    if profile.transport != Transport::Xhttp {
+        return;
+    }
+    profile.xhttp_mode = Some(crate::models::normalize_xhttp_mode(&first_query(
+        query,
+        &["mode"],
+    )));
+    let extra = first_query(query, &["extra"]);
+    profile.xhttp_extra = if extra.trim().is_empty() {
+        None
+    } else {
+        Some(extra)
+    };
+    if profile.host.trim().is_empty() {
+        profile.host = profile.sni.clone();
+    }
+    if profile.path.trim().is_empty() {
+        profile.path = String::from("/");
+    }
+}
+
 /// Normalize the Xray gRPC `mode` query. Only `multi` changes the HTTP/2
 /// method path (`/TunMulti`); empty and `gun` keep the default `/Tun`.
 fn normalize_grpc_mode(raw: &str) -> String {
@@ -557,15 +601,23 @@ fn truthy_flag(raw: &str) -> bool {
 /// `?ed=2048` is preserved for the Upgrade request.
 ///
 /// Only transports that send an HTTP request path are normalized; `grpc` uses
-/// its `serviceName` and `httpupgrade`/`xhttp` are not modeled transports.
+/// its `serviceName`. XHTTP always needs at least `/` because the server
+/// matches requests against that path prefix.
 fn normalize_http_path(profile: &mut Profile) {
-    if !matches!(profile.transport, Transport::Ws | Transport::Http2) {
+    if !matches!(
+        profile.transport,
+        Transport::Ws | Transport::Http2 | Transport::Xhttp
+    ) {
         return;
     }
     let decoded = percent_decode_str(&profile.path).decode_utf8_lossy();
     let path = decoded.trim();
     profile.path = if path.is_empty() {
-        String::new()
+        if profile.transport == Transport::Xhttp {
+            String::from("/")
+        } else {
+            String::new()
+        }
     } else if path.starts_with('/') {
         path.to_owned()
     } else {
@@ -586,6 +638,7 @@ fn transport_from_name(raw: &str, context: &str) -> Result<Transport, String> {
         "ws" | "websocket" => Ok(Transport::Ws),
         "grpc" => Ok(Transport::Grpc),
         "h2" | "http" | "http2" => Ok(Transport::Http2),
+        "xhttp" | "splithttp" => Ok(Transport::Xhttp),
         _ => Err(format!("{context} URI uses an unsupported transport")),
     }
 }
@@ -675,6 +728,26 @@ fn json_string(value: &Value, key: &str) -> Option<String> {
     match value.get(key) {
         Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
         Some(Value::Number(number)) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+/// Parse the stored XHTTP extra text back into a JSON value for VMess export.
+/// Invalid text is exported as a JSON string so the original survives.
+fn xhttp_extra_value(raw: Option<&str>) -> Option<Value> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(serde_json::from_str(raw).unwrap_or_else(|_| Value::String(raw.to_owned())))
+}
+
+/// XHTTP `extra` may be a JSON string or an inline object in VMess
+/// payloads; both forms collapse to the raw JSON text the engine parses.
+fn json_extra_string(value: &Value, key: &str) -> Option<String> {
+    match value.get(key) {
+        Some(Value::String(text)) if !text.trim().is_empty() => Some(text.clone()),
+        Some(extra @ (Value::Object(_) | Value::Array(_))) => Some(extra.to_string()),
         _ => None,
     }
 }
@@ -918,6 +991,15 @@ pub fn export_uri(profile: &Profile) -> Result<String, String> {
                     json.insert(key.to_owned(), Value::String(value.to_owned()));
                 }
             }
+            if profile.transport == Transport::Xhttp {
+                json.insert(
+                    String::from("mode"),
+                    Value::String(profile.xhttp_mode_value().to_owned()),
+                );
+                if let Some(extra) = xhttp_extra_value(profile.xhttp_extra.as_deref()) {
+                    json.insert(String::from("extra"), extra);
+                }
+            }
             if profile.allow_insecure {
                 json.insert(String::from("allowInsecure"), Value::Bool(true));
             }
@@ -955,7 +1037,6 @@ pub fn export_uri(profile: &Profile) -> Result<String, String> {
                 ("sni", profile.sni.as_str()),
                 ("host", profile.host.as_str()),
                 ("authority", profile.grpc_authority.as_str()),
-                ("mode", profile.grpc_mode.as_str()),
                 ("path", profile.path.as_str()),
                 ("fp", profile.fingerprint.as_str()),
                 ("flow", profile.flow.as_str()),
@@ -963,6 +1044,14 @@ pub fn export_uri(profile: &Profile) -> Result<String, String> {
                 ("payload", profile.custom_payload.as_str()),
             ] {
                 push_query(&mut query, key, value.trim());
+            }
+            if profile.transport == Transport::Xhttp {
+                push_query(&mut query, "mode", profile.xhttp_mode_value());
+                if let Some(extra) = profile.xhttp_extra.as_deref() {
+                    push_query(&mut query, "extra", extra.trim());
+                }
+            } else {
+                push_query(&mut query, "mode", profile.grpc_mode.trim());
             }
             if profile.allow_insecure {
                 push_query(&mut query, "insecure", "1");
@@ -975,7 +1064,20 @@ pub fn export_uri(profile: &Profile) -> Result<String, String> {
             ))
         }
         Protocol::Trojan => {
-            push_query(&mut query, "security", "tls");
+            push_query(
+                &mut query,
+                "security",
+                match profile.security {
+                    Security::None => "none",
+                    Security::Tls => "tls",
+                    Security::Reality => "reality",
+                },
+            );
+            if profile.security == Security::Reality {
+                push_query(&mut query, "pbk", &profile.reality_public_key);
+                push_query(&mut query, "sid", &profile.reality_short_id);
+                push_query(&mut query, "spx", &profile.reality_spider_x);
+            }
             push_query(
                 &mut query,
                 "type",
@@ -988,6 +1090,12 @@ pub fn export_uri(profile: &Profile) -> Result<String, String> {
                 ("alpn", profile.alpn.as_str()),
             ] {
                 push_query(&mut query, key, value.trim());
+            }
+            if profile.transport == Transport::Xhttp {
+                push_query(&mut query, "mode", profile.xhttp_mode_value());
+                if let Some(extra) = profile.xhttp_extra.as_deref() {
+                    push_query(&mut query, "extra", extra.trim());
+                }
             }
             if profile.allow_insecure {
                 push_query(&mut query, "insecure", "1");
@@ -1865,5 +1973,113 @@ mod tests {
         assert_eq!(reparsed.ssh_login_name(), "deploy");
         assert_eq!(reparsed.ssh_auth_password(), "p@ss");
         assert_eq!(reparsed.port, 2222);
+    }
+
+    #[test]
+    fn parses_xhttp_transport_aliases_and_modes() {
+        for (mode, expected) in [
+            ("packet-up", "packet-up"),
+            ("stream-one", "stream-one"),
+            ("stream-up", "stream-up"),
+            ("", "auto"),
+        ] {
+            let uri = format!(
+                "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=xhttp&security=tls&sni=front.example.com&host=cdn.example.com&path=%2Fsplit&mode={mode}#node"
+            );
+            let profile = parse_uri(&uri).expect("xhttp vless parses");
+            assert_eq!(profile.transport, Transport::Xhttp);
+            assert_eq!(profile.path, "/split");
+            assert_eq!(profile.host, "cdn.example.com");
+            assert_eq!(profile.xhttp_mode.as_deref(), Some(expected));
+            assert_eq!(profile.grpc_mode, "", "xhttp mode must not leak into grpc");
+        }
+
+        let alias = "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=splithttp&security=tls&sni=front.example.com#node";
+        let profile = parse_uri(alias).expect("splithttp alias parses");
+        assert_eq!(profile.transport, Transport::Xhttp);
+        assert_eq!(profile.path, "/");
+        assert_eq!(profile.host, "front.example.com");
+        assert_eq!(profile.xhttp_mode.as_deref(), Some("auto"));
+    }
+
+    #[test]
+    fn xhttp_extra_is_decoded_and_round_trips() {
+        let uri = "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=xhttp&security=tls&sni=front.example.com&host=cdn.example.com&path=%2Fsplit&mode=packet-up&extra=%7B%22xPaddingBytes%22%3A%22100-1000%22%2C%22scMaxEachPostBytes%22%3A1000000%7D#node";
+        let profile = parse_uri(uri).expect("xhttp vless parses");
+        let extra = profile.xhttp_extra.as_deref().expect("extra");
+        let value: serde_json::Value = serde_json::from_str(extra).expect("extra json");
+        assert_eq!(value["xPaddingBytes"], "100-1000");
+        assert_eq!(value["scMaxEachPostBytes"], 1000000);
+
+        let exported = export_uri(&profile).expect("xhttp vless exports");
+        assert!(exported.contains("type=xhttp"), "{exported}");
+        assert!(exported.contains("mode=packet-up"), "{exported}");
+        let reparsed = parse_uri(&exported).expect("exported xhttp parses");
+        assert_eq!(reparsed.path, profile.path);
+        assert_eq!(reparsed.host, profile.host);
+        assert_eq!(reparsed.xhttp_mode, profile.xhttp_mode);
+        assert_eq!(reparsed.xhttp_extra, profile.xhttp_extra);
+
+        let grpc = parse_uri(
+            "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=grpc&security=tls&sni=front.example.com&path=svc&mode=multi#node",
+        )
+        .expect("grpc parses");
+        assert_eq!(grpc.grpc_mode, "multi");
+        assert!(
+            export_uri(&grpc)
+                .expect("grpc exports")
+                .contains("mode=multi")
+        );
+    }
+
+    #[test]
+    fn trojan_xhttp_keeps_security_and_round_trips() {
+        let uri = "trojan://secret@example.com:443?type=xhttp&security=none&sni=front.example.com&host=cdn.example.com&path=%2Fsplit&mode=stream-up&extra=%7B%22scMinPostsIntervalMs%22%3A25%7D#node";
+        let profile = parse_uri(uri).expect("trojan xhttp parses");
+        assert_eq!(profile.transport, Transport::Xhttp);
+        assert_eq!(profile.security, Security::None);
+        let exported = export_uri(&profile).expect("trojan xhttp exports");
+        assert!(exported.contains("security=none"), "{exported}");
+        assert!(exported.contains("type=xhttp"), "{exported}");
+        let reparsed = parse_uri(&exported).expect("exported trojan xhttp parses");
+        assert_eq!(reparsed.xhttp_mode, profile.xhttp_mode);
+        assert_eq!(reparsed.xhttp_extra, profile.xhttp_extra);
+
+        let plain = parse_uri("trojan://secret@example.com:443#node").expect("trojan tcp");
+        assert_eq!(plain.transport, Transport::Tcp);
+    }
+
+    #[test]
+    fn vmess_xhttp_reads_mode_and_extra() {
+        use base64::Engine as _;
+        let json = serde_json::json!({
+            "v": "2",
+            "ps": "node",
+            "add": "example.com",
+            "port": "443",
+            "id": "11111111-1111-1111-1111-111111111111",
+            "net": "xhttp",
+            "tls": "tls",
+            "sni": "front.example.com",
+            "host": "cdn.example.com",
+            "path": "/split",
+            "mode": "packet-up",
+            "extra": { "xPaddingBytes": "100-1000" }
+        });
+        let encoded = STANDARD.encode(json.to_string());
+        let profile = parse_uri(&format!("vmess://{encoded}")).expect("vmess xhttp parses");
+        assert_eq!(profile.transport, Transport::Xhttp);
+        assert_eq!(profile.xhttp_mode.as_deref(), Some("packet-up"));
+        assert_eq!(profile.path, "/split");
+        assert_eq!(profile.host, "cdn.example.com");
+        let extra = profile.xhttp_extra.as_deref().expect("extra");
+        let value: serde_json::Value = serde_json::from_str(extra).expect("extra json");
+        assert_eq!(value["xPaddingBytes"], "100-1000");
+
+        let exported = export_uri(&profile).expect("vmess xhttp exports");
+        let reparsed = parse_uri(&exported).expect("exported vmess xhttp parses");
+        assert_eq!(reparsed.transport, Transport::Xhttp);
+        assert_eq!(reparsed.xhttp_mode, profile.xhttp_mode);
+        assert_eq!(reparsed.xhttp_extra, profile.xhttp_extra);
     }
 }

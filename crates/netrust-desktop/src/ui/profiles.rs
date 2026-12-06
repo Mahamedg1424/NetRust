@@ -949,19 +949,17 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                                 normalize_protocol_change(&mut editor.profile, previous);
                             });
                             ui.add_space(gap);
-                            // Trojan and Shadowsocks only speak tcp; offering
-                            // gRPC or h2 here would be rejected on save.
-                            let tcp_only = matches!(
-                                editor.profile.protocol,
-                                Protocol::Trojan | Protocol::Shadowsocks
-                            );
+                            // Shadowsocks is tcp-only; Trojan adds XHTTP
+                            // through the chain-backed route. Offering the
+                            // other transports would be rejected on save.
+                            let transports: &[Transport] = match editor.profile.protocol {
+                                Protocol::Shadowsocks => &[Transport::Tcp],
+                                Protocol::Trojan => &[Transport::Tcp, Transport::Xhttp],
+                                _ => &Transport::ALL,
+                            };
+                            let transport_locked = transports.len() == 1;
                             field_col(ui, three_width, |ui| {
                                 field_label(ui, "TRANSPORT");
-                                let transports: &[Transport] = if tcp_only {
-                                    &[Transport::Tcp]
-                                } else {
-                                    &Transport::ALL
-                                };
                                 let quic_locked = editor.profile.protocol.is_slipstream();
                                 let caption = if quic_locked {
                                     Transport::slipstream_caption(
@@ -970,7 +968,7 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                                 } else {
                                     editor.profile.transport.label()
                                 };
-                                ui.add_enabled_ui(!tcp_only && !quic_locked, |ui| {
+                                ui.add_enabled_ui(!transport_locked && !quic_locked, |ui| {
                                     egui::ComboBox::from_id_salt("profile_transport")
                                         .selected_text(caption)
                                         .width(three_width)
@@ -990,10 +988,11 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                                 field_label(ui, "SECURITY");
                                 // Trojan always runs TLS and Shadowsocks never
                                 // does, so the selector stays informational.
-                                let fixed_security = matches!(
-                                    editor.profile.protocol,
-                                    Protocol::Trojan | Protocol::Shadowsocks
-                                ) || editor.profile.protocol.is_slipstream();
+                                let fixed_security = (editor.profile.protocol
+                                    == Protocol::Trojan
+                                    && editor.profile.transport == Transport::Tcp)
+                                    || editor.profile.protocol == Protocol::Shadowsocks
+                                    || editor.profile.protocol.is_slipstream();
                                 ui.add_enabled_ui(!fixed_security, |ui| {
                                     egui::ComboBox::from_id_salt("profile_security")
                                         .selected_text(editor.profile.security.label())
@@ -1316,6 +1315,51 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                             });
                             ui.add_space(8.0);
 
+                            let xhttp = editor.profile.transport == Transport::Xhttp;
+                            ui.add_enabled_ui(xhttp, |ui| {
+                                field_label(ui, "XHTTP HOST / PATH");
+                                ui.horizontal_top(|ui| {
+                                    field_col(ui, two_width, |ui| {
+                                        text_input(ui, &mut editor.profile.host, "cdn.example.com");
+                                    });
+                                    ui.add_space(gap);
+                                    field_col(ui, two_width, |ui| {
+                                        text_input(ui, &mut editor.profile.path, "/xhttp");
+                                    });
+                                });
+                                ui.add_space(6.0);
+                                field_label(ui, "XHTTP MODE");
+                                let mut mode = editor.profile.xhttp_mode_value().to_owned();
+                                egui::ComboBox::from_id_salt("profile_xhttp_mode")
+                                    .selected_text(mode.as_str())
+                                    .width(two_width)
+                                    .show_ui(ui, |ui| {
+                                        for candidate in crate::models::XHTTP_MODES {
+                                            ui.selectable_value(
+                                                &mut mode,
+                                                String::from(candidate),
+                                                candidate,
+                                            );
+                                        }
+                                    });
+                                editor.profile.xhttp_mode = Some(mode);
+                                ui.add_space(6.0);
+                                field_label(ui, "XHTTP EXTRA JSON (OPTIONAL)");
+                                let mut extra = editor.profile.xhttp_extra.clone().unwrap_or_default();
+                                multiline_input(
+                                    ui,
+                                    &mut extra,
+                                    "{\"xPaddingBytes\":\"100-1000\",\"scMaxEachPostBytes\":1000000}",
+                                    3,
+                                );
+                                editor.profile.xhttp_extra = if extra.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(extra)
+                                };
+                            });
+                            ui.add_space(8.0);
+
                             let reality = editor.profile.security == Security::Reality;
                             ui.add_enabled_ui(reality, |ui| {
                                 field_label(ui, "REALITY PUBLIC KEY / SHORT ID");
@@ -1472,15 +1516,50 @@ fn validate_editor(editor: &mut ProfileEditor) -> Result<Profile, String> {
     if profile.port == 0 {
         return Err(String::from("Port must be between 1 and 65535"));
     }
-    // Trojan and Shadowsocks only speak tcp; the editor disables the other
-    // choices, and imports or hand-edited JSON still have to pass this check.
-    if matches!(profile.protocol, Protocol::Trojan | Protocol::Shadowsocks)
-        && profile.transport != Transport::Tcp
+    // Shadowsocks is tcp-only. Trojan supports tcp through its adapter and
+    // xhttp through the chain-backed route; imports and hand-edited JSON must
+    // pass the same check as the editor selector.
+    if profile.protocol == Protocol::Shadowsocks && profile.transport != Transport::Tcp {
+        return Err(String::from("Shadowsocks only supports the tcp transport"));
+    }
+    if profile.protocol == Protocol::Trojan
+        && !matches!(profile.transport, Transport::Tcp | Transport::Xhttp)
     {
         return Err(format!(
-            "{} only supports the tcp transport",
-            profile.protocol.label()
+            "Trojan only supports the tcp or xhttp transport; {} is not supported",
+            profile.transport.label()
         ));
+    }
+    if profile.transport == Transport::Xhttp {
+        profile.path = profile.path.trim().to_owned();
+        if profile.path.is_empty() {
+            profile.path = String::from("/");
+        }
+        if !profile.path.starts_with('/') {
+            profile.path.insert(0, '/');
+        }
+        let mode = profile.xhttp_mode_value().trim().to_ascii_lowercase();
+        if !crate::models::XHTTP_MODES.contains(&mode.as_str()) {
+            return Err(String::from(
+                "XHTTP mode must be auto, packet-up, stream-one, or stream-up",
+            ));
+        }
+        profile.xhttp_mode = Some(mode);
+        if profile.host.trim().is_empty() {
+            profile.host = profile.sni.trim().to_owned();
+        }
+        if let Some(extra) = profile.xhttp_extra.as_deref()
+            && !extra.trim().is_empty()
+        {
+            let value: serde_json::Value = serde_json::from_str(extra)
+                .map_err(|error| format!("XHTTP extra is not valid JSON: {error}"))?;
+            if !value.is_object() {
+                return Err(String::from("XHTTP extra must be a JSON object"));
+            }
+            profile.xhttp_extra = Some(value.to_string());
+        } else {
+            profile.xhttp_extra = None;
+        }
     }
     if profile.protocol == Protocol::Shadowsocks {
         let method = profile.username.trim().to_ascii_lowercase();
@@ -1496,8 +1575,9 @@ fn validate_editor(editor: &mut ProfileEditor) -> Result<Profile, String> {
             return Err(String::from("Shadowsocks requires a password"));
         }
     }
-    if profile.protocol == Protocol::Trojan {
-        // The Trojan adapter always performs a TLS handshake.
+    if profile.protocol == Protocol::Trojan && profile.transport == Transport::Tcp {
+        // The Trojan adapter always performs a TLS handshake. XHTTP keeps the
+        // selected security so plain HTTP/1.1 and REALITY remain available.
         profile.security = Security::Tls;
     }
     if profile.protocol.is_slipstream() {
