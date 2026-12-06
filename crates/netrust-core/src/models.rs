@@ -1083,6 +1083,11 @@ pub struct Profile {
     pub path: String,
     #[serde(default)]
     pub host: String,
+    /// Last resolved exit-node country (ISO 3166-1 alpha-2). Filled by the
+    /// Bulk Server Tester when a working server is imported, and optional so
+    /// existing profile files deserialize unchanged.
+    #[serde(default)]
+    pub country_code: Option<String>,
     /// XHTTP mode: `auto`, `packet-up`, `stream-one`, or `stream-up`.
     /// `None` behaves as `auto`; older profiles load with the field absent.
     #[serde(default)]
@@ -1211,6 +1216,7 @@ impl std::fmt::Debug for Profile {
             .field("reality_spider_x", &self.reality_spider_x)
             .field("path", &self.path)
             .field("host", &self.host)
+            .field("country_code", &self.country_code)
             .field("xhttp_mode", &self.xhttp_mode)
             .field("xhttp_extra", &self.xhttp_extra)
             .field("flow", &self.flow)
@@ -1263,6 +1269,7 @@ impl Profile {
             reality_spider_x: String::new(),
             path: String::new(),
             host: String::new(),
+            country_code: None,
             xhttp_mode: None,
             xhttp_extra: None,
             grpc_authority: String::new(),
@@ -3546,6 +3553,7 @@ mod tests {
             "ssh_password",
             "ssh_private_key_path",
             "ssh_key_passphrase",
+            "country_code",
         ] {
             object.remove(field);
         }
@@ -3559,6 +3567,7 @@ mod tests {
         assert_eq!(parsed.ssh_key_passphrase, "");
         assert_eq!(parsed.id, legacy.id);
         assert_eq!(parsed.address, legacy.address);
+        assert_eq!(parsed.country_code, None);
     }
 
     #[test]
@@ -3777,6 +3786,41 @@ mod tests {
 
         state.mark_disconnected();
         assert_eq!(state.active_profile_id(), None);
+    }
+
+    #[test]
+    fn deleting_a_profile_or_group_prunes_its_ping_state() {
+        let mut state = AppState::new();
+        for (id, group) in [(1, "Work"), (2, "Work"), (3, "Home")] {
+            let mut profile =
+                Profile::new(id, Protocol::Vless, format!("P{id}"), "example.com", 443);
+            profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+            profile.set_group(group);
+            state.profiles.push(profile);
+            state
+                .ping_all
+                .results
+                .insert(id, ProbeOutcome::Latency(40 + id as u32));
+            state.ping_all.probing.insert(id);
+        }
+
+        state.delete_profile(2);
+        assert!(!state.ping_all.results.contains_key(&2));
+        assert!(!state.ping_all.probing.contains(&2));
+
+        state.delete_group("Work");
+        assert!(!state.ping_all.results.contains_key(&1));
+        assert!(!state.ping_all.probing.contains(&1));
+        assert_eq!(
+            state
+                .ping_all
+                .results
+                .get(&3)
+                .and_then(ProbeOutcome::latency),
+            Some(43),
+            "an unrelated profile keeps its latency"
+        );
+        assert!(state.ping_all.probing.contains(&3));
     }
 
     #[test]

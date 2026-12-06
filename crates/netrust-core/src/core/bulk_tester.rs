@@ -29,6 +29,10 @@ use crate::parser;
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default number of probes that may be in flight at once.
 pub const DEFAULT_PROBE_CONCURRENCY: usize = 10;
+/// Bound on worker-to-UI events. A 512-slot queue applies backpressure to a
+/// large paste instead of letting progress events grow without limit while the
+/// UI thread is busy with another page.
+const BULK_EVENT_BUFFER: usize = 512;
 /// Deadline for the exit-country request through a working tunnel.
 const GEOIP_TUNNEL_TIMEOUT: Duration = Duration::from_millis(3_500);
 /// ip-api.com endpoint fetched through the working tunnel.
@@ -165,11 +169,19 @@ pub fn sanitize_display_name(raw: &str) -> String {
     output
 }
 
+/// Maximum retained invalid-line diagnostics. The exact total stays in
+/// [`BulkParseReport::error_count`]; this cap only bounds the strings kept
+/// for the scrollable error panel.
+pub const MAX_BULK_ERROR_DETAILS: usize = 200;
+
 /// Result of parsing one pasted block.
 #[derive(Clone, Debug, Default)]
 pub struct BulkParseReport {
     pub entries: Vec<BulkEntry>,
+    /// First [`MAX_BULK_ERROR_DETAILS`] invalid-line diagnostics.
     pub errors: Vec<parser::BulkImportError>,
+    /// Exact number of invalid lines, including diagnostics beyond the cap.
+    pub error_count: usize,
     /// Blank lines and comment lines.
     pub skipped: usize,
     /// Duplicates removed by the optional deduplication pass.
@@ -193,10 +205,15 @@ pub fn parse_bulk_links(text: &str, deduplicate: bool) -> BulkParseReport {
             Ok(profile) => report
                 .entries
                 .push(BulkEntry::new(profile, line.to_owned())),
-            Err(message) => report.errors.push(parser::BulkImportError {
-                line: index + 1,
-                message,
-            }),
+            Err(message) => {
+                report.error_count = report.error_count.saturating_add(1);
+                if report.errors.len() < MAX_BULK_ERROR_DETAILS {
+                    report.errors.push(parser::BulkImportError {
+                        line: index + 1,
+                        message,
+                    });
+                }
+            }
         }
     }
     if deduplicate {
@@ -259,10 +276,14 @@ pub fn clean_entries(entries: &mut Vec<BulkEntry>, max_ping_ms: u32) -> usize {
     before - entries.len()
 }
 
-/// Rename every remaining entry as [CC] CC-01 (123ms).
+/// Rename every remaining entry as `Finland · 01`.
 ///
-/// Working entries include their ping; pending/dead entries omit it. Names are
-/// plain ASCII so egui on Windows never draws a missing flag glyph. The parsed
+/// The full English country name is used when the exit lookup supplied it,
+/// followed by a zero-padded sequence within that country. Ping numbers never
+/// enter the title, so re-running Test All cannot leave a stale latency behind.
+/// Unknown or unprobed entries fall back to their normalized code
+/// (`DE · 01`), or `Unknown · 01` when no code was resolved.
+/// The parsed
 /// `Profile` is preserved as-is except for `name`; its transport, security,
 /// SNI, path, ALPN, fingerprint, mux, and other fields are never rebuilt. The
 /// raw URI keeps its original endpoint, credentials, and every VMess JSON key;
@@ -272,17 +293,29 @@ pub fn rename_entries_by_country(entries: &mut [BulkEntry]) {
     let mut sequences: HashMap<String, u32> = HashMap::new();
     for entry in entries.iter_mut() {
         let code = normalize_country_code(&entry.country_code);
+        let label = country_display_name(&code, &entry.country);
         let sequence = {
             let counter = sequences.entry(code.clone()).or_insert(0);
             *counter = counter.saturating_add(1);
             *counter
         };
-        let name = match entry.status.latency() {
-            Some(milliseconds) => format!("[{code}] {code}-{sequence:02} ({milliseconds}ms)"),
-            None => format!("[{code}] {code}-{sequence:02}"),
-        };
+        let name = format!("{label} · {sequence:02}");
         entry.profile.name = name.clone();
         entry.uri = rename_uri(&entry.uri, &name, entry.profile.protocol);
+    }
+}
+
+/// Full English name for a resolved exit country; the ISO code is the fallback
+/// so a partially filled row still gets a stable, non-repetitive title.
+fn country_display_name(code: &str, country: &str) -> String {
+    let country = country.trim();
+    if !country.is_empty() {
+        return country.to_owned();
+    }
+    if code == "UN" {
+        String::from("Unknown")
+    } else {
+        code.to_owned()
     }
 }
 
@@ -417,9 +450,9 @@ pub enum BulkTestEvent {
 
 /// Start probing entries on a dedicated thread with its own Tokio runtime.
 ///
-/// The returned receiver is polled by the UI; the worker stops scheduling new
-/// probes as soon as the handle is cancelled and lets in-flight probes finish
-/// so connectors still run their bounded shutdown.
+/// The returned receiver is polled by the UI. Cancelling the handle aborts
+/// every in-flight probe, which drops its TCP/TLS/XHTTP stream immediately
+/// instead of letting a doomed handshake run to the probe deadline.
 pub fn spawn_bulk_test(
     entries: Vec<BulkEntry>,
     options: BulkTestOptions,
@@ -428,7 +461,7 @@ pub fn spawn_bulk_test(
     let handle = BulkTestHandle {
         cancel: Arc::clone(&cancel),
     };
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = mpsc::sync_channel(BULK_EVENT_BUFFER);
     let failure_sender = sender.clone();
     let spawned = std::thread::Builder::new()
         .name(String::from("netrust-bulk-test"))
@@ -463,7 +496,7 @@ async fn run_bulk_test(
     entries: Vec<BulkEntry>,
     options: BulkTestOptions,
     cancel: Arc<AtomicBool>,
-    sender: mpsc::Sender<BulkTestEvent>,
+    sender: mpsc::SyncSender<BulkTestEvent>,
 ) {
     let semaphore = Arc::new(Semaphore::new(options.concurrency.max(1)));
     let mut tasks = tokio::task::JoinSet::new();
@@ -494,23 +527,38 @@ async fn run_bulk_test(
         let task_cancel = Arc::clone(&cancel);
         let timeout = options.timeout;
         tasks.spawn(async move {
-            let status = probe_entry(&entry.profile, timeout).await;
-            let (country, exit_ip) =
-                if status.is_working() && !task_cancel.load(AtomicOrdering::SeqCst) {
+            let work = async {
+                let status = probe_entry(&entry.profile, timeout).await;
+                let (country, exit_ip) = if status.is_working() {
                     lookup_exit_country(&entry.profile).await
                 } else {
                     (None, None)
                 };
-            let _ = task_sender.send(BulkTestEvent::Result {
-                index,
-                status,
-                country,
-                exit_ip,
-            });
+                (status, country, exit_ip)
+            };
+            // Cancellation drops the probe future itself, closing its TCP /
+            // TLS / XHTTP sockets immediately instead of waiting for the
+            // 5-second probe deadline.
+            let outcome = tokio::select! {
+                _ = wait_for_cancel(&task_cancel) => None,
+                outcome = work => Some(outcome),
+            };
+            if let Some((status, country, exit_ip)) = outcome {
+                let _ = task_sender.send(BulkTestEvent::Result {
+                    index,
+                    status,
+                    country,
+                    exit_ip,
+                });
+            }
             drop(permit);
         });
     }
 
+    if cancelled || cancel.load(AtomicOrdering::SeqCst) {
+        cancelled = true;
+        tasks.abort_all();
+    }
     while tasks.join_next().await.is_some() {}
     let _ = sender.send(BulkTestEvent::Finished {
         cancelled,
@@ -1088,7 +1136,25 @@ mod tests {
         assert_eq!(report.duplicates, 1);
         assert_eq!(report.errors.len(), 1);
         assert_eq!(report.errors[0].line, 4);
+        assert_eq!(report.error_count, 1);
         assert!(report.skipped >= 2);
+    }
+
+    #[test]
+    fn invalid_diagnostics_are_capped_but_the_exact_count_is_kept() {
+        const LINES: usize = 10_000;
+        let mut input = String::with_capacity(LINES * 9);
+        for _ in 0..LINES {
+            input.push_str("nonsense\n");
+        }
+        let report = parse_bulk_links(&input, false);
+        assert_eq!(report.error_count, LINES);
+        assert_eq!(report.errors.len(), MAX_BULK_ERROR_DETAILS);
+        assert_eq!(report.errors[0].line, 1);
+        assert_eq!(
+            report.errors[MAX_BULK_ERROR_DETAILS - 1].line,
+            MAX_BULK_ERROR_DETAILS
+        );
     }
 
     #[test]
@@ -1168,14 +1234,38 @@ mod tests {
     }
 
     #[test]
-    fn renames_fragments_with_ascii_country_tags() {
+    fn renames_fragments_with_country_names_and_no_stale_ping() {
         let mut entries = vec![vless("old", "de.example")];
         entries[0].country_code = String::from("de");
+        entries[0].country = String::from("Germany");
         entries[0].status = ProbeStatus::Working(110);
         rename_entries_by_country(&mut entries);
-        assert_eq!(entries[0].profile.name, "[DE] DE-01 (110ms)");
+        assert_eq!(entries[0].profile.name, "Germany · 01");
         let reparsed = parser::parse_uri(&entries[0].uri).expect("renamed URI should parse");
-        assert_eq!(reparsed.name, "[DE] DE-01 (110ms)");
+        assert_eq!(reparsed.name, "Germany · 01");
+        assert!(!entries[0].profile.name.contains("110"));
+    }
+
+    #[test]
+    fn rename_sequences_repeat_per_country_without_duplicate_codes() {
+        let mut entries = vec![
+            vless("one", "at.example"),
+            vless("two", "de.example"),
+            vless("three", "de.example"),
+        ];
+        entries[0].country_code = String::from("AT");
+        entries[0].country = String::from("Austria");
+        entries[1].country_code = String::from("DE");
+        entries[1].country = String::from("Germany");
+        entries[2].country_code = String::from("DE");
+        entries[2].country = String::from("Germany");
+        rename_entries_by_country(&mut entries);
+        assert_eq!(entries[0].profile.name, "Austria · 01");
+        assert_eq!(entries[1].profile.name, "Germany · 01");
+        assert_eq!(entries[2].profile.name, "Germany · 02");
+        for entry in &entries {
+            assert!(!entry.profile.name.contains('['));
+        }
     }
 
     #[test]
@@ -1186,6 +1276,7 @@ mod tests {
         assert_eq!(profile.protocol, Protocol::Vmess);
         let mut entries = vec![BulkEntry::new(profile.clone(), uri)];
         entries[0].country_code = String::from("JP");
+        entries[0].country = String::from("Japan");
         entries[0].status = ProbeStatus::Working(90);
         rename_entries_by_country(&mut entries);
 
@@ -1196,9 +1287,9 @@ mod tests {
         let decoded = decode_base64(payload).expect("renamed payload stays base64");
         let value: serde_json::Value =
             serde_json::from_slice(&decoded).expect("renamed payload stays JSON");
-        assert_eq!(value["ps"], "[JP] JP-01 (90ms)");
+        assert_eq!(value["ps"], "Japan · 01");
         profile = parser::parse_uri(&entries[0].uri).expect("renamed vmess URI should parse");
-        assert_eq!(profile.name, "[JP] JP-01 (90ms)");
+        assert_eq!(profile.name, "Japan · 01");
     }
 
     #[test]
@@ -1218,9 +1309,10 @@ mod tests {
         let mut expected = profile.clone();
         let mut entries = vec![BulkEntry::new(profile, uri)];
         entries[0].country_code = String::from("DE");
+        entries[0].country = String::from("Germany");
         entries[0].status = ProbeStatus::Working(110);
         rename_entries_by_country(&mut entries);
-        expected.name = String::from("[DE] DE-01 (110ms)");
+        expected.name = String::from("Germany · 01");
         assert_eq!(
             entries[0].profile, expected,
             "renaming may change the name but no other Profile field"
@@ -1248,7 +1340,7 @@ mod tests {
         ] {
             assert_eq!(value[key], expected, "VMess JSON key {key} was dropped");
         }
-        assert_eq!(value["ps"], "[DE] DE-01 (110ms)");
+        assert_eq!(value["ps"], "Germany · 01");
     }
 
     #[test]
@@ -1279,7 +1371,7 @@ mod tests {
         let mut entries = vec![vless("old", "unknown.example")];
         entries[0].country_code = String::from("?");
         rename_entries_by_country(&mut entries);
-        assert_eq!(entries[0].profile.name, "[UN] UN-01");
+        assert_eq!(entries[0].profile.name, "Unknown · 01");
     }
 
     #[test]

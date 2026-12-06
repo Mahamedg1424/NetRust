@@ -14,10 +14,11 @@ use crate::models::{
 };
 use crate::ui::{
     ACCENT, ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, ARROW_DOWN, BORDER, CARD, CARD_ALT, CARET_DOWN,
-    CARET_RIGHT, CHECK, CLIPBOARD_TEXT, COPY, CYAN, FAINT, FOLDER, GLOBE, GREEN, MUTED, PLUS,
-    POWER, PURPLE, QR_CODE, RED, TEXT, TRASH, WRENCH, X, card, chip, danger_button, empty_state,
-    field_label, icon_text, multiline_input, page_heading_with_icon, primary_button,
-    protocol_badge, search_input, secondary_button, secret_input, text_input,
+    CARET_RIGHT, CHECK, CLIPBOARD_TEXT, COPY, CYAN, FAINT, FLAG_HEIGHT, FLAG_WIDTH, FOLDER, GLOBE,
+    GREEN, MUTED, PLUS, POWER, PURPLE, QR_CODE, RED, TEXT, TRASH, WRENCH, X, card, chip,
+    danger_button, empty_state, field_label, icon_text, multiline_input, page_heading_with_icon,
+    paint_country_flag, primary_button, protocol_badge, search_input, secondary_button,
+    secret_input, text_input,
 };
 
 pub fn show(ui: &mut Ui, state: &mut AppState) {
@@ -344,6 +345,7 @@ struct ProfileRow {
     security: Security,
     transport: Transport,
     allow_insecure: bool,
+    country_code: Option<String>,
     summary: String,
 }
 
@@ -358,6 +360,7 @@ impl ProfileRow {
             security: profile.security,
             transport: profile.transport,
             allow_insecure: profile.allow_insecure,
+            country_code: profile.country_code.clone(),
             summary: profile.summary(),
         }
     }
@@ -505,6 +508,16 @@ fn identity_zone(ui: &mut Ui, profile: &ProfileRow, active: bool, selected: bool
     ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
     ui.horizontal(|ui| {
         protocol_badge(ui, profile.protocol);
+        if let Some(code) = profile
+            .country_code
+            .as_deref()
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+        {
+            let (flag_rect, _) =
+                ui.allocate_exact_size(vec2(FLAG_WIDTH, FLAG_HEIGHT), Sense::hover());
+            paint_country_flag(ui, flag_rect, code);
+        }
         ui.add_space(2.0);
         let title = if profile.name.trim().is_empty() {
             profile.endpoint.as_str()

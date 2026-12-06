@@ -210,6 +210,8 @@ data class SavedProfile(
     val json: String,
     val latencyMs: Int? = null,
     val group: String = DEFAULT_PROFILE_GROUP,
+    /** ISO 3166-1 alpha-2 exit country resolved by the bulk tester, if any. */
+    val countryCode: String? = null,
 )
 
 /** Trim a group name and fold blanks / `Default` into the ungrouped bucket. */
@@ -220,6 +222,21 @@ fun normalizeGroupName(raw: String): String {
     } else {
         trimmed
     }
+}
+
+/** Exit country stored in a profile JSON, or null when unavailable/invalid. */
+fun profileCountryCode(profileJson: String): String? = runCatching {
+    val code = JSONObject(profileJson).optString("country_code").trim().uppercase(Locale.US)
+    code.takeIf { it.length == 2 && it.all { letter -> letter in 'A'..'Z' } }
+}.getOrNull()
+
+/** Native regional-indicator flag for [code]; empty when the code is invalid. */
+fun countryFlagEmoji(code: String?): String {
+    val normalized = code?.trim()?.uppercase(Locale.US).orEmpty()
+    if (normalized.length != 2 || normalized.any { it !in 'A'..'Z' }) return ""
+    val first = Character.toChars(0x1F1E6 + (normalized[0] - 'A'))
+    val second = Character.toChars(0x1F1E6 + (normalized[1] - 'A'))
+    return String(first) + String(second)
 }
 
 /** Group persisted in a profile JSON, falling back to the default group. */
@@ -268,6 +285,7 @@ object ProfileStore {
                 json = profileJson,
                 latencyMs = item.optInt("latency", -1).takeIf { it >= 0 },
                 group = profileGroupName(profileJson),
+                countryCode = profileCountryCode(profileJson),
             )
             // Duplicate ids would crash the keyed profile list; keep the first record.
             if (seenIds.add(profile.id)) profiles.add(profile)
@@ -304,6 +322,7 @@ object ProfileStore {
             name = name,
             json = profileJson,
             group = profileGroupName(profileJson),
+            countryCode = profileCountryCode(profileJson),
         )
         write(context, profiles + profile)
         select(context, profile.id)
@@ -325,6 +344,7 @@ object ProfileStore {
                 name = name,
                 json = profileJson,
                 group = profileGroupName(profileJson),
+                countryCode = profileCountryCode(profileJson),
             )
         }
         write(context, existing + added)
@@ -343,6 +363,7 @@ object ProfileStore {
                         json = profileJson,
                         latencyMs = null,
                         group = profileGroupName(profileJson),
+                        countryCode = profileCountryCode(profileJson),
                     )
                 } else {
                     it

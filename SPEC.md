@@ -225,10 +225,14 @@ models ---> std, serde, serde_json
 - New commands are rejected after shutdown begins.
 - Resource stop order is the reverse of start order. The listener and TUN bridge stop before
   route/DNS teardown, and route commands run on `spawn_blocking`.
-- Bulk probe batches use an `AtomicBool` cancellation flag. **Cancel** stops scheduling new
-  probes; in-flight probes finish within their 5-second deadline so connector teardown still
-  runs, and an exit-country lookup is skipped when cancellation is observed before it starts. A
-  cancelled batch reports `cancelled` and its worker exits.
+- Bulk probe batches use an `AtomicBool` cancellation flag and a bounded
+  `std::sync::mpsc::sync_channel` (512 events) from worker to UI, so a large paste applies
+  backpressure instead of growing an event queue without limit. **Cancel** stops scheduling new
+  probes and aborts every in-flight probe task, dropping its TCP/TLS/XHTTP stream immediately
+  rather than waiting out the 5-second deadline; an exit-country lookup is skipped when
+  cancellation is observed before it starts. The UI drains the queue on every frame, even while
+  another page is visible, so a bounded queue can never stall the batch. A cancelled batch
+  reports `cancelled` and its worker exits.
 - Every network operation has a timeout. No proxy listener, SSH session, or relay task survives
   engine exit. TUN mode installs a route guard whose drop path removes only routes it created:
   LAN bypasses for `10.0.0.0/8`, `172.16.0.0/12`, and `192.168.0.0/16`, the two IPv4 split
@@ -434,8 +438,10 @@ native call layer.
   auto-reconnect. Home has the glowing circular power control, upload/download counters, active
   profile selector, and a ping test; Profiles imports from the clipboard (`vless://`, `ss://`,
   `trojan://`, `slipstream://`, and the other core parser schemes), lists latency badges, and
-  supports select/delete. `meow://` is rejected with guidance because it is the transport
-  library, not a core profile URI.
+  supports select/delete. `SavedProfile` exposes the ISO `countryCode` parsed from the saved
+  profile JSON, and cards prepend the native regional-indicator flag emoji (`🇫🇮`,
+  `🇦🇹`, `🇩🇪`) whenever it is present. `meow://` is rejected with guidance because it is
+  the transport library, not a core profile URI.
   Routing offers the default outbound strategy, one-click Fix Gemini / Google (Force IPv4) and
   Bypass Private IPs (Direct), IPv6/QUIC toggles, and per-rule enable/delete. Profiles include
   credentials, so they stay in app-private SharedPreferences JSON and are never logged.
@@ -472,6 +478,7 @@ required even if names evolve.
 |---|---|
 | `id` | Stable numeric ID, unique within the store. Never reused after deletion. |
 | `name` | User-visible display name; may come from the URI fragment. |
+| `country_code` | Optional ISO 3166-1 alpha-2 exit country resolved by the Bulk Server Tester and written when working servers are imported into a group. `#[serde(default)]`, so existing `profiles.json` files load with `None`; the Profiles row paints the matching vector flag beside the title. |
 | `protocol` | VMess, VLESS, SSH, SOCKS5, HTTP, Trojan, or Shadowsocks. |
 | `server`, `port` | Remote endpoint; port 1-65535. |
 | `credential` | Legacy VLESS/VMess id, SSH/Trojan/Shadowsocks password, or proxy password; persisted with the profile. |
@@ -658,8 +665,9 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
 
 - List, search, tag-filter, create, edit, duplicate, delete, import, and export profiles. Rows
   render from the lightweight `ProfileRow` cache in two balanced zones with 14x12 padding: the
-  left zone shows the protocol pill, title, and `ACTIVE`/`SELECTED` badge on row one and
-  `host:port` plus transport/security tags on row two; the right zone is right-aligned and
+  left zone shows the protocol pill, an 18x12 painted vector flag when
+  `profile.country_code` is present, the title, and the `ACTIVE`/`SELECTED` badge on row
+  one, and `host:port` plus transport/security tags on row two; the right zone is right-aligned and
   vertically centred and holds a steady-state RTT pill (`-- ms`, `32 ms`, `timeout`, or
   `error`, coloured by result) followed by
   fixed 28 px actions: Ping, Copy URI, QR, Connect/Disconnect, Edit, and Delete. Hovering an
@@ -668,7 +676,9 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
   neighbour. Every row is scoped by `ui.push_id(profile.id)`, so identical action labels never
   share widget ids. Latency and the probing marker are stored per profile id. **Ping** on a group
   header resets only that group's rows, and a row's **Ping** button probes that exact id and writes
-  the result into its badge without touching another group.
+  the result into its badge without touching another group. Deleting a profile or a whole group
+  prunes that ID from both `PingAllState::results` and `PingAllState::probing` in the same
+  transition, so a long session never accumulates latency rows for vanished profiles.
 - The page heading and the action toolbar are separate rows: **New Profile**, **Import from
   Clipboard**, **Bulk Import**, and **Test All Ping** live on a wrapped toolbar with hover
   explanations, so the rightmost control can never be clipped by the heading subtitle at the
@@ -750,15 +760,29 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
   working/dead counts and a **Cancel** action;
   **Sort by Ping** orders working rows fastest-first; **Clean Dead & > Max Ping** removes failed
   rows and anything slower than the editable cap (default 300 ms). **Rename by Country** writes
-  ASCII tags such as `[DE] DE-01 (110ms)` into the profile name and its URI (fragment for
-  URL-shaped links, `ps` for VMess). **Copy Working** copies only successful links and
-  **Create Group** persists them into the named group. The raw box is capped at 120 px with its
+  a clean `Country · NN` title such as `Finland · 01`, `Austria · 01`, or `Germany · 02`
+  into the profile name and its URI (fragment for URL-shaped links, `ps` for VMess). The full
+  English country name is preferred, the ISO code is the fallback, sequences repeat per country,
+  and no ping is ever embedded, so a re-run cannot leave a stale latency in the title.
+  **Copy Working** copies only successful links and
+  **Create Group** persists them into the named group, carrying each
+  row's resolved `country_code` into the saved profile. The raw box is capped at 120 px with its
   own scrollbar and collapses after a successful parse (**Show Input** restores it). The results
-  table shows country, name, host:port, protocol, and a color-coded ping, with a per-row remove
-  action; it is capped at 260 px and uses virtual `show_rows`, so 500+ entries stay smooth. Header
-  and rows share fixed column widths and padding, zebra fills, and one separator per row. Invalid
-  lines collapse into one clickable count bar instead of a tall error block. Names are reduced to
-  printable ASCII so flag emojis and decorative symbols never render as replacement boxes. Parsed
+  table is one strict single-line grid: `#` 32 px muted monospace, `COUNTRY` 138 px
+  with an 18x12 painted vector flag plus `FI · Finland`, `NAME` flexible with a 140 px minimum,
+  `HOST:PORT` 165 px muted monospace, `PROTO` 68 px with a centred protocol pill, `PING`
+  72 px right-aligned and colour-coded, and a trailing 26 px centred `×` remove button
+  separated from `PING`. All cells are `Align::Center` inside a fixed 34 px row, so header and
+  body align pixel-for-pixel; zebra fills, 8 px padding, rounded corners, one separator per row,
+  and hover tooltips for truncated names, endpoints, and dead-probe reasons. The table is capped
+  at 260 px and uses virtual `show_rows`, so 500+ entries stay smooth. Invalid lines collapse
+  into one clickable count bar that reports the exact total while retaining at most the first 200
+  messages, so a paste of 10,000 malformed lines cannot bloat memory or freeze text layout.
+  Flags are painted by a zero-dependency `paint_country_flag(ui, rect, code)` helper with
+  rounded corners and a 1 px border: bespoke vector layouts for Nordic crosses, horizontal and
+  vertical tricolors/bicolors, crosses, circles, cantons, and stars, and a deterministic
+  two-tone fallback for any other ISO alpha-2 code. Names are reduced to printable ASCII so
+  decorative symbols never render as replacement boxes. Parsed
   rows show `—` for country and `—` for ping until **Test All** starts; the probe then shows
   `...` per row before settling on a millisecond value or `Dead`. After a successful probe, the
   same tunnel fetches `http://1.1.1.1/cdn-cgi/trace` (3.5-second deadline) so the row shows the true

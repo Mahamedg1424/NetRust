@@ -5,7 +5,8 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::time::Duration;
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, Frame, Layout, Margin, Response, RichText, Stroke, Ui, vec2,
+    self, Align, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect, Response, RichText,
+    Stroke, Ui, vec2,
 };
 
 use crate::core::bulk_tester::{
@@ -16,10 +17,11 @@ use crate::models::{
 };
 use crate::ui::{
     ACCENT, ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, ARROW_DOWN, ARROW_UP, BORDER, CARD_ALT,
-    CLIPBOARD_TEXT, COPY, CYAN, FAINT, FOLDER, GLOBE, GREEN, INPUT, LIGHTNING, MAGNIFYING_GLASS,
-    MUTED, RED, SHIELD_CHECK, TERMINAL, TERMINAL_WINDOW, TEXT, TRASH, WARNING, WRENCH, X, card,
-    chip, field_label, icon_text, page_heading_with_icon, persist_settings, secondary_button,
-    text_input, tun_privilege_hint, tun_privilege_label,
+    CLIPBOARD_TEXT, COPY, CYAN, FAINT, FLAG_HEIGHT, FLAG_WIDTH, FOLDER, GLOBE, GREEN, INPUT,
+    LIGHTNING, MAGNIFYING_GLASS, MUTED, RED, SHIELD_CHECK, TERMINAL, TERMINAL_WINDOW, TEXT, TRASH,
+    WARNING, WRENCH, X, card, chip, field_label, icon_text, page_heading_with_icon,
+    paint_country_flag, persist_settings, secondary_button, text_input, tun_privilege_hint,
+    tun_privilege_label,
 };
 
 pub(crate) fn show(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
@@ -575,7 +577,10 @@ pub(crate) struct BulkToolsUi {
     max_ping_ms: u32,
     group: String,
     entries: Vec<BulkEntry>,
+    /// First `bulk_tester::MAX_BULK_ERROR_DETAILS` diagnostics.
     errors: Vec<String>,
+    /// Exact invalid-line count, including diagnostics beyond the retained cap.
+    errors_total: usize,
     show_errors: bool,
     skipped: usize,
     duplicates: usize,
@@ -599,6 +604,7 @@ impl Default for BulkToolsUi {
             group: String::from("Tested"),
             entries: Vec::new(),
             errors: Vec::new(),
+            errors_total: 0,
             show_errors: false,
             skipped: 0,
             duplicates: 0,
@@ -630,6 +636,7 @@ impl BulkToolsUi {
         if self.input.trim().is_empty() {
             self.entries.clear();
             self.errors.clear();
+            self.errors_total = 0;
             self.skipped = 0;
             self.duplicates = 0;
             self.status = Some(String::from("Paste at least one proxy link first."));
@@ -639,6 +646,7 @@ impl BulkToolsUi {
         let report = bulk_tester::parse_bulk_links(&self.input, self.deduplicate);
         self.entries = report.entries;
         self.errors = report.errors.iter().map(|error| error.describe()).collect();
+        self.errors_total = report.error_count;
         self.skipped = report.skipped;
         self.duplicates = report.duplicates;
         let mut status = format!("Parsed {} server(s)", self.entries.len());
@@ -651,7 +659,7 @@ impl BulkToolsUi {
         if !self.errors.is_empty() {
             let _ = std::fmt::Write::write_fmt(
                 &mut status,
-                format_args!("; {} invalid line(s)", self.errors.len()),
+                format_args!("; {} invalid line(s)", self.errors_total),
             );
         }
         self.status = Some(status);
@@ -665,6 +673,7 @@ impl BulkToolsUi {
             entry.status = ProbeStatus::Pending;
             entry.country_code.clear();
             entry.country.clear();
+            entry.profile.country_code = None;
             entry.exit_ip = None;
         }
         // Country resolution is part of each successful probe: parsed rows stay
@@ -691,7 +700,9 @@ impl BulkToolsUi {
         }
     }
 
-    fn poll(&mut self) {
+    /// Drain worker events even when another page is visible, so the bounded
+    /// worker queue keeps moving instead of stalling the probe batch.
+    pub(crate) fn poll(&mut self) {
         if let Some(receiver) = self.test_events.take() {
             let mut keep = true;
             for _ in 0..512 {
@@ -720,8 +731,9 @@ impl BulkToolsUi {
                         if let Some(entry) = self.entries.get_mut(index) {
                             entry.status = status;
                             if let Some(country) = country {
-                                entry.country_code = country.code;
+                                entry.country_code = country.code.clone();
                                 entry.country = country.country;
+                                entry.profile.country_code = Some(country.code);
                             }
                             entry.exit_ip = exit_ip;
                         }
@@ -756,7 +768,7 @@ impl BulkToolsUi {
         }
     }
 
-    fn is_busy(&self) -> bool {
+    pub(crate) fn is_busy(&self) -> bool {
         self.testing
     }
 
@@ -971,8 +983,13 @@ fn bulk_tester_card(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
         }
         if !bulk.errors.is_empty() {
             ui.add_space(6.0);
-            let count = bulk.errors.len();
-            let label = format!("{count} invalid line(s) — click to show/hide details");
+            let count = bulk.errors_total;
+            let shown = bulk.errors.len();
+            let label = if shown < count {
+                format!("{count} invalid line(s) — showing first {shown}, click to show/hide")
+            } else {
+                format!("{count} invalid line(s) — click to show/hide details")
+            };
             let width = ui.available_width();
             let bar = ui.add_sized(
                 vec2(width, 24.0),
@@ -1190,23 +1207,20 @@ fn bulk_tester_card(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
                         .show_rows(ui, BULK_ROW_HEIGHT, total, |ui, row_range| {
                             for index in row_range {
                                 let entry = &bulk.entries[index];
-                                let fill =
-                                    (index % 2 == 1).then_some(CARD_ALT.gamma_multiply(0.45));
+                                let fill = Some(if index % 2 == 1 {
+                                    CARD_ALT.gamma_multiply(0.55)
+                                } else {
+                                    CARD_ALT.gamma_multiply(0.22)
+                                });
                                 bulk_table_row(ui, BULK_ROW_HEIGHT, fill, |row, name_width| {
                                     bulk_text_cell(
                                         row,
                                         BULK_COL_INDEX,
                                         &(index + 1).to_string(),
                                         MUTED,
-                                        false,
+                                        true,
                                     );
-                                    bulk_text_cell(
-                                        row,
-                                        BULK_COL_COUNTRY,
-                                        &country_label(entry),
-                                        MUTED,
-                                        false,
-                                    );
+                                    bulk_country_cell(row, BULK_COL_COUNTRY, entry);
                                     let name = sanitized_entry_name(entry);
                                     bulk_text_cell(row, name_width, &name, TEXT, false);
                                     bulk_text_cell(
@@ -1216,53 +1230,17 @@ fn bulk_tester_card(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
                                         FAINT,
                                         true,
                                     );
-                                    bulk_exact_cell(
+                                    bulk_proto_badge(
                                         row,
                                         BULK_COL_PROTO,
-                                        BULK_ROW_HEIGHT,
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            Frame::new()
-                                                .fill(CYAN.gamma_multiply(0.10))
-                                                .corner_radius(CornerRadius::same(4))
-                                                .inner_margin(Margin::symmetric(5, 1))
-                                                .show(ui, |ui| {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(
-                                                                entry.profile.protocol.label(),
-                                                            )
-                                                            .size(9.0)
-                                                            .strong()
-                                                            .color(CYAN),
-                                                        )
-                                                        .truncate(),
-                                                    );
-                                                });
-                                        },
+                                        &entry.profile.protocol.label().to_ascii_uppercase(),
                                     );
                                     let (text, color) = ping_style(&entry.status);
                                     let cell = bulk_ping_cell(row, BULK_COL_PING, &text, color);
                                     if let ProbeStatus::Dead(reason) = &entry.status {
                                         let _ = cell.on_hover_text(reason);
                                     }
-                                    let clicked = bulk_exact_cell(
-                                        row,
-                                        BULK_COL_REMOVE,
-                                        20.0,
-                                        Layout::left_to_right(Align::Center),
-                                        |ui| {
-                                            ui.add_enabled(
-                                                !bulk.testing,
-                                                egui::Button::new(
-                                                    RichText::new("×").size(14.0).color(FAINT),
-                                                )
-                                                .frame(false),
-                                            )
-                                        },
-                                    )
-                                    .clicked();
-                                    if clicked {
+                                    if bulk_remove_cell(row, BULK_COL_REMOVE, !bulk.testing) {
                                         remove = Some(index);
                                     }
                                 });
@@ -1301,17 +1279,17 @@ fn bulk_action(ui: &mut Ui, label: impl Into<String>, accent: bool, enabled: boo
     )
 }
 
-const BULK_HEADER_HEIGHT: f32 = 22.0;
-const BULK_ROW_HEIGHT: f32 = 28.0;
-const BULK_ROW_PAD: f32 = 6.0;
-const BULK_COLUMN_GAP: f32 = 3.0;
-const BULK_COL_INDEX: f32 = 24.0;
-const BULK_COL_COUNTRY: f32 = 76.0;
-const BULK_COL_NAME_MIN: f32 = 84.0;
-const BULK_COL_HOST: f32 = 104.0;
-const BULK_COL_PROTO: f32 = 54.0;
-const BULK_COL_PING: f32 = 50.0;
-const BULK_COL_REMOVE: f32 = 22.0;
+const BULK_HEADER_HEIGHT: f32 = 26.0;
+const BULK_ROW_HEIGHT: f32 = 34.0;
+const BULK_ROW_PAD: f32 = 8.0;
+const BULK_COLUMN_GAP: f32 = 8.0;
+const BULK_COL_INDEX: f32 = 32.0;
+const BULK_COL_COUNTRY: f32 = 138.0;
+const BULK_COL_NAME_MIN: f32 = 140.0;
+const BULK_COL_HOST: f32 = 165.0;
+const BULK_COL_PROTO: f32 = 68.0;
+const BULK_COL_PING: f32 = 72.0;
+const BULK_COL_REMOVE: f32 = 26.0;
 const BULK_FIXED_COLUMNS: f32 = BULK_COL_INDEX
     + BULK_COL_COUNTRY
     + BULK_COL_HOST
@@ -1333,7 +1311,7 @@ fn bulk_table_row<R>(
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
     if let Some(fill) = fill {
-        ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
+        ui.painter().rect_filled(rect, CornerRadius::same(3), fill);
     }
     ui.painter().hline(
         rect.x_range(),
@@ -1415,6 +1393,65 @@ fn bulk_ping_cell(ui: &mut Ui, width: f32, text: &str, color: Color32) -> Respon
             )
         },
     )
+}
+
+/// Country cell: a painted vector flag followed by `FI · Finland`.
+fn bulk_country_cell(ui: &mut Ui, width: f32, entry: &BulkEntry) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, BULK_ROW_HEIGHT), egui::Sense::hover());
+    let mut cell = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    if !entry.country_code.trim().is_empty() {
+        let (flag_rect, _) =
+            cell.allocate_exact_size(vec2(FLAG_WIDTH, FLAG_HEIGHT), egui::Sense::hover());
+        paint_country_flag(&cell, flag_rect, &entry.country_code);
+        cell.add_space(5.0);
+    }
+    let text = country_label(entry);
+    let _ = cell
+        .add(egui::Label::new(RichText::new(text.as_str()).size(10.5).color(MUTED)).truncate())
+        .on_hover_text(text);
+}
+
+/// Fixed-width protocol pill, painted so its width cannot depend on the label
+/// and the header/body grids stay identical.
+fn bulk_proto_badge(ui: &mut Ui, width: f32, label: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, BULK_ROW_HEIGHT), egui::Sense::hover());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), FontId::proportional(9.0), CYAN);
+    let pill = Rect::from_center_size(
+        rect.center(),
+        vec2((galley.size().x + 12.0).min(width), 17.0),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(pill, CornerRadius::same(4), CYAN.gamma_multiply(0.10));
+    painter.galley(pill.center() - galley.size() / 2.0, galley, CYAN);
+}
+
+/// Dedicated trailing remove column, separated from PING by a fixed gutter.
+fn bulk_remove_cell(ui: &mut Ui, width: f32, enabled: bool) -> bool {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, BULK_ROW_HEIGHT), egui::Sense::hover());
+    let button_rect = Rect::from_center_size(rect.center(), vec2(20.0, 20.0));
+    if enabled && ui.rect_contains_pointer(button_rect) {
+        ui.painter()
+            .rect_filled(button_rect, CornerRadius::same(4), RED.gamma_multiply(0.14));
+    }
+    let mut cell = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(button_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    cell.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new("×").size(14.0).color(FAINT))
+            .frame(false)
+            .min_size(vec2(20.0, 20.0)),
+    )
+    .on_hover_text("Remove server")
+    .clicked()
 }
 
 fn country_label(entry: &BulkEntry) -> String {
@@ -1554,13 +1591,20 @@ mod tests {
 
     #[test]
     fn bulk_columns_fit_the_minimum_content_pane() {
-        // 508 px page minus card/frame padding and the solid scrollbar gutter.
-        const MIN_ROW_INNER: f32 = 438.0;
+        // 1000 px minimum window - 200 px nav rail - 32 px page margins -
+        // 28 px card padding - 16 px results-frame margins - 10 px solid
+        // scrollbar gutter - 16 px row padding.
+        const MIN_ROW_INNER: f32 = 698.0;
         let needed = BULK_FIXED_COLUMNS + BULK_COLUMN_GAP * 6.0 + BULK_COL_NAME_MIN;
         assert!(
             needed <= MIN_ROW_INNER,
             "columns need {needed} px of {MIN_ROW_INNER}"
         );
+        assert_eq!(BULK_ROW_HEIGHT, 34.0);
+        assert_eq!(BULK_COL_COUNTRY, 138.0);
+        assert_eq!(BULK_COL_HOST, 165.0);
+        assert_eq!(BULK_COL_PING, 72.0);
+        assert_eq!(BULK_COL_REMOVE, 26.0);
     }
 
     #[test]

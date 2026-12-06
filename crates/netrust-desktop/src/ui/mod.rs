@@ -25,12 +25,14 @@ pub use egui_phosphor::regular::{
     CLIPBOARD_TEXT, COPY, FOLDER, GEAR, GLOBE, HOUSE, LIGHTNING, MAGNIFYING_GLASS, PLUS, POWER,
     QR_CODE, SHIELD_CHECK, SIGNPOST, TERMINAL_WINDOW, TRASH, WARNING, WRENCH, X,
 };
+pub use flags::{FLAG_HEIGHT, FLAG_WIDTH, paint_country_flag};
 
 use crate::core::system_proxy::{SystemProxyAction, SystemProxyController, SystemProxyEvent};
 use crate::core::xray_engine::{EngineEvent, EngineHandle};
 use crate::models::{AppState, ConnectionStatus, LogLevel, Page, Protocol, ToastKind};
 
 pub mod dashboard;
+pub mod flags;
 pub mod icon;
 pub mod logs;
 pub mod profiles;
@@ -693,6 +695,7 @@ impl eframe::App for NetrustApp {
             self.last_page = self.state.page;
         }
         self.drain_engine_events(&ctx);
+        self.bulk_tools.poll();
         self.state.tick();
         self.dispatch_pending();
         self.consume_clipboard_paste(&ctx);
@@ -773,7 +776,7 @@ impl eframe::App for NetrustApp {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
 
-        if self.state.is_busy() {
+        if self.state.is_busy() || self.bulk_tools.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
         if let Some(toast) = &self.state.toast {

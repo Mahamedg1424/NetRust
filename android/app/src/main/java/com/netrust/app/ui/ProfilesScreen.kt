@@ -1439,8 +1439,9 @@ private fun ProfileCard(
             // Identity row: the name keeps the remaining width so the ACTIVE
             // pill stays on one line, and the subtitle sits directly below it.
             Row(verticalAlignment = Alignment.CenterVertically) {
+                val flag = countryFlagEmoji(profile.countryCode)
                 Text(
-                    text = profile.name,
+                    text = if (flag.isEmpty()) profile.name else "$flag ${profile.name}",
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
