@@ -471,7 +471,8 @@ required even if names evolve.
 | `transport` for Slipstream | `quic` (serialized `"quic"`, badge `QUIC`). Slipstream and Slipstream + SSH always normalize to `transport = quic`, `security = none`, and `allow_insecure = true` (the QUIC handshake owns TLS internally); legacy `profiles.json` rows saved as `Transport::Tcp` / `Security::Tls` migrate on load, and the editor shows the transport locked (`quic`, or `quic + ssh`) with `none` security and no separate SNI/ALPN/fingerprint/REALITY fields. |
 | `slipstream_socks_username`, `slipstream_socks_password` | Optional upstream SOCKS5 credentials for the Slipstream tunnel: when the username is non-empty, an RFC 1928/1929 greeting, username/password auth, and `CONNECT` handshake run inside the opened QUIC stream before it is handed to the proxy/TUN layer. |
 | `slipstream_disable_gso` | Disable UDP segmentation offload (`-gso`, default `true`), applied through `TransportConfig::enable_segmentation_offload(!disable_gso)`. |
-| `slipstream_domain`, `slipstream_resolvers`, `slipstream_congestion`, `slipstream_keep_alive_ms`, `slipstream_authoritative`, `slipstream_cert_pin` | Slipstream (DNS-over-QUIC) settings: authoritative tunnel domain, resolver `ip:port` list (empty means dial `address:port` directly), `bbr`/`cubic`, keep-alive in ms (`100..=10000`), direct-UDP authoritative mode, and an optional certificate/SPKI pin. All are `#[serde(default)]`, so existing `profiles.json` files keep loading. |
+| `slipstream_domain`, `slipstream_resolvers`, `slipstream_congestion`, `slipstream_keep_alive_ms`, `slipstream_authoritative`, `slipstream_cert_pin` | Slipstream (DNS-over-QUIC) settings: authoritative tunnel domain, resolver `ip:port` list (empty means dial `address:port` directly), `bbr`/`cubic`, keep-alive in ms (`10..=10000`), direct-UDP authoritative mode, and an optional certificate/SPKI pin. All are `#[serde(default)]`, so existing `profiles.json` files keep loading. |
+| `mtu` | Optional Slipstream QUIC MTU (`512..=1400`), `#[serde(default)]` so older files load with `None`. `None` selects the 1200-byte runtime default; the transport caps the effective value at the largest datagram one DNS QNAME can carry for the tunnel domain, because each QUIC datagram must fit a single query. Invalid values are rejected by `SlipstreamConfig::from_profile` and the editor. |
 | `ssh_username`, `ssh_password` | SSH login name and password. Empty `ssh_username` falls back to `username` on old files. |
 | `ssh_private_key_path`, `ssh_key_passphrase` | OpenSSH/PEM key and optional passphrase; used instead of the password when the path is set. |
 | `transport` | TCP, WebSocket, gRPC, or HTTP/2 as supported by the engine. |
@@ -841,8 +842,7 @@ a round-trippable profile.
 | `trojan://` | URL with password user info and query parameters | TLS is mandatory (the adapter always performs a TLS handshake); SNI, ALPN, `tcp`, and insecure override only when explicit. |
 | `ss://` | `ss://base64(method:password)@host:port#name`, `ss://method:password@host:port#name`, or legacy `ss://base64(method:password@host:port)#name` | AEAD methods only (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`, `xchacha20-ietf-poly1305`, `2022-blake3-*`); the method is stored in `username`, the password in `credential`, and SIP003 `plugin=` parameters are rejected. |
 | `mux query` | `mux=1&mux_concurrency=8` on any query-bearing scheme, or `mux`/`mux_concurrency` in the VMess JSON | Round-trips through `export_uri`; omitted while mux is disabled. |
-| `slipstream://` | `slipstream://[user@]host:port?domain=...&resolvers=...&cc=bbr|cubic|dcubic&sni=...&alpn=...&insecure=1&keepalive=400&socks_user=...&socks_pass=...&gso=0#name` | Optional `user` is the auth token (`credential`). Query keys: `domain`, `resolvers` (comma separated), `cc` (`bbr`/`cubic`), `sni`, `alpn`, `insecure`, `keepalive` (ms), `auth`/`token`, `pin`, `authoritative`.
-| `slipstream+ssh://` | `slipstream+ssh://sshuser[:password]@host:53?domain=...&...` | The QUIC+TLS outer tunnel carries an inner SSH session; the inner SSH port is fixed at `22` until the transport lands and can carry a configurable endpoint.
+| `slipstream://` | `slipstream://[user@]host:port?domain=...&resolvers=...&cc=bbr|cubic|dcubic&mtu=1300&sni=...&alpn=...&insecure=1&keepalive=400&socks_user=...&socks_pass=...&gso=0#name` | Optional `user` is the auth token (`credential`). Query keys: `domain`, `resolvers` (comma separated), `cc` (`bbr`/`cubic`), `mtu` (`512..=1400`, exported when set), `sni`, `alpn`, `insecure`, `keepalive` (ms), `auth`/`token`, `pin`, `authoritative`. | `slipstream+ssh://` | `slipstream+ssh://sshuser[:password]@host:53?domain=...&...` | The QUIC+TLS outer tunnel carries an inner SSH session; the inner SSH port is fixed at `22` until the transport lands and can carry a configurable endpoint.
 | `ssh://` | `ssh://user:password@host:port` or `ssh://user@host:port` | Imports an SSH outbound profile. The password is persisted with the profile; a private key path and optional passphrase are entered in the profile editor. |
 
 Unsupported schemes fail with `UnsupportedScheme`. Unknown query keys may be ignored with a
@@ -1272,7 +1272,11 @@ A password is never passed in argv or written to a log.
   Datagram bytes are Base32 (`A-Z2-7`, no padding) split into **57-character** labels (upstream
   `dotify`) followed by the tunnel domain. Responses are decoded back into raw datagrams. The MTU
   is computed with upstream's exact formula `((240 - domain_len) / 1.6)` (≈141 bytes for
-  `t.example.com`, ≈136 for `ms.khartoshtop.qzz.io`). The vendored `quinn-proto` (below) removes the 1200-byte
+  `t.example.com`, ≈136 for `ms.khartoshtop.qzz.io`). A profile `mtu` (`512..=1400`, `None` means the
+  1200-byte client default) is passed to `slipstream-client`, which caps it at this computed framing
+  budget: a larger MTU would make the DNS encoder reject every packet. A tunnel domain that leaves
+  fewer than 129 bytes per query (picoquic's enforced Initial floor) is rejected with a clear
+  configuration error instead of starting a tunnel that cannot pass its handshake. The vendored `quinn-proto` (below) removes the 1200-byte
   Initial floor for sessions that explicitly configure a small `initial_mtu`/`min_mtu`, so the
   handshake fits the same single-query budget.
 - **ALPN / polling / streams:** ALPN is exactly `picoquic_sample`. While a tunnel is being
@@ -1342,30 +1346,38 @@ A password is never passed in argv or written to a log.
   stack as SlipNet; `slipstream-core` supplies the `HostPort`/`AddressFamily`/`ResolverSpec` types
   used to map the profile's resolvers. The Windows build compiles the same crates for
   `x86_64-pc-windows-gnu` against a MinGW-built shared OpenSSL.
-- **Daemon shape.** Upstream exposes only `run_client(&ClientConfig<'_>)`, which binds its own TCP
-  listener and opens one QUIC stream per accepted connection. `SlipstreamConnector`
-  therefore starts it once per profile on a dedicated `netrust-slipstream` thread with a
-  current-thread Tokio runtime, listening on an ephemeral `127.0.0.1` port obtained by binding and
-  dropping a `TcpListener`. `connect()` dials that loopback listener, runs the RFC 1928/1929
-  SOCKS5 greeting, optional username/password auth, and `CONNECT` (profile `socks_user`/
-  `socks_pass`) over the resulting stream, and hands the stream to the proxy or TUN layer. The
-  server dials the target it was configured with, so no destination header is added, and no child
-  process is started. The local client never parses SOCKS5: it relays raw bytes, and only the
-  server-side target can accept or reject the RFC 1929 credentials.
-- **Shutdown and rollback.** `UpstreamTunnel::Drop` sets the `AtomicBool` the daemon polls through
-  `ClientConfig::shutdown`, so dropping the connector stops the tunnel instead of leaving a
-  loopback listener behind. Upstream only honored that flag on Android, so the vendored client now
-  reads it on every platform. Startup waits at most 2 s for the listener; if it never appears the
-  flag is set and one sanitized `ConnectError` is reported.
+- **Daemon shape (worker pool).** Upstream exposes only `run_client(&ClientConfig<'_>)`, which binds
+  its own TCP listener and opens one QUIC stream per accepted connection. `SlipstreamConnector`
+  therefore starts one independent daemon per unique resolver (at most six), each on its own
+  dedicated `netrust-slipstream-<port>` thread with a current-thread Tokio runtime and its own
+  ephemeral `127.0.0.1` port obtained by binding and dropping a `TcpListener`. Every worker's
+  `ClientConfig::resolvers` contains exactly its assigned resolver, so each resolver gets a
+  separate picoquic connection and congestion window instead of sharing one across all resolvers
+  (which reordered packets across paths and capped aggregate throughput). `connect()` round-robins
+  outbound dials across the pool, runs the RFC 1928/1929 SOCKS5 greeting, optional username/password
+  auth, and `CONNECT` (profile `socks_user`/`socks_pass`) over the chosen worker's stream, and hands
+  the stream to the proxy or TUN layer. An unhealthy worker (daemon between restarts) is skipped
+  while siblings are available; a failed dial fails over to the next worker in rotation, and only a
+  rejected SOCKS5 handshake is reported without failover. The server dials the target it was
+  configured with, so no destination header is added, and no child process is started. The local
+  client never parses SOCKS5: it relays raw bytes, and only the server-side target can accept or
+  reject the RFC 1929 credentials.
+- **Shutdown and rollback.** `UpstreamTunnelPool::Drop` sets every worker's `AtomicBool` that the
+  daemon polls through `ClientConfig::shutdown`, so dropping the connector stops every worker
+  instead of leaving loopback listeners behind. Upstream only honored that flag on Android, so the
+  vendored client now reads it on every platform. Startup waits at most 2 s per worker for its
+  listener; a worker that never binds is shut down and skipped, and only a pool with no live worker
+  reports one sanitized `ConnectError` (stopping the connector also stops the skipped threads).
 - **Engine logs.** The engine thread installs a `tracing` subscriber scoped to itself
   (`tracing::subscriber::with_default`, a `tracing_subscriber` registry with a small layer) that
   forwards `slipstream*` and `picoquic*` INFO/WARN/ERROR events to the profile's `LogSink`, prefixed
   with the target, so resolver selection, connection state, and every per-stream reset reason appear
   in the Logs page. Events from other crates and DEBUG chatter are filtered out. picoquic's C logger
   is not wired to `tracing`, so its internal packet traces stay unavailable.
-- **Resilience.** One `run_client` run owns the listener, so the engine thread wraps each run in
-  `catch_unwind`, reports every `Err` or panic through the profile's UI log sink, and starts a new
-  run on the same port after a 1 s pause until shutdown is requested. Per-datagram failures inside
+- **Resilience.** Each worker's `run_client` run owns its listener, so its engine thread wraps the
+  run in `catch_unwind`, reports every `Err` or panic through the profile's UI log sink, clears its
+  health flag, and starts a new run on the same port after a 1 s pause until shutdown is requested;
+  the other workers keep serving traffic in the meantime. Per-datagram failures inside
   the vendored client (`picoquic_incoming_packet_ex` or `picoquic_prepare_(next_)packet_ex`
   returning negative on a closing connection or a dead path) are logged and dropped instead of
   ending the daemon. Startup waits for the listener by reading the kernel socket table rather than

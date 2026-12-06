@@ -1088,6 +1088,31 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                             );
                         });
                         ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            field_label(ui, "MTU");
+                            let mut mtu = editor
+                                .profile
+                                .mtu
+                                .unwrap_or(crate::models::DEFAULT_SLIPSTREAM_MTU);
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut mtu)
+                                        .range(
+                                            crate::models::MIN_SLIPSTREAM_MTU
+                                                ..=crate::models::MAX_SLIPSTREAM_MTU,
+                                        )
+                                        .speed(10.0),
+                                )
+                                .changed()
+                            {
+                                editor.profile.mtu = Some(mtu);
+                            }
+                            let mut automatic = editor.profile.mtu.is_none();
+                            if ui.checkbox(&mut automatic, "Auto").changed() {
+                                editor.profile.mtu = if automatic { None } else { Some(mtu) };
+                            }
+                        });
+                        ui.add_space(6.0);
                         field_label(ui, "CERTIFICATE / SPKI PIN (OPTIONAL)");
                         text_input(
                             ui,
@@ -1495,6 +1520,16 @@ fn validate_editor(editor: &mut ProfileEditor) -> Result<Profile, String> {
             crate::models::MIN_SLIPSTREAM_KEEP_ALIVE_MS,
             crate::models::MAX_SLIPSTREAM_KEEP_ALIVE_MS,
         );
+        if let Some(mtu) = profile.mtu
+            && !(crate::models::MIN_SLIPSTREAM_MTU..=crate::models::MAX_SLIPSTREAM_MTU)
+                .contains(&mtu)
+        {
+            return Err(format!(
+                "Slipstream MTU must be between {} and {}",
+                crate::models::MIN_SLIPSTREAM_MTU,
+                crate::models::MAX_SLIPSTREAM_MTU
+            ));
+        }
         // Slipstream owns its QUIC/TLS handshake; the model stays quic + none.
         profile.normalize_slipstream();
     }

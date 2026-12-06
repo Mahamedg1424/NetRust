@@ -196,6 +196,7 @@ fn main() {
         tcp_listen_port,
         resolvers: &resolvers,
         congestion_control: congestion_control.as_deref(),
+        mtu: None,
         gso: args.gso,
         domain: &domain,
         cert: cert.as_deref(),

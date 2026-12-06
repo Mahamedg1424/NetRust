@@ -542,12 +542,17 @@ fn run_client_thread(
             domain: &domain,
             cert: None, // TODO: Support certificate pinning from Android
             congestion_control: congestion_control.as_deref(),
+            mtu: None,
             gso,
             keep_alive_interval,
             debug_poll,
             debug_streams,
             idle_poll_interval_ms,
             idle_timeout_ms,
+            // Android shutdown is driven by the module's global flag; TUN
+            // physical-interface binding is a desktop-only option.
+            physical_bind_ipv4: None,
+            shutdown: None,
         };
 
         // Build tokio runtime

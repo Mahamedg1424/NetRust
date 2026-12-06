@@ -299,15 +299,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        for dir in openssl_search_dirs {
+        for dir in &openssl_search_dirs {
             println!("cargo:rustc-link-search=native={}", dir.display());
         }
+        let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+        let (ssl_lib, crypto_lib) = openssl_link_lib_names(
+            &target_env,
+            openssl_ssl_lib.as_deref(),
+            openssl_crypto_lib.as_deref(),
+            &openssl_search_dirs,
+        );
         if cfg!(feature = "openssl-static") {
-            println!("cargo:rustc-link-lib=static=ssl");
-            println!("cargo:rustc-link-lib=static=crypto");
+            println!("cargo:rustc-link-lib=static={ssl_lib}");
+            println!("cargo:rustc-link-lib=static={crypto_lib}");
         } else {
-            println!("cargo:rustc-link-lib=dylib=ssl");
-            println!("cargo:rustc-link-lib=dylib=crypto");
+            println!("cargo:rustc-link-lib=dylib={ssl_lib}");
+            println!("cargo:rustc-link-lib=dylib={crypto_lib}");
         }
     }
 
@@ -326,6 +333,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Resolve the library names rustc should link for OpenSSL.
+///
+/// Unix keeps the plain `ssl`/`crypto` names. MSVC toolchains need the actual
+/// file stem: vcpkg and OpenSSL 1.1+ ship `libssl.lib`/`libcrypto.lib`, while a
+/// bare `ssl` makes the linker look for a non-existent `ssl.lib` (LNK1181).
+fn openssl_link_lib_names(
+    target_env: &str,
+    explicit_ssl: Option<&Path>,
+    explicit_crypto: Option<&Path>,
+    search_dirs: &[PathBuf],
+) -> (String, String) {
+    if !target_env.eq_ignore_ascii_case("msvc") {
+        return (String::from("ssl"), String::from("crypto"));
+    }
+    // OPENSSL_SSL_LIBRARY/OPENSSL_CRYPTO_LIBRARY may point straight at the files;
+    // rustc wants the stem rather than the file name.
+    if let (Some(ssl), Some(crypto)) = (explicit_ssl, explicit_crypto) {
+        if let (Some(ssl), Some(crypto)) = (ssl.file_stem(), crypto.file_stem()) {
+            return (
+                ssl.to_string_lossy().into_owned(),
+                crypto.to_string_lossy().into_owned(),
+            );
+        }
+    }
+    // Resolve each library independently: a vcpkg tree may ship `ssl.lib` next
+    // to `libcrypto.lib`, and picking a single prefix for both would turn the
+    // remaining file into another LNK1181.
+    let ssl = if search_dirs.iter().any(|dir| dir.join("ssl.lib").is_file()) {
+        "ssl"
+    } else {
+        "libssl"
+    };
+    let crypto = if search_dirs
+        .iter()
+        .any(|dir| dir.join("crypto.lib").is_file())
+    {
+        "crypto"
+    } else {
+        "libcrypto"
+    };
+    (String::from(ssl), String::from(crypto))
+}
+
 fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
     if !dirs.iter().any(|existing| existing == &dir) {
         dirs.push(dir);
@@ -335,5 +385,71 @@ fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
 fn add_parent_dir(dirs: &mut Vec<PathBuf>, path: &Path) {
     if let Some(parent) = path.parent() {
         push_unique_dir(dirs, parent.to_path_buf());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!(
+            "netrust-slipstream-build-{}-{name}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    fn touch(path: &Path) {
+        fs::write(path, b"test").expect("touch");
+    }
+
+    #[test]
+    fn non_msvc_keeps_plain_openssl_names() {
+        assert_eq!(
+            openssl_link_lib_names("gnu", None, None, &[]),
+            (String::from("ssl"), String::from("crypto"))
+        );
+    }
+
+    #[test]
+    fn msvc_uses_prefixed_names_without_ssl_lib() {
+        let dir = scratch_dir("prefixed");
+        touch(&dir.join("libssl.lib"));
+        touch(&dir.join("libcrypto.lib"));
+        assert_eq!(
+            openssl_link_lib_names("msvc", None, None, &[dir.clone()]),
+            (String::from("libssl"), String::from("libcrypto"))
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn msvc_keeps_each_plain_name_only_when_its_lib_exists() {
+        let dir = scratch_dir("plain");
+        touch(&dir.join("ssl.lib"));
+        touch(&dir.join("libcrypto.lib"));
+        assert_eq!(
+            openssl_link_lib_names("MSVC", None, None, &[dir.clone()]),
+            (String::from("ssl"), String::from("libcrypto")),
+            "each OpenSSL library must resolve independently"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn msvc_uses_explicit_library_file_stems() {
+        assert_eq!(
+            openssl_link_lib_names(
+                "msvc",
+                Some(Path::new("C:/openssl/lib/ssl.lib")),
+                Some(Path::new("C:/openssl/lib/libcrypto.lib")),
+                &[]
+            ),
+            (String::from("ssl"), String::from("libcrypto"))
+        );
     }
 }

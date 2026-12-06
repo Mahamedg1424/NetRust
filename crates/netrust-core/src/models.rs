@@ -1109,6 +1109,12 @@ pub struct Profile {
     /// Disable UDP segmentation offload for the QUIC socket (`-gso`).
     #[serde(default = "default_slipstream_disable_gso")]
     pub slipstream_disable_gso: bool,
+    /// Optional QUIC MTU for the Slipstream tunnel (`512..=1400`). `None` uses
+    /// the 1200-byte runtime default; the transport still caps the effective
+    /// value at the largest datagram one DNS query can carry for the tunnel
+    /// domain, so every QUIC packet keeps fitting a single QNAME.
+    #[serde(default)]
+    pub mtu: Option<u16>,
 }
 
 /// Group shown for profiles that are not assigned to a named group.
@@ -1122,6 +1128,12 @@ pub const DEFAULT_SLIPSTREAM_KEEP_ALIVE_MS: u64 = 50;
 pub const MIN_SLIPSTREAM_KEEP_ALIVE_MS: u64 = 10;
 /// Highest accepted Slipstream keep-alive.
 pub const MAX_SLIPSTREAM_KEEP_ALIVE_MS: u64 = 10_000;
+/// QUIC MTU used when a Slipstream profile does not set `mtu`.
+pub const DEFAULT_SLIPSTREAM_MTU: u16 = 1200;
+/// Lowest accepted Slipstream MTU.
+pub const MIN_SLIPSTREAM_MTU: u16 = 512;
+/// Highest accepted Slipstream MTU.
+pub const MAX_SLIPSTREAM_MTU: u16 = 1400;
 
 fn default_slipstream_congestion() -> String {
     String::from(DEFAULT_SLIPSTREAM_CONGESTION)
@@ -1184,6 +1196,7 @@ impl std::fmt::Debug for Profile {
             .field("slipstream_socks_username", &self.slipstream_socks_username)
             .field("slipstream_socks_password", &Redacted)
             .field("slipstream_disable_gso", &self.slipstream_disable_gso)
+            .field("mtu", &self.mtu)
             .finish()
     }
 }
@@ -1235,6 +1248,7 @@ impl Profile {
             slipstream_socks_username: String::new(),
             slipstream_socks_password: String::new(),
             slipstream_disable_gso: true,
+            mtu: None,
         };
         profile.normalize_slipstream();
         profile

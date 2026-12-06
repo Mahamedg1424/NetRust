@@ -93,6 +93,8 @@ pub fn fits_single_query(domain: &str, datagram: &[u8]) -> bool {
 pub const MAX_LABEL_LEN: usize = 63;
 /// Maximum length of a fully qualified DNS name.
 pub const MAX_NAME_LEN: usize = 253;
+/// Smallest QUIC datagram the upstream picoquic stack can send.
+pub const MIN_DNS_DATAGRAM_MTU: usize = 129;
 /// Bytes of QUIC datagram carried by one DNS query. A 1200-1350 byte QUIC
 /// packet therefore needs about ten chunks; the base64url label expansion plus
 /// the tunnel domain stays under the 253-byte DNS name limit.
@@ -779,6 +781,7 @@ mod tests {
             socks_username: String::new(),
             socks_password: String::new(),
             disable_gso: true,
+            mtu: None,
         };
         let socket = DnsQuicSocket::start(&config, SocketRole::Client).expect("slipstream socket");
         // One DNS query carries one raw QUIC datagram; stay inside the QNAME
@@ -892,6 +895,7 @@ mod tests {
                 socks_username: String::new(),
                 socks_password: String::new(),
                 disable_gso: true,
+                mtu: None,
             };
             DnsQuicSocket::start(&config, SocketRole::Server).expect("server socket")
         };
@@ -1183,6 +1187,7 @@ mod tests {
                     socks_username: String::new(),
                     socks_password: String::new(),
                     disable_gso,
+                    mtu: None,
                 };
                 assert!(
                     transport_config(&config).is_ok(),
@@ -1365,6 +1370,7 @@ mod tests {
             socks_username: String::from("khartosh"),
             socks_password: String::from("king"),
             disable_gso: true,
+            mtu: None,
         };
         let resolvers = [slipstream_ffi::ResolverSpec {
             resolver: slipstream_core::HostPort {
@@ -1415,6 +1421,7 @@ mod tests {
             socks_username: String::new(),
             socks_password: String::new(),
             disable_gso: true,
+            mtu: None,
         };
         let flag = std::sync::atomic::AtomicBool::new(false);
         let resolvers = upstream_resolvers(&base);
@@ -1472,6 +1479,7 @@ mod tests {
             socks_username: String::new(),
             socks_password: String::new(),
             disable_gso: true,
+            mtu: None,
         };
         let resolvers = upstream_resolvers(&config);
         assert_eq!(resolvers.len(), 3);
@@ -1519,6 +1527,7 @@ mod tests {
             socks_username: String::new(),
             socks_password: String::new(),
             disable_gso: true,
+            mtu: None,
         };
         let resolvers = upstream_resolvers(&config);
         assert_eq!(resolvers.len(), 2, "both resolvers must become paths");
@@ -1526,6 +1535,219 @@ mod tests {
         let upstream = upstream_client_config(&config, 34567, &resolvers, &flag);
         assert_eq!(upstream.keep_alive_interval, 10);
         assert_eq!(upstream.resolvers.len(), 2);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn worker_test_config(resolvers: Vec<SocketAddr>) -> SlipstreamConfig {
+        SlipstreamConfig {
+            domain: String::from("t.example.com"),
+            resolvers,
+            server: SocketAddr::from(([1, 1, 1, 1], 53)),
+            server_name: String::from("t.example.com"),
+            alpn: DEFAULT_SLIPSTREAM_ALPN
+                .iter()
+                .map(|v| (*v).to_owned())
+                .collect(),
+            insecure: true,
+            cert_pin: String::new(),
+            congestion: String::from("bbr"),
+            keep_alive: Duration::from_millis(400),
+            authoritative: false,
+            token: String::new(),
+            bind_ip: None,
+            socks_username: String::new(),
+            socks_password: String::new(),
+            disable_gso: true,
+            mtu: None,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn worker_plans_pin_one_resolver_each_and_drop_duplicates() {
+        let config = worker_test_config(vec![
+            SocketAddr::from(([8, 8, 8, 8], 53)),
+            SocketAddr::from(([1, 1, 1, 1], 53)),
+            SocketAddr::from(([8, 8, 8, 8], 53)),
+        ]);
+        let plans = upstream_worker_resolvers(&config);
+        assert_eq!(plans.len(), 2, "duplicate resolvers must not spawn twice");
+        for plan in &plans {
+            assert_eq!(plan.len(), 1, "each worker is pinned to one resolver");
+        }
+        assert_eq!(plans[0][0].resolver.host, "8.8.8.8");
+        assert_eq!(plans[1][0].resolver.host, "1.1.1.1");
+
+        // No resolver list falls back to the authoritative server address.
+        let mut fallback = worker_test_config(Vec::new());
+        fallback.authoritative = true;
+        let plans = upstream_worker_resolvers(&fallback);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0][0].resolver.host, "1.1.1.1");
+        assert_eq!(
+            plans[0][0].mode,
+            slipstream_ffi::ResolverMode::Authoritative
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn worker_plans_cap_at_six_unique_resolvers() {
+        let resolvers = (1..=8)
+            .map(|octet| SocketAddr::from(([10, 0, 0, octet], 53)))
+            .collect();
+        let plans = upstream_worker_resolvers(&worker_test_config(resolvers));
+        assert_eq!(plans.len(), MAX_SLIPSTREAM_WORKERS);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn worker_pool_round_robins_ports_and_fails_over() {
+        let workers = (0..3u16)
+            .map(|index| UpstreamWorker {
+                port: 3000 + index,
+                shutdown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            })
+            .collect();
+        let pool = UpstreamTunnelPool {
+            workers,
+            next: AtomicUsize::new(0),
+        };
+        let selected: Vec<u16> = (0..6)
+            .map(|_| {
+                let order = pool.worker_attempt_order();
+                pool.workers[order[0]].port
+            })
+            .collect();
+        assert_eq!(
+            selected,
+            vec![3000, 3001, 3002, 3000, 3001, 3002],
+            "each dial must advance to the next worker port"
+        );
+
+        // A worker whose daemon is restarting is skipped while siblings are up.
+        pool.workers[1].healthy.store(false, Ordering::Relaxed);
+        let order = pool.worker_attempt_order();
+        assert_eq!(order.len(), 2);
+        assert!(!order.contains(&1));
+
+        // If every worker reports unhealthy, all are still tried in rotation.
+        for worker in &pool.workers {
+            worker.healthy.store(false, Ordering::Relaxed);
+        }
+        let order = pool.worker_attempt_order();
+        assert_eq!(order.len(), pool.workers.len());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn dropping_the_pool_signals_every_worker() {
+        let shutdowns: Vec<Arc<std::sync::atomic::AtomicBool>> = (0..3)
+            .map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)))
+            .collect();
+        let workers = shutdowns
+            .iter()
+            .enumerate()
+            .map(|(index, shutdown)| UpstreamWorker {
+                port: 3000 + index as u16,
+                shutdown: Arc::clone(shutdown),
+                healthy: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            })
+            .collect();
+        let pool = UpstreamTunnelPool {
+            workers,
+            next: AtomicUsize::new(0),
+        };
+        drop(pool);
+        assert!(
+            shutdowns.iter().all(|flag| flag.load(Ordering::Relaxed)),
+            "every worker must receive the shutdown signal"
+        );
+    }
+
+    #[test]
+    fn slipstream_mtu_validates_range_and_propagates() {
+        let mut profile = crate::models::Profile::new(
+            0,
+            crate::models::Protocol::Slipstream,
+            "mtu",
+            "1.1.1.1",
+            53,
+        );
+        profile.slipstream_domain = String::from("t.example.com");
+        for mtu in [
+            crate::models::MIN_SLIPSTREAM_MTU,
+            1300,
+            crate::models::MAX_SLIPSTREAM_MTU,
+        ] {
+            profile.mtu = Some(mtu);
+            let config = SlipstreamConfig::from_profile(&profile, None).expect("valid mtu");
+            assert_eq!(config.mtu, Some(mtu));
+        }
+        for mtu in [
+            crate::models::MIN_SLIPSTREAM_MTU - 1,
+            crate::models::MAX_SLIPSTREAM_MTU + 1,
+        ] {
+            profile.mtu = Some(mtu);
+            assert!(
+                SlipstreamConfig::from_profile(&profile, None).is_err(),
+                "mtu {mtu} must be rejected"
+            );
+        }
+        profile.mtu = None;
+        let config = SlipstreamConfig::from_profile(&profile, None).expect("default mtu");
+        assert_eq!(config.mtu, None);
+    }
+
+    #[test]
+    fn effective_mtu_is_capped_by_the_dns_qname_budget() {
+        let mut profile = crate::models::Profile::new(
+            0,
+            crate::models::Protocol::Slipstream,
+            "mtu cap",
+            "1.1.1.1",
+            53,
+        );
+        profile.slipstream_domain = String::from("ms.khartoshtop.qzz.io");
+        for requested in [Some(512), Some(1400), None] {
+            profile.mtu = requested;
+            let config = SlipstreamConfig::from_profile(&profile, None).expect("valid mtu");
+            assert_eq!(
+                effective_mtu(&config),
+                136,
+                "the QNAME budget must cap requested {requested:?}"
+            );
+        }
+
+        // A domain that leaves less than one minimum QUIC datagram is rejected
+        // instead of silently producing queries the encoder cannot send.
+        profile.slipstream_domain = format!("{}.example.com", "a".repeat(40));
+        profile.mtu = None;
+        let error = SlipstreamConfig::from_profile(&profile, None)
+            .expect_err("a domain without enough QNAME budget must be rejected");
+        assert!(error.contains("too long for DNS framing"), "{error}");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn slipstream_mtu_reaches_the_upstream_client_config() {
+        let mut config = upstream_worker_config_for_mtu_test();
+        config.mtu = Some(1300);
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let upstream = upstream_client_config(&config, 34567, &[], &flag);
+        assert_eq!(upstream.mtu, Some(1300));
+        config.mtu = None;
+        let upstream = upstream_client_config(&config, 34567, &[], &flag);
+        assert_eq!(
+            upstream.mtu, None,
+            "unset MTU stays unset so the client applies its 1200-byte default"
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    fn upstream_worker_config_for_mtu_test() -> SlipstreamConfig {
+        worker_test_config(vec![SocketAddr::from(([8, 8, 8, 8], 53))])
     }
 
     #[test]
@@ -1549,7 +1771,7 @@ mod tests {
 
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -1589,6 +1811,8 @@ pub struct SlipstreamConfig {
     pub socks_username: String,
     pub socks_password: String,
     pub disable_gso: bool,
+    /// Requested QUIC MTU; `None` uses the 1200-byte runtime default.
+    pub mtu: Option<u16>,
 }
 
 impl SlipstreamConfig {
@@ -1598,6 +1822,13 @@ impl SlipstreamConfig {
         bind_ip: Option<std::net::Ipv4Addr>,
     ) -> Result<Self, String> {
         validate_domain(&profile.slipstream_domain).map_err(|error| error.to_string())?;
+        let domain = profile.slipstream_domain.trim().trim_end_matches('.');
+        let qname_mtu = max_datagram_for_domain(domain);
+        if qname_mtu < MIN_DNS_DATAGRAM_MTU {
+            return Err(format!(
+                "Slipstream tunnel domain {domain} is too long for DNS framing: one QNAME carries {qname_mtu} bytes, but {MIN_DNS_DATAGRAM_MTU} are required"
+            ));
+        }
         let server: SocketAddr = format!("{}:{}", profile.address.trim(), profile.port)
             .parse()
             .map_err(|_| {
@@ -1635,6 +1866,19 @@ impl SlipstreamConfig {
         } else {
             alpn
         };
+        let mtu = match profile.mtu {
+            Some(mtu)
+                if !(crate::models::MIN_SLIPSTREAM_MTU..=crate::models::MAX_SLIPSTREAM_MTU)
+                    .contains(&mtu) =>
+            {
+                return Err(format!(
+                    "Slipstream MTU must be between {} and {}",
+                    crate::models::MIN_SLIPSTREAM_MTU,
+                    crate::models::MAX_SLIPSTREAM_MTU
+                ));
+            }
+            mtu => mtu,
+        };
         let congestion = profile.slipstream_congestion.trim().to_ascii_lowercase();
         if !matches!(congestion.as_str(), "bbr" | "cubic" | "dcubic") {
             return Err(String::from(
@@ -1649,11 +1893,7 @@ impl SlipstreamConfig {
             parse_cert_pin(&cert_pin)?;
         }
         Ok(Self {
-            domain: profile
-                .slipstream_domain
-                .trim()
-                .trim_end_matches('.')
-                .to_owned(),
+            domain: domain.to_owned(),
             resolvers,
             server,
             server_name,
@@ -1671,6 +1911,7 @@ impl SlipstreamConfig {
             socks_username: profile.slipstream_socks_username.trim().to_owned(),
             socks_password: profile.slipstream_socks_password.clone(),
             disable_gso: profile.slipstream_disable_gso,
+            mtu,
         })
     }
 
@@ -2126,6 +2367,17 @@ fn quinn_client_config(config: &SlipstreamConfig) -> Result<quinn::ClientConfig,
     Ok(client)
 }
 
+/// Effective QUIC datagram MTU: the requested/default value capped by the
+/// domain's DNS QNAME budget, so every datagram fits one Base32 query.
+fn effective_mtu(config: &SlipstreamConfig) -> u16 {
+    let framing_mtu = max_datagram_for_domain(&config.domain).min(u16::MAX as usize) as u16;
+    let requested = config
+        .mtu
+        .unwrap_or(crate::models::DEFAULT_SLIPSTREAM_MTU)
+        .max(MIN_DNS_DATAGRAM_MTU as u16);
+    requested.min(framing_mtu)
+}
+
 /// Build the QUIC transport settings: keep-alive, idle timeout, congestion
 /// controller, and UDP segmentation offload.
 ///
@@ -2136,8 +2388,9 @@ fn transport_config(config: &SlipstreamConfig) -> Result<quinn::TransportConfig,
     transport.keep_alive_interval(Some(config.keep_alive));
     // The vendored `quinn-proto` lets an explicitly configured session go below
     // the usual 1200-byte Initial floor, so every QUIC datagram (including the
-    // Initial) fits one Base32 DNS QNAME.
-    let mtu = max_datagram_for_domain(&config.domain).clamp(120, u16::MAX as usize) as u16;
+    // Initial) fits one Base32 DNS QNAME. The domain's QNAME budget is a hard
+    // ceiling; a larger requested MTU would be rejected by the encoder.
+    let mtu = effective_mtu(config);
     transport.initial_mtu(mtu);
     transport.min_mtu(mtu);
     transport.mtu_discovery_config(None);
@@ -2332,6 +2585,7 @@ fn upstream_client_config<'a>(
         domain: &config.domain,
         cert: None,
         congestion_control: Some(config.congestion.as_str()),
+        mtu: config.mtu,
         gso: !config.disable_gso,
         keep_alive_interval: config.keep_alive.as_millis() as usize,
         debug_poll: false,
@@ -2343,20 +2597,82 @@ fn upstream_client_config<'a>(
     }
 }
 
-/// A running upstream `run_client` daemon listening on loopback SOCKS5.
+/// One upstream `run_client` daemon listening on loopback SOCKS5.
+///
+/// Each worker is pinned to a single resolver, so every resolver gets its own
+/// `picoquic` connection and congestion window instead of sharing one across
+/// all resolvers (which reordered packets and capped aggregate throughput).
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-struct UpstreamTunnel {
+struct UpstreamWorker {
     port: u16,
     shutdown: Arc<std::sync::atomic::AtomicBool>,
+    /// Cleared by the worker thread while its daemon is between runs.
+    healthy: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// The independent upstream daemons for one Slipstream profile.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+struct UpstreamTunnelPool {
+    workers: Vec<UpstreamWorker>,
+    next: AtomicUsize,
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-impl Drop for UpstreamTunnel {
+impl Drop for UpstreamTunnelPool {
     fn drop(&mut self) {
-        self.shutdown
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        for worker in &self.workers {
+            worker
+                .shutdown
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+impl UpstreamTunnelPool {
+    /// Round-robin start point, then every healthy worker in rotation.
+    fn worker_attempt_order(&self) -> Vec<usize> {
+        if self.workers.is_empty() {
+            return Vec::new();
+        }
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.workers.len();
+        let healthy: Vec<bool> = self
+            .workers
+            .iter()
+            .map(|worker| worker.healthy.load(Ordering::Relaxed))
+            .collect();
+        worker_attempt_order(&healthy, start)
+    }
+}
+
+/// Order workers for one dial: round-robin from `start`, preferring healthy
+/// workers but falling back to every worker when none currently reports
+/// healthy (they may already be restarting their daemon).
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn worker_attempt_order(healthy: &[bool], start: usize) -> Vec<usize> {
+    let count = healthy.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let start = start % count;
+    let mut order = Vec::with_capacity(count);
+    for offset in 0..count {
+        let index = (start + offset) % count;
+        if healthy[index] {
+            order.push(index);
+        }
+    }
+    if order.is_empty() {
+        for offset in 0..count {
+            order.push((start + offset) % count);
+        }
+    }
+    order
+}
+
+/// One worker per unique resolver; the pool never exceeds this many.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const MAX_SLIPSTREAM_WORKERS: usize = 6;
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn ephemeral_loopback_port() -> std::io::Result<u16> {
@@ -2598,51 +2914,96 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// conversion in one place makes it testable without starting the tunnel.
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 fn upstream_resolvers(config: &SlipstreamConfig) -> Vec<slipstream_ffi::ResolverSpec> {
-    let mode = if config.authoritative {
-        slipstream_ffi::ResolverMode::Authoritative
-    } else {
-        slipstream_ffi::ResolverMode::Recursive
-    };
+    let mode = upstream_resolver_mode(config);
     let targets: Vec<SocketAddr> = if config.resolvers.is_empty() {
         vec![config.server]
     } else {
         config.resolvers.clone()
     };
     targets
-        .iter()
-        .map(|address| slipstream_ffi::ResolverSpec {
-            resolver: slipstream_core::HostPort {
-                host: address.ip().to_string(),
-                port: address.port(),
-                family: if address.is_ipv4() {
-                    slipstream_core::AddressFamily::V4
-                } else {
-                    slipstream_core::AddressFamily::V6
-                },
-            },
-            mode,
-        })
+        .into_iter()
+        .map(|address| resolver_spec(address, mode))
         .collect()
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows"))]
-async fn start_upstream_tunnel(
+fn upstream_resolver_mode(config: &SlipstreamConfig) -> slipstream_ffi::ResolverMode {
+    if config.authoritative {
+        slipstream_ffi::ResolverMode::Authoritative
+    } else {
+        slipstream_ffi::ResolverMode::Recursive
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn resolver_spec(
+    address: SocketAddr,
+    mode: slipstream_ffi::ResolverMode,
+) -> slipstream_ffi::ResolverSpec {
+    slipstream_ffi::ResolverSpec {
+        resolver: slipstream_core::HostPort {
+            host: address.ip().to_string(),
+            port: address.port(),
+            family: if address.is_ipv4() {
+                slipstream_core::AddressFamily::V4
+            } else {
+                slipstream_core::AddressFamily::V6
+            },
+        },
+        mode,
+    }
+}
+
+/// One worker plan per unique resolver, each pinned to that resolver alone.
+///
+/// Independent daemons give every resolver its own QUIC connection and
+/// congestion window; a single client previously shared one connection across
+/// all resolvers, which reordered packets and capped aggregate throughput.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn upstream_worker_resolvers(config: &SlipstreamConfig) -> Vec<Vec<slipstream_ffi::ResolverSpec>> {
+    let mode = upstream_resolver_mode(config);
+    let source: Vec<SocketAddr> = if config.resolvers.is_empty() {
+        vec![config.server]
+    } else {
+        config.resolvers.clone()
+    };
+    let mut targets: Vec<SocketAddr> = Vec::new();
+    for address in source {
+        if targets.contains(&address) {
+            continue;
+        }
+        targets.push(address);
+        if targets.len() == MAX_SLIPSTREAM_WORKERS {
+            break;
+        }
+    }
+    targets
+        .into_iter()
+        .map(|address| vec![resolver_spec(address, mode)])
+        .collect()
+}
+
+/// Start one `run_client` daemon for `resolvers` on `port`.
+///
+/// The worker reports through the profile's log sink; a connector built
+/// without one (tests, an SSH bridge without a sink) still prints to stderr so
+/// the reason for a failure is never lost. The daemon restarts its run after a
+/// crash until `shutdown` is set, and flips `healthy` while a run is live so
+/// the pool can steer new connections away from a restarting worker.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn spawn_upstream_worker(
     config: Arc<SlipstreamConfig>,
+    resolvers: Vec<slipstream_ffi::ResolverSpec>,
+    port: u16,
+    shutdown: Arc<std::sync::atomic::AtomicBool>,
+    healthy: Arc<std::sync::atomic::AtomicBool>,
     log: Option<crate::core::ssh_tunnel::LogSink>,
-) -> Result<UpstreamTunnel, ConnectError> {
-    let port = ephemeral_loopback_port().map_err(|error| {
-        ConnectError::new(
-            "slipstream upstream",
-            format!("cannot reserve a loopback port: {error}"),
-        )
-    })?;
-    let resolvers = upstream_resolvers(&config);
-    let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+) -> std::io::Result<()> {
     let thread_shutdown = Arc::clone(&shutdown);
     let thread_config = Arc::clone(&config);
     let thread_log = log.clone();
     std::thread::Builder::new()
-        .name(String::from("netrust-slipstream"))
+        .name(format!("netrust-slipstream-{port}"))
         .spawn(move || {
             // The engine reports through the profile's log sink; a connector
             // built without one (tests, an SSH bridge without a sink) still
@@ -2681,6 +3042,7 @@ async fn start_upstream_tunnel(
                             return;
                         }
                     };
+                    healthy.store(true, Ordering::Relaxed);
                     let client_config =
                         upstream_client_config(&thread_config, port, &resolvers, &thread_shutdown);
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -2689,6 +3051,7 @@ async fn start_upstream_tunnel(
                     // Dropping the runtime closes the listener and stops its tasks
                     // before the next attempt binds the same port again.
                     drop(runtime);
+                    healthy.store(false, Ordering::Relaxed);
                     if thread_shutdown.load(Ordering::Relaxed) {
                         return;
                     }
@@ -2716,24 +3079,79 @@ async fn start_upstream_tunnel(
                 }
             });
         })
-        .map_err(|error| {
-            ConnectError::new(
-                "slipstream upstream",
-                format!("cannot spawn the upstream engine thread: {error}"),
-            )
-        })?;
+        .map(|_| ())
+}
 
-    for _ in 0..40 {
-        if upstream_listener_ready(port) {
-            return Ok(UpstreamTunnel { port, shutdown });
+/// Start one upstream daemon per resolver and wait for each listener.
+///
+/// Workers that never bind are stopped and skipped; the pool only fails when no
+/// worker at all came up, so one unreachable resolver cannot take the profile
+/// down while its siblings are healthy.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+async fn start_upstream_pool(
+    config: Arc<SlipstreamConfig>,
+    log: Option<crate::core::ssh_tunnel::LogSink>,
+) -> Result<UpstreamTunnelPool, ConnectError> {
+    let plans = upstream_worker_resolvers(&config);
+    let mut workers = Vec::with_capacity(plans.len());
+    let mut failures = Vec::new();
+    for (index, resolvers) in plans.into_iter().enumerate() {
+        let port = match ephemeral_loopback_port() {
+            Ok(port) => port,
+            Err(error) => {
+                failures.push(format!("worker {index}: cannot reserve a port: {error}"));
+                continue;
+            }
+        };
+        let shutdown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Err(error) = spawn_upstream_worker(
+            Arc::clone(&config),
+            resolvers,
+            port,
+            Arc::clone(&shutdown),
+            Arc::clone(&healthy),
+            log.clone(),
+        ) {
+            failures.push(format!("worker {index}: cannot spawn thread: {error}"));
+            continue;
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut ready = false;
+        for _ in 0..40 {
+            if upstream_listener_ready(port) {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if ready {
+            workers.push(UpstreamWorker {
+                port,
+                shutdown,
+                healthy,
+            });
+        } else {
+            shutdown.store(true, Ordering::Relaxed);
+            failures.push(format!(
+                "worker {index}: upstream client did not listen on 127.0.0.1:{port}"
+            ));
+        }
     }
-    shutdown.store(true, std::sync::atomic::Ordering::Relaxed);
-    Err(ConnectError::new(
-        "slipstream upstream",
-        format!("upstream client did not listen on 127.0.0.1:{port}"),
-    ))
+    if workers.is_empty() {
+        let reason = if failures.is_empty() {
+            String::from("no resolver is configured")
+        } else {
+            failures.join("; ")
+        };
+        return Err(ConnectError::new(
+            "slipstream upstream",
+            format!("no upstream worker started: {reason}"),
+        ));
+    }
+    Ok(UpstreamTunnelPool {
+        workers,
+        next: AtomicUsize::new(0),
+    })
 }
 
 /// Native Slipstream (QUIC + TLS) outbound connector.
@@ -2748,7 +3166,7 @@ pub struct SlipstreamConnector {
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     connection: AsyncMutex<Option<quinn::Connection>>,
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    tunnel: AsyncMutex<Option<Arc<UpstreamTunnel>>>,
+    tunnel: AsyncMutex<Option<Arc<UpstreamTunnelPool>>>,
     traffic: Arc<TrafficCounters>,
     /// Engine log sink; the upstream daemon reports fatal exits and restarts.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -2807,22 +3225,21 @@ impl SlipstreamConnector {
         }
     }
 
-    /// Return the running daemon, starting one on demand.
+    /// Return the running worker pool, starting one on demand.
     ///
-    /// The daemon thread restarts its own `run_client` when it exits, so a
-    /// failed stream must never replace the tunnel here: dropping a healthy
-    /// handle stops its listener and every concurrent stream with it, and the
-    /// replacement is still binding when the next request arrives.
+    /// The daemon threads restart their own `run_client` when they exit, so a
+    /// failed stream must never replace the pool here: dropping a healthy
+    /// handle stops every worker listener and every concurrent stream with it,
+    /// and the replacements are still binding when the next request arrives.
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    async fn upstream_tunnel(&self) -> Result<Arc<UpstreamTunnel>, ConnectError> {
+    async fn upstream_tunnel(&self) -> Result<Arc<UpstreamTunnelPool>, ConnectError> {
         let mut guard = self.tunnel.lock().await;
-        if let Some(tunnel) = guard.as_ref() {
-            return Ok(Arc::clone(tunnel));
+        if let Some(pool) = guard.as_ref() {
+            return Ok(Arc::clone(pool));
         }
-        let tunnel =
-            Arc::new(start_upstream_tunnel(Arc::clone(&self.config), self.log.clone()).await?);
-        *guard = Some(Arc::clone(&tunnel));
-        Ok(tunnel)
+        let pool = Arc::new(start_upstream_pool(Arc::clone(&self.config), self.log.clone()).await?);
+        *guard = Some(Arc::clone(&pool));
+        Ok(pool)
     }
 
     /// Reuse a live connection or dial a new one through the DNS socket.
@@ -2971,21 +3388,30 @@ impl OutboundConnector for SlipstreamConnector {
     async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         {
-            let tunnel = self.upstream_tunnel().await?;
+            let pool = self.upstream_tunnel().await?;
             let mut last_error = None;
-            // Only a refused dial is retried: the daemon rebinds its listener
-            // after a restart, while a SOCKS5-level reset belongs to this one
-            // stream and is reported as-is instead of restarting the tunnel.
-            for attempt in 0..3 {
-                match open_upstream_stream(tunnel.port, target, &self.config).await {
-                    Ok(stream) => return Ok(Box::new(stream)),
-                    Err((retryable, error)) => {
-                        last_error = Some(error);
-                        if !retryable || attempt == 2 {
-                            break;
+            // Each pass dials every healthy worker in round-robin order, so one
+            // failed worker fails over to its siblings. A single-worker pool
+            // keeps the original three attempts; a larger pool needs at most
+            // two passes before giving up. Only a refused dial is retried: a
+            // SOCKS5-level reset belongs to this one stream and is reported
+            // as-is instead of restarting a worker.
+            let passes = if pool.workers.len() > 1 { 2 } else { 3 };
+            for pass in 0..passes {
+                for index in pool.worker_attempt_order() {
+                    let worker = &pool.workers[index];
+                    match open_upstream_stream(worker.port, target, &self.config).await {
+                        Ok(stream) => return Ok(Box::new(stream)),
+                        Err((retryable, error)) => {
+                            last_error = Some(error);
+                            if !retryable {
+                                return Err(last_error.take().expect("slipstream error"));
+                            }
                         }
-                        tokio::time::sleep(Duration::from_millis(250)).await;
                     }
+                }
+                if pass + 1 < passes {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
             return Err(last_error.unwrap_or_else(|| {

@@ -449,6 +449,24 @@ fn parse_slipstream_uri(input: &str, ssh: bool) -> Result<Profile, String> {
             crate::models::MAX_SLIPSTREAM_KEEP_ALIVE_MS,
         );
     }
+    let mtu = first_query(&query, &["mtu"]);
+    if !mtu.is_empty() {
+        let mtu = mtu.parse::<u16>().map_err(|_| {
+            format!(
+                "Slipstream MTU must be between {} and {}",
+                crate::models::MIN_SLIPSTREAM_MTU,
+                crate::models::MAX_SLIPSTREAM_MTU
+            )
+        })?;
+        if !(crate::models::MIN_SLIPSTREAM_MTU..=crate::models::MAX_SLIPSTREAM_MTU).contains(&mtu) {
+            return Err(format!(
+                "Slipstream MTU must be between {} and {}",
+                crate::models::MIN_SLIPSTREAM_MTU,
+                crate::models::MAX_SLIPSTREAM_MTU
+            ));
+        }
+        profile.mtu = Some(mtu);
+    }
     profile.slipstream_socks_username = first_query(&query, &["socks_user", "socks"]);
     profile.slipstream_socks_password = first_query(&query, &["socks_pass", "socks_password"]);
     // `gso=0` (or no `gso` key at all) means segmentation offload is disabled;
@@ -1065,6 +1083,9 @@ pub fn export_uri(profile: &Profile) -> Result<String, String> {
             if profile.slipstream_authoritative {
                 push_query(&mut query, "authoritative", "1");
             }
+            if let Some(mtu) = profile.mtu {
+                push_query(&mut query, "mtu", &mtu.to_string());
+            }
             push_query(&mut query, "sni", profile.sni.trim());
             push_query(&mut query, "alpn", profile.alpn.trim());
             push_query(&mut query, "pin", profile.slipstream_cert_pin.trim());
@@ -1653,6 +1674,25 @@ mod tests {
         let vmess = parse_uri(&format!("vmess://{}", STANDARD.encode(json))).expect("vmess parses");
         assert!(vmess.mux_enabled);
         assert_eq!(vmess.mux_concurrency, 12);
+    }
+
+    #[test]
+    fn slipstream_mtu_parses_validates_and_round_trips() {
+        let uri = "slipstream://t.example.com:53?domain=tunnel.example.com&mtu=1300";
+        let profile = parse_uri(uri).expect("mtu parses");
+        assert_eq!(profile.mtu, Some(1300));
+        let exported = export_uri(&profile).expect("slipstream exports");
+        assert!(exported.contains("mtu=1300"), "{exported}");
+        assert_eq!(parse_uri(&exported).expect("reparse").mtu, Some(1300));
+
+        let default = parse_uri("slipstream://t.example.com:53?domain=tunnel.example.com")
+            .expect("default mtu");
+        assert_eq!(default.mtu, None, "a missing mtu uses the runtime default");
+
+        for invalid in ["mtu=511", "mtu=1401", "mtu=abc"] {
+            let uri = format!("slipstream://t.example.com:53?domain=tunnel.example.com&{invalid}");
+            assert!(parse_uri(&uri).is_err(), "{invalid} must be rejected");
+        }
     }
 
     #[test]

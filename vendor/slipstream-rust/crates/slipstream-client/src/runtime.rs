@@ -5,7 +5,7 @@ use self::path::{
     apply_path_mode, drain_path_events, fetch_path_quality, find_resolver_by_addr_mut,
     loop_burst_total, path_poll_burst_max,
 };
-use self::setup::{bind_tcp_listener, bind_udp_socket, compute_mtu, map_io};
+use self::setup::{bind_tcp_listener, bind_udp_socket, effective_mtu, map_io};
 
 // Android-specific imports for state signaling
 #[cfg(target_os = "android")]
@@ -113,7 +113,10 @@ fn drain_disconnected_commands(command_rx: &mut mpsc::UnboundedReceiver<Command>
 
 pub async fn run_client(config: &ClientConfig<'_>) -> Result<i32, ClientError> {
     let domain_len = config.domain.len();
-    let mtu = compute_mtu(domain_len)?;
+    // Every QUIC datagram becomes one DNS query, so the framing budget for the
+    // domain is a hard ceiling: a larger MTU would make `build_qname` reject
+    // every packet. The requested MTU can only stay at or below that ceiling.
+    let mtu = effective_mtu(config.mtu, domain_len)?;
     let udp = bind_udp_socket(config.physical_bind_ipv4).await?;
 
     let (command_tx, mut command_rx) = mpsc::unbounded_channel();

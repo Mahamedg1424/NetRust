@@ -33,6 +33,10 @@ pub struct ClientConfig<'a> {
     pub domain: &'a str,
     pub cert: Option<&'a str>,
     pub congestion_control: Option<&'a str>,
+    /// Optional QUIC MTU for the tunnel. `None` uses the client default; the
+    /// effective value is capped by what one DNS QNAME can carry for `domain`,
+    /// because every QUIC datagram must fit a single query.
+    pub mtu: Option<u16>,
     pub gso: bool,
     pub keep_alive_interval: usize,
     pub debug_poll: bool,

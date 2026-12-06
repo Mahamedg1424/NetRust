@@ -6,6 +6,11 @@ use std::os::unix::io::AsRawFd;
 use tokio::net::{lookup_host, TcpListener as TokioTcpListener, UdpSocket as TokioUdpSocket};
 use tracing::warn;
 
+/// QUIC MTU used when the embedding application does not request one.
+pub(crate) const DEFAULT_MTU: u16 = 1200;
+/// Smallest QUIC datagram picoquic can put on the wire (its enforced floor).
+pub(crate) const MIN_DNS_MTU: u32 = 129;
+
 pub(crate) fn compute_mtu(domain_len: usize) -> Result<u32, ClientError> {
     if domain_len >= 240 {
         return Err(ClientError::new(
@@ -13,12 +18,19 @@ pub(crate) fn compute_mtu(domain_len: usize) -> Result<u32, ClientError> {
         ));
     }
     let mtu = ((240.0 - domain_len as f64) / 1.6) as u32;
-    if mtu == 0 {
-        return Err(ClientError::new(
-            "MTU computed to zero; check domain length",
-        ));
+    if mtu < MIN_DNS_MTU {
+        return Err(ClientError::new(format!(
+            "Domain name leaves only {mtu} bytes per DNS query; at least {MIN_DNS_MTU} are required"
+        )));
     }
     Ok(mtu)
+}
+
+/// Requested/default MTU capped by the domain's DNS QNAME budget.
+pub(crate) fn effective_mtu(requested: Option<u16>, domain_len: usize) -> Result<u32, ClientError> {
+    let framing_mtu = compute_mtu(domain_len)?;
+    let requested = u32::from(requested.unwrap_or(DEFAULT_MTU)).max(MIN_DNS_MTU);
+    Ok(requested.min(framing_mtu))
 }
 
 pub(crate) async fn bind_udp_socket(
@@ -130,4 +142,25 @@ fn bind_udp_socket_addr(addr: SocketAddr) -> Result<TokioUdpSocket, ClientError>
 
 pub(crate) fn map_io(err: std::io::Error) -> ClientError {
     ClientError::new(err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_mtu_never_exceeds_the_dns_qname_budget() {
+        // `ms.khartoshtop.qzz.io` is 21 characters: (240 - 21) / 1.6 = 136.
+        assert_eq!(effective_mtu(None, 21).expect("default"), 136);
+        assert_eq!(effective_mtu(Some(1400), 21).expect("requested"), 136);
+        assert_eq!(effective_mtu(Some(256), 21).expect("lower"), 136);
+        assert_eq!(
+            effective_mtu(Some(120), 21).expect("floor"),
+            MIN_DNS_MTU,
+            "requests below picoquic's floor are raised, never sent as-is"
+        );
+
+        // The domain must leave enough room for picoquic's minimum datagram.
+        assert!(effective_mtu(None, 60).is_err());
+    }
 }
