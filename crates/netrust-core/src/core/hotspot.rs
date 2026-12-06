@@ -26,9 +26,7 @@ use tokio::runtime::Runtime;
 #[cfg(unix)]
 use tokio::task::JoinHandle;
 #[cfg(unix)]
-use tokio_util::sync::CancellationToken;
-#[cfg(unix)]
-use tun2proxy::{ArgDns, Args, LevelFilter, ProxyParameters};
+use tun2proxy::{ArgDns, Args, CancellationToken, LevelFilter, ProxyParameters};
 
 use crate::core::tun_mode::LogSink;
 #[cfg(unix)]
@@ -63,7 +61,7 @@ impl HotspotTunRuntime {
                 .runtime
                 .block_on(tokio::time::timeout(Duration::from_millis(500), task));
         }
-        self.logs(
+        (self.logs)(
             LogLevel::Info,
             String::from("Shizuku hotspot TUN bridge stopped."),
         );
