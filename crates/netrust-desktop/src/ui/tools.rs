@@ -667,7 +667,6 @@ impl BulkToolsUi {
             );
         }
         self.status = Some(status);
-        self.start_geo();
     }
 
     fn start_test(&mut self) {
@@ -677,6 +676,9 @@ impl BulkToolsUi {
         for entry in &mut self.entries {
             entry.status = ProbeStatus::Pending;
         }
+        // Country lookup belongs to the explicit probe action: parsed rows stay
+        // blank until Test All runs and never show a guessed default country.
+        self.start_geo();
         self.tested = 0;
         self.working = 0;
         self.dead = 0;
@@ -1138,16 +1140,22 @@ fn bulk_tester_card(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
         ui.add_space(8.0);
         let mut create_group = false;
         let group_name = bulk.group.trim().to_owned();
+        let has_country = bulk
+            .entries
+            .iter()
+            .any(|entry| !entry.country_code.is_empty());
         let can_create = !group_name.is_empty() && bulk.working_count() > 0 && !bulk.testing;
         ui.horizontal_wrapped(|ui| {
             if bulk_action(
                 ui,
                 icon_text(GLOBE, "Rename by Country"),
                 false,
-                has_entries && !geo_busy && !bulk.testing,
+                has_entries && has_country && !geo_busy && !bulk.testing,
             )
             .on_disabled_hover_text(if geo_busy {
                 "Wait for the country lookup to finish"
+            } else if has_entries {
+                "Run Test All to resolve countries first"
             } else {
                 "Parse links first"
             })
@@ -1251,8 +1259,11 @@ fn bulk_tester_card(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
                         bulk_header_cell(row, BULK_COL_REMOVE, "", false);
                     });
                     // show_rows needs a zero row gap so the virtual row offsets
-                    // match the exact row heights painted below.
+                    // match the exact row heights painted below. A solid
+                    // scrollbar allocates its own gutter, so it never covers
+                    // the remove button on the right edge.
                     ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
                     let total = bulk.entries.len();
                     egui::ScrollArea::vertical()
                         .id_salt("bulk_results_scroll")
@@ -1274,7 +1285,7 @@ fn bulk_tester_card(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
                                     bulk_text_cell(
                                         row,
                                         BULK_COL_COUNTRY,
-                                        &format!("{} · {}", entry.country_code, entry.country),
+                                        &country_label(entry),
                                         MUTED,
                                         false,
                                     );
@@ -1375,14 +1386,14 @@ fn bulk_action(ui: &mut Ui, label: impl Into<String>, accent: bool, enabled: boo
 const BULK_HEADER_HEIGHT: f32 = 22.0;
 const BULK_ROW_HEIGHT: f32 = 28.0;
 const BULK_ROW_PAD: f32 = 6.0;
-const BULK_COLUMN_GAP: f32 = 4.0;
-const BULK_COL_INDEX: f32 = 30.0;
-const BULK_COL_COUNTRY: f32 = 92.0;
-const BULK_COL_NAME_MIN: f32 = 110.0;
-const BULK_COL_HOST: f32 = 135.0;
-const BULK_COL_PROTO: f32 = 58.0;
-const BULK_COL_PING: f32 = 58.0;
-const BULK_COL_REMOVE: f32 = 26.0;
+const BULK_COLUMN_GAP: f32 = 3.0;
+const BULK_COL_INDEX: f32 = 24.0;
+const BULK_COL_COUNTRY: f32 = 76.0;
+const BULK_COL_NAME_MIN: f32 = 84.0;
+const BULK_COL_HOST: f32 = 104.0;
+const BULK_COL_PROTO: f32 = 54.0;
+const BULK_COL_PING: f32 = 50.0;
+const BULK_COL_REMOVE: f32 = 22.0;
 const BULK_FIXED_COLUMNS: f32 = BULK_COL_INDEX
     + BULK_COL_COUNTRY
     + BULK_COL_HOST
@@ -1488,6 +1499,16 @@ fn bulk_ping_cell(ui: &mut Ui, width: f32, text: &str, color: Color32) -> Respon
     )
 }
 
+fn country_label(entry: &BulkEntry) -> String {
+    if entry.country_code.is_empty() {
+        String::from("—")
+    } else if entry.country.is_empty() {
+        entry.country_code.clone()
+    } else {
+        format!("{} · {}", entry.country_code, entry.country)
+    }
+}
+
 fn sanitized_entry_name(entry: &BulkEntry) -> String {
     let name = bulk_tester::sanitize_display_name(&entry.profile.name);
     if name.is_empty() {
@@ -1500,7 +1521,7 @@ fn sanitized_entry_name(entry: &BulkEntry) -> String {
 fn ping_style(status: &ProbeStatus) -> (String, Color32) {
     match status {
         ProbeStatus::Pending => (String::from("—"), FAINT),
-        ProbeStatus::Testing => (String::from("Testing"), AMBER),
+        ProbeStatus::Testing => (String::from("..."), AMBER),
         ProbeStatus::Working(milliseconds) if *milliseconds < 150 => {
             (format!("{milliseconds} ms"), GREEN)
         }
@@ -1602,6 +1623,26 @@ mod tests {
         assert!(!bulk.testing);
         let mut textures = output.textures_delta;
         textures.clear();
+    }
+
+    #[test]
+    fn country_label_stays_blank_until_the_lookup_runs() {
+        let mut report = bulk_tester::parse_bulk_links("vless://id@example.com:443#One", false);
+        assert_eq!(country_label(&report.entries[0]), "—");
+        report.entries[0].country_code = String::from("DE");
+        report.entries[0].country = String::from("Germany");
+        assert_eq!(country_label(&report.entries[0]), "DE · Germany");
+    }
+
+    #[test]
+    fn bulk_columns_fit_the_minimum_content_pane() {
+        // 508 px page minus card/frame padding and the solid scrollbar gutter.
+        const MIN_ROW_INNER: f32 = 438.0;
+        let needed = BULK_FIXED_COLUMNS + BULK_COLUMN_GAP * 6.0 + BULK_COL_NAME_MIN;
+        assert!(
+            needed <= MIN_ROW_INNER,
+            "columns need {needed} px of {MIN_ROW_INNER}"
+        );
     }
 
     #[test]

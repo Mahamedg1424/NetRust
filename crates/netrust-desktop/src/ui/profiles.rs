@@ -199,7 +199,12 @@ fn show_inner(ui: &mut Ui, state: &mut AppState) {
                 }
                 ui.add_space(6.0);
                 for (row_index, profile) in rows.iter().enumerate() {
-                    let row = profile_row(ui, state, profile);
+                    // Every row renders the same action labels. A per-profile
+                    // scope keeps Ping, Copy, QR, Connect, Edit, and Delete
+                    // widgets from sharing ids and firing the wrong row.
+                    let row = ui
+                        .push_id(profile.id, |ui| profile_row(ui, state, profile))
+                        .inner;
                     debug_assert!(
                         !row.identity.intersects(row.actions)
                             && row.card.contains_rect(row.identity)
@@ -612,24 +617,20 @@ fn actions_zone(ui: &mut Ui, state: &mut AppState, profile: &ProfileRow, active:
     if row_action(ui, COPY, None, "Copy URI", ButtonTone::Neutral).clicked() {
         copy = true;
     }
-    let testing = state.ping_all.in_progress && !state.ping_all.results.contains_key(&profile.id);
-    if row_action(
-        ui,
-        ARROW_CLOCKWISE,
-        Some("Ping"),
-        "Measure the steady-state tunnel RTT of this profile",
-        ButtonTone::Neutral,
-    )
-    .clicked()
-    {
-        state.select_profile(profile.id);
-        state.start_ping();
-    }
-    latency_pill(
-        ui,
-        state.ping_all.results.get(&profile.id),
-        state.ping_all.in_progress || testing,
+    let probing = state.ping_all.probing.contains(&profile.id);
+    let ping = ui.add_enabled(
+        !probing,
+        action_button(ARROW_CLOCKWISE, Some("Ping"), ButtonTone::Neutral),
     );
+    let ping = if probing {
+        ping.on_disabled_hover_text("Measuring this profile's tunnel RTT")
+    } else {
+        ping.on_hover_text("Measure the steady-state tunnel RTT of this profile")
+    };
+    if ping.clicked() {
+        state.start_ping_profile(profile.id);
+    }
+    latency_pill(ui, state.ping_all.results.get(&profile.id), probing);
 
     if copy {
         copy_uri(ui, state, profile.id);

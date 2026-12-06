@@ -42,6 +42,15 @@ const GEOIP_MAX_RESPONSE: u64 = 1024 * 1024;
 const GEOIP_DNS_TIMEOUT: Duration = Duration::from_secs(2);
 /// Concurrent hostname resolutions for the country pass.
 const GEOIP_RESOLVE_CONCURRENCY: usize = 10;
+/// Host for the per-IP HTTPS fallback when the batch endpoint is unreachable.
+const GEOIP_FALLBACK_HOST: &str = "ipwho.is";
+/// Deadline for one HTTPS fallback lookup.
+const GEOIP_FALLBACK_TIMEOUT: Duration = Duration::from_secs(4);
+/// Concurrent per-IP fallback lookups.
+const GEOIP_FALLBACK_CONCURRENCY: usize = 4;
+/// Extra time allowed for the TCP/TLS reachability fallback after a failed
+/// in-process tunnel probe.
+const PROBE_FALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Characters escaped in a URI fragment so a renamed profile always parses
 /// back to the same display name.
@@ -115,8 +124,10 @@ impl BulkEntry {
             profile,
             uri,
             status: ProbeStatus::Pending,
-            country_code: String::from("UN"),
-            country: String::from("Unknown"),
+            // Country stays empty until Test All starts the GeoIP lookup, so a
+            // freshly parsed row never shows a misleading default country.
+            country_code: String::new(),
+            country: String::new(),
             resolved_ip: None,
         }
     }
@@ -511,15 +522,26 @@ async fn probe_entry(profile: &Profile, timeout: Duration) -> ProbeStatus {
     if !has_in_process_probe(profile.protocol) {
         return fallback_probe(profile, timeout).await;
     }
-    match tokio::time::timeout(
+    let tunnel = tokio::time::timeout(
         timeout,
         super::xray_engine::probe_profile_latency(profile, None),
     )
-    .await
-    {
-        Ok(Ok(milliseconds)) => ProbeStatus::Working(milliseconds),
-        Ok(Err(error)) => ProbeStatus::Dead(short_reason(&error)),
-        Err(_) => ProbeStatus::Dead(String::from("probe timed out")),
+    .await;
+    let reason = match tunnel {
+        Ok(Ok(milliseconds)) => return ProbeStatus::Working(milliseconds),
+        Ok(Err(error)) => short_reason(&error),
+        Err(_) => String::from("probe timed out"),
+    };
+    // Reality, gRPC, and WS servers can reject the in-process trial for
+    // protocol reasons even when the endpoint is healthy. A short TCP/TLS
+    // handshake still measures real network latency without opening a tunnel,
+    // and it is only attempted after the full tunnel probe failed.
+    let fallback = fallback_probe(profile, timeout.min(PROBE_FALLBACK_TIMEOUT)).await;
+    match fallback {
+        ProbeStatus::Working(milliseconds) => ProbeStatus::Working(milliseconds),
+        ProbeStatus::Dead(_) | ProbeStatus::Pending | ProbeStatus::Testing => {
+            ProbeStatus::Dead(reason)
+        }
     }
 }
 
@@ -534,8 +556,8 @@ fn short_reason(reason: &str) -> String {
     short
 }
 
-/// TCP (and TLS when configured) handshake latency for a protocol without an
-/// in-process connector probe.
+/// TCP (and TLS for TLS/Reality profiles) handshake latency used for protocols
+/// without an in-process connector probe and after a failed tunnel probe.
 async fn fallback_probe(profile: &Profile, timeout: Duration) -> ProbeStatus {
     let started = Instant::now();
     let attempt = async {
@@ -550,14 +572,16 @@ async fn fallback_probe(profile: &Profile, timeout: Duration) -> ProbeStatus {
             .await
             .map_err(|error| format!("TCP connect failed: {error}"))?;
         let _ = stream.set_nodelay(true);
-        if profile.security == Security::Tls {
+        if matches!(profile.security, Security::Tls | Security::Reality) {
             let server_name = if profile.sni.trim().is_empty() {
                 profile.address.clone()
             } else {
                 profile.sni.clone()
             };
             let mut config = meow_transport::tls::TlsConfig::new(server_name);
-            config.skip_cert_verify = profile.allow_insecure;
+            // The fallback only times the handshake and never exchanges data,
+            // so certificate validity must not hide a reachable endpoint.
+            config.skip_cert_verify = true;
             let layer = meow_transport::tls::TlsLayer::new(&config)
                 .map_err(|error| format!("TLS setup failed: {error}"))?;
             layer
@@ -677,10 +701,22 @@ async fn run_geo_lookup(
                     }
                 }
             }
-            // The API is advisory: one failed chunk leaves the remaining hosts
-            // Unknown instead of holding the UI on a retry loop.
+            // The API is advisory: one failed chunk moves on to the HTTPS
+            // fallback instead of holding the UI on a retry loop.
             Ok(Err(_)) | Err(_) => break,
         }
+    }
+
+    // ip-api.com is HTTP-only on its free tier. Some networks block port 80,
+    // so look up any public IP that the batch endpoint did not resolve.
+    let missing: Vec<IpAddr> = ips
+        .iter()
+        .copied()
+        .filter(|ip| is_public_ip(*ip))
+        .filter(|ip| countries.get(ip).is_none_or(|info| info.code == "UN"))
+        .collect();
+    if !missing.is_empty() && !cancel.load(AtomicOrdering::SeqCst) {
+        countries.extend(fetch_geo_fallback(&missing, &cancel).await);
     }
 
     for (host, ip) in &resolved {
@@ -773,6 +809,125 @@ impl GeoRecord {
     }
 }
 
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+                || ip.is_unspecified())
+        }
+        IpAddr::V6(ip) => {
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local())
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct IpWhoRecord {
+    #[serde(default)]
+    success: bool,
+    #[serde(default, rename = "country_code")]
+    country_code: String,
+    #[serde(default)]
+    country: String,
+}
+
+impl IpWhoRecord {
+    fn country_info(&self) -> Option<CountryInfo> {
+        if !self.success {
+            return None;
+        }
+        let code = normalize_country_code(&self.country_code);
+        if code == "UN" {
+            return None;
+        }
+        Some(CountryInfo {
+            code,
+            country: if self.country.trim().is_empty() {
+                String::from("Unknown")
+            } else {
+                self.country.trim().to_owned()
+            },
+        })
+    }
+}
+
+/// Per-IP HTTPS fallback used when the batch endpoint fails or returns nothing.
+async fn fetch_geo_fallback(
+    ips: &[IpAddr],
+    cancel: &Arc<AtomicBool>,
+) -> HashMap<IpAddr, CountryInfo> {
+    let semaphore = Arc::new(Semaphore::new(GEOIP_FALLBACK_CONCURRENCY));
+    let mut tasks = tokio::task::JoinSet::new();
+    for ip in ips.iter().copied() {
+        let permit_source = Arc::clone(&semaphore);
+        tasks.spawn(async move {
+            let _permit = permit_source.acquire_owned().await.ok()?;
+            let info = tokio::time::timeout(GEOIP_FALLBACK_TIMEOUT, fetch_geo_ip(ip))
+                .await
+                .ok()??;
+            Some((ip, info))
+        });
+    }
+
+    let mut countries = HashMap::new();
+    while let Some(joined) = tasks.join_next().await {
+        if cancel.load(AtomicOrdering::SeqCst) {
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+            break;
+        }
+        if let Ok(Some((ip, info))) = joined {
+            countries.insert(ip, info);
+        }
+    }
+    countries
+}
+
+async fn fetch_geo_ip(ip: IpAddr) -> Option<CountryInfo> {
+    let addresses = tokio::time::timeout(
+        GEOIP_DNS_TIMEOUT,
+        super::dns::resolve(GEOIP_FALLBACK_HOST, 443),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let address = addresses
+        .iter()
+        .copied()
+        .find(|address| address.is_ipv4())
+        .or_else(|| addresses.first().copied())?;
+    let stream = TcpStream::connect(address).await.ok()?;
+    let _ = stream.set_nodelay(true);
+    let config = meow_transport::tls::TlsConfig::new(GEOIP_FALLBACK_HOST.to_owned());
+    let layer = meow_transport::tls::TlsLayer::new(&config).ok()?;
+    let mut stream = layer.connect_typed(stream).await.ok()?;
+
+    let request = format!(
+        "GET /{ip} HTTP/1.1\r\nHost: {GEOIP_FALLBACK_HOST}\r\nUser-Agent: netrust/{}\r\n\
+         Accept: application/json\r\nConnection: close\r\n\r\n",
+        env!("CARGO_PKG_VERSION"),
+    );
+    stream.write_all(request.as_bytes()).await.ok()?;
+    stream.flush().await.ok()?;
+
+    let mut response = Vec::new();
+    (&mut stream)
+        .take(GEOIP_MAX_RESPONSE)
+        .read_to_end(&mut response)
+        .await
+        .ok()?;
+    let payload = decode_http_response(response).ok()?;
+    let record: IpWhoRecord = serde_json::from_slice(&payload).ok()?;
+    record.country_info()
+}
+
 async fn fetch_geo_batch(queries: &[String]) -> Result<Vec<GeoRecord>, String> {
     let body = serde_json::to_vec(queries)
         .map_err(|error| format!("could not encode the GeoIP request: {error}"))?;
@@ -824,7 +979,10 @@ async fn http_post(
         .read_to_end(&mut response)
         .await
         .map_err(|error| format!("GeoIP response read failed: {error}"))?;
+    decode_http_response(response)
+}
 
+fn decode_http_response(response: Vec<u8>) -> Result<Vec<u8>, String> {
     let header_end = response
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
@@ -837,7 +995,7 @@ async fn http_post(
         .and_then(|value| value.parse::<u16>().ok())
         .ok_or_else(|| String::from("GeoIP response has no status line"))?;
     if status != 200 {
-        return Err(format!("{GEOIP_HOST} returned HTTP {status}"));
+        return Err(format!("GeoIP endpoint returned HTTP {status}"));
     }
     let mut payload = response[header_end + 4..].to_vec();
     if head
@@ -910,6 +1068,32 @@ mod tests {
         assert_eq!(report.errors.len(), 1);
         assert_eq!(report.errors[0].line, 4);
         assert!(report.skipped >= 2);
+    }
+
+    #[test]
+    fn parsed_entries_start_without_a_country() {
+        let report = parse_bulk_links("vless://id@example.com:443#One", false);
+        assert_eq!(report.entries.len(), 1);
+        assert!(report.entries[0].country_code.is_empty());
+        assert!(report.entries[0].country.is_empty());
+    }
+
+    #[test]
+    fn ipwho_records_map_country_fields_and_reject_failures() {
+        let record: IpWhoRecord =
+            serde_json::from_str(r#"{"success":true,"country_code":"DE","country":"Germany"}"#)
+                .expect("fixture should parse");
+        assert_eq!(
+            record.country_info(),
+            Some(CountryInfo {
+                code: String::from("DE"),
+                country: String::from("Germany"),
+            })
+        );
+        let failed: IpWhoRecord =
+            serde_json::from_str(r#"{"success":false,"message":"reserved range"}"#)
+                .expect("failure fixture should parse");
+        assert_eq!(failed.country_info(), None);
     }
 
     #[test]

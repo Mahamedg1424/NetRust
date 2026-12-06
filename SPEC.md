@@ -663,7 +663,10 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
   `error`, coloured by result) followed by
   fixed 28 px actions: Ping, Copy URI, QR, Connect/Disconnect, Edit, and Delete. Long titles and
   endpoints truncate inside their zone, so a row can never widen the list or overlap its
-  neighbour.
+  neighbour. Every row is scoped by `ui.push_id(profile.id)`, so identical action labels never
+  share widget ids. Latency and the probing marker are stored per profile id. **Ping** on a group
+  header resets only that group's rows, and a row's **Ping** button probes that exact id and writes
+  the result into its badge without touching another group.
 - The page heading and the action toolbar are separate rows: **New Profile**, **Import from
   Clipboard**, **Bulk Import**, and **Test All Ping** live on a wrapped toolbar with hover
   explanations, so the rightmost control can never be clipped by the heading subtitle at the
@@ -739,7 +742,8 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
   owning page, selecting another profile, or pressing Cancel aborts the in-flight batch.
 - Bulk link tester: paste one share link per line, optionally deduplicate, parse, and probe
   every entry concurrently (10 in flight, 5-second deadline each) with the real in-process tunnel
-  probe. The card shows `tested / total` with working/dead counts and a **Cancel** action;
+  probe, then a short TCP/TLS handshake fallback when a protocol-specific tunnel probe fails. The
+  card shows `tested / total` with working/dead counts and a **Cancel** action;
   **Sort by Ping** orders working rows fastest-first; **Clean Dead & > Max Ping** removes failed
   rows and anything slower than the editable cap (default 300 ms). **Rename by Country** writes
   ASCII tags such as `[DE] DE-01 (110ms)` into the profile name and its URI (fragment for
@@ -750,9 +754,12 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
   action; it is capped at 260 px and uses virtual `show_rows`, so 500+ entries stay smooth. Header
   and rows share fixed column widths and padding, zebra fills, and one separator per row. Invalid
   lines collapse into one clickable count bar instead of a tall error block. Names are reduced to
-  printable ASCII so flag emojis and decorative symbols never render as replacement boxes.
-  Parsing also resolves unique hosts and queries `ip-api.com/batch` in chunks of at most 100 IPs
-  (4-second deadline); failures leave the country as `UN` / `Unknown` instead of failing the batch.
+  printable ASCII so flag emojis and decorative symbols never render as replacement boxes. Parsed
+  rows show `—` for country and `—` for ping until **Test All** starts; the probe then shows
+  `...` per row before settling on a millisecond value or `Dead`. **Test All** also resolves unique
+  hosts and queries `ip-api.com/batch` in chunks of at most 100 IPs (4-second deadline), falling
+  back to one `https://ipwho.is/{ip}` lookup per unresolved public IP when port 80 or the batch
+  endpoint fails. Failures leave the country as `UN` / `Unknown` instead of failing the batch.
 - Payload generator: `Keep-Alive`, `Forward Host`, `Online Host`, and `Split` share one aligned
   two-column grid, and `Copy Payload` sits next to `Apply to Selected Profile`, which writes the
   preview into the selected profile's stored payload.
@@ -1534,13 +1541,18 @@ event reports the first actionable error.
 - The probe worker owns one dedicated thread with its own Tokio runtime and a semaphore bound
   (default 10). Each entry runs `xray_engine::probe_profile_latency` with a 5-second outer
   deadline and reports `Working(ms)` or `Dead(reason)`; cancellation is an `AtomicBool` that
-  stops scheduling new probes and lets in-flight probes finish. Results cross back to the UI
+  stops scheduling new probes and lets in-flight probes finish. When the tunnel probe fails,
+  `fallback_probe` measures a TCP handshake (plus TLS for TLS/Reality profiles, with certificate
+  verification skipped because no data is exchanged) under a 3-second deadline so a healthy
+  Reality, gRPC, or WS endpoint still reports a real network RTT. Results cross back to the UI
   through one `std::sync::mpsc` channel whose messages are bounded by the entry count; there is
   no GUI dependency in core.
-- Country lookup resolves each unique host, deduplicates IPs, and sends only the IP strings to
+- Country lookup starts only when **Test All** runs. It resolves each unique host, deduplicates
+  IPs, and sends only the IP strings to
   `POST http://ip-api.com/batch?fields=query,countryCode,country,status` in chunks of at most 100.
-  One chunk has a 4-second deadline; any resolution or API failure degrades that host to
-  `UN` / `Unknown`. No profile URI, credential, or name is sent.
+  One chunk has a 4-second deadline. Any public IP the batch endpoint did not resolve is retried
+  against `https://ipwho.is/{ip}` (4-second deadline, four concurrent lookups). If both fail, the
+  host stays `UN` / `Unknown`. No profile URI, credential, or name is sent.
 - `sanitize_display_name` reduces pasted names to printable ASCII, dropping regional-indicator
   flags, variation selectors, emoji, replacement/box sources, and other non-Latin symbols. It
   collapses whitespace and punctuation runs; parsing substitutes `host:port` when nothing usable
@@ -1573,7 +1585,7 @@ netrust handles credentials and listens on the user's machine. Safe defaults are
   process.
 - **Untrusted URIs:** size limits, strict validation, no decompression bombs, no plugin commands,
   and no network access inside the parser. The bulk tester's country lookup starts only from the
-  explicit **Parse Links** action and sends resolved IP addresses, never URIs or credentials.
+  explicit **Test All** action and sends resolved IP addresses, never URIs or credentials.
 - **TLS:** certificate validation is on by default. Insecure mode is per-profile, explicit, and
   visibly marked.
 - **SSH:** host-key verification is mandatory; trust on first use requires a user action.
@@ -1582,9 +1594,9 @@ netrust handles credentials and listens on the user's machine. Safe defaults are
   bridge. Windows TUN requires an Administrator launch, enforced by the embedded
   `requireAdministrator` manifest on `netrust.exe`.
 - **Privacy:** no telemetry, analytics, or remote logging. The app contacts only the configured
-  endpoint, its own loopback listener, and (after the explicit bulk-parse action) `ip-api.com`
-  for country lookup; the startup handshake probe reuses the configured endpoint and never a
-  third-party host.
+  endpoint, its own loopback listener, and (after the explicit **Test All** action) `ip-api.com`
+  plus the `ipwho.is` HTTPS fallback for country lookup; the startup handshake probe reuses the
+  configured endpoint and never a third-party host.
 - **Supply chain:** commit `Cargo.lock`, review new dependencies, and run `cargo deny` or
   `cargo audit` in release CI. BoringSSL is vendored and compiled by `boring-sys`.
 

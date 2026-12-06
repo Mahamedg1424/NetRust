@@ -1519,10 +1519,15 @@ pub struct PingState {
 }
 
 /// Concurrent latency probe state for the whole saved profile list.
+///
+/// Both maps are keyed by profile id. Starting a group or single probe only
+/// touches the ids it targets, so existing readings in every other group stay
+/// intact. `probing` marks exactly the rows that are waiting for a result.
 #[derive(Clone, Debug, Default)]
 pub struct PingAllState {
     pub in_progress: bool,
     pub results: BTreeMap<u64, ProbeOutcome>,
+    pub probing: BTreeSet<u64>,
 }
 
 /// Result rendered by the Host Checker.
@@ -2278,6 +2283,9 @@ impl AppState {
                 );
             }
             if self.ping.profile_id != Some(id) {
+                if let Some(previous) = self.ping.profile_id {
+                    self.ping_all.probing.remove(&previous);
+                }
                 self.ping = PingState::default();
             }
         }
@@ -2378,6 +2386,7 @@ impl AppState {
             self.qr_request = None;
         }
         self.ping_all.results.remove(&id);
+        self.ping_all.probing.remove(&id);
         // Stop the tunnel when the deleted profile is the one being served, even
         // if the user selected a different row in the meantime; otherwise the
         // engine would keep relaying traffic for a profile that no longer exists.
@@ -2712,6 +2721,7 @@ impl AppState {
         }
         for id in &removed_ids {
             self.ping_all.results.remove(id);
+            self.ping_all.probing.remove(id);
         }
         // Only the profile the engine is actually serving may stop the tunnel.
         // Deleting the selected row is not enough: the running route can be a
@@ -2751,17 +2761,44 @@ impl AppState {
             self.notify(ToastKind::Warning, "Select a profile to ping");
             return;
         };
+        self.start_single_ping(profile);
+    }
+
+    /// Ping one row by id without selecting it.
+    ///
+    /// The result and probing marker are keyed by that id in `ping_all`, so the
+    /// badge on exactly that card updates and no other profile is touched.
+    pub fn start_ping_profile(&mut self, profile_id: u64) {
+        let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .cloned()
+        else {
+            self.notify(ToastKind::Warning, "That profile no longer exists");
+            return;
+        };
+        self.start_single_ping(profile);
+    }
+
+    fn start_single_ping(&mut self, profile: Profile) {
         if self.ping.in_progress {
+            self.notify(
+                ToastKind::Warning,
+                "Wait for the current profile ping to finish",
+            );
             return;
         }
         if self.ping_all.in_progress {
             self.notify(
                 ToastKind::Warning,
-                "Cancel the running Test All before pinging one profile",
+                "Cancel the running bulk ping before pinging one profile",
             );
             return;
         }
         let batch = self.allocate_probe_batch();
+        self.ping_all.results.remove(&profile.id);
+        self.ping_all.probing.insert(profile.id);
         self.ping = PingState {
             in_progress: true,
             result: None,
@@ -2839,10 +2876,14 @@ impl AppState {
         }
         let batch = self.allocate_probe_batch();
         let count = targets.len();
-        self.ping_all = PingAllState {
-            in_progress: true,
-            results: BTreeMap::new(),
-        };
+        // Reset only the ids in this batch. Readings from other groups stay in
+        // the map, and the probing markers make only these rows show "... ms".
+        let probing: BTreeSet<u64> = targets.iter().map(|target| target.profile_id).collect();
+        for profile_id in &probing {
+            self.ping_all.results.remove(profile_id);
+        }
+        self.ping_all.in_progress = true;
+        self.ping_all.probing = probing;
         self.ping_all_batch = Some(batch);
         self.pending_probe = Some(ProbeRequest::Profiles {
             batch,
@@ -2865,6 +2906,7 @@ impl AppState {
         self.ping.in_progress = false;
         self.ping_batch = None;
         self.ping_all.in_progress = false;
+        self.ping_all.probing.clear();
         self.ping_all_batch = None;
         self.pending_probe = Some(ProbeRequest::CancelProfileProbes);
         self.push_log(LogLevel::Info, "PING", "Cancelling latency probes");
@@ -2925,10 +2967,14 @@ impl AppState {
                 kind: ProbeKind::Single,
                 ..
             } if self.ping_batch == Some(*batch) => {
+                let outcome =
+                    ProbeOutcome::Unreachable(String::from("engine command queue is full"));
                 self.ping.in_progress = false;
-                self.ping.result = Some(ProbeOutcome::Unreachable(String::from(
-                    "engine command queue is full",
-                )));
+                self.ping.result = Some(outcome.clone());
+                if let Some(profile_id) = self.ping.profile_id {
+                    self.ping_all.results.insert(profile_id, outcome);
+                    self.ping_all.probing.remove(&profile_id);
+                }
                 self.ping_batch = None;
                 self.push_log(
                     LogLevel::Error,
@@ -2942,6 +2988,7 @@ impl AppState {
                 ..
             } if self.ping_all_batch == Some(*batch) => {
                 self.ping_all.in_progress = false;
+                self.ping_all.probing.clear();
                 self.ping_all_batch = None;
                 self.push_log(
                     LogLevel::Error,
@@ -2976,6 +3023,10 @@ impl AppState {
             self.ping.result = Some(outcome.clone());
             self.ping.in_progress = false;
             self.ping_batch = None;
+            // Single-profile pings feed the same per-id map the list renders,
+            // so the card badge updates without waiting for a group probe.
+            self.ping_all.results.insert(profile_id, outcome.clone());
+            self.ping_all.probing.remove(&profile_id);
             let name = self
                 .profiles
                 .iter()
@@ -2986,6 +3037,7 @@ impl AppState {
         }
         if self.ping_all_batch == Some(batch) {
             self.ping_all.results.insert(profile_id, outcome);
+            self.ping_all.probing.remove(&profile_id);
         }
     }
 
@@ -3004,11 +3056,18 @@ impl AppState {
                     self.ping.result =
                         Some(ProbeOutcome::Unreachable(String::from("probe task failed")));
                 }
+                if let Some(profile_id) = self.ping.profile_id {
+                    if let Some(outcome) = self.ping.result.clone() {
+                        self.ping_all.results.insert(profile_id, outcome);
+                    }
+                    self.ping_all.probing.remove(&profile_id);
+                }
                 self.ping.in_progress = false;
                 self.ping_batch = None;
             }
             ProbeKind::All if self.ping_all_batch == Some(batch) => {
                 self.ping_all.in_progress = false;
+                self.ping_all.probing.clear();
                 self.ping_all_batch = None;
                 let (level, message) = if cancelled {
                     (
@@ -3854,6 +3913,83 @@ mod tests {
             ProbeRequest::Profiles { targets, .. } => targets,
             other => panic!("expected a profile probe, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn group_ping_only_resets_and_marks_its_own_rows() {
+        let mut state = AppState::new();
+        let mut tested = Profile::new(1, Protocol::Vless, "Tested", "tested.example", 443);
+        tested.set_group("Tested");
+        let mut default = Profile::new(2, Protocol::Vless, "Default", "default.example", 443);
+        default.set_group(DEFAULT_PROFILE_GROUP);
+        state.profiles.push(tested);
+        state.profiles.push(default);
+        state.ping_all.results.insert(1, ProbeOutcome::Latency(50));
+        state.ping_all.results.insert(2, ProbeOutcome::Latency(100));
+
+        state.start_ping_group("Tested");
+
+        assert!(state.ping_all.in_progress);
+        assert!(!state.ping_all.results.contains_key(&1));
+        assert_eq!(
+            state
+                .ping_all
+                .results
+                .get(&2)
+                .and_then(ProbeOutcome::latency),
+            Some(100),
+            "another group's latency must survive"
+        );
+        assert!(state.ping_all.probing.contains(&1));
+        assert!(!state.ping_all.probing.contains(&2));
+        let targets = probe_targets(state.take_pending_probe().expect("group probe queued"));
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].profile_id, 1);
+    }
+
+    #[test]
+    fn single_profile_ping_writes_only_that_rows_latency() {
+        let mut state = AppState::new();
+        state
+            .profiles
+            .push(Profile::new(1, Protocol::Vless, "One", "one.example", 443));
+        state
+            .profiles
+            .push(Profile::new(2, Protocol::Vless, "Two", "two.example", 443));
+        state.ping_all.results.insert(2, ProbeOutcome::Timeout);
+
+        state.start_ping_profile(1);
+
+        assert!(state.ping_all.probing.contains(&1));
+        assert!(!state.ping_all.probing.contains(&2));
+        assert!(!state.ping_all.results.contains_key(&1));
+        assert_eq!(state.ping_all.results.get(&2), Some(&ProbeOutcome::Timeout));
+        let batch = match state.take_pending_probe().expect("single probe queued") {
+            ProbeRequest::Profiles {
+                batch,
+                kind: ProbeKind::Single,
+                targets,
+            } => {
+                assert_eq!(targets.len(), 1);
+                assert_eq!(targets[0].profile_id, 1);
+                batch
+            }
+            other => panic!("expected a single-profile probe, got {other:?}"),
+        };
+
+        state.apply_probe_result(batch, 1, ProbeOutcome::Latency(68));
+
+        assert_eq!(
+            state
+                .ping_all
+                .results
+                .get(&1)
+                .and_then(ProbeOutcome::latency),
+            Some(68)
+        );
+        assert!(!state.ping_all.probing.contains(&1));
+        assert_eq!(state.ping_all.results.get(&2), Some(&ProbeOutcome::Timeout));
+        assert!(!state.ping.in_progress);
     }
 
     #[test]
