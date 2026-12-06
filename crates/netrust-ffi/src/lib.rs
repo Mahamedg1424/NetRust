@@ -24,8 +24,9 @@ use netrust_core::core::xray_engine::{
 };
 use netrust_core::install_socket_protector;
 use netrust_core::models::{
-    ConnectionMode, DEFAULT_TUN_DNS, DEFAULT_TUN_DNS_SECONDARY, LogLevel, MAX_ROUTING_RULES,
-    NetworkOptions, Profile, RouteAction, RoutingPolicy, RoutingRule, validate_rule_pattern,
+    ConnectionMode, DEFAULT_TUN_DNS, DEFAULT_TUN_DNS_SECONDARY, LanCredentials, LogLevel,
+    MAX_ROUTING_RULES, MIN_LOCAL_PORT, NetworkOptions, Profile, RouteAction, RoutingPolicy,
+    RoutingRule, validate_rule_pattern,
 };
 use netrust_core::parser;
 use tokio::runtime::Runtime;
@@ -311,6 +312,9 @@ impl NetRustEngine {
     /// Same as [`Self::start_vpn`], with explicit primary/secondary resolvers
     /// and a `VpnService.Builder` MTU (1280–1500) so the TUN buffer, tun2proxy,
     /// and Android interface agree on the packet size.
+    ///
+    /// LAN sharing is off; call [`Self::start_vpn_with_lan`] to bind
+    /// `0.0.0.0:<lan_port>`.
     // UniFFI exposes a flat argument list; keeping the Builder values explicit
     // is worth the extra parameter at this single boundary.
     #[allow(clippy::too_many_arguments)]
@@ -325,6 +329,48 @@ impl NetRustEngine {
         ipv6_leak_block: bool,
         block_quic_udp: bool,
     ) -> Result<(), FfiError> {
+        self.start_vpn_with_lan(
+            profile_uri_or_json,
+            routing_json,
+            tun_fd,
+            dns_server,
+            dns_server_secondary,
+            mtu,
+            ipv6_leak_block,
+            block_quic_udp,
+            false,
+            netrust_core::models::DEFAULT_LAN_PORT,
+            String::new(),
+            String::new(),
+        )
+    }
+
+    /// Same as [`Self::start_vpn_with_mtu`], plus the rootless LAN/hotspot
+    /// listener options.
+    ///
+    /// When `allow_lan` is true the engine binds the mixed SOCKS5/HTTP
+    /// listener on `0.0.0.0:<lan_port>` (range `1024..=65535`). Optional
+    /// credentials are enforced on non-loopback clients only; the VpnService
+    /// bridge keeps using loopback without authentication. A partial
+    /// username/password pair is rejected instead of silently disabling auth.
+    // UniFFI exposes a flat argument list; each value maps to one Settings
+    // control on Android.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_vpn_with_lan(
+        &self,
+        profile_uri_or_json: String,
+        routing_json: String,
+        tun_fd: i32,
+        dns_server: String,
+        dns_server_secondary: String,
+        mtu: u16,
+        ipv6_leak_block: bool,
+        block_quic_udp: bool,
+        allow_lan: bool,
+        lan_port: u16,
+        lan_username: String,
+        lan_password: String,
+    ) -> Result<(), FfiError> {
         if !(1280..=1500).contains(&mtu) {
             return Err(FfiError::InvalidArgument {
                 message: format!("mtu must be between 1280 and 1500, got {mtu}"),
@@ -335,6 +381,28 @@ impl NetRustEngine {
                 message: format!("tun_fd must be a VpnService descriptor, got {tun_fd}"),
             });
         }
+        if allow_lan && !(MIN_LOCAL_PORT..=u16::MAX).contains(&lan_port) {
+            return Err(FfiError::InvalidArgument {
+                message: format!(
+                    "lan_port must be between {MIN_LOCAL_PORT} and 65535, got {lan_port}"
+                ),
+            });
+        }
+        let username = lan_username.trim();
+        let lan_auth = match (username.is_empty(), lan_password.is_empty()) {
+            (true, true) => None,
+            (false, false) => Some(LanCredentials {
+                username: username.to_owned(),
+                password: lan_password,
+            }),
+            _ => {
+                return Err(FfiError::InvalidArgument {
+                    message: String::from(
+                        "provide both a LAN username and password, or leave both empty",
+                    ),
+                });
+            }
+        };
         // SAFETY: `detachFd()` transfers the descriptor to the caller exactly
         // once. Wrap it immediately so every later error closes it instead of
         // leaking a kernel handle when the Android service retries.
@@ -379,6 +447,9 @@ impl NetRustEngine {
             mtu,
             ipv6_leak_block,
             block_quic_udp,
+            allow_lan,
+            lan_port,
+            lan_auth,
         )
     }
 
@@ -494,6 +565,9 @@ impl NetRustEngine {
         mtu: u16,
         ipv6_leak_block: bool,
         block_quic_udp: bool,
+        allow_lan: bool,
+        lan_port: u16,
+        lan_auth: Option<LanCredentials>,
     ) -> Result<(), FfiError> {
         // A VpnService descriptor exists only on Android; the check is a
         // constant so the whole flow still type-checks and tests on the host.
@@ -506,10 +580,16 @@ impl NetRustEngine {
             });
         }
 
-        let local_port = free_loopback_port()?;
+        let local_port = if allow_lan {
+            lan_port
+        } else {
+            free_loopback_port()?
+        };
         let mut engine = EngineHandle::spawn_with_traffic(Arc::clone(&self.traffic));
         let network = NetworkOptions {
             local_port,
+            allow_lan,
+            lan_auth,
             tun_dns: dns,
             tun_dns_secondary: dns_secondary,
             bypass_lan: true,
@@ -631,7 +711,11 @@ impl NetRustEngine {
         self.host.on_log(
             String::from("info"),
             String::from("CORE"),
-            format!("VpnService descriptor attached; mixed listener on 127.0.0.1:{local_port}."),
+            if allow_lan {
+                format!("VpnService descriptor attached; mixed listener on 0.0.0.0:{local_port}.")
+            } else {
+                format!("VpnService descriptor attached; mixed listener on 127.0.0.1:{local_port}.")
+            },
         );
         self.host.on_stats(0, 0, String::from("connected"));
         Ok(())
@@ -1143,6 +1227,50 @@ mod tests {
                 false,
             )
             .expect_err("MTU below 1280 must be rejected");
+        assert!(matches!(error, FfiError::InvalidArgument { .. }));
+    }
+
+    #[test]
+    fn start_vpn_rejects_a_privileged_lan_port() {
+        let engine = engine();
+        let error = engine
+            .start_vpn_with_lan(
+                socks_uri(),
+                String::new(),
+                7,
+                String::from("1.1.1.1"),
+                String::from("8.8.8.8"),
+                1500,
+                false,
+                false,
+                true,
+                80,
+                String::new(),
+                String::new(),
+            )
+            .expect_err("ports below 1024 need privileges and must be rejected");
+        assert!(matches!(error, FfiError::InvalidArgument { .. }));
+    }
+
+    #[test]
+    fn start_vpn_rejects_a_partial_lan_credential_pair() {
+        let engine = engine();
+        let error = engine
+            .start_vpn_with_lan(
+                socks_uri(),
+                String::new(),
+                7,
+                String::from("1.1.1.1"),
+                String::from("8.8.8.8"),
+                1500,
+                false,
+                false,
+                true,
+                10808,
+                String::from("lan-user"),
+                String::new(),
+            )
+            .expect_err("a username without a password must be rejected");
         assert!(matches!(error, FfiError::InvalidArgument { .. }));
     }
 

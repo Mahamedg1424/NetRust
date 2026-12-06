@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.TrafficStats
 import android.net.VpnService
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
@@ -36,13 +37,15 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.netrust_ffi.AndroidVpnHost
 import uniffi.netrust_ffi.FfiException
+import java.net.InetAddress
+import java.net.IpPrefix
 import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Foreground VPN service and the Android side of the engine bridge.
  *
  * The service owns the `VpnService.Builder` lifecycle, passes the detached TUN
- * descriptor to [uniffi.netrust_ffi.NetRustEngine.startVpnWithMtu], and exposes
+ * descriptor to [uniffi.netrust_ffi.NetRustEngine.startVpnWithLan], and exposes
  * `VpnService.protect` through [protectFd] so the engine's outbound sockets
  * bypass the tunnel.
  */
@@ -70,6 +73,47 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
          * therefore the system VPN key) is released.
          */
         private const val STOP_TIMEOUT_MS = 4_000L
+
+        /**
+         * IPv4 route complement used on Android 12 and older while LAN
+         * sharing is on. Those releases cannot exclude a route from `0.0.0.0/0`,
+         * so the VPN advertises every public block except `10/8`, `172.16/12`,
+         * and `192.168/16`; private LAN and hotspot destinations stay on the
+         * physical interface. Android 13+ uses `excludeRoute` instead.
+         */
+        private val PUBLIC_IPV4_ROUTES = arrayOf(
+            "0.0.0.0" to 5,
+            "8.0.0.0" to 7,
+            "11.0.0.0" to 8,
+            "12.0.0.0" to 6,
+            "16.0.0.0" to 4,
+            "32.0.0.0" to 3,
+            "64.0.0.0" to 2,
+            "128.0.0.0" to 3,
+            "160.0.0.0" to 5,
+            "168.0.0.0" to 6,
+            "172.0.0.0" to 12,
+            "172.32.0.0" to 11,
+            "172.64.0.0" to 10,
+            "172.128.0.0" to 9,
+            "173.0.0.0" to 8,
+            "174.0.0.0" to 7,
+            "176.0.0.0" to 4,
+            "192.0.0.0" to 9,
+            "192.128.0.0" to 11,
+            "192.160.0.0" to 13,
+            "192.169.0.0" to 16,
+            "192.170.0.0" to 15,
+            "192.172.0.0" to 14,
+            "192.176.0.0" to 12,
+            "192.192.0.0" to 10,
+            "193.0.0.0" to 8,
+            "194.0.0.0" to 7,
+            "196.0.0.0" to 6,
+            "200.0.0.0" to 5,
+            "208.0.0.0" to 4,
+            "224.0.0.0" to 3,
+        )
 
         /** Engine log fragments that mean a retry cannot succeed. */
         private val FATAL_LOG_MARKERS = arrayOf(
@@ -156,6 +200,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     private var lastRoutingJson = ""
     private var lastIpv6Block = true
     private var lastBlockQuic = false
+    private var lastAllowLan = false
+    private var lastLanPort = SettingsStore.DEFAULT_LAN_PORT
+    private var lastLanUsername = ""
+    private var lastLanPassword = ""
 
     /** One-second meter that publishes live rates and cumulative totals. */
     private var meterJob: Job? = null
@@ -181,6 +229,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
         val extras = intent
         val routing = RoutingStore.load(this)
+        val settings = SettingsStore.load(this)
         val selectedProfile = ProfileStore.selected(this)
         val profileJson = extras?.getStringExtra(EXTRA_PROFILE_JSON)?.takeIf { it.isNotBlank() }
             ?: selectedProfile?.json
@@ -217,7 +266,11 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 profileJson == lastProfileJson &&
                 routingJson == lastRoutingJson &&
                 ipv6LeakBlock == lastIpv6Block &&
-                blockQuicUdp == lastBlockQuic
+                blockQuicUdp == lastBlockQuic &&
+                settings.allowLan == lastAllowLan &&
+                settings.lanPort == lastLanPort &&
+                settings.lanUsername == lastLanUsername &&
+                settings.lanPassword == lastLanPassword
             if (sameSession) {
                 duplicateStart = true
                 0L
@@ -233,6 +286,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 lastRoutingJson = routingJson
                 lastIpv6Block = ipv6LeakBlock
                 lastBlockQuic = blockQuicUdp
+                lastAllowLan = settings.allowLan
+                lastLanPort = settings.lanPort
+                lastLanUsername = settings.lanUsername
+                lastLanPassword = settings.lanPassword
                 NetRustState.stats(0uL, 0uL, "connecting")
                 next
             }
@@ -244,7 +301,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
         startForeground(NOTIFICATION_ID, buildNotification("Connecting…", "Starting the tunnel"))
         NetRustTileService.requestTileRefresh(this)
-        connect(token, profileJson, routingJson, ipv6LeakBlock, blockQuicUdp)
+        connect(token, profileJson, routingJson, ipv6LeakBlock, blockQuicUdp, settings)
         return Service.START_STICKY
     }
 
@@ -255,20 +312,28 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         routingJson: String,
         ipv6LeakBlock: Boolean,
         blockQuicUdp: Boolean,
+        settings: com.netrust.app.ui.AppSettings,
     ) {
         connectJob?.cancel()
         fatalError = false
         connectJob = scope.launch {
-            val settings = SettingsStore.load(this@NetRustVpnService)
             autoReconnect = settings.autoReconnect
             val builder = this@NetRustVpnService.Builder()
                 .setSession("NetRust")
                 .setMtu(settings.mtu)
                 .addAddress("10.0.0.2", 32)
-                .addRoute("0.0.0.0", 0)
                 .addDnsServer(settings.primaryDns)
                 .addDnsServer(settings.secondaryDns)
                 .addDisallowedApplication(packageName)
+            // Keep private LAN/hotspot destinations on the physical interface
+            // while LAN sharing is on so client devices reach the listener.
+            // Android 13 added excludeRoute; older releases advertise the
+            // public-address complement instead of a blanket 0.0.0.0/0 route.
+            if (settings.allowLan && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                PUBLIC_IPV4_ROUTES.forEach { (host, bits) -> builder.addRoute(host, bits) }
+            } else {
+                builder.addRoute("0.0.0.0", 0)
+            }
             // Bypass the configured apps; uninstalled entries are harmless.
             settings.bypassPackages.forEach { pkg ->
                 runCatching { builder.addDisallowedApplication(pkg) }
@@ -279,6 +344,15 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 builder.addAddress("fd00::2", 64)
             }
             builder.addRoute("::", 0)
+            // Android 13+ can keep the whole default route and carve out the
+            // private ranges explicitly.
+            if (settings.allowLan && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                listOf("10.0.0.0" to 8, "172.16.0.0" to 12, "192.168.0.0" to 16).forEach { (host, bits) ->
+                    runCatching {
+                        builder.excludeRoute(IpPrefix(InetAddress.getByName(host), bits))
+                    }
+                }
+            }
 
             val descriptor = establishSingleFlight(builder, token) ?: run {
                 // A stop/replacement won the race: its path owns the UI and
@@ -331,7 +405,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                         }
                     }
                     try {
-                        engine.startVpnWithMtu(
+                        engine.startVpnWithLan(
                             profileJson,
                             routingJson,
                             fd,
@@ -340,6 +414,13 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                             settings.mtu.toUShort(),
                             ipv6LeakBlock,
                             blockQuicUdp,
+                            settings.allowLan,
+                            settings.lanPort.coerceIn(
+                                SettingsStore.MIN_LAN_PORT,
+                                SettingsStore.MAX_LAN_PORT,
+                            ).toUShort(),
+                            settings.lanUsername,
+                            settings.lanPassword,
                         )
                         startedHere = true
                         engineStarted = true
@@ -829,6 +910,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                                 lastRoutingJson,
                                 lastIpv6Block,
                                 lastBlockQuic,
+                                SettingsStore.load(this@NetRustVpnService),
                             )
                         }
                     }

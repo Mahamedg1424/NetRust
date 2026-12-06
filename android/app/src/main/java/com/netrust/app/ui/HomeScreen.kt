@@ -47,7 +47,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -62,6 +64,7 @@ import java.util.Locale
 @Composable
 fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     // The first frame must not touch disk: profiles arrive from a background
     // read once composition is on screen.
@@ -70,6 +73,7 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
     var menuExpanded by remember { mutableStateOf(false) }
     var pinging by remember { mutableStateOf(false) }
     var pingResult by remember { mutableStateOf<String?>(null) }
+    var lanEndpoint by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) {
@@ -77,6 +81,23 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
         }
         profiles = loaded.first
         selected = loaded.second
+    }
+
+    LaunchedEffect(snapshot.state) {
+        lanEndpoint = if (snapshot.connected) {
+            withContext(Dispatchers.IO) {
+                val settings = SettingsStore.load(context)
+                if (!settings.allowLan) {
+                    null
+                } else {
+                    detectLanIpv4Addresses().firstOrNull()?.let { entry ->
+                        "${entry.address}:${settings.lanPort}"
+                    }
+                }
+            }
+        } else {
+            null
+        }
     }
 
     Column(
@@ -106,6 +127,24 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
         )
         Spacer(Modifier.height(24.dp))
         StatsRow(snapshot)
+        lanEndpoint?.let { endpoint ->
+            Spacer(Modifier.height(14.dp))
+            Surface(
+                color = NetRustBlue.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(50),
+                modifier = Modifier.clickable {
+                    clipboard.setText(AnnotatedString(endpoint))
+                },
+            ) {
+                Text(
+                    text = ltr("LAN Sharing: $endpoint"),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = NetRustBlue,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                )
+            }
+        }
         Spacer(Modifier.height(20.dp))
 
         Surface(color = NetRustSurface, shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {

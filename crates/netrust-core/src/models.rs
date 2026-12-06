@@ -7,11 +7,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SOCKS5_PORT: u16 = 10808;
+/// Default port for the LAN/Hotspot-facing mixed listener.
+pub const DEFAULT_LAN_PORT: u16 = SOCKS5_PORT;
 /// AEAD Shadowsocks methods the native adapter is allowed to use. Stream
 /// ciphers (for example `rc4-md5`) and SIP003 plugins are out of scope.
 pub const SHADOWSOCKS_METHODS: [&str; 7] = [
@@ -103,6 +105,16 @@ pub struct AppSettings {
     pub auto_set_system_proxy: bool,
     /// Loopback port for the mixed SOCKS5/HTTP listener (`10808` by default).
     pub local_socks_port: u16,
+    /// Bind the mixed SOCKS5/HTTP listener on `0.0.0.0` so phones and other
+    /// devices on the same Wi-Fi network or hotspot can use the tunnel.
+    pub allow_lan: bool,
+    /// Port for the LAN-facing listener (`10808` by default). Kept at or
+    /// above `MIN_LOCAL_PORT` so an unprivileged process can bind it.
+    pub lan_port: u16,
+    /// Optional RFC 1929 / HTTP Basic username for non-loopback clients.
+    pub lan_username: Option<String>,
+    /// Optional RFC 1929 / HTTP Basic password for non-loopback clients.
+    pub lan_password: Option<String>,
     /// Primary resolver used by the TUN DNS interceptor and the Android
     /// `VpnService.Builder` (`1.1.1.1` by default).
     pub primary_dns: String,
@@ -144,6 +156,10 @@ impl Default for AppSettings {
             saved_sudo_password: String::new(),
             auto_set_system_proxy: false,
             local_socks_port: SOCKS5_PORT,
+            allow_lan: false,
+            lan_port: DEFAULT_LAN_PORT,
+            lan_username: None,
+            lan_password: None,
             primary_dns: String::from(DEFAULT_TUN_DNS),
             secondary_dns: String::from(DEFAULT_TUN_DNS_SECONDARY),
             selected_profile_id: None,
@@ -168,6 +184,15 @@ impl AppSettings {
         if !(MIN_LOCAL_PORT..=u16::MAX).contains(&self.local_socks_port) {
             self.local_socks_port = SOCKS5_PORT;
         }
+        if !(MIN_LOCAL_PORT..=u16::MAX).contains(&self.lan_port) {
+            self.lan_port = DEFAULT_LAN_PORT;
+        }
+        self.lan_username = self
+            .lan_username
+            .take()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        self.lan_password = self.lan_password.take().filter(|value| !value.is_empty());
         let (primary, secondary) = self.validated_dns_pair();
         self.primary_dns = primary.to_string();
         self.secondary_dns = secondary.to_string();
@@ -210,6 +235,42 @@ impl AppSettings {
         }
     }
 
+    /// Port the mixed listener actually uses for the next connection.
+    /// LAN sharing replaces the loopback port so system-proxy, host-check,
+    /// and tray labels never point at a port nothing is listening on.
+    pub fn effective_listener_port(&self) -> u16 {
+        if self.allow_lan {
+            self.validated_lan_port()
+        } else {
+            self.listener_port()
+        }
+    }
+
+    /// The validated LAN listener port, even if the field was never
+    /// normalized. A privileged or zero port falls back to `10808`.
+    pub fn validated_lan_port(&self) -> u16 {
+        if (MIN_LOCAL_PORT..=u16::MAX).contains(&self.lan_port) {
+            self.lan_port
+        } else {
+            DEFAULT_LAN_PORT
+        }
+    }
+
+    /// Optional LAN proxy credentials. Authentication is enabled only when
+    /// both fields are present and non-empty, so a half-filled form can never
+    /// leave the listener open with a misleading username.
+    pub fn lan_credentials(&self) -> Option<LanCredentials> {
+        let username = self.lan_username.as_deref()?.trim();
+        let password = self.lan_password.as_deref()?;
+        if username.is_empty() || password.is_empty() {
+            return None;
+        }
+        Some(LanCredentials {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        })
+    }
+
     /// The validated primary/secondary resolver pair, even if the fields were
     /// never normalized. Invalid or blank values fall back to the defaults so
     /// the engine and the Android builder always receive a usable pair.
@@ -244,6 +305,13 @@ impl std::fmt::Debug for AppSettings {
             .field("saved_sudo_password", &Redacted)
             .field("auto_set_system_proxy", &self.auto_set_system_proxy)
             .field("local_socks_port", &self.local_socks_port)
+            .field("allow_lan", &self.allow_lan)
+            .field("lan_port", &self.lan_port)
+            .field("lan_username", &self.lan_username)
+            .field(
+                "lan_password",
+                &self.lan_password.as_ref().map(|_| Redacted),
+            )
             .field("primary_dns", &self.primary_dns)
             .field("secondary_dns", &self.secondary_dns)
             .field("selected_profile_id", &self.selected_profile_id)
@@ -260,11 +328,50 @@ impl std::fmt::Debug for AppSettings {
     }
 }
 
+/// Optional username/password applied to non-loopback proxy clients.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LanCredentials {
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for LanCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LanCredentials")
+            .field("username", &self.username)
+            .field("password", &Redacted)
+            .finish()
+    }
+}
+
+/// One active non-loopback IPv4 address discovered by
+/// [`crate::core::lan::detect_lan_ipv4_addresses`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LanInterfaceInfo {
+    /// OS interface name (`wlan0`, `ap0`, `Wi-Fi`, ...).
+    pub name: String,
+    pub address: Ipv4Addr,
+}
+
+impl LanInterfaceInfo {
+    /// `<address>:<port>` for a manual proxy on another device.
+    pub fn endpoint(&self, port: u16) -> String {
+        format!("{}:{port}", self.address)
+    }
+}
+
 /// Network choices snapshotted for one connection attempt. The engine never
 /// reads settings itself, so a running route keeps the values it started with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkOptions {
+    /// Effective mixed-listener port. When `allow_lan` is set this is the
+    /// validated LAN port; otherwise it is the loopback listener port.
     pub local_port: u16,
+    /// Bind `0.0.0.0` instead of `127.0.0.1`.
+    pub allow_lan: bool,
+    /// Optional credentials enforced on non-loopback clients only.
+    pub lan_auth: Option<LanCredentials>,
     /// Primary resolver used by the TUN DNS interceptor and the Android
     /// builder.
     pub tun_dns: IpAddr,
@@ -280,7 +387,9 @@ impl NetworkOptions {
     pub fn from_settings(settings: &AppSettings) -> Self {
         let (primary, secondary) = settings.validated_dns_pair();
         Self {
-            local_port: settings.listener_port(),
+            local_port: settings.effective_listener_port(),
+            allow_lan: settings.allow_lan,
+            lan_auth: settings.lan_credentials(),
             tun_dns: primary,
             tun_dns_secondary: secondary,
             bypass_lan: settings.bypass_lan,
@@ -1884,6 +1993,9 @@ pub struct AppState {
     /// change while connected (it applies on the next start), so probes must
     /// use the port of the live listener, not the current form value.
     running_local_port: Option<u16>,
+    /// Whether the live route bound `0.0.0.0`; the settings value may have
+    /// changed since the user pressed START.
+    running_allow_lan: bool,
     last_traffic_at: Option<Instant>,
     traffic_history_at: Option<Instant>,
 }
@@ -1960,6 +2072,7 @@ impl AppState {
             pending_disconnect: false,
             running_profile_id: None,
             running_local_port: None,
+            running_allow_lan: false,
             last_traffic_at: None,
             traffic_history_at: None,
         };
@@ -2040,6 +2153,45 @@ impl AppState {
             return Err(format!("Port must be between {MIN_LOCAL_PORT} and 65535"));
         }
         self.settings.local_socks_port = port;
+        Ok(())
+    }
+
+    /// Toggle the LAN/Hotspot listener. The next connection snapshot binds
+    /// `0.0.0.0:<lan_port>`; a live route keeps its original bind address.
+    pub fn set_allow_lan(&mut self, enabled: bool) {
+        self.settings.allow_lan = enabled;
+    }
+
+    /// Set the LAN listener port. Invalid values are rejected so the UI can
+    /// explain the accepted range instead of silently clamping.
+    pub fn set_lan_port(&mut self, port: u16) -> Result<(), String> {
+        if !(MIN_LOCAL_PORT..=u16::MAX).contains(&port) {
+            return Err(format!("Port must be between {MIN_LOCAL_PORT} and 65535"));
+        }
+        self.settings.lan_port = port;
+        Ok(())
+    }
+
+    /// Set optional LAN proxy credentials. Both fields must be present or
+    /// both empty; a partial pair is rejected instead of silently disabling
+    /// authentication.
+    pub fn set_lan_credentials(&mut self, username: &str, password: &str) -> Result<(), String> {
+        let username = username.trim();
+        if username.is_empty() != password.is_empty() {
+            return Err(String::from(
+                "Enter both a LAN username and password, or leave both empty",
+            ));
+        }
+        self.settings.lan_username = if username.is_empty() {
+            None
+        } else {
+            Some(username.to_owned())
+        };
+        self.settings.lan_password = if password.is_empty() {
+            None
+        } else {
+            Some(password.to_owned())
+        };
         Ok(())
     }
 
@@ -2197,6 +2349,27 @@ impl AppState {
         self.settings.minimize_to_tray_on_close = enabled;
     }
 
+    /// True when the live route bound the LAN/hotspot listener.
+    pub fn lan_sharing_active(&self) -> bool {
+        self.status == ConnectionStatus::Connected && self.running_allow_lan
+    }
+
+    /// Actual listener port of the live route, or the next configured port.
+    pub fn active_listener_port(&self) -> u16 {
+        self.running_local_port
+            .unwrap_or_else(|| self.settings.effective_listener_port())
+    }
+
+    /// Whether the live listener (or the next one, while stopped) binds the
+    /// LAN/hotspot interface.
+    pub fn listener_uses_lan(&self) -> bool {
+        if self.running_local_port.is_some() {
+            self.running_allow_lan
+        } else {
+            self.settings.allow_lan
+        }
+    }
+
     /// The profile that the running connection was started with.
     ///
     /// This is deliberately independent of the selection: selecting another
@@ -2343,6 +2516,7 @@ impl AppState {
         self.running_profile_id = Some(profile.id);
         self.settings.selected_profile_id = Some(profile.id);
         self.running_local_port = Some(request.network.local_port);
+        self.running_allow_lan = request.network.allow_lan;
         self.pending_connect = Some(request);
         self.push_log(
             LogLevel::Info,
@@ -2672,7 +2846,7 @@ impl AppState {
                 "SYSTEM",
                 format!(
                     "System proxy enabled; HTTP/SOCKS5 127.0.0.1:{} will be used while connected",
-                    self.settings.listener_port()
+                    self.settings.effective_listener_port()
                 ),
             );
         } else {
@@ -3056,7 +3230,7 @@ impl AppState {
             batch,
             target,
             mode: self.host_check.mode,
-            proxy_port: self.settings.listener_port(),
+            proxy_port: self.active_listener_port(),
         });
         self.push_log(
             LogLevel::Info,
@@ -3367,6 +3541,7 @@ impl AppState {
         self.status = ConnectionStatus::Disconnected;
         self.running_profile_id = None;
         self.running_local_port = None;
+        self.running_allow_lan = false;
         self.connected_since = None;
         self.last_traffic_at = None;
         self.upload_kbps = 0.0;
@@ -4656,5 +4831,62 @@ mod tests {
         let mut blank = RoutingRuleEditor::adding();
         blank.pattern = String::from("   ");
         assert!(blank.into_rule(9).is_err());
+    }
+
+    #[test]
+    fn legacy_settings_json_defaults_lan_sharing_off() {
+        let settings: AppSettings =
+            serde_json::from_str("{}").expect("empty settings JSON must deserialize");
+        assert!(!settings.allow_lan);
+        assert_eq!(settings.lan_port, DEFAULT_LAN_PORT);
+        assert_eq!(settings.lan_credentials(), None);
+
+        let mut normalized = settings;
+        normalized.lan_port = 80;
+        normalized.lan_username = Some(String::from("  lan-user  "));
+        normalized.lan_password = Some(String::from("secret"));
+        normalized.normalize();
+        assert_eq!(normalized.lan_port, DEFAULT_LAN_PORT);
+        assert_eq!(
+            normalized.lan_username.as_deref(),
+            Some("lan-user"),
+            "username whitespace is trimmed"
+        );
+        let credentials = normalized
+            .lan_credentials()
+            .expect("both fields enable authentication");
+        assert_eq!(credentials.username, "lan-user");
+        assert_eq!(credentials.password, "secret");
+    }
+
+    #[test]
+    fn a_partial_lan_credential_pair_disables_authentication() {
+        let mut settings = AppSettings {
+            lan_username: Some(String::from("user")),
+            ..AppSettings::default()
+        };
+        assert!(settings.lan_credentials().is_none());
+        settings.lan_password = Some(String::new());
+        assert!(settings.lan_credentials().is_none());
+        settings.lan_password = Some(String::from("password"));
+        assert!(settings.lan_credentials().is_some());
+    }
+
+    #[test]
+    fn network_options_use_the_lan_port_only_when_sharing() {
+        let mut settings = AppSettings {
+            local_socks_port: 18080,
+            lan_port: 19090,
+            allow_lan: true,
+            ..AppSettings::default()
+        };
+        let options = NetworkOptions::from_settings(&settings);
+        assert_eq!(options.local_port, 19090);
+        assert!(options.allow_lan);
+
+        settings.allow_lan = false;
+        let options = NetworkOptions::from_settings(&settings);
+        assert_eq!(options.local_port, 18080);
+        assert!(!options.allow_lan);
     }
 }

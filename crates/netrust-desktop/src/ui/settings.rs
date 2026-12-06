@@ -1,6 +1,8 @@
 //! Settings page: network, DNS, platform-appropriate TUN privileges, and
 //! local storage cards, plus the Linux-only centered sudo authentication modal.
 
+use std::time::{Duration, Instant};
+
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Frame, Id, Layout, Margin, Order, Pos2, RichText,
     ScrollArea, Sense, Stroke, Ui, vec2,
@@ -8,10 +10,10 @@ use eframe::egui::{
 
 use crate::models::{AppState, MIN_LOCAL_PORT, ToastKind};
 use crate::ui::{
-    ACCENT_BRIGHT, AMBER, BORDER, CARD, CHECK, CYAN, FAINT, GEAR, GLOBE, GREEN, MAGNIFYING_GLASS,
-    MUTED, RED, SHIELD_CHECK, TEXT, TRASH, X, card, chip, field_label, icon_text,
-    page_heading_with_icon, persist_settings, primary_button, secondary_button, secret_input,
-    text_input,
+    ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, BORDER, CARD, CHECK, COPY, CYAN, FAINT, GEAR, GLOBE,
+    GREEN, MAGNIFYING_GLASS, MUTED, RED, SHIELD_CHECK, TEXT, TRASH, X, card, chip,
+    detected_lan_addresses, field_label, icon_text, page_heading_with_icon, persist_settings,
+    primary_button, secondary_button, secret_input, text_input,
 };
 
 /// Quick-pick resolver pairs offered next to the TUN DNS fields.
@@ -37,6 +39,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             network_card(ui, state);
+            ui.add_space(14.0);
+            lan_card(ui, state);
             ui.add_space(14.0);
             dns_card(ui, state);
             ui.add_space(14.0);
@@ -85,7 +89,7 @@ fn network_card(ui: &mut Ui, state: &mut AppState) {
         );
         ui.label(
             RichText::new(
-                "One loopback port serves both the SOCKS5 and the HTTP proxy. Values outside 1024-65535 are rejected.",
+                "One port serves both the SOCKS5 and the HTTP proxy. Values outside 1024-65535 are rejected; when LAN sharing is on, the LAN port in the next card replaces this loopback port.",
             )
             .size(11.0)
             .color(MUTED),
@@ -106,8 +110,13 @@ fn network_card(ui: &mut Ui, state: &mut AppState) {
                 persist_settings(state);
             }
             ui.add_space(6.0);
+            let (host, active_port) = if state.settings.allow_lan {
+                ("0.0.0.0", state.settings.validated_lan_port())
+            } else {
+                ("127.0.0.1", state.settings.listener_port())
+            };
             ui.label(
-                RichText::new(format!("127.0.0.1:{}", state.settings.listener_port()))
+                RichText::new(format!("{host}:{active_port}"))
                     .monospace()
                     .size(10.5)
                     .color(CYAN),
@@ -162,6 +171,220 @@ fn network_card(ui: &mut Ui, state: &mut AppState) {
         ui.label(
             RichText::new(
                 "VLESS WS and other TCP outbounds cannot carry QUIC, so dropping it forces browsers onto TLS/TCP instead of ERR_QUIC_PROTOCOL_ERROR.",
+            )
+            .size(10.0)
+            .color(FAINT),
+        );
+    });
+}
+
+fn lan_card(ui: &mut Ui, state: &mut AppState) {
+    card(ui, |ui| {
+        card_header(
+            ui,
+            GLOBE,
+            "LAN & HOTSPOT SHARING",
+            Some(("NO ADMIN REQUIRED", GREEN)),
+        );
+        ui.label(
+            RichText::new("Share the tunnel with this Wi-Fi network or hotspot")
+                .size(15.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.label(
+            RichText::new(
+                "Binds the same mixed SOCKS5 + HTTP proxy on every interface. Other devices can point their manual proxy at 0.0.0.0 without root or Administrator rights.",
+            )
+            .size(11.0)
+            .color(MUTED),
+        );
+        ui.add_space(10.0);
+
+        let mut allow_lan = state.settings.allow_lan;
+        if ui
+            .checkbox(&mut allow_lan, "Allow LAN / Hotspot connections (0.0.0.0)")
+            .changed()
+        {
+            state.set_allow_lan(allow_lan);
+            if persist_settings(state) {
+                state.notify(
+                    ToastKind::Success,
+                    if allow_lan {
+                        "LAN sharing enabled; reconnect to apply"
+                    } else {
+                        "LAN sharing disabled; reconnect to apply"
+                    },
+                );
+            }
+        }
+        if state.status != crate::models::ConnectionStatus::Disconnected {
+            ui.horizontal(|ui| {
+                chip(ui, "APPLIES ON NEXT CONNECT", AMBER);
+                ui.label(
+                    RichText::new("Stop and start the tunnel to move the listener.")
+                        .size(10.0)
+                        .color(FAINT),
+                );
+            });
+        }
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            field_label(ui, "LAN PORT");
+            ui.add_space(8.0);
+            let mut port = state.settings.validated_lan_port();
+            let response = ui.add(
+                egui::DragValue::new(&mut port)
+                    .range(MIN_LOCAL_PORT..=u16::MAX)
+                    .speed(1.0)
+                    .fixed_decimals(0),
+            );
+            if response.changed() && state.set_lan_port(port).is_ok() {
+                persist_settings(state);
+            }
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!("0.0.0.0:{}", state.settings.validated_lan_port()))
+                    .monospace()
+                    .size(10.5)
+                    .color(CYAN),
+            );
+        });
+        ui.label(
+            RichText::new("1024-65535. Ports below 1024 need privileges and are rejected.")
+                .size(10.0)
+                .color(FAINT),
+        );
+        ui.add_space(10.0);
+
+        field_label(ui, "LAN AUTHENTICATION (OPTIONAL)");
+        ui.label(
+            RichText::new(
+                "When set, non-loopback SOCKS5 and HTTP clients must authenticate. This host and tun2proxy keep using loopback without a password.",
+            )
+            .size(10.5)
+            .color(MUTED),
+        );
+        ui.add_space(6.0);
+        let username_id = Id::unique("settings_lan_username");
+        let password_id = Id::unique("settings_lan_password");
+        let show_id = Id::unique("settings_lan_password_visible");
+        let mut username = ui
+            .data_mut(|data| data.get_temp::<String>(username_id))
+            .unwrap_or_else(|| state.settings.lan_username.clone().unwrap_or_default());
+        let mut password = ui
+            .data_mut(|data| data.get_temp::<String>(password_id))
+            .unwrap_or_else(|| state.settings.lan_password.clone().unwrap_or_default());
+        let mut visible = ui
+            .data_mut(|data| data.get_temp::<bool>(show_id))
+            .unwrap_or(false);
+        let mut apply = false;
+        ui.horizontal(|ui| {
+            field_label(ui, "USERNAME");
+            ui.add_space(8.0);
+            ui.allocate_ui_with_layout(
+                vec2(160.0, 32.0),
+                Layout::left_to_right(Align::Center),
+                |ui| text_input(ui, &mut username, "optional"),
+            );
+            ui.add_space(10.0);
+            field_label(ui, "PASSWORD");
+            ui.add_space(8.0);
+            ui.allocate_ui_with_layout(
+                vec2(160.0, 32.0),
+                Layout::left_to_right(Align::Center),
+                |ui| secret_input(ui, &mut password, "optional", visible),
+            );
+            ui.add_space(4.0);
+            if secondary_button(ui, if visible { "Hide" } else { "Show" }).clicked() {
+                visible = !visible;
+            }
+            ui.add_space(4.0);
+            if secondary_button(ui, icon_text(CHECK, "Apply")).clicked() {
+                apply = true;
+            }
+        });
+        if apply {
+            match state.set_lan_credentials(&username, &password) {
+                Ok(()) => {
+                    username = state.settings.lan_username.clone().unwrap_or_default();
+                    password = state.settings.lan_password.clone().unwrap_or_default();
+                    if persist_settings(state) {
+                        state.notify(ToastKind::Success, "LAN authentication saved");
+                    }
+                }
+                Err(error) => state.notify(ToastKind::Warning, error),
+            }
+        }
+        ui.data_mut(|data| {
+            data.insert_temp(username_id, username);
+            data.insert_temp(password_id, password);
+            data.insert_temp(show_id, visible);
+        });
+        ui.add_space(12.0);
+
+        ui.horizontal(|ui| {
+            field_label(ui, "DETECTED LOCAL / HOTSPOT ADDRESSES");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if secondary_button(ui, icon_text(ARROW_CLOCKWISE, "Refresh")).clicked() {
+                    ui.data_mut(|data| {
+                        data.insert_temp(
+                            Id::new("netrust_lan_addresses"),
+                            (
+                                None::<Instant>,
+                                Vec::<crate::models::LanInterfaceInfo>::new(),
+                            ),
+                        );
+                    });
+                }
+            });
+        });
+        let addresses = detected_lan_addresses(ui);
+        let copy_id = Id::unique("settings_lan_copied");
+        let mut copied = ui.data(|data| data.get_temp::<(Instant, String)>(copy_id));
+        if addresses.is_empty() {
+            ui.label(
+                RichText::new(
+                    "No active non-loopback IPv4 address found. Connect to Wi-Fi or start the hotspot first.",
+                )
+                .size(11.0)
+                .color(FAINT),
+            );
+        } else {
+            let port = state.settings.validated_lan_port();
+            for entry in addresses {
+                let endpoint = entry.endpoint(port);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{:<12}", entry.name))
+                            .monospace()
+                            .size(10.5)
+                            .color(MUTED),
+                    );
+                    ui.label(RichText::new(&endpoint).monospace().size(11.5).color(CYAN));
+                    if secondary_button(ui, icon_text(COPY, "Copy")).clicked() {
+                        ui.ctx().copy_text(endpoint.clone());
+                        copied = Some((Instant::now(), endpoint.clone()));
+                    }
+                    if copied.as_ref().is_some_and(|(at, value)| {
+                        value == &endpoint && at.elapsed() < Duration::from_secs(2)
+                    }) {
+                        ui.label(RichText::new("Copied!").size(10.5).color(GREEN));
+                    }
+                });
+            }
+        }
+        ui.data_mut(|data| {
+            if let Some(value) = copied {
+                data.insert_temp(copy_id, value);
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(
+                "On another device connected to the same Wi-Fi network or hotspot, set Manual Proxy (HTTP or SOCKS5) to the IP and Port above. No Administrator rights required.",
             )
             .size(10.0)
             .color(FAINT),

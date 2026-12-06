@@ -1,7 +1,7 @@
 //! NetRust engine.
 //!
 //! This crate owns every non-UI concern: profile models and persistence, URI
-//! parsers, the loopback SOCKS5/HTTP ingress, outbound protocols (VLESS, VMess,
+//! parsers, the mixed SOCKS5/HTTP ingress used on loopback or LAN, outbound protocols (VLESS, VMess,
 //! Trojan, Shadowsocks, SOCKS5, HTTP, SSH, Slipstream), the routing policy
 //! engine, TUN forwarding, and the platform hooks needed by a mobile host.
 //!
@@ -16,6 +16,7 @@ pub mod parser;
 pub mod storage;
 
 pub use core::bulk_tester;
+pub use core::lan::{detect_lan_ipv4_addresses, primary_lan_ipv4_address};
 pub use core::socket_protect::{
     NoopSocketProtector, SocketProtector, install_socket_protector, socket_protector,
 };

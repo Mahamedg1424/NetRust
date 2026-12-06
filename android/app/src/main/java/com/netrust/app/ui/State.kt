@@ -12,6 +12,9 @@ import org.json.JSONObject
 import uniffi.netrust_ffi.AndroidVpnHost
 import uniffi.netrust_ffi.NetRustEngine
 import java.lang.ref.WeakReference
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.util.Collections
 import java.util.Locale
 
 /** Hard cap for the in-memory engine log; the oldest lines are evicted first. */
@@ -668,6 +671,10 @@ data class AppSettings(
     val bypassPackages: Set<String> = emptySet(),
     val logLevel: String = "info",
     val autoReconnect: Boolean = true,
+    val allowLan: Boolean = false,
+    val lanPort: Int = SettingsStore.DEFAULT_LAN_PORT,
+    val lanUsername: String = "",
+    val lanPassword: String = "",
 )
 
 /** One quick-pick resolver pair shown in the Settings tab. */
@@ -711,11 +718,18 @@ object SettingsStore {
     private const val KEY_BYPASS = "bypass_packages"
     private const val KEY_LOG_LEVEL = "log_level"
     private const val KEY_AUTO_RECONNECT = "auto_reconnect"
+    private const val KEY_ALLOW_LAN = "allow_lan"
+    private const val KEY_LAN_PORT = "lan_port"
+    private const val KEY_LAN_USERNAME = "lan_username"
+    private const val KEY_LAN_PASSWORD = "lan_password"
     const val DEFAULT_DNS = "1.1.1.1"
     const val DEFAULT_DNS_SECONDARY = "8.8.8.8"
     const val DEFAULT_MTU = 1500
     const val MIN_MTU = 1280
     const val MAX_MTU = 1500
+    const val DEFAULT_LAN_PORT = 10808
+    const val MIN_LAN_PORT = 1024
+    const val MAX_LAN_PORT = 65535
 
     fun load(context: Context): AppSettings {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -736,6 +750,11 @@ object SettingsStore {
             bypassPackages = prefs.getStringSet(KEY_BYPASS, emptySet()).orEmpty(),
             logLevel = prefs.getString(KEY_LOG_LEVEL, "info") ?: "info",
             autoReconnect = prefs.getBoolean(KEY_AUTO_RECONNECT, true),
+            allowLan = prefs.getBoolean(KEY_ALLOW_LAN, false),
+            lanPort = prefs.getInt(KEY_LAN_PORT, DEFAULT_LAN_PORT)
+                .coerceIn(MIN_LAN_PORT, MAX_LAN_PORT),
+            lanUsername = prefs.getString(KEY_LAN_USERNAME, null)?.trim().orEmpty(),
+            lanPassword = prefs.getString(KEY_LAN_PASSWORD, null).orEmpty(),
         ).also { NetRustState.setLogLevel(it.logLevel) }
     }
 
@@ -751,8 +770,72 @@ object SettingsStore {
             .putStringSet(KEY_BYPASS, settings.bypassPackages)
             .putString(KEY_LOG_LEVEL, settings.logLevel)
             .putBoolean(KEY_AUTO_RECONNECT, settings.autoReconnect)
+            .putBoolean(KEY_ALLOW_LAN, settings.allowLan)
+            .putInt(KEY_LAN_PORT, settings.lanPort.coerceIn(MIN_LAN_PORT, MAX_LAN_PORT))
+            .putString(KEY_LAN_USERNAME, settings.lanUsername.trim())
+            .putString(KEY_LAN_PASSWORD, settings.lanPassword)
             .apply()
         NetRustState.setLogLevel(settings.logLevel)
+    }
+}
+
+/** One active non-loopback IPv4 address shown in the LAN sharing card. */
+data class LanAddress(val name: String, val address: String)
+
+/**
+ * Enumerate active Wi-Fi, hotspot, and other non-loopback IPv4 addresses.
+ *
+ * `NetworkInterface` needs no root and no special permission. Link-local,
+ * loopback, multicast, and unspecified entries are dropped; hotspot and Wi-Fi
+ * interface names sort first, then the usual private subnets.
+ */
+fun detectLanIpv4Addresses(): List<LanAddress> = runCatching {
+    Collections.list(NetworkInterface.getNetworkInterfaces()).asSequence()
+        .filter { iface -> runCatching { iface.isUp }.getOrDefault(false) }
+        .filter { iface -> runCatching { !iface.isLoopback }.getOrDefault(false) }
+        .filter { iface -> !isIgnoredLanInterface(iface.name) }
+        .flatMap { iface ->
+            Collections.list(iface.inetAddresses).asSequence()
+                .filterIsInstance<Inet4Address>()
+                .filter { address ->
+                    !address.isLoopbackAddress &&
+                        !address.isLinkLocalAddress &&
+                        !address.isAnyLocalAddress &&
+                        !address.isMulticastAddress
+                }
+                .mapNotNull { address -> address.hostAddress?.let { LanAddress(iface.name, it) } }
+        }
+        .distinctBy { it.address }
+        .sortedWith(compareBy({ lanPriority(it) }, { it.address }))
+        .toList()
+}.getOrDefault(emptyList())
+
+/**
+ * The VPN's own `tun0`, cellular data, and container bridges are not LAN
+ * addresses. Android has no friendly interface names, so the kernel name is
+ * the reliable discriminator.
+ */
+private fun isIgnoredLanInterface(name: String): Boolean {
+    val lower = name.lowercase(Locale.ROOT)
+    return listOf(
+        "tun", "tap", "ppp", "ipsec", "wireguard", "wg", "netrust", "vpn",
+        "tailscale", "docker", "veth", "br-", "virbr", "vmnet", "vboxnet",
+        "rmnet", "p2p", "ccmni", "clat", "dummy", "bluetooth",
+    ).any { lower.startsWith(it) }
+}
+
+private fun lanPriority(entry: LanAddress): Int {
+    val name = entry.name.lowercase(Locale.ROOT)
+    val address = entry.address
+    val secondOctet = address.split('.').getOrNull(1)?.toIntOrNull()
+    return when {
+        name.startsWith("ap") || name.startsWith("swlan") -> 0
+        name.startsWith("wlan") -> 1
+        address.startsWith("192.168.43.") || address.startsWith("192.168.137.") -> 2
+        address.startsWith("192.168.") -> 3
+        address.startsWith("10.") -> 4
+        address.startsWith("172.") && secondOctet in 16..31 -> 5
+        else -> 6
     }
 }
 

@@ -238,7 +238,7 @@ impl NetrustApp {
             tray::TraySnapshot {
                 state: state.status.label().to_owned(),
                 mode: state.mode.short_label().to_owned(),
-                port: state.settings.listener_port(),
+                port: state.active_listener_port(),
                 connected: state.status.is_connected(),
             },
             &cc.egui_ctx,
@@ -307,7 +307,7 @@ impl NetrustApp {
             tray::TraySnapshot {
                 state: self.state.status.label().to_owned(),
                 mode: self.state.mode.short_label().to_owned(),
-                port: self.state.settings.listener_port(),
+                port: self.state.active_listener_port(),
                 connected: self.state.status.is_connected(),
             },
             ctx,
@@ -524,8 +524,8 @@ impl NetrustApp {
             self.system_proxy_retry_at = None;
             if !self.system_proxy_applied && pending_action != Some(SystemProxyAction::Enable) {
                 match controller.enable(
-                    self.state.settings.listener_port(),
-                    self.state.settings.listener_port(),
+                    self.state.active_listener_port(),
+                    self.state.active_listener_port(),
                 ) {
                     Some(id) => {
                         self.system_proxy_pending = Some((id, SystemProxyAction::Enable));
@@ -648,6 +648,25 @@ impl NetrustApp {
             }
         }
     }
+}
+
+/// Cached LAN/hotspot IPv4 discovery for UI cards.
+///
+/// `GetAdaptersAddresses`/`getifaddrs` are cheap but not free; the Home page
+/// repaints every 50 ms while connected, so the list is reused for five
+/// seconds and refreshed on the next frame after that.
+pub(crate) fn detected_lan_addresses(ui: &Ui) -> Vec<crate::models::LanInterfaceInfo> {
+    let id = Id::new("netrust_lan_addresses");
+    let now = Instant::now();
+    if let Some((Some(checked), addresses)) =
+        ui.data(|data| data.get_temp::<(Option<Instant>, Vec<crate::models::LanInterfaceInfo>)>(id))
+        && now.saturating_duration_since(checked) < Duration::from_secs(5)
+    {
+        return addresses;
+    }
+    let addresses = crate::core::lan::detect_lan_ipv4_addresses();
+    ui.data_mut(|data| data.insert_temp(id, (Some(now), addresses.clone())));
+    addresses
 }
 
 /// Save settings after an explicit user action.
@@ -1098,8 +1117,13 @@ fn rail_status_card(ui: &mut Ui, state: &AppState) -> RailStatusLayout {
             // Row 2: the listener on the left, the compact mode pill on the
             // right. "Proxy"/"TUN" is short enough for the 200 px rail.
             ui.horizontal(|ui| {
+                let host = if state.listener_uses_lan() {
+                    "0.0.0.0"
+                } else {
+                    "127.0.0.1"
+                };
                 ui.label(
-                    RichText::new(format!("127.0.0.1:{}", state.settings.listener_port()))
+                    RichText::new(format!("{host}:{}", state.active_listener_port()))
                         .monospace()
                         .size(9.5)
                         .color(CYAN),

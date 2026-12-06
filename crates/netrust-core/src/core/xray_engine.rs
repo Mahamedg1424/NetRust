@@ -1411,7 +1411,7 @@ fn enabled_label(enabled: bool) -> &'static str {
 }
 
 /// Map the connection's network snapshot onto the TUN runtime options.
-fn tun_options(network: NetworkOptions) -> tun_mode::TunOptions {
+fn tun_options(network: &NetworkOptions) -> tun_mode::TunOptions {
     tun_mode::TunOptions {
         socks_port: network.local_port,
         dns_server: network.tun_dns,
@@ -1449,7 +1449,7 @@ async fn prepare_route(
             LogLevel::Info,
             "NETWORK",
             format!(
-                "TUN options: listener 127.0.0.1:{}, LAN bypass {}, IPv6 leak block {}, DNS {} / {}.",
+                "TUN options: listener {}, LAN bypass {}, IPv6 leak block {}, DNS {} / {}.",
                 network.local_port,
                 enabled_label(network.bypass_lan),
                 enabled_label(network.block_ipv6_in_tun),
@@ -1611,15 +1611,44 @@ async fn prepare_route(
     }
 
     let local_port = network.local_port;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", local_port))
+    let bind_address = if network.allow_lan {
+        Ipv4Addr::UNSPECIFIED
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
+    let listener = tokio::net::TcpListener::bind((bind_address, local_port))
         .await
-        .map_err(|error| format!("cannot bind 127.0.0.1:{local_port}: {error}"))?;
-    log(
-        events,
-        LogLevel::Info,
-        "PROXY",
-        format!("Mixed SOCKS5/HTTP listener bound on 127.0.0.1:{local_port}."),
-    );
+        .map_err(|error| format!("cannot bind {bind_address}:{local_port}: {error}"))?;
+    if network.allow_lan {
+        let addresses = crate::core::lan::detect_lan_ipv4_addresses();
+        let hint = addresses
+            .first()
+            .map(|entry| entry.endpoint(local_port))
+            .unwrap_or_else(|| String::from("no LAN address detected"));
+        log(
+            events,
+            LogLevel::Info,
+            "PROXY",
+            format!(
+                "Mixed SOCKS5/HTTP listener bound on 0.0.0.0:{local_port} for LAN/hotspot sharing ({hint})."
+            ),
+        );
+        if network.lan_auth.is_some() {
+            log(
+                events,
+                LogLevel::Info,
+                "PROXY",
+                "LAN proxy authentication is enabled for non-loopback clients.",
+            );
+        }
+    } else {
+        log(
+            events,
+            LogLevel::Info,
+            "PROXY",
+            format!("Mixed SOCKS5/HTTP listener bound on 127.0.0.1:{local_port}."),
+        );
+    }
 
     // Probe the profile's own endpoint, never a third-party host: a sample
     // domain can be blocked by the local network, which used to abort an
@@ -1675,9 +1704,10 @@ async fn prepare_route(
     // the tunnel itself, and a Block rule must never cut NetRust's own
     // handshake to its server.
     //
-    // TUN mode layers three behaviours over the listener: DNS interception at
-    // the virtual address, TLS/HTTP name sniffing so domain rules match raw IP
-    // destinations, and QUIC blocking for TCP-only outbounds.
+    // TUN mode layers DNS interception at the virtual address, TLS/HTTP name
+    // sniffing so domain rules match raw IP destinations, and QUIC blocking
+    // for TCP-only outbounds. LAN sharing adds non-loopback authentication to
+    // the same listener.
     let relay = proxy_server::RelayPolicy {
         dns: tun_server.map(|_| crate::core::tun_dns::DnsIntercept {
             address: crate::core::tun_mode::DNS_ADDRESS,
@@ -1688,6 +1718,13 @@ async fn prepare_route(
         }),
         sniff_domains: tun_server.is_some() && !routing.is_passthrough(),
         block_quic: tun_server.is_some() && network.block_quic,
+        auth: network
+            .lan_auth
+            .clone()
+            .map(|auth| proxy_server::ProxyAuth {
+                username: auth.username,
+                password: auth.password,
+            }),
     };
     let connector = wrap_with_routing(connector, &routing, outbound_bind, events.clone());
 
@@ -1705,14 +1742,14 @@ async fn prepare_route(
             tun_mode::start_privileged_worker(
                 server_ip,
                 &tun_bypass_ips,
-                tun_options(network),
+                tun_options(&network),
                 password,
                 sink,
             )
             .await
             .map(tun_mode::TunSession::Privileged)
         } else {
-            tun_mode::start(server_ip, &tun_bypass_ips, tun_options(network), sink)
+            tun_mode::start(server_ip, &tun_bypass_ips, tun_options(&network), sink)
                 .await
                 .map(tun_mode::TunSession::Direct)
                 .map_err(tun_mode::TunWorkerError::Failed)

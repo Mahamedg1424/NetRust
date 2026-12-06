@@ -43,9 +43,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -60,6 +63,7 @@ private val LOG_LEVELS = listOf("debug", "info", "warn", "error")
 @Composable
 fun SettingsScreen() {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     // Defaults render instantly; the persisted values replace them from a
     // background read so the tab never blocks the UI thread on SharedPreferences.
@@ -70,6 +74,12 @@ fun SettingsScreen() {
     var bypass by remember { mutableStateOf<Set<String>>(emptySet()) }
     var logLevel by remember { mutableStateOf("info") }
     var autoReconnect by remember { mutableStateOf(true) }
+    var allowLan by remember { mutableStateOf(false) }
+    var lanPort by remember { mutableStateOf(SettingsStore.DEFAULT_LAN_PORT.toString()) }
+    var lanUsername by remember { mutableStateOf("") }
+    var lanPassword by remember { mutableStateOf("") }
+    var lanAddresses by remember { mutableStateOf<List<LanAddress>>(emptyList()) }
+    var lanRefresh by remember { mutableStateOf(0) }
     var logExpanded by remember { mutableStateOf(false) }
     var showApps by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
@@ -83,7 +93,19 @@ fun SettingsScreen() {
         bypass = initial.bypassPackages
         logLevel = initial.logLevel
         autoReconnect = initial.autoReconnect
+        allowLan = initial.allowLan
+        lanPort = initial.lanPort.toString()
+        lanUsername = initial.lanUsername
+        lanPassword = initial.lanPassword
         loaded = true
+    }
+
+    LaunchedEffect(allowLan, lanRefresh) {
+        lanAddresses = if (allowLan) {
+            withContext(Dispatchers.IO) { detectLanIpv4Addresses() }
+        } else {
+            emptyList()
+        }
     }
 
     fun saveDns() {
@@ -126,6 +148,16 @@ fun SettingsScreen() {
             error = "Secondary DNS must be an IPv4 or IPv6 address, for example 8.8.8.8."
             return
         }
+        val portValue = lanPort.toIntOrNull()
+        if (portValue == null || portValue !in SettingsStore.MIN_LAN_PORT..SettingsStore.MAX_LAN_PORT) {
+            error = "LAN proxy port must be between ${SettingsStore.MIN_LAN_PORT} and ${SettingsStore.MAX_LAN_PORT}."
+            return
+        }
+        val lanUser = lanUsername.trim()
+        if (lanUser.isEmpty() != lanPassword.isEmpty()) {
+            error = "Enter both a LAN username and password, or leave both empty."
+            return
+        }
         error = null
         val snapshot = AppSettings(
             primaryDns = primaryDns.trim(),
@@ -134,10 +166,14 @@ fun SettingsScreen() {
             bypassPackages = bypass,
             logLevel = logLevel,
             autoReconnect = autoReconnect,
+            allowLan = allowLan,
+            lanPort = portValue,
+            lanUsername = lanUser,
+            lanPassword = lanPassword,
         )
         scope.launch {
             withContext(Dispatchers.IO) { SettingsStore.save(context, snapshot) }
-            message = "Saved. Restart the tunnel to apply MTU, DNS, and bypass apps."
+            message = "Saved. Restart the tunnel to apply MTU, DNS, bypass apps, and LAN sharing."
         }
     }
 
@@ -214,6 +250,104 @@ fun SettingsScreen() {
                     supportingText = { Text("${SettingsStore.MIN_MTU}–${SettingsStore.MAX_MTU}; default 1500", fontSize = 10.sp) },
                     modifier = Modifier.fillMaxWidth(),
                 )
+            }
+        }
+
+        Surface(color = NetRustSurface, shape = RoundedCornerShape(18.dp)) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("LAN & HOTSPOT SHARING", fontSize = 10.sp, letterSpacing = 1.2.sp, color = NetRustMuted)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Share VPN over Wi-Fi / Hotspot", fontSize = 14.sp)
+                        Text(
+                            "Binds the mixed SOCKS5 + HTTP proxy on 0.0.0.0. Other devices use this phone as their proxy; no root required.",
+                            fontSize = 11.sp,
+                            color = NetRustMuted,
+                        )
+                    }
+                    Switch(
+                        checked = allowLan,
+                        onCheckedChange = { allowLan = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                            checkedTrackColor = NetRustBlue,
+                            uncheckedTrackColor = NetRustSurfaceHigh,
+                            uncheckedBorderColor = MaterialTheme.colorScheme.outline,
+                        ),
+                    )
+                }
+                OutlinedTextField(
+                    value = lanPort,
+                    onValueChange = { lanPort = it.filter(Char::isDigit).take(5) },
+                    label = { Text("Proxy port") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+                    supportingText = { Text("${SettingsStore.MIN_LAN_PORT}–${SettingsStore.MAX_LAN_PORT}; default ${SettingsStore.DEFAULT_LAN_PORT}", fontSize = 10.sp) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = lanUsername,
+                    onValueChange = { lanUsername = it },
+                    label = { Text("Proxy auth username (optional)") },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = lanPassword,
+                    onValueChange = { lanPassword = it },
+                    label = { Text("Proxy auth password (optional)") },
+                    singleLine = true,
+                    visualTransformation = PasswordVisualTransformation(),
+                    textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+                    supportingText = { Text("Authentication applies to other devices; this phone keeps using loopback.", fontSize = 10.sp) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (allowLan) {
+                    Text("MANUAL PROXY ON CLIENT DEVICE", fontSize = 10.sp, letterSpacing = 1.0.sp, color = NetRustMuted)
+                    val effectivePort = lanPort.toIntOrNull()
+                        ?.coerceIn(SettingsStore.MIN_LAN_PORT, SettingsStore.MAX_LAN_PORT)
+                        ?: SettingsStore.DEFAULT_LAN_PORT
+                    if (lanAddresses.isEmpty()) {
+                        Text(
+                            "No active Wi-Fi or hotspot IPv4 address found. Connect to Wi-Fi or start the hotspot, then refresh.",
+                            fontSize = 11.sp,
+                            color = NetRustMuted,
+                        )
+                    } else {
+                        lanAddresses.forEach { entry ->
+                            val endpoint = "${entry.address}:$effectivePort"
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(entry.name, fontSize = 11.sp, color = NetRustMuted)
+                                    Text(endpoint, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                                }
+                                TextButton(
+                                    onClick = {
+                                        clipboard.setText(AnnotatedString(endpoint))
+                                        message = "Copied $endpoint"
+                                    },
+                                ) { Text("Copy IP:Port") }
+                            }
+                        }
+                    }
+                    val primaryAddress = lanAddresses.firstOrNull()?.address ?: "this phone"
+                    Text(
+                        "On the other device: Wi-Fi settings -> Proxy: Manual -> Hostname $primaryAddress and Port $effectivePort.",
+                        fontSize = 10.sp,
+                        color = NetRustMuted,
+                    )
+                    OutlinedButton(onClick = { lanRefresh++ }) { Text("Refresh addresses") }
+                    Text(
+                        "Applies on the next tunnel start. Android 13+ also keeps private LAN routes out of the VPN interface.",
+                        fontSize = 10.sp,
+                        color = NetRustMuted,
+                    )
+                }
             }
         }
 

@@ -19,8 +19,8 @@ use crate::models::{AppState, ConnectionMode, ConnectionStatus, ProbeOutcome, To
 use crate::ui::{
     ACCENT, ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, ARROW_DOWN, ARROW_UP, BORDER, CARD, CARD_ALT,
     CARD_PADDING, CARD_RADIUS, CHART_LINE, CYAN, FAINT, GLOBE, GREEN, MUTED, PURPLE, RED,
-    SHIELD_CHECK, TEXT, chip, field_label, icon_text, persist_settings, protocol_color,
-    tun_driver_label, tun_privilege_hint, tun_privilege_label,
+    SHIELD_CHECK, TEXT, chip, detected_lan_addresses, field_label, icon_text, persist_settings,
+    protocol_color, tun_driver_label, tun_privilege_hint, tun_privilege_label,
 };
 
 /// Fixed height of the top control strip. 148 px keeps the three columns
@@ -109,7 +109,13 @@ fn fixed_card<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R 
 
 fn control_strip(ui: &mut Ui, state: &mut AppState) {
     let summary = selected_profile_summary(ui, state);
-    fixed_card(ui, STRIP_HEIGHT, |ui| {
+    // The LAN badge is one extra compact row under the routing summary.
+    let height = if state.lan_sharing_active() {
+        STRIP_HEIGHT + 24.0
+    } else {
+        STRIP_HEIGHT
+    };
+    fixed_card(ui, height, |ui| {
         ui.columns(3, |columns| {
             endpoint_column(&mut columns[0], state, &summary);
             session_column(&mut columns[1], state, &summary);
@@ -438,10 +444,15 @@ fn routing_column(ui: &mut Ui, state: &mut AppState) {
     }
     ui.add_space(3.0);
 
-    let port = state.settings.listener_port();
+    let host = if state.listener_uses_lan() {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    };
+    let port = state.active_listener_port();
     match state.mode {
         ConnectionMode::Proxy => {
-            status_line(ui, "GATEWAY", &format!("127.0.0.1:{port}"));
+            status_line(ui, "GATEWAY", &format!("{host}:{port}"));
             let mut system_proxy = state.system_proxy;
             if ui
                 .checkbox(&mut system_proxy, "Set System Proxy")
@@ -482,6 +493,32 @@ fn routing_column(ui: &mut Ui, state: &mut AppState) {
             // The privilege model is platform-specific: Linux authenticates a
             // sudo worker, Windows elevates the whole process through UAC.
             status_line_with_hover(ui, "PRIVILEGE", tun_privilege_label(), tun_privilege_hint());
+        }
+    }
+
+    if state.lan_sharing_active() {
+        let addresses = detected_lan_addresses(ui);
+        if let Some(primary) = addresses.first() {
+            let endpoint = primary.endpoint(state.active_listener_port());
+            ui.add_space(2.0);
+            let response = ui.add(
+                egui::Button::new(
+                    RichText::new(format!("LAN: {endpoint}"))
+                        .monospace()
+                        .size(9.5)
+                        .color(GREEN),
+                )
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0, GREEN.gamma_multiply(0.45)))
+                .corner_radius(CornerRadius::same(6)),
+            );
+            if response
+                .on_hover_text("Click to copy the LAN proxy address")
+                .clicked()
+            {
+                ui.ctx().copy_text(endpoint);
+                state.notify(ToastKind::Success, "LAN proxy address copied");
+            }
         }
     }
 }

@@ -19,7 +19,7 @@ use crate::models::{AppSettings, ConnectionMode, Profile, RouteAction, RoutingRu
 const SCHEMA_VERSION: u32 = 2;
 const PROFILES_FILE: &str = "profiles.json";
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const SETTINGS_SCHEMA_VERSION: u32 = 5;
+const SETTINGS_SCHEMA_VERSION: u32 = 6;
 const SETTINGS_FILE: &str = "settings.json";
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 
@@ -50,6 +50,10 @@ struct SettingsDocument<'a> {
     saved_sudo_password: &'a str,
     auto_set_system_proxy: bool,
     local_socks_port: u16,
+    allow_lan: bool,
+    lan_port: u16,
+    lan_username: Option<&'a str>,
+    lan_password: Option<&'a str>,
     primary_dns: &'a str,
     secondary_dns: &'a str,
     selected_profile_id: Option<u64>,
@@ -77,6 +81,14 @@ struct LoadedSettings {
     auto_set_system_proxy: bool,
     #[serde(default)]
     local_socks_port: u16,
+    #[serde(default)]
+    allow_lan: bool,
+    #[serde(default = "default_lan_port")]
+    lan_port: u16,
+    #[serde(default)]
+    lan_username: Option<String>,
+    #[serde(default)]
+    lan_password: Option<String>,
     /// Legacy single-resolver key from schema 4 and older. Kept only so an old
     /// `settings.json` migrates its primary resolver instead of resetting it.
     #[serde(default)]
@@ -109,6 +121,10 @@ struct LoadedSettings {
     default_route_action: RouteAction,
     #[serde(default)]
     routing_rules: Vec<RoutingRule>,
+}
+
+fn default_lan_port() -> u16 {
+    crate::models::DEFAULT_LAN_PORT
 }
 
 fn default_bypass_lan() -> bool {
@@ -247,6 +263,10 @@ fn load_settings_from(path: &Path) -> Result<Option<AppSettings>, String> {
         saved_sudo_password: loaded.saved_sudo_password,
         auto_set_system_proxy: loaded.auto_set_system_proxy,
         local_socks_port: loaded.local_socks_port,
+        allow_lan: loaded.allow_lan,
+        lan_port: loaded.lan_port,
+        lan_username: loaded.lan_username,
+        lan_password: loaded.lan_password,
         primary_dns: if !loaded.primary_dns.trim().is_empty() {
             loaded.primary_dns
         } else if !loaded.tun_dns_server.trim().is_empty() {
@@ -301,6 +321,10 @@ fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<(), String> {
         },
         auto_set_system_proxy: settings.auto_set_system_proxy,
         local_socks_port: settings.listener_port(),
+        allow_lan: settings.allow_lan,
+        lan_port: settings.validated_lan_port(),
+        lan_username: settings.lan_username.as_deref(),
+        lan_password: settings.lan_password.as_deref(),
         primary_dns: settings.primary_dns.as_str(),
         secondary_dns: settings.secondary_dns.as_str(),
         selected_profile_id: settings.selected_profile_id,
@@ -729,6 +753,10 @@ mod tests {
             saved_sudo_password: String::from("test-password"),
             auto_set_system_proxy: true,
             local_socks_port: 18080,
+            allow_lan: true,
+            lan_port: 18082,
+            lan_username: Some(String::from("lan-user")),
+            lan_password: Some(String::from("lan-secret")),
             primary_dns: String::from("9.9.9.9"),
             secondary_dns: String::from("149.112.112.112"),
             selected_profile_id: Some(7),
@@ -743,8 +771,12 @@ mod tests {
         save_settings_to(&path, &settings).expect("settings save should work");
 
         let raw = fs::read_to_string(&path).expect("settings file should exist");
-        assert!(raw.contains("\"schema_version\": 5"));
+        assert!(raw.contains("\"schema_version\": 6"));
         assert!(raw.contains("\"local_socks_port\": 18080"));
+        assert!(raw.contains("\"allow_lan\": true"));
+        assert!(raw.contains("\"lan_port\": 18082"));
+        assert!(raw.contains("\"lan_username\": \"lan-user\""));
+        assert!(raw.contains("\"lan_password\": \"lan-secret\""));
         assert!(raw.contains("\"primary_dns\": \"9.9.9.9\""));
         assert!(raw.contains("\"secondary_dns\": \"149.112.112.112\""));
         assert!(raw.contains("\"selected_profile_id\": 7"));
@@ -824,6 +856,29 @@ mod tests {
         assert!(loaded.bypass_lan);
         assert!(loaded.block_ipv6_in_tun);
         assert!(loaded.minimize_to_tray_on_close);
+        let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn schema_five_settings_default_lan_sharing_off() {
+        let path = temp_path().with_file_name(SETTINGS_FILE);
+        let parent = path.parent().expect("parent should exist");
+        fs::create_dir_all(parent).expect("test directory should be created");
+        fs::write(
+            &path,
+            br#"{"schema_version": 5, "local_socks_port": 18081, "bypass_lan": false}"#,
+        )
+        .expect("fixture should be written");
+
+        let settings = load_settings_from(&path)
+            .expect("an older settings file must load")
+            .expect("file exists");
+        assert_eq!(settings.local_socks_port, 18081);
+        assert!(!settings.bypass_lan);
+        assert!(!settings.allow_lan);
+        assert_eq!(settings.lan_port, crate::models::DEFAULT_LAN_PORT);
+        assert!(settings.lan_username.is_none());
+        assert!(settings.lan_password.is_none());
         let _ = fs::remove_dir_all(parent);
     }
 

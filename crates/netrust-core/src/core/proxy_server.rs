@@ -1,11 +1,13 @@
 //! Local mixed SOCKS5/HTTP CONNECT inbound proxy.
 //!
-//! The listener is bound only to loopback. Every accepted connection is
-//! handed to the active outbound connector and bridged with byte counters
-//! that stream to the Logs/dashboard views. TCP uses SOCKS5 CONNECT, HTTP
-//! CONNECT, or absolute-form plain-HTTP forwarding; SOCKS5 UDP ASSOCIATE is
-//! relayed through the active upstream when it can carry datagrams, with a
-//! clear rejection otherwise.
+//! The listener binds loopback by default and `0.0.0.0` when LAN/hotspot
+//! sharing is enabled. Every accepted connection is handed to the active
+//! outbound connector and bridged with byte counters that stream to the
+//! Logs/dashboard views. TCP uses SOCKS5 CONNECT, HTTP CONNECT, or
+//! absolute-form plain-HTTP forwarding; SOCKS5 UDP ASSOCIATE is relayed
+//! through the active upstream when it can carry datagrams, with a clear
+//! rejection otherwise. Non-loopback clients can be challenged with SOCKS5
+//! RFC 1929 or HTTP Basic credentials.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -13,6 +15,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
@@ -73,9 +77,53 @@ pub struct RelayPolicy {
     pub sniff_domains: bool,
     /// Drop UDP port 443 (QUIC/HTTP3) while the outbound is TCP-based.
     pub block_quic: bool,
+    /// Optional credentials enforced for non-loopback clients. Loopback
+    /// clients (browsers on this host, tun2proxy) stay unauthenticated.
+    pub auth: Option<ProxyAuth>,
 }
 
-/// Run the loopback listener until the engine stops it.
+/// Username/password required from LAN clients when LAN sharing is enabled.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ProxyAuth {
+    pub username: String,
+    pub password: String,
+}
+
+impl ProxyAuth {
+    /// Authentication is active only when both fields are non-empty.
+    pub fn is_enabled(&self) -> bool {
+        !self.username.is_empty() && !self.password.is_empty()
+    }
+
+    fn matches(&self, username: &[u8], password: &[u8]) -> bool {
+        masked_eq(self.username.as_bytes(), username)
+            && masked_eq(self.password.as_bytes(), password)
+    }
+}
+
+impl std::fmt::Debug for ProxyAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ProxyAuth")
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Compare two byte strings without an early exit on the first mismatch.
+fn masked_eq(expected: &[u8], supplied: &[u8]) -> bool {
+    let mut difference = expected.len() ^ supplied.len();
+    let longest = expected.len().max(supplied.len());
+    for index in 0..longest {
+        let left = expected.get(index).copied().unwrap_or(0);
+        let right = supplied.get(index).copied().unwrap_or(0);
+        difference |= usize::from(left ^ right);
+    }
+    difference == 0
+}
+
+/// Run the mixed listener until the engine stops it.
 pub(crate) async fn serve(
     listener: TcpListener,
     connector: Arc<dyn OutboundConnector>,
@@ -204,7 +252,15 @@ async fn handle_client(
     let result = if first[0] == 0x05 {
         handle_socks5(&mut stream, peer, &connector, &events, &traffic, &relay).await
     } else if first[0].is_ascii_uppercase() {
-        handle_http(&mut stream, peer, connector.as_ref(), &events, &traffic).await
+        handle_http(
+            &mut stream,
+            peer,
+            connector.as_ref(),
+            &events,
+            &traffic,
+            &relay,
+        )
+        .await
     } else {
         log(
             &events,
@@ -248,14 +304,55 @@ async fn handle_socks5(
     }
     let mut methods = vec![0u8; method_count];
     read_exact(stream, &mut methods, "SOCKS5 methods", deadline).await?;
-    if !methods.contains(&0x00) {
-        socks_reply(stream, 0xFF).await;
-        return Err(String::from("SOCKS5 client did not offer no-auth"));
+    let required_auth = relay
+        .auth
+        .as_ref()
+        .filter(|auth| auth.is_enabled() && !peer.ip().is_loopback());
+    if let Some(auth) = required_auth {
+        if !methods.contains(&0x02) {
+            socks_reply(stream, 0xFF).await;
+            return Err(String::from(
+                "SOCKS5 LAN client did not offer username/password authentication",
+            ));
+        }
+        stream
+            .write_all(&[0x05, 0x02])
+            .await
+            .map_err(|error| format!("SOCKS5 method reply failed: {error}"))?;
+        let mut version = [0u8; 1];
+        read_exact(stream, &mut version, "SOCKS5 auth version", deadline).await?;
+        if version[0] != 0x01 {
+            socks_auth_reply(stream, false).await;
+            return Err(String::from("unsupported SOCKS5 authentication version"));
+        }
+        let mut length = [0u8; 1];
+        read_exact(stream, &mut length, "SOCKS5 auth username length", deadline).await?;
+        let mut username = vec![0u8; length[0] as usize];
+        read_exact(stream, &mut username, "SOCKS5 auth username", deadline).await?;
+        read_exact(stream, &mut length, "SOCKS5 auth password length", deadline).await?;
+        let mut password = vec![0u8; length[0] as usize];
+        read_exact(stream, &mut password, "SOCKS5 auth password", deadline).await?;
+        if !auth.matches(&username, &password) {
+            socks_auth_reply(stream, false).await;
+            log(
+                events,
+                LogLevel::Warn,
+                "PROXY",
+                format!("LAN client {peer} failed SOCKS5 proxy authentication."),
+            );
+            return Ok(());
+        }
+        socks_auth_reply(stream, true).await;
+    } else {
+        if !methods.contains(&0x00) {
+            socks_reply(stream, 0xFF).await;
+            return Err(String::from("SOCKS5 client did not offer no-auth"));
+        }
+        stream
+            .write_all(&[0x05, 0x00])
+            .await
+            .map_err(|error| format!("SOCKS5 method reply failed: {error}"))?;
     }
-    stream
-        .write_all(&[0x05, 0x00])
-        .await
-        .map_err(|error| format!("SOCKS5 method reply failed: {error}"))?;
 
     let mut request = [0u8; 4];
     read_exact(stream, &mut request, "SOCKS5 request", deadline).await?;
@@ -866,10 +963,27 @@ async fn handle_http(
     connector: &dyn OutboundConnector,
     events: &EventSender,
     traffic: &Arc<TrafficCounters>,
+    relay: &RelayPolicy,
 ) -> Result<(), String> {
     let (head, extra) = timeout(CLIENT_HEAD_TIMEOUT, read_http_head(stream))
         .await
         .map_err(|_| String::from("HTTP request headers timed out"))??;
+
+    if let Some(auth) = relay
+        .auth
+        .as_ref()
+        .filter(|auth| auth.is_enabled() && !peer.ip().is_loopback())
+        && !http_basic_authorized(&head, auth)
+    {
+        write_http_auth_required(stream).await?;
+        log(
+            events,
+            LogLevel::Warn,
+            "PROXY",
+            format!("LAN client {peer} failed HTTP proxy authentication."),
+        );
+        return Ok(());
+    }
 
     let (method, authority, version) = parse_request_line(&head)?;
 
@@ -1137,6 +1251,40 @@ fn header_name_is(line: &[u8], name: &[u8]) -> bool {
     line.split(|byte| *byte == b':')
         .next()
         .is_some_and(|field| field.eq_ignore_ascii_case(name))
+}
+
+/// Validate an HTTP `Proxy-Authorization: Basic ...` header.
+fn http_basic_authorized(head: &[u8], auth: &ProxyAuth) -> bool {
+    for line in header_lines(head) {
+        if !header_name_is(line, b"proxy-authorization") {
+            continue;
+        }
+        let Some(colon) = line.iter().position(|byte| *byte == b':') else {
+            continue;
+        };
+        let value = line[colon + 1..].trim_ascii();
+        let Some(separator) = value
+            .iter()
+            .position(|byte| *byte == b' ' || *byte == b'\t')
+        else {
+            continue;
+        };
+        let scheme = &value[..separator];
+        let encoded = value[separator + 1..].trim_ascii();
+        if !scheme.eq_ignore_ascii_case(b"basic") {
+            continue;
+        }
+        let Ok(decoded) = STANDARD.decode(encoded) else {
+            continue;
+        };
+        let Some(colon) = decoded.iter().position(|byte| *byte == b':') else {
+            continue;
+        };
+        if auth.matches(&decoded[..colon], &decoded[colon + 1..]) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Rebuild the client request for the origin: origin-form request line,
@@ -1490,6 +1638,11 @@ async fn socks_reply(stream: &mut TcpStream, status: u8) {
         .await;
 }
 
+/// RFC 1929 authentication result: version 1, status 0 (success) or 1.
+async fn socks_auth_reply(stream: &mut TcpStream, success: bool) {
+    let _ = stream.write_all(&[0x01, u8::from(!success)]).await;
+}
+
 fn socks_status(error: &ConnectError) -> u8 {
     match error.stage {
         "request" => 0x01,
@@ -1504,6 +1657,15 @@ async fn socks_success(stream: &mut TcpStream) -> Result<(), String> {
         .write_all(&[0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
         .await
         .map_err(|error| format!("SOCKS5 success reply failed: {error}"))
+}
+
+async fn write_http_auth_required(stream: &mut TcpStream) -> Result<(), String> {
+    stream
+        .write_all(
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"NetRust LAN\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .map_err(|error| format!("HTTP authentication reply failed: {error}"))
 }
 
 async fn write_http_status(
@@ -1811,6 +1973,36 @@ mod tests {
     use super::*;
     use crate::core::xray_engine::{BoxedUdp, OutboundUdp};
     use tokio::sync::Mutex;
+
+    #[test]
+    fn lan_http_basic_auth_accepts_only_the_configured_pair() {
+        let auth = ProxyAuth {
+            username: String::from("lan-user"),
+            password: String::from("lan-secret"),
+        };
+        let encoded = STANDARD.encode("lan-user:lan-secret");
+        let head = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {encoded}\r\n\r\n"
+        );
+        assert!(http_basic_authorized(head.as_bytes(), &auth));
+
+        let missing = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        assert!(!http_basic_authorized(missing, &auth));
+
+        let wrong = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {}\r\n\r\n",
+            STANDARD.encode("lan-user:wrong")
+        );
+        assert!(!http_basic_authorized(wrong.as_bytes(), &auth));
+    }
+
+    #[test]
+    fn masked_comparison_does_not_exit_on_the_first_mismatch() {
+        assert!(masked_eq(b"secret", b"secret"));
+        assert!(!masked_eq(b"secret", b"secreT"));
+        assert!(!masked_eq(b"secret", b"secret-longer"));
+        assert!(!masked_eq(b"secret", b""));
+    }
 
     #[test]
     fn dropped_traffic_samples_are_reported_with_the_next_sample() {
@@ -2744,6 +2936,7 @@ mod tests {
             }),
             sniff_domains: false,
             block_quic: true,
+            auth: None,
         };
         let dials = Arc::new(AtomicU64::new(0));
         let (proxy, shutdown_tx, task) = start_loopback_proxy(
@@ -2841,6 +3034,7 @@ mod tests {
                 dns: None,
                 sniff_domains: false,
                 block_quic: true,
+                auth: None,
             },
         )
         .await;
@@ -2929,6 +3123,7 @@ mod tests {
                 dns: None,
                 sniff_domains: true,
                 block_quic: true,
+                auth: None,
             },
         )
         .await;

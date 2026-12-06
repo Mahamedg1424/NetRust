@@ -9,6 +9,7 @@ pub mod dns;
 pub mod dns_cache;
 pub mod host_checker;
 pub mod instance;
+pub mod lan;
 pub mod proxy_server;
 pub mod slipstream;
 pub mod socket_protect;

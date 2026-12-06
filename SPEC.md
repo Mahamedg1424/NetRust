@@ -2,7 +2,7 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; six UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; Slipstream (DNS-framed QUIC + TLS) and Slipstream + SSH chaining are wired into the engine and covered by loopback tests; the separate SSH tunnel page remains a stub; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline. |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; six UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; Slipstream (DNS-framed QUIC + TLS) and Slipstream + SSH chaining are wired into the engine and covered by loopback tests; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline. |
 | Spec version | 0.15 |
 | Application version | 0.27.0 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
@@ -284,6 +284,7 @@ netrust/                       Cargo workspace, resolver = "2"
 |   |           |-- socket_protect.rs outbound SocketProtector hook (VpnService.protect)
 |   |           |-- dns.rs           protected A/AAAA resolver with Android fallback
 |   |           |-- instance.rs      single-instance guard and wake-up channel
+|   |           |-- lan.rs           non-loopback IPv4 discovery for LAN/hotspot sharing
 |   |           |-- proxy_server.rs  local mixed SOCKS5/HTTP ingress and relays
 |   |           |-- ssh_tunnel.rs    async SSH session and direct-tcpip channels
 |   |           |-- slipstream.rs    DNS-framed QUIC tunnel
@@ -360,7 +361,10 @@ adds no dependency to the core or desktop crates. Exported surface:
   Android can call `VpnService.protect` on engine-created sockets. A rejected descriptor fails
   closed. Because the protector is process-wide, an app must keep exactly one engine.
 - Object `NetRustEngine`: `new(host)`, `start_vpn(profile_uri_or_json, routing_json, tun_fd,
-  dns_server, mtu, ipv6_leak_block, block_quic_udp)`, `stop_vpn()`,
+  dns_server, ipv6_leak_block, block_quic_udp)`,
+  `start_vpn_with_mtu(..., dns_server, dns_server_secondary, mtu, ...)`, and
+  `start_vpn_with_lan(...)` (adds `allow_lan`, `lan_port`, `lan_username`, `lan_password`),
+  `stop_vpn()`,
   `parse_profile_uri(uri) -> json`, `test_profile_ping(profile_json) -> u32`, and
   `default_gemini_ipv4_rules_json()`. `start_vpn` accepts a share URI or already-normalized
   profile JSON; empty routing JSON means the default policy; rule patterns are validated
@@ -412,15 +416,21 @@ is the only non-Compose runtime dependency because UniFFI's Kotlin bindings use 
 native call layer.
 
 - `NetRustVpnService` is a foreground `VpnService`. It builds `VpnService.Builder` with
-  `10.0.0.2/32`, `0.0.0.0/0`, the persisted primary/secondary DNS and MTU (defaults
+  `10.0.0.2/32`, a `0.0.0.0/0` route (or a public-address complement on Android 12 and
+  older while LAN sharing is on), the persisted primary/secondary DNS and MTU (defaults
   `1.1.1.1`/`8.8.8.8`/1500), and `addDisallowedApplication(packageName)` so its own sockets
   never enter the tunnel. Persisted bypass apps are added as additional disallowed packages.
-  The selected MTU and resolver pair are passed to `startVpnWithMtu`, so the `tun` device
-  buffer, tun2proxy MTU, and Android interface agree. The original six-argument `startVpn`
-  remains a compatibility wrapper that uses the default MTU and secondary resolver. When IPv6
-  leak blocking is disabled it adds `fd00::2/64`; it always adds a `::/0` route so a
-  dual-stack app cannot bypass the tunnel over IPv6. It detaches the descriptor into
-  `startVpnWithMtu`, implements `AndroidVpnHost.protectFd` as `VpnService.protect`, forwards
+  The selected MTU and resolver pair are passed to `startVpnWithLan`, so the `tun` device
+  buffer, tun2proxy MTU, and Android interface agree. With LAN sharing on it passes
+  `allowLan`, `lanPort`, and the optional credentials, and keeps `10/8`, `172.16/12`, and
+  `192.168/16` off `tun0`: Android 13+ adds `excludeRoute` entries, while older releases
+  advertise the exact IPv4 complement of those three blocks. Client devices therefore reach
+  `0.0.0.0:<lan_port>` on the physical Wi-Fi/hotspot interface. The original
+  six-argument `startVpn` remains a compatibility wrapper that uses the default MTU and
+  secondary resolver. When IPv6 leak blocking is disabled it adds `fd00::2/64`; it always
+  adds a `::/0` route so a dual-stack app cannot bypass the tunnel over IPv6. It detaches the
+  descriptor into `startVpnWithLan`, implements `AndroidVpnHost.protectFd` as
+  `VpnService.protect`, forwards
   logs and stats to the UI state, and runs a one-second meter that polls the FFI cumulative
   `trafficSnapshot()`, falls back to `TrafficStats` UID counters minus a start baseline when
   the engine reports zero, applies a `0.65/0.35` EMA, and publishes live rates plus session
@@ -443,8 +453,12 @@ native call layer.
   between Fields and Raw JSON round-trips the same profile JSON without dropping hidden fields.
   Routing exposes each rule's pattern and add/edit/delete controls. Logs filters engine events
   by level and can copy or clear them. Settings persists the primary/secondary DNS pair,
-  MTU (1280–1500), per-app bypass, log level, and auto-reconnect; DNS preset chips save
-  immediately. Home has the glowing circular power control, large live upload/download speed cards with tabular
+  MTU (1280–1500), per-app bypass, log level, auto-reconnect, LAN sharing
+  (`allowLan`, `lanPort` clamped to `1024..=65535`, `lanUsername`, `lanPassword`), and
+  renders detected Wi-Fi/hotspot IPv4 addresses with a one-tap `Copy IP:Port`; DNS preset
+  chips save immediately. Home shows a `LAN Sharing: <ip>:<port>` copy badge while the
+  tunnel is connected with LAN sharing enabled. Home has the glowing circular power control,
+  large live upload/download speed cards with tabular
   digits and a `Total: …` subtitle, active profile selector, and a ping test; Profiles imports
   from the clipboard (`vless://`, `ss://`, `trojan://`, `slipstream://`, and the other core
   parser schemes), lists latency badges, and supports select/delete. The selected and
@@ -554,10 +568,12 @@ EngineCommand
   Disconnect
 ```
 
-`NetworkOptions` carries the connection's network choices — the validated loopback listener
-port, the primary/secondary TUN DNS resolvers, `bypass_lan`, and `block_ipv6_in_tun` — snapshotted
-from `AppSettings` when the UI queues the command, so a settings edit never mutates a running
-connection.
+`NetworkOptions` carries the connection's network choices — the effective mixed-listener port,
+whether it binds `0.0.0.0` (`allow_lan`), optional non-loopback credentials (`lan_auth`), the
+primary/secondary TUN DNS resolvers, `bypass_lan`, and `block_ipv6_in_tun` — snapshotted from
+`AppSettings` when the UI queues the command, so a settings edit never mutates a running
+connection. When LAN sharing is enabled the effective port is the validated `lan_port`;
+otherwise it is the loopback `local_socks_port`.
 `RoutingPolicy` is the same snapshot for the ordered routing rules: the list plus the fallback
 action captured when the attempt was queued, so editing rules never changes the policy of a live
 route. An empty list with the `ProxyAuto` default is a passthrough that installs no routing layer.
@@ -570,22 +586,25 @@ deltas, and sanitized log lines.
 
 Persisted JSON has a `schema_version` and is stored as two files in the platform config
 directory: `profiles.json` (profiles with their credentials; schema 2 adds persisted
-credentials and schema 1 still loads with empty credentials) and `settings.json` (schema 5,
+credentials and schema 1 still loads with empty credentials) and `settings.json` (schema 6,
 holding `save_sudo_password`, the optional plaintext sudo password,
-`auto_set_system_proxy`, `local_socks_port`, `primary_dns`, `secondary_dns`,
+`auto_set_system_proxy`, `local_socks_port`, `allow_lan`, `lan_port`, optional
+`lan_username`/`lan_password`, `primary_dns`, `secondary_dns`,
 `selected_profile_id`, `last_connected_profile_id`, `bypass_lan`,
-`block_ipv6_in_tun`, `block_quic_udp`, `minimize_to_tray_on_close`, `connection_mode`, `auto_connect_on_startup`,
-`default_route_action`, and `routing_rules`; schemas 1-4 still load and every new field falls
-back to its default: `minimize_to_tray_on_close = true`, `connection_mode = "proxy"`,
-`auto_connect_on_startup = false`, `default_route_action = "proxy_auto"`, an empty rule
-list, and `block_quic_udp = true`). A schema 4 `tun_dns_server` value migrates into
+`block_ipv6_in_tun`, `block_quic_udp`, `minimize_to_tray_on_close`, `connection_mode`,
+`auto_connect_on_startup`, `default_route_action`, and `routing_rules`; schemas 1-5 still
+load and every new field falls back to its default: `minimize_to_tray_on_close = true`,
+`connection_mode = "proxy"`, `auto_connect_on_startup = false`,
+`default_route_action = "proxy_auto"`, an empty rule list, `block_quic_udp = true`,
+`allow_lan = false`, `lan_port = 10808`, and no LAN credentials. A schema 4
+`tun_dns_server` value migrates into
 `primary_dns`; the secondary defaults to `8.8.8.8`. Routing keys are additive inside schema 4,
 so a file written before they existed loads with no rules and keeps the dual-stack behaviour.
 `normalize()` drops rules whose pattern is blank or whose CIDR cannot be parsed, so a
 hand-edited typo can never widen a match. Settings are normalized on load: `local_socks_port`
-must be `1024..=65535`, and both resolvers must parse as IPv4 or IPv6 literals, otherwise the
-defaults `10808`, `1.1.1.1`, and `8.8.8.8` are used and the corrected values are written back
-on the next save. The selected/last-connected IDs are only advisory; `restore_profiles`
+and `lan_port` must be `1024..=65535`, and both resolvers must parse as IPv4 or IPv6
+literals, otherwise the defaults `10808`, `10808`, `1.1.1.1`, and `8.8.8.8` are used and the
+corrected values are written back on the next save. The selected/last-connected IDs are only advisory; `restore_profiles`
 ignores an ID whose profile no longer exists and falls back to the last connected profile,
 then the first row. Writes are atomic: write
 a temporary file in the same directory, flush and sync it, then rename over the target. On Unix
@@ -619,8 +638,9 @@ top (the brand mark is the embedded icon, uploaded once as an egui texture rathe
 procedurally), six vertical entries (`Dashboard`, `Profiles`, `Routing`, `Tools`, `Logs`, `Settings`) with an accent
 bar and tinted surface for the active page, and a compact two-row status card pinned to the
 bottom. Row one is the status dot plus the connection state (`Connected` / `Connecting` /
-`Disconnected`); row two is the loopback listener (`127.0.0.1:<local_socks_port>`) on the left
-with a compact `Proxy` / `TUN` pill on the right. The pill never shares a row with the state text,
+`Disconnected`); row two is the active listener (`127.0.0.1:<local_socks_port>`, or
+`0.0.0.0:<lan_port>` while LAN sharing is on) on the left with a compact `Proxy` / `TUN`
+pill on the right. The pill never shares a row with the state text,
 so no label can overlap inside the 200 px rail. The whole card, including its bottom margin, must
 stay inside a 640 px-high window; rail items use 34 px rows and 3 px spacing to leave that room. Each page owns its vertical
 scrolling; the dashboard fills the remaining height exactly and the log viewer virtualizes its
@@ -665,7 +685,9 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
      running platform (`tun0` on Linux, `netrust0` on Windows) and the privilege model (`sudo ·
      CAP_NET_ADMIN` on Linux, `Administrator (UAC)` on Windows), so no platform is ever shown the
      other platform's mechanism. The routing summary rows share one fixed label column so the
-     values line up, and each value truncates with the full text on hover.
+     values line up, and each value truncates with the full text on hover. While connected with
+     LAN sharing enabled, a compact `LAN: <ip>:<port>` button appears below the summary; one
+     click copies the address for another device.
 - The analytics card fills the remaining vertical space with a `LIVE TRAFFIC` header, download
   and upload speed plus session totals, the sample interval, and a full-height chart whose
   bottom time axis and padding are always visible. No fixed chart height may overflow the card.
@@ -844,25 +866,36 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
 
 ### 5.6 Settings
 
-- Five stacked cards inside one vertical scroll area:
+- Six stacked cards inside one vertical scroll area:
   1. **Network & Ports:** the loopback SOCKS5/HTTP listener port (`local_socks_port`,
-     `1024..=65535`, default `10808`), the `Bypass LAN ranges` switch (`bypass_lan`), and the
+     `1024..=65535`, default `10808`), the `Bypass LAN ranges` switch (`bypass_lan`), the
      `Block IPv6 leaks in TUN mode` switch (`block_ipv6_in_tun`), and the
      `Block QUIC (UDP 443) over TCP tunnels` switch (`block_quic_udp`, default on).
-  2. **DNS Configuration:** the TUN primary and secondary upstream resolvers (`primary_dns` /
+  2. **LAN & Hotspot Sharing:** the `Allow LAN / Hotspot connections (0.0.0.0)` switch
+     (`allow_lan`), the `lan_port` input (`1024..=65535`, default `10808`), optional
+     username/password fields applied as SOCKS5 RFC 1929 and HTTP Basic auth to non-loopback
+     clients, and the detected non-loopback IPv4 addresses with a `Copy` button and a
+     transient `Copied!` label. The card states that changes apply on the next connection.
+     Discovery uses `GetAdaptersAddresses` on Windows and `getifaddrs` on Unix, filters
+     loopback/link-local/multicast entries and virtual/VPN/cellular/container interface
+     names (the tunnel's own `10.0.0.2` is never offered), and sorts hotspot
+     (`192.168.43.*`, `192.168.137.*`) and private ranges first. The setup note reads: *On
+     another device connected to the same Wi-Fi network or hotspot, set Manual Proxy (HTTP or
+     SOCKS5) to the IP and Port above. No Administrator rights required.*
+  3. **DNS Configuration:** the TUN primary and secondary upstream resolvers (`primary_dns` /
      `secondary_dns`, validated IPv4 or IPv6, defaults `1.1.1.1` / `8.8.8.8`) with Cloudflare
      (`1.1.1.1` / `1.0.0.1`), Google (`8.8.8.8` / `8.8.4.4`), Quad9 (`9.9.9.9` /
      `149.112.112.112`), and AdGuard (`94.140.14.14` / `94.140.15.15`) preset pairs. The OS
      resolver is pointed at the intercepted `198.18.0.1`; intercepted queries are forwarded to
      the primary over DNS-over-TCP through the tunnel, and retried against the secondary when the
      primary connection or exchange fails.
-  3. **TUN Privileges (platform-specific):** on Linux, a save-password toggle, a masked password
+  4. **TUN Privileges (platform-specific):** on Linux, a save-password toggle, a masked password
      field, Save, Clear Saved Password, a `Saved` / `Not saved` badge, and the stdin-only security
      guidance; Save is disabled until the field holds a usable password and Clear is disabled
      when nothing is saved. On Windows the same card instead explains once-only UAC elevation and
      that `wintun.dll` must sit next to `netrust.exe`, and renders no password control, no save
      toggle, and no saved/not-saved badge.
-  4. **App Behavior:** the `Minimize to tray when closing` switch
+  5. **App Behavior:** the `Minimize to tray when closing` switch
      (`minimize_to_tray_on_close`, default on) with a short explanation of tray **Quit** versus
      hiding the window, plus `Auto-connect to the first saved profile on startup`
      (`auto_connect_on_startup`, default off). The selected profile and the last profile that
@@ -870,7 +903,7 @@ so `SHOW_WINDOW` is applied within one frame instead of waiting for the next inc
      in `settings.json`; startup restores the selected row, then the last connected row, then
      the first profile. The routing mode used for that automatic connection is the persisted
      `connection_mode`, and the Dashboard/tray toggles write it to `settings.json` immediately.
-  5. **Local Storage:** the config directory path, the settings/profiles file paths, and the
+  6. **Local Storage:** the config directory path, the settings/profiles file paths, and the
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
@@ -964,12 +997,16 @@ Canonical export tests must show that non-secret fields survive a parse/export/p
 
 ### 7.1 `proxy_server.rs` - local mixed proxy
 
-The module owns a stable, loopback-only local listener for apps that do not speak the outbound
-protocol.
+The module owns the stable mixed listener for apps that do not speak the outbound protocol.
+It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hotspot sharing.
 
-- Auto-detect SOCKS5 and HTTP CONNECT on one port, default `127.0.0.1:10808`.
-- SOCKS5: CONNECT and UDP ASSOCIATE with no-auth; BIND returns a clear unsupported-command
-  error. Inbound username/password authentication is a later feature. UDP replies bind an
+- Auto-detect SOCKS5 and HTTP CONNECT on one port, default `127.0.0.1:10808`; with LAN sharing
+  on, the same port is bound on every interface (default `0.0.0.0:10808`). Both binds are
+  ordinary unprivileged TCP sockets: no raw sockets, `iptables`, root, or Administrator.
+- SOCKS5: CONNECT and UDP ASSOCIATE with no-auth by default; BIND returns a clear
+  unsupported-command error. When `allow_lan` and both LAN credentials are set, a
+  non-loopback client must complete RFC 1929 username/password auth; loopback clients keep
+  no-auth so the host browser and tun2proxy never need the secret. UDP replies bind an
   ephemeral `127.0.0.1` relay port, lock the association to the first loopback client source,
   and stay alive until the controlling TCP stream closes.
 - HTTP: CONNECT plus absolute-form plain-HTTP proxying (`GET http://host:port/path HTTP/1.1`).
@@ -978,7 +1015,10 @@ protocol.
   body bytes, and relays the response until the upstream closes, so a browser configured with the
   mixed listener as its HTTP proxy works without a CONNECT tunnel. A non-absolute, non-CONNECT
   method still receives `405`; malformed requests receive `400` and failed or timed-out targets
-  receive `502/504`.
+  receive `502/504`. On LAN connections with credentials configured, the listener checks
+  `Proxy-Authorization: Basic ...` before opening any outbound socket and answers `407` with
+  `Proxy-Authenticate: Basic realm="NetRust LAN"` otherwise. The header is stripped from
+  forwarded plain-HTTP requests.
 - Preserve hostnames end-to-end so remote DNS resolution happens at the outbound, not locally.
   This is a DNS-leak requirement.
 - `OutboundConnector::connect_service` dials one fixed infrastructure endpoint through the raw
@@ -1015,10 +1055,15 @@ protocol.
   consuming every event; the desktop re-derives smoothed rates from monotonic deltas, and
   Android polls once per second with a `TrafficStats` fallback.
 - The listener must be restartable without changing the configured port; if the port is taken,
-  fail the start instead of silently choosing another port.
-- Bind only to `127.0.0.1`. Non-loopback binding is intentionally unimplemented.
-- TUN mode passes a `RelayPolicy` that adds three behaviours; Proxy mode keeps the default
-  passthrough policy and pays nothing:
+  fail the start instead of silently choosing another port. Android keeps its VpnService
+  listener on the loopback free-port probe unless LAN sharing is enabled, in which case it
+  binds the requested `lan_port` and fails the start if another app owns it.
+- Non-loopback binding is opt-in and authenticated only when both LAN credential fields are
+  non-empty. A partial pair is rejected at the FFI/UI boundary instead of silently disabling
+  auth. The listener logs the detected primary `<ip>:<port>` hint but never logs credentials.
+- TUN mode passes a `RelayPolicy` that adds three TUN behaviours; LAN sharing adds optional
+  authentication in either mode. Proxy mode otherwise keeps the default passthrough policy
+  and pays nothing:
   - **DNS interception.** A SOCKS5 CONNECT to the virtual DNS address (`198.18.0.1:53`) is
     answered in-process instead of opening a tunnel. tun2proxy relays every port-53 UDP flow as
     DNS-over-TCP there, and `tun_dns.rs` either suppresses a record type or forwards the message
@@ -1030,6 +1075,8 @@ protocol.
     entries with expired-first then LRU eviction, clamps record TTLs to 30–3600 s, replays the
     raw packet with the incoming query's transaction ID, and is flushed when the route/TUN
     session stops, the profile switches, or the engine shuts down.
+  - **LAN authentication.** `RelayPolicy.auth` carries the optional credential pair; only
+    non-loopback peers are challenged, so tun2proxy and the host browser stay zero-config.
   - **Destination sniffing.** When the rule list is not a passthrough and the SOCKS5 destination
     is a literal IP, the listener replies SOCKS5 success first (tun2proxy releases the client
     bytes only after that reply), peeks up to 250 ms for a TLS ClientHello SNI or an HTTP `Host`
@@ -1120,7 +1167,8 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
 - Run on one named `netrust-engine` thread with a two-worker Tokio runtime. Commands arrive on a
   bounded channel; events leave on a bounded channel drained by the UI. Lifecycle events take
   priority over droppable logs and traffic samples when the queue is under pressure.
-- Start order: validate profile -> build connector -> bind `127.0.0.1:<local_socks_port>`
+- Start order: validate profile -> build connector -> bind `127.0.0.1:<local_socks_port>` or
+  `0.0.0.0:<lan_port>` when LAN sharing is enabled
   (default `10808`) -> run a real handshake probe to the profile's own `address:port` endpoint
   -> spawn the ingress listener -> publish `Connected`. The probe reuses the configured endpoint so no unrelated third-party host
   is contacted; a failed or timed-out probe is logged as a warning with the listener still
@@ -1296,8 +1344,9 @@ A password is never passed in argv or written to a log.
   2 s for the worker to exit; the shutdown restore shares that single 2-second deadline across
   its `gsettings` calls (each call gets the remaining budget) instead of 5 s per call, so a hung
   desktop proxy backend can never stall application exit.
-- The controller receives the validated loopback listener port from settings
-  (`local_socks_port`), not a hard-coded `10808`.
+- The controller receives the effective listener port from settings: the validated
+  `lan_port` while LAN sharing is enabled, otherwise `local_socks_port`. It is never a
+  hard-coded `10808`.
 - Linux uses `gsettings get/set org.gnome.system.proxy` for `mode`, SOCKS host/port, HTTP/HTTPS
   host/port, and `ignore-hosts`. It sets mode `manual`, loopback listeners, and the bypass list
   `localhost`, `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`. If
@@ -2042,8 +2091,9 @@ The first usable release is complete when:
    (0.4). Slipstream's model, DNS framing codec, URI layer, and editor landed in 0.22; the
    QUIC/rustls transport and SSH-over-QUIC chaining remain open (the framing is documented in
    Section 7.9). SIP003 Shadowsocks plugins, Hysteria2, and Snell are candidates for later.
-4. **Configuration (resolved in 0.3):** The mixed loopback port is the `local_socks_port`
-   setting (1024-65535, default 10808). Should the first-run flow prompt for it explicitly?
+4. **Configuration (resolved in 0.3):** The loopback port is the `local_socks_port` setting
+   (1024-65535, default 10808). LAN/hotspot sharing uses the separately validated `lan_port`.
+   Should the first-run flow prompt for either explicitly?
 5. **Desktop integration:** Is tray/autostart required, and on which platforms?
 
 Until these are resolved, the defaults in this document apply. TUN is available through the
