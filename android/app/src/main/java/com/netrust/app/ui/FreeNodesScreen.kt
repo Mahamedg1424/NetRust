@@ -633,10 +633,7 @@ private fun FreeNodeSourcesDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = {
-                controller.saveSources(scope)
-                onSave()
-            }) { Text("Save") }
+            TextButton(onClick = onSave) { Text("Save") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
