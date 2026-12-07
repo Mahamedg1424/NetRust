@@ -19,6 +19,7 @@
 
 mod memory;
 mod ui;
+mod updater;
 
 // The desktop shell consumes the engine library; these re-exports keep the
 // UI's `crate::models` / `crate::core` paths unchanged after the workspace
@@ -113,6 +114,10 @@ fn main() -> eframe::Result<()> {
             std::process::exit(2);
         }
     }
+
+    // A previous self-update can leave the old image behind while the new
+    // process starts. Remove it before the window opens.
+    let _ = updater::cleanup_previous_update();
 
     // Claim the single-instance endpoint before any engine or listener exists.
     // A second launch only asks the running window to come forward.

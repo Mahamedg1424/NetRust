@@ -1,0 +1,300 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version without the leading v
+        required: true
+        default: 0.30.1
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows desktop
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Remove host-specific Cargo config
+        shell: pwsh
+        run: if (Test-Path .cargo/config.toml) { Remove-Item .cargo/config.toml }
+
+      - name: Install MinGW windres and pkgconf
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-binutils mingw-w64-x86_64-pkgconf
+
+      - name: Locate windres
+        shell: pwsh
+        run: |
+          $msys2Root = "${{ steps.msys2.outputs.msys2-location }}"
+          $roots = @("$env:RUNNER_TEMP\msys64","D:\msys64","C:\msys64","C:\tools\msys64") 
+          if ($msys2Root) { $roots = @($msys2Root) + $roots }
+          $windres = Get-ChildItem -Path $roots -Filter "*windres.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $windres) { throw "windres.exe was not installed" }
+          "WINDRES=$($windres.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RC=$($windres.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Split-Path -Parent $windres.FullName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Locate pkg-config
+        shell: pwsh
+        run: |
+          $msys2Root = "${{ steps.msys2.outputs.msys2-location }}"
+          $roots = @("$env:RUNNER_TEMP\msys64","D:\msys64","C:\msys64","C:\tools\msys64")
+          if ($msys2Root) { $roots = @($msys2Root) + $roots }
+          $pkgconfig = Get-ChildItem -Path $roots -Filter "pkgconf.exe" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $pkgconfig) { throw "pkgconf.exe was not installed" }
+          "PKG_CONFIG_EXECUTABLE=$($pkgconfig.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Split-Path -Parent $pkgconfig.FullName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Install OpenSSL (vcpkg, dynamic)
+        shell: pwsh
+        run: |
+          $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+          & "$vcpkg\vcpkg.exe" install openssl:x64-windows --clean-after-build
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg failed to install OpenSSL" }
+          $root = Join-Path $vcpkg "installed\x64-windows"
+          $lib = Join-Path $root "lib"
+          $pkgconfig = Join-Path $lib "pkgconfig"
+          New-Item -ItemType Directory -Force -Path $pkgconfig | Out-Null
+          @(
+            "OPENSSL_ROOT_DIR=$root"
+            "OPENSSL_DIR=$root"
+            "OPENSSL_INCLUDE_DIR=$(Join-Path $root 'include')"
+            "OPENSSL_LIB_DIR=$lib"
+            "OPENSSL_STATIC=0"
+            "OPENSSL_NO_VENDOR=1"
+            "PKG_CONFIG_PATH=$pkgconfig"
+            "PKG_CONFIG_LIBDIR=$pkgconfig"
+          ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Configure libclang for bindgen
+        shell: pwsh
+        run: |
+          $bindgenBin = @("C:\Program Files\LLVM\bin","C:\Program Files (x86)\LLVM\bin") | Where-Object { Test-Path (Join-Path $_ "libclang.dll") } | Select-Object -First 1
+          if (-not $bindgenBin) { choco install llvm --no-progress -y; $bindgenBin = "C:\Program Files\LLVM\bin" }
+          "LIBCLANG_PATH=$bindgenBin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-windows
+
+      - name: Clean native picoquic build artifacts
+        shell: pwsh
+        run: |
+          foreach ($dir in "vendor/slipstream-rust/.picoquic-build", "vendor/slipstream-rust/.picoquic-build-win64") {
+            if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+          }
+          Get-ChildItem -Path "target/release/build" -Directory -Filter "slipstream-ffi*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+
+      - name: Initialize MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Expose picoquic compatibility headers to MSVC
+        shell: pwsh
+        run: |
+          $picoquicInclude = Join-Path $env:GITHUB_WORKSPACE "vendor\slipstream-rust\vendor\picoquic\picoquic"
+          if (-not (Test-Path (Join-Path $picoquicInclude "wincompat.h"))) { throw "wincompat.h was not found" }
+          $include = if ($env:INCLUDE) { "$picoquicInclude;$env:INCLUDE" } else { $picoquicInclude }
+          "INCLUDE=$include" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build netrust desktop
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64"
+        run: cargo build --release -p netrust-desktop --locked
+
+      - name: Stage and zip release
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path staging | Out-Null
+          Copy-Item target/release/netrust.exe staging/
+          Copy-Item SPEC.md staging/
+          Copy-Item release_builds/wintun.dll staging/
+          $opensslBin = Join-Path $env:OPENSSL_ROOT_DIR "bin"
+          Copy-Item (Join-Path $opensslBin "*.dll") staging/ -ErrorAction SilentlyContinue
+          Compress-Archive -Path staging/* -DestinationPath netrust-desktop-windows-x86_64.zip -Force
+
+      - name: Upload Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-package
+          path: netrust-desktop-windows-x86_64.zip
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Remove local host Cargo config
+        run: rm -f .cargo/config.toml
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install Android NDK and build tools
+        run: |
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          export PATH="$PATH:$ANDROID_HOME/cmdline-tools/latest/bin"
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Rust and Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk
+
+      - name: Prepare signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            echo "ANDROID_KEYSTORE_PATH=$GITHUB_WORKSPACE/.github/release-fallback.keystore" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=netrust-ci-fallback" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=netrust" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=netrust-ci-fallback" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Rust FFI and Kotlin bindings
+        working-directory: android
+        run: |
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018
+          chmod +x build-rust.sh
+          ./build-rust.sh
+
+      - name: Build signed release APK
+        working-directory: android
+        run: |
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          chmod +x gradlew
+          ./gradlew assembleRelease
+
+      - name: Stage APK
+        run: cp android/app/build/outputs/apk/release/app-release.apk netrust-android-arm64.apk
+
+      - name: Upload Android package
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-package
+          path: netrust-android-arm64.apk
+          if-no-files-found: error
+
+  publish:
+    name: Publish release and latest.json
+    needs: [build-windows, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Windows package
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-package
+          path: dist/windows
+
+      - name: Download Android package
+        uses: actions/download-artifact@v4
+        with:
+          name: android-package
+          path: dist/android
+
+      - name: Resolve release version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            VERSION=$(printf '%s' "$GITHUB_REF_NAME" | sed 's/^v//')
+          else
+            VERSION=$(printf '%s' "$INPUT_VERSION" | sed 's/^v//')
+          fi
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "invalid release version: $VERSION" >&2
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Generate latest.json
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          windows = Path("dist/windows/netrust-desktop-windows-x86_64.zip")
+          android = Path("dist/android/netrust-android-arm64.apk")
+          repo = os.environ["GITHUB_REPOSITORY"]
+          base = f"https://github.com/{repo}/releases/download/v{version}"
+          parts = [int(part) for part in version.split(".")]
+          manifest = {
+              "version": version,
+              "android_version_code": parts[0] * 10000 + parts[1] * 100 + parts[2],
+              "mandatory": False,
+              "changelog": f"NetRust {version} release with the latest fixes and improvements.",
+              "windows": {
+                  "url": f"{base}/netrust-desktop-windows-x86_64.zip",
+                  "sha256": hashlib.sha256(windows.read_bytes()).hexdigest(),
+              },
+              "android": {
+                  "url": f"{base}/netrust-android-arm64.apk",
+                  "sha256": hashlib.sha256(android.read_bytes()).hexdigest(),
+              },
+          }
+          Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PY
+          cat latest.json
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}
+          name: NetRust v${{ env.VERSION }}
+          body: |
+            NetRust v${{ env.VERSION }}
+
+            See the About & Updates card in the app for the latest version,
+            SHA-256 verified downloads, and the official Telegram channel:
+            https://t.me/net_rust
+          files: |
+            dist/windows/netrust-desktop-windows-x86_64.zip
+            dist/android/netrust-android-arm64.apk
+            latest.json
+          fail_on_unmatched_files: true

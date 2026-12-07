@@ -2,6 +2,7 @@ package com.netrust.app.ui
 
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,6 +27,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -36,6 +38,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -53,6 +56,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.netrust.app.BuildConfig
 import com.netrust.app.NetRustVpnService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -97,6 +101,7 @@ fun SettingsScreen() {
     var showApps by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
+    val updateState by UpdateManager.state.collectAsState()
 
     LaunchedEffect(Unit) {
         val initial = withContext(Dispatchers.IO) { SettingsStore.load(context) }
@@ -743,6 +748,87 @@ fun SettingsScreen() {
             colors = androidx.compose.material3.ButtonDefaults.buttonColors(containerColor = NetRustBlue),
         ) {
             Text("Save settings")
+        }
+
+        Surface(color = NetRustSurface, shape = RoundedCornerShape(18.dp)) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("ABOUT & UPDATES", fontSize = 10.sp, letterSpacing = 1.2.sp, color = NetRustMuted)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("NetRust", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            "Version v" + BuildConfig.VERSION_NAME,
+                            fontSize = 12.sp,
+                            color = NetRustMuted,
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Intent.ACTION_VIEW,
+                                        Uri.parse(UpdateManager.telegramUrl()),
+                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                )
+                            }
+                        },
+                    ) { Text("@net_rust") }
+                }
+                Text(
+                    "Official Telegram channel: @net_rust",
+                    fontSize = 11.sp,
+                    color = NetRustMuted,
+                )
+                if (updateState.available) {
+                    Text(
+                        "Version " + updateState.latestVersion + " is available",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = NetRustBlue,
+                    )
+                    if (updateState.changelog.isNotEmpty()) {
+                        Text(updateState.changelog, fontSize = 11.sp, color = NetRustMuted)
+                    }
+                }
+                updateState.progress?.let { percent ->
+                    LinearProgressIndicator(
+                        progress = { percent / 100f },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp),
+                    )
+                    Text("Downloading update: $percent%", fontSize = 11.sp, color = NetRustBlue)
+                }
+                updateState.error?.let { updateError ->
+                    Text(updateError, fontSize = 11.sp, color = NetRustOrange)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { scope.launch { UpdateManager.check(context) } },
+                        enabled = !updateState.checking && updateState.progress == null,
+                    ) {
+                        Text(if (updateState.checking) "Checking..." else "Check for Updates")
+                    }
+                    if (updateState.available && updateState.progress == null) {
+                        val ready = updateState.readyPath
+                        Button(
+                            onClick = {
+                                if (ready != null) {
+                                    UpdateManager.install(context, java.io.File(ready))
+                                } else {
+                                    scope.launch { UpdateManager.download(context) }
+                                }
+                            },
+                            colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                                containerColor = NetRustBlue,
+                            ),
+                        ) {
+                            Text(if (ready != null) "Install" else "Update Now")
+                        }
+                    }
+                }
+            }
         }
         Spacer(Modifier.height(12.dp))
     }

@@ -133,6 +133,94 @@ pub enum FfiError {
         /// Human-readable detail.
         message: String,
     },
+    /// The update manifest, download, or checksum step failed.
+    #[error("update failed: {message}")]
+    Update {
+        /// Human-readable detail; never contains a signed download URL.
+        message: String,
+    },
+}
+
+/// One available release reported to the Android host.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct UpdateCheck {
+    /// Version installed on this device.
+    pub current_version: String,
+    /// Newest published version.
+    pub latest_version: String,
+    /// True only when the published version is strictly newer.
+    pub update_available: bool,
+    /// Whether the host should force the install.
+    pub mandatory: bool,
+    /// Release notes for the available version.
+    pub changelog: String,
+    /// HTTPS APK URL; empty when the installed version is current.
+    pub download_url: String,
+    /// Expected APK SHA-256; empty when the installed version is current.
+    pub sha256: String,
+}
+
+/// Progress callback used by the Android APK download.
+#[uniffi::export(callback_interface)]
+pub trait DownloadProgress: Send + Sync {
+    /// Bytes written so far and the expected total, or zero when unknown.
+    fn on_progress(&self, downloaded: u64, total: u64);
+}
+
+/// Official Telegram channel shown in the Android About card.
+#[uniffi::export]
+pub fn telegram_channel_url() -> String {
+    String::from(netrust_core::updater::TELEGRAM_CHANNEL_URL)
+}
+
+/// Fetch the release manifest and compare it with the installed version.
+#[uniffi::export]
+pub fn check_for_update(current_version: String) -> Result<UpdateCheck, FfiError> {
+    netrust_core::updater::check_for_update(&current_version)
+        .map(|check| UpdateCheck {
+            current_version: check.current_version,
+            latest_version: check.latest_version,
+            update_available: check.update_available,
+            mandatory: check.mandatory,
+            changelog: check.changelog,
+            download_url: check.download_url,
+            sha256: check.sha256,
+        })
+        .map_err(|message| FfiError::Update { message })
+}
+
+/// Download an update and accept it only when its SHA-256 matches.
+#[uniffi::export]
+pub fn download_verified_update(
+    url: String,
+    expected_sha256: String,
+    dest_path: String,
+) -> Result<(), FfiError> {
+    netrust_core::updater::download_verified_update(
+        &url,
+        &expected_sha256,
+        std::path::Path::new(&dest_path),
+    )
+    .map(|_| ())
+    .map_err(|message| FfiError::Update { message })
+}
+
+/// Download an update with live byte progress for the Android dialog.
+#[uniffi::export]
+pub fn download_verified_update_with_progress(
+    url: String,
+    expected_sha256: String,
+    dest_path: String,
+    progress: Box<dyn DownloadProgress>,
+) -> Result<(), FfiError> {
+    netrust_core::updater::download_verified_update_with_progress(
+        &url,
+        &expected_sha256,
+        std::path::Path::new(&dest_path),
+        |downloaded, total| progress.on_progress(downloaded, total.unwrap_or(0)),
+    )
+    .map(|_| ())
+    .map_err(|message| FfiError::Update { message })
 }
 
 /// Cumulative byte counters for the current route.

@@ -25,7 +25,7 @@ const DNS_PRESETS: [(&str, &str, &str); 5] = [
     ("Gcore", "95.85.95.85", "2.56.220.2"),
 ];
 
-pub fn show(ui: &mut Ui, state: &mut AppState) {
+pub fn show(ui: &mut Ui, state: &mut AppState, update: &mut crate::updater::UpdateUi) {
     page_heading_with_icon(
         ui,
         GEAR,
@@ -57,6 +57,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
             behavior_card(ui, state);
             ui.add_space(14.0);
             storage_card(ui);
+            ui.add_space(14.0);
+            crate::updater::about_card(ui, update);
             ui.add_space(18.0);
         });
 }

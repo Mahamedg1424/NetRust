@@ -14,8 +14,8 @@ android {
         applicationId = "com.netrust.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.27.0"
+        versionCode = 3001
+        versionName = "0.30.1"
 
         ndk {
             // Keep the APK small; add armeabi-v7a only if you build that target.
@@ -39,8 +39,25 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            // Release tags use the repository secrets. Local and pull-request
+            // builds fall back to the fixed CI key so the workflow always
+            // produces an installable, upgrade-compatible APK.
+            storeFile = System.getenv("ANDROID_KEYSTORE_PATH")?.let { file(it) }
+                ?: rootProject.file("../.github/release-fallback.keystore")
+            storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                ?.takeIf { it.isNotBlank() } ?: "netrust-ci-fallback"
+            keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                ?.takeIf { it.isNotBlank() } ?: "netrust"
+            keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+                ?.takeIf { it.isNotBlank() } ?: "netrust-ci-fallback"
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

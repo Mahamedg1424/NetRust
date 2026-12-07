@@ -23,6 +23,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import kotlinx.coroutines.Dispatchers
@@ -42,13 +43,16 @@ private val tabs = listOf(
 @Composable
 fun NetRustApp(snapshot: VpnSnapshot, onToggle: () -> Unit) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+    val context = LocalContext.current
 
     // Warm the JNA/UniFFI bridge off the main thread after the first frame so
-    // the first connect tap does not pay the native library load.
+    // the first connect tap does not pay the native library load. The silent
+    // update check runs only after that bridge is ready.
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             runCatching { EngineHolder.engine() }
                 .onFailure { NetRustState.log("warn", "ENGINE", describeThrowable(it)) }
+            UpdateManager.ensureAutoCheck(context)
         }
     }
 
@@ -84,5 +88,6 @@ fun NetRustApp(snapshot: VpnSnapshot, onToggle: () -> Unit) {
                 }
             }
         }
+        UpdateDialog()
     }
 }

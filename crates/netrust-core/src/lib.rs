@@ -14,6 +14,7 @@ pub mod core;
 pub mod models;
 pub mod parser;
 pub mod storage;
+pub mod updater;
 
 pub use core::bulk_tester;
 pub use core::lan::{detect_lan_ipv4_addresses, primary_lan_ipv4_address};

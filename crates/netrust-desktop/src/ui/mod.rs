@@ -13,6 +13,7 @@
 //! height allocations. Phosphor glyphs supply interface icons, while the
 //! brand mark and the traffic chart are drawn directly with `ui.painter()`.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -128,6 +129,10 @@ pub struct NetrustApp {
     last_page: Page,
     /// Bulk server tester input, results, and background workers.
     bulk_tools: tools::BulkToolsUi,
+    /// Background update check, download progress, and verified installer.
+    update: crate::updater::UpdateUi,
+    /// Verified executable waiting for the VPN/system proxy to stop.
+    pending_install: Option<PathBuf>,
     /// Selection pair last written to `settings.json`. A row change or a new
     /// successful connection updates `AppSettings`; this field makes the app
     /// persist that change once instead of on every frame.
@@ -273,6 +278,8 @@ impl NetrustApp {
             restore_nudge_frames: 0,
             last_page: initial_page,
             bulk_tools: tools::BulkToolsUi::default(),
+            update: crate::updater::UpdateUi::default(),
+            pending_install: None,
             persisted_selection,
         }
     }
@@ -286,6 +293,32 @@ impl NetrustApp {
         if current != self.persisted_selection {
             persist_settings_quiet(&mut self.state);
             self.persisted_selection = current;
+        }
+    }
+
+    /// Replace the executable after the tunnel has fully stopped.
+    fn finish_update_install(&mut self, ctx: &egui::Context, path: PathBuf) {
+        // Release the single-instance endpoint before the replacement starts:
+        // otherwise the new process sees the old port file, signals this
+        // window, and exits as a secondary instance.
+        self.instance.take();
+        match crate::updater::install_update(&path) {
+            Ok(()) => {
+                self.quit_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(error) => {
+                // The old process is still running after a failed rename;
+                // reclaim the wake-up endpoint so it stays usable.
+                if let Ok(directory) = crate::storage::config_dir()
+                    && let crate::core::instance::Claim::Primary(guard) =
+                        crate::core::instance::claim_in(&directory)
+                {
+                    self.instance = Some(guard);
+                }
+                self.pending_install = None;
+                self.update.fail_install(error);
+            }
         }
     }
 
@@ -818,6 +851,29 @@ impl eframe::App for NetrustApp {
             self.last_page = self.state.page;
         }
         self.drain_engine_events(&ctx);
+        self.update.poll(&mut self.state);
+        ctx.request_repaint_after(self.update.next_wake_in());
+        if let Some(path) = self.update.take_install_request() {
+            if self.state.status == ConnectionStatus::Disconnected
+                && !self.system_proxy_applied
+                && self.system_proxy_pending.is_none()
+            {
+                self.finish_update_install(&ctx, path);
+            } else {
+                // Stop the engine before the running image is replaced. The
+                // pending path is installed once the disconnect event lands
+                // and the desktop proxy has been restored.
+                self.state.stop_connection();
+                self.pending_install = Some(path);
+            }
+        }
+        if self.state.status == ConnectionStatus::Disconnected
+            && !self.system_proxy_applied
+            && self.system_proxy_pending.is_none()
+            && let Some(path) = self.pending_install.take()
+        {
+            self.finish_update_install(&ctx, path);
+        }
         self.bulk_tools.poll();
         self.state.tick();
         self.dispatch_pending();
@@ -865,13 +921,16 @@ impl eframe::App for NetrustApp {
                 // rows, and the form pages wrap their content in a scroll area.
                 Frame::new()
                     .inner_margin(Margin::symmetric(16, 12))
-                    .show(ui, |ui| match self.state.page {
-                        Page::Home => dashboard::show(ui, &mut self.state),
-                        Page::Profiles => profiles::show(ui, &mut self.state),
-                        Page::Routing => routing::show(ui, &mut self.state),
-                        Page::Tools => tools::show(ui, &mut self.state, &mut self.bulk_tools),
-                        Page::Logs => logs::show(ui, &mut self.state),
-                        Page::Settings => settings::show(ui, &mut self.state),
+                    .show(ui, |ui| {
+                        crate::updater::show_banner(ui, &mut self.update);
+                        match self.state.page {
+                            Page::Home => dashboard::show(ui, &mut self.state),
+                            Page::Profiles => profiles::show(ui, &mut self.state),
+                            Page::Routing => routing::show(ui, &mut self.state),
+                            Page::Tools => tools::show(ui, &mut self.state, &mut self.bulk_tools),
+                            Page::Logs => logs::show(ui, &mut self.state),
+                            Page::Settings => settings::show(ui, &mut self.state, &mut self.update),
+                        }
                     });
             });
 
@@ -884,6 +943,7 @@ impl eframe::App for NetrustApp {
         routing::show_editor_modal(&ctx, &mut self.state);
         routing::show_delete_modal(&ctx, &mut self.state);
         settings::show_sudo_modal(&ctx, &mut self.state);
+        crate::updater::show_dialog(&ctx, &mut self.update);
         toast(&ctx, &self.state);
 
         self.dispatch_pending();

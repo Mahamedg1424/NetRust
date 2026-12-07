@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; six UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; Slipstream (DNS-framed QUIC + TLS) and Slipstream + SSH chaining are wired into the engine and covered by loopback tests; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline. |
-| Spec version | 0.15 |
-| Application version | 0.27.0 |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; six UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; Slipstream (DNS-framed QUIC + TLS) and Slipstream + SSH chaining are wired into the engine and covered by loopback tests; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; version `0.30.1` adds a shared About/Telegram card and SHA-256-verified Windows/Android auto-updates published by the tagged release workflow. |
+| Spec version | 0.16 |
+| Application version | 0.30.1 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -70,7 +70,6 @@ cryptography through Rust crates, and the TUN driver (for example Wintun on Wind
 - Acting as a multi-user system service.
 - A full packet-filtering firewall or per-process split tunneling.
 - Built-in subscription billing, accounts, telemetry, or cloud synchronization.
-- Auto-update infrastructure.
 
 ## 2. Mandatory Architecture Rules
 
@@ -381,6 +380,13 @@ adds no dependency to the core or desktop crates. Exported surface:
   profile JSON; empty routing JSON means the default policy; rule patterns are validated
   against the core limits. `test_profile_ping` measures the profile directly through the
   protected connector, because Android's local listener answers HTTP `CONNECT` with 502.
+  - Free functions for Android updates: `telegram_channel_url()`,
+  `check_for_update(current_version) -> UpdateCheck`,
+  `download_verified_update(url, expected_sha256, dest_path)`, and
+  `download_verified_update_with_progress(..., progress)` with the UniFFI
+  `DownloadProgress` callback. `UpdateCheck` carries the installed and latest
+  versions, mandatory flag, changelog, HTTPS artifact URL, and expected SHA-256;
+  a failed manifest, download, or checksum maps to the `Update` variant.
   Slipstream and Slipstream + SSH profiles use the same temporary connector as a VPN start
   and get DNS-over-QUIC budgets (12 s handshake, 6 s request) instead of the 3.5 s TCP
   budget. The connector opens a protected, ephemeral UDP socket, runs the QUIC handshake and
@@ -388,7 +394,8 @@ adds no dependency to the core or desktop crates. Exported surface:
   start and failure are written to the Android log as `SLIPSTREAM` entries with the protocol
   label and sanitized error text; endpoints, tokens, and credentials are never logged.
 - Flat error enum `FfiError` (`InvalidProfile`, `InvalidRouting`, `InvalidArgument`,
-  `AlreadyRunning`, `Cancelled`, `Engine`, `Tun`, `Timeout`, `Unsupported`, `Probe`). Messages
+  `AlreadyRunning`, `Cancelled`, `Engine`, `Tun`, `Timeout`, `Unsupported`, `Probe`,
+  `Update`). Messages
   never include profile URIs, UUIDs, keys, or passwords. Parsing runs inside `catch_unwind`, so
   malformed clipboard input becomes `InvalidProfile` rather than unwinding through the JNI frame.
 
@@ -511,7 +518,10 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   by level and can copy or clear them. Settings persists the primary/secondary DNS pair,
   MTU (1280–1500), per-app bypass, log level, auto-reconnect, LAN sharing
   (`allowLan`, `lanPort` clamped to `1024..=65535`, `lanUsername`, `lanPassword`), and
-  the Shizuku hotspot switch. Every LAN control writes `SettingsStore` immediately on change
+  the Shizuku hotspot switch, plus an About & Updates card showing `NetRust`,
+  `v` + `BuildConfig.VERSION_NAME`, the `@net_rust` Telegram link (opened through
+  an `ACTION_VIEW` intent), update status, and the APK actions. The card never
+  renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
   (not only through Save), so leaving Settings and returning rehydrates the persisted switch
   instead of the default OFF. While a tunnel is live, changes are debounced and sent as
   `ACTION_SYNC_LAN`, which rebuilds the session so the listener moves between
@@ -559,6 +569,12 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   profile/routing JSON (which contain credentials), cancels its service scope, and runs the
   bounded, idempotent engine stop on a detached scope so the TUN descriptor is released
   without keeping the service instance alive.
+- `AndroidManifest.xml` declares `REQUEST_INSTALL_PACKAGES` and the
+  `${applicationId}.fileprovider` provider backed by `res/xml/file_paths.xml`
+  (`cache-path name="updates" path="updates/"`). `NetRustApp` runs
+  `UpdateManager.ensureAutoCheck` once the native bridge is warm; failures stay
+  silent on the automatic path and are shown as a short message on the manual
+  path. The update dialog and Settings card share one `UpdateUiState`.
 - `android/build-rust.sh` runs `cargo ndk --link-libcxx-shared -t arm64-v8a -t x86_64
   -o app/src/main/jniLibs build --release -p netrust-ffi`, verifies both
   `libnetrust_ffi.so` and `libc++_shared.so` per ABI, and generates the Kotlin bindings into
@@ -567,6 +583,58 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   native call fails with `dlopen`/`UnsatisfiedLinkError`. jniLibs and generated bindings are
   not committed; `./gradlew assembleDebug` builds the APK after the script (see the README for
   prerequisites).
+
+### 3.3 Release updates and About branding
+
+Both applications report version `0.30.1` (Android `versionCode = 3001`,
+`versionName = "0.30.1"`, with `buildConfig = true`) and expose only the project name
+`NetRust`, that version, and the official Telegram channel
+`https://t.me/net_rust`. No repository URL is rendered in the desktop or
+Android UI, update dialog, error text, or user-visible log. The channel
+constant lives in `netrust-core::updater` and is exposed to Android as
+`telegram_channel_url()`.
+
+`netrust-core/src/updater.rs` is the shared update implementation:
+
+- `LATEST_MANIFEST_URL` is the `latest.json` asset on the latest GitHub
+  release. It is a network endpoint only and is never shown to the user.
+- `parse_manifest` accepts the documented schema:
+  `version`, `android_version_code`, `mandatory`, `changelog`,
+  `windows { url, sha256 }`, and `android { url, sha256 }`. Artifact URLs must
+  use HTTPS and each digest must be 64 hex characters.
+- `parse_version`/`is_newer_version` compare strictly numeric
+  `major.minor.patch` values (one leading `v` is stripped). Equal or older
+  versions report up to date; malformed or four-component versions fail closed.
+- `check_for_update` selects the Windows archive on desktop and the APK on
+  Android, returning empty artifact fields when no update is available.
+- `download_verified_update_with_progress` streams with a
+  `callback(downloaded, total)`, writes a sibling `.part` file, enforces the
+  size cap, verifies SHA-256, and only then renames the accepted file into
+  place. Interrupted or mismatched downloads are deleted.
+- The blocking Rustls client reuses the engine's ring provider and native plus
+  Mozilla root stores. It follows HTTPS redirects and never logs signed query
+  strings or tokens.
+
+Desktop checks the manifest in a named worker thread 5 seconds after startup
+and every 12 hours, and offers a manual `Check for Updates` action. An
+available release appears as a top banner and the About dialog/card.
+`Update Now` downloads to `%TEMP%\netrust_update\netrust-desktop-windows-x86_64.zip`,
+verifies it, and extracts `netrust.exe` with the Windows `Expand-Archive`
+command. Installation first stops the active tunnel and restores the system
+proxy, then copies the new image to `netrust.exe.new`, renames the running
+image to `netrust.exe.old`, moves the new image into place, spawns it, and
+closes the old process. The next startup deletes any leftover
+`netrust.exe.old`/`netrust.exe.new`.
+
+Android declares `REQUEST_INSTALL_PACKAGES` and registers
+`androidx.core.content.FileProvider` under
+`${applicationId}.fileprovider`, exposing `cache/updates/`. A silent launch
+check feeds the Settings About card and a modal; `Update Now` downloads
+`netrust-update.apk`, reports 0-100% from the UniFFI callback, verifies the
+SHA-256 in Rust, checks `canRequestPackageInstalls()`, and opens
+`Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES` when the source is not allowed.
+The verified APK is installed from `FileProvider.getUriForFile(...)` with
+`FLAG_GRANT_READ_URI_PERMISSION`.
 
 ## 4. Shared Data Model
 
@@ -960,7 +1028,7 @@ after disconnect.
 
 ### 5.6 Settings
 
-- Six stacked cards inside one vertical scroll area:
+- Seven stacked cards inside one vertical scroll area:
   1. **Network & Ports:** the loopback SOCKS5/HTTP listener port (`local_socks_port`,
      `1024..=65535`, default `10808`), the `Bypass LAN ranges` switch (`bypass_lan`), the
      `Block IPv6 leaks in TUN mode` switch (`block_ipv6_in_tun`), and the
@@ -1004,6 +1072,11 @@ after disconnect.
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
+  7. **About & Updates:** the project name `NetRust`, `Version v0.30.1` from
+     `env!("CARGO_PKG_VERSION")`, the Telegram link `@net_rust`, update status, release
+     notes, download progress, and `Check for Updates` / `Update Now` /
+     `Restart & Install` actions. No GitHub or repository URL is rendered anywhere in
+     this card.
 - The sudo password is persisted only in `settings.json` and never logged. It is a Linux-only
   secret: the Windows build never writes one, and its startup log never mentions sudo.
 - Turning the toggle off or clearing the saved password removes the secret from memory and disk.
@@ -1815,7 +1888,7 @@ through the active VPN without root:
   `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/netrust.exe` imports
   `libcrypto-3-x64.dll` and `libstdc++-6.dll` (which in turn imports `libgcc_s_seh-1.dll` and
   `libwinpthread-1.dll`). All four DLLs plus `wintun.dll`, `netrust.exe`, and `SPEC.md` are in
-  `dist/netrust-0.27.0-windows-x86_64.zip`; `libssl-3-x64.dll` is bundled as well. The Windows
+  `dist/netrust-0.30.1-windows-x86_64.zip`; `libssl-3-x64.dll` is bundled as well. The Windows
   auto-build path was exercised from an empty `vendor/slipstream-rust/.picoquic-build-win64`, so
   `slipstream-ffi` builds picoquic through the MinGW toolchain on demand.
 - **Still unvalidated:** no slipstream server was reachable from this host, so the engines are
@@ -1876,6 +1949,25 @@ event reports the first actionable error.
   round-trip, VMess `ps` round-trip, full-field preservation across rename, and group import
   changing only id/group.
 
+### 7.12 `updater.rs` - release manifest and verified downloads
+
+The updater is a blocking module, not a Tokio engine task. The desktop runs it
+on a named worker thread and Android calls it from `Dispatchers.IO`; no HTTP
+work ever runs on the egui thread or a Compose recomposition. The HTTP client
+speaks HTTP/1.1 over `rustls` with the ring provider, sends
+`Accept-Encoding: identity`, follows at most six HTTPS redirects, enforces
+header and body limits, and handles both `Content-Length` and chunked
+responses. It never adds a proxy, cookie, profile credential, or token to the
+request.
+
+The release manifest URL is the only repository URL in the product. It is
+used by network code and is not rendered. `latest.json` is the only accepted
+source of artifact URLs and hashes; a caller cannot substitute a URL from the
+UI. SHA-256 comparison happens only after the full stream has been written to
+a sibling `.part` file, and the final path is created only on success. The
+Windows extractor rejects archives without `netrust.exe`; Android never
+extracts the APK, it hands the verified file to the package installer.
+
 ## 8. Security and Privacy
 
 netrust handles credentials and listens on the user's machine. Safe defaults are mandatory.
@@ -1905,8 +1997,17 @@ netrust handles credentials and listens on the user's machine. Safe defaults are
   changes its own effective user. Run as root (or with `CAP_NET_ADMIN`) it uses the in-process
   bridge. Windows TUN requires an Administrator launch, enforced by the embedded
   `requireAdministrator` manifest on `netrust.exe`.
+- **Updates:** `latest.json` and the artifact URLs it names must use HTTPS; artifact
+  digests are validated as 64 hex characters before use. A downloaded file is written to
+  `.part`, hashed while streaming, and renamed only after SHA-256 matches. The manifest
+  request and explicit update checks are the only remote update traffic; automatic failure
+  is silent, and no repository URL is displayed. Desktop extraction runs
+  `powershell.exe Expand-Archive` with fixed local paths and rejects archives without
+  `netrust.exe`; Android passes only a verified `cache/updates` file to the package
+  installer through the non-exported FileProvider.
 - **Privacy:** no telemetry, analytics, or remote logging. The app contacts only the configured
-  endpoint, its own loopback listener, and (after the explicit **Test All** action)
+  endpoint, its own loopback listener, the update manifest/artifact while checking or
+  installing an explicit update, and (after the explicit **Test All** action)
   `1.1.1.1/cdn-cgi/trace` through the working tunnel plus `ip-api.com` as a tunneled fallback and
   a direct entry-IP `ip-api.com` last resort for country lookup; the startup handshake probe
   reuses the configured endpoint and never a third-party host.
@@ -1995,7 +2096,7 @@ cargo test -p netrust-ffi
 
 The binary is `target/debug/netrust` or `target/release/netrust` (`netrust.exe` under the target
 triple directory on Windows). Windows release packaging copies
-`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.27.0-windows-x86_64/`
+`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.30.1-windows-x86_64/`
 next to `wintun.dll`, the MinGW/OpenSSL runtime DLLs, and `SPEC.md`, then zips that directory.
 
 ### 11.3 CI gates
@@ -2037,7 +2138,31 @@ Intel Ivy Bridge.
 No `unsafe` is allowed without a `// SAFETY:` comment and a safe abstraction at the module
 boundary. Prefer `#[expect]` over `#[allow]` for any intentional lint suppression.
 
-### 11.4 Dependency policy
+### 11.4 Release workflow (`.github/workflows/release.yml`)
+
+The release workflow runs on a `v*` tag push and on manual dispatch with a
+`version` input. It builds:
+
+- `netrust-desktop-windows-x86_64.zip` on `windows-latest` with the same
+  MSVC/vcpkg OpenSSL, MinGW `windres`, libclang, and picoquic setup as the
+  desktop CI, bundling `netrust.exe`, `wintun.dll`, OpenSSL DLLs, and
+  `SPEC.md`.
+- `netrust-android-arm64.apk` on Ubuntu with JDK 17, NDK 27.2, cargo-ndk, and
+  `./gradlew assembleRelease`. The release build type uses
+  `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`,
+  and `ANDROID_KEY_PASSWORD` when present; otherwise it uses the committed,
+  network-free fallback key at `.github/release-fallback.keystore` so a tag
+  always yields an installable, upgrade-compatible APK.
+
+The publish job computes `sha256sum` for both artifacts, writes
+`latest.json` with the exact schema above and `android_version_code` as
+`major*10000 + minor*100 + patch`, and publishes `latest.json` plus both
+artifacts with `softprops/action-gh-release@v2`. Version strings are read from
+`GITHUB_REF_NAME` with a leading `v` stripped. The fallback signing key is a
+CI convenience, not a store key; production tags should set all four signing
+secrets.
+
+### 11.5 Dependency policy
 
 The current dependency set is deliberate:
 
