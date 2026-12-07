@@ -1562,7 +1562,7 @@ pub fn search_input(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
                 ui.label(RichText::new(MAGNIFYING_GLASS).size(13.0).color(FAINT));
                 let clear_width = if value.is_empty() { 0.0 } else { 30.0 };
                 let field_width = (ui.available_width() - clear_width - 2.0).max(60.0);
-                ui.add_sized(
+                let mut response = ui.add_sized(
                     [field_width, 20.0],
                     egui::TextEdit::singleline(value)
                         .hint_text(hint)
@@ -1582,8 +1582,10 @@ pub fn search_input(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
                         .clicked()
                 {
                     value.clear();
+                    response.mark_changed();
                     ui.ctx().request_repaint();
                 }
+                response
             })
             .inner
         })
