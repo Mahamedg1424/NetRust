@@ -717,19 +717,28 @@ pub enum ConnectionStatus {
     Disconnected,
     Connecting,
     Connected,
+    /// The engine acknowledged STOP and is tearing down the route. Keeping
+    /// this distinct from `Connecting` lets the UI swap START for STOPPING
+    /// immediately, before the listener or TUN teardown finishes.
+    Disconnecting,
 }
 
 impl ConnectionStatus {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Disconnected => "Disconnected",
-            Self::Connecting => "Connecting",
+            Self::Connecting => "Starting…",
             Self::Connected => "Connected",
+            Self::Disconnecting => "Stopping…",
         }
     }
 
     pub const fn is_connected(self) -> bool {
         matches!(self, Self::Connected)
+    }
+
+    pub const fn is_busy(self) -> bool {
+        matches!(self, Self::Connecting | Self::Disconnecting)
     }
 }
 
@@ -2143,6 +2152,10 @@ pub struct AppState {
     /// Rule id waiting for a delete confirmation.
     pub routing_delete_confirm: Option<u64>,
     profile_revision: u64,
+    /// Bumped on every log append and clear. The desktop log viewer caches
+    /// filtered indices and wrapped-row heights and rebuilds only when this
+    /// counter (or the filters or width) changes.
+    log_revision: u64,
     next_profile_id: u64,
     next_probe_batch: u64,
     pending_probe: Option<ProbeRequest>,
@@ -2152,6 +2165,8 @@ pub struct AppState {
     pending_connect: Option<ConnectionRequest>,
     last_auth_request: Option<ConnectionRequest>,
     pending_disconnect: bool,
+    /// Status to restore if the disconnect command could not be queued.
+    stop_resume: Option<ConnectionStatus>,
     /// Profile whose tunnel the engine is actually serving. Captured when the
     /// connect request is queued, so selecting another row afterwards cannot
     /// move the ACTIVE badge or the Disconnect affordance onto that row.
@@ -2233,6 +2248,7 @@ impl AppState {
             routing_editor: None,
             routing_delete_confirm: None,
             profile_revision: 0,
+            log_revision: 0,
             next_profile_id: 1,
             next_probe_batch: 0,
             pending_probe: None,
@@ -2242,6 +2258,7 @@ impl AppState {
             pending_connect: None,
             last_auth_request: None,
             pending_disconnect: false,
+            stop_resume: None,
             running_profile_id: None,
             running_local_port: None,
             running_allow_lan: false,
@@ -2760,6 +2777,7 @@ impl AppState {
     fn begin_connection(&mut self, request: ConnectionRequest) {
         let profile = request.profile.clone();
         self.status = ConnectionStatus::Connecting;
+        self.stop_resume = None;
         self.connected_since = None;
         self.session_uploaded = 0;
         self.session_downloaded = 0;
@@ -2829,6 +2847,11 @@ impl AppState {
     /// state across the row callbacks.
     pub fn profile_revision(&self) -> u64 {
         self.profile_revision
+    }
+
+    /// Monotonic change counter for the log ring and its filters' output.
+    pub fn log_revision(&self) -> u64 {
+        self.log_revision
     }
 
     fn bump_profile_revision(&mut self) {
@@ -3005,14 +3028,18 @@ impl AppState {
     }
 
     pub fn stop_connection(&mut self) {
-        if self.status == ConnectionStatus::Disconnected {
+        if matches!(
+            self.status,
+            ConnectionStatus::Disconnected | ConnectionStatus::Disconnecting
+        ) {
             return;
         }
         self.pending_connect = None;
         self.last_auth_request = None;
         self.pending_disconnect = true;
+        self.stop_resume = Some(self.status);
         match self.status {
-            ConnectionStatus::Disconnected => {}
+            ConnectionStatus::Disconnected | ConnectionStatus::Disconnecting => {}
             ConnectionStatus::Connecting => {
                 self.push_log(LogLevel::Warn, "CORE", "Cancelling the connection attempt");
             }
@@ -3023,6 +3050,22 @@ impl AppState {
                     "Closing the tunnel; session totals retained",
                 );
             }
+        }
+        // Publish STOPPING before the engine command leaves the queue. The
+        // next frame renders the cancel state instead of leaving the START
+        // controller live until the route teardown completes.
+        self.status = ConnectionStatus::Disconnecting;
+    }
+
+    /// Undo the optimistic STOPPING state when the bounded engine queue
+    /// rejected the disconnect command. Without this the UI would stay on
+    /// Stopping with no pending command to finish it.
+    pub fn restore_after_failed_stop(&mut self) {
+        if self.status == ConnectionStatus::Disconnecting {
+            self.status = self
+                .stop_resume
+                .take()
+                .unwrap_or(ConnectionStatus::Connected);
         }
     }
 
@@ -3694,6 +3737,15 @@ impl AppState {
             target: format!("[{target}]"),
             message: bounded_log_message(message.into()),
         });
+        self.log_revision = self.log_revision.wrapping_add(1);
+    }
+
+    /// Clear the ring and invalidate the viewer cache in one step. The desktop
+    /// page must not mutate `logs` directly or a same-length refill could be
+    /// mistaken for the old buffer.
+    pub fn clear_logs(&mut self) {
+        self.logs.clear();
+        self.log_revision = self.log_revision.wrapping_add(1);
     }
 
     pub fn notify(&mut self, kind: ToastKind, message: impl Into<String>) {
@@ -3714,7 +3766,8 @@ impl AppState {
     /// Static states such as "connected" or an open sudo prompt are scheduled
     /// separately by the UI.
     pub fn is_busy(&self) -> bool {
-        self.ping.in_progress
+        self.status.is_busy()
+            || self.ping.in_progress
             || self.ping_all.in_progress
             || self.host_check.checking
             || self.clipboard_import_pending
@@ -3777,6 +3830,7 @@ impl AppState {
 
     pub fn mark_connected(&mut self) {
         self.status = ConnectionStatus::Connected;
+        self.stop_resume = None;
         if let Some(id) = self.running_profile_id {
             self.settings.last_connected_profile_id = Some(id);
         }
@@ -3793,6 +3847,7 @@ impl AppState {
 
     pub fn mark_disconnected(&mut self) {
         self.status = ConnectionStatus::Disconnected;
+        self.stop_resume = None;
         self.running_profile_id = None;
         self.running_local_port = None;
         self.running_allow_lan = false;
@@ -4343,7 +4398,7 @@ mod tests {
     #[test]
     fn debug_logs_are_hidden_until_enabled_and_search_filters_lines() {
         let mut state = AppState::new();
-        state.logs.clear();
+        state.clear_logs();
         state.push_log(LogLevel::Info, "CORE", "connected to edge.example.com");
         state.push_log(LogLevel::Debug, "PROXY", "udp associate opened");
         state.push_log(LogLevel::Warn, "TUN", "route already exists");
@@ -4378,6 +4433,47 @@ mod tests {
         assert!(!contains_ascii_case_insensitive("short", "a longer needle"));
         assert!(!contains_ascii_case_insensitive("", "x"));
         assert!(!contains_ascii_case_insensitive("abc", "abcd"));
+    }
+
+    #[test]
+    fn log_clear_and_append_bump_the_viewer_revision() {
+        let mut state = AppState::new();
+        let before = state.log_revision();
+        state.push_log(LogLevel::Info, "TEST", "first line");
+        assert_eq!(state.log_revision(), before.wrapping_add(1));
+        let after_push = state.log_revision();
+        state.clear_logs();
+        assert_eq!(state.log_revision(), after_push.wrapping_add(1));
+        assert!(state.logs.is_empty());
+    }
+
+    #[test]
+    fn stop_publishes_stopping_and_restores_after_a_rejected_command() {
+        let mut state = AppState::new();
+        state
+            .profiles
+            .push(Profile::new(1, Protocol::Vless, "Edge", "example.com", 443));
+        state.selected_profile_id = Some(1);
+        state.start_connection();
+        state.mark_connected();
+        assert_eq!(state.status, ConnectionStatus::Connected);
+
+        state.stop_connection();
+        assert_eq!(state.status, ConnectionStatus::Disconnecting);
+        assert_eq!(state.status.label(), "Stopping…");
+        assert!(state.take_pending_disconnect());
+
+        // The bounded command queue rejected STOP. The optimistic state must
+        // roll back to the live route instead of stranding the UI on Stopping.
+        state.restore_after_failed_stop();
+        assert_eq!(state.status, ConnectionStatus::Connected);
+        assert!(state.stop_resume.is_none());
+
+        // A second STOP while already stopping must not queue another command.
+        state.stop_connection();
+        assert!(state.take_pending_disconnect());
+        assert_eq!(state.status, ConnectionStatus::Disconnecting);
+        assert!(!state.take_pending_disconnect());
     }
 
     #[test]

@@ -1121,14 +1121,14 @@ impl TunRuntime {
         self.cancel.cancel();
         if let Some(task) = self.task.take() {
             task.abort();
-            if tokio::time::timeout(Duration::from_millis(500), task)
+            if tokio::time::timeout(Duration::from_millis(200), task)
                 .await
                 .is_err()
             {
                 emit(
                     &self.logs,
                     LogLevel::Warn,
-                    "The TUN bridge ignored the abort for 500 ms; releasing it with the runtime.",
+                    "The TUN bridge ignored the abort for 200 ms; releasing it with the runtime.",
                 );
             }
         }

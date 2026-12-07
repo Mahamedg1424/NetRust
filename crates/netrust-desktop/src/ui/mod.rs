@@ -101,6 +101,8 @@ const RESTORE_NUDGE_FRAMES: u8 = 4;
 const CONNECT_TRIM_DELAY: Duration = Duration::from_secs(3);
 /// Working-set trim cadence while the window sits in the system tray.
 const HIDDEN_TRIM_INTERVAL: Duration = Duration::from_secs(30);
+/// Delay before the first hidden trim. A quick restore stays on warm pages.
+const HIDDEN_FIRST_TRIM_DELAY: Duration = Duration::from_secs(5);
 
 /// The eframe application. All durable widget state lives in [`AppState`].
 pub struct NetrustApp {
@@ -113,6 +115,11 @@ pub struct NetrustApp {
     /// Set by a second launch (`SHOW_WINDOW`) or by the tray icon.
     instance: Option<crate::core::instance::InstanceGuard>,
     tray: tray::TrayService,
+    /// Last state/mode/port pushed to the tray. Repaints compare this tuple
+    /// before allocating a new snapshot, so an idle frame does no tray work.
+    /// Starts unset so the first frame always publishes the initial icon and
+    /// menu labels, even though its values match the constructor state.
+    tray_key: Option<(ConnectionStatus, crate::models::ConnectionMode, u16)>,
     /// Set when the tray asked for a real quit; allows the close request.
     quit_requested: bool,
     /// True while the window is hidden (Windows) or minimized (Linux) by the
@@ -132,6 +139,8 @@ pub struct NetrustApp {
     last_page: Page,
     /// Bulk server tester input, results, and background workers.
     bulk_tools: tools::BulkToolsUi,
+    /// Cached log filter output and wrapped-row geometry.
+    log_view: logs::LogViewCache,
     /// Background update check, download progress, and verified installer.
     update: crate::updater::UpdateUi,
     /// Verified executable waiting for the VPN/system proxy to stop.
@@ -279,6 +288,7 @@ impl NetrustApp {
             system_proxy_retry_at: None,
             instance,
             tray,
+            tray_key: None,
             quit_requested: false,
             hidden_in_tray: false,
             hidden_trim_at: None,
@@ -286,6 +296,7 @@ impl NetrustApp {
             restore_nudge_frames: 0,
             last_page: initial_page,
             bulk_tools: tools::BulkToolsUi::default(),
+            log_view: logs::LogViewCache::default(),
             update: crate::updater::UpdateUi::default(),
             pending_install: None,
             persisted_selection,
@@ -338,6 +349,7 @@ impl NetrustApp {
             tray::TrayAction::ShowWindow => self.show_window(ctx),
             tray::TrayAction::ToggleConnection => {
                 self.state.toggle_connection();
+                ctx.request_repaint();
                 if self.hidden_in_tray {
                     // Wake once after the handshake so the post-connect trim
                     // can run without resuming the foreground repaint loop.
@@ -365,6 +377,15 @@ impl NetrustApp {
     }
 
     fn sync_tray(&mut self, ctx: &egui::Context) {
+        let key = (
+            self.state.status,
+            self.state.mode,
+            self.state.active_listener_port(),
+        );
+        if self.tray_key == Some(key) {
+            return;
+        }
+        self.tray_key = Some(key);
         self.tray.update(
             tray::TraySnapshot {
                 state: self.state.status.label().to_owned(),
@@ -413,6 +434,10 @@ impl NetrustApp {
         // double-click on the tray icon take seconds to raise the window.
         #[cfg(windows)]
         tray::restore_native_window(self.main_hwnd);
+        // One immediate follow-up frame after the native restore: the first
+        // repaint may have been queued before ShowWindow/SetForegroundWindow
+        // ran, and eframe can coalesce viewport commands into that frame.
+        ctx.request_repaint();
         self.restore_nudge_frames = RESTORE_NUDGE_FRAMES;
     }
 
@@ -460,16 +485,16 @@ impl NetrustApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         self.hidden_in_tray = true;
         self.connected_trim_at = None;
-        self.hidden_trim_at = Some(Instant::now() + HIDDEN_TRIM_INTERVAL);
+        // Defer the working-set trim instead of paying it on the click that
+        // hides the window. A restore within five seconds then touches only
+        // warm pages, and the hidden timer still reclaims memory afterwards.
+        self.hidden_trim_at = Some(Instant::now() + HIDDEN_FIRST_TRIM_DELAY);
         // Keep the GPU-side textures resident. Re-decoding the embedded icon
-        // and uploading the brand texture was the visible stall on restore;
-        // the working-set trim below still returns the unreachable pages.
+        // and uploading the brand texture was the visible stall on restore.
         // Release capacities in the log ring, search boxes, bulk tester, and
         // chart so a long session does not keep its peak UI heap while hidden.
         self.state.shrink_ui_buffers();
         self.bulk_tools.shrink_buffers();
-        // Hand the now-unreferenced pages back to the OS immediately.
-        crate::memory::trim_process_working_set();
     }
 
     /// Schedule the only wake-up a hidden window is allowed: a working-set
@@ -545,10 +570,10 @@ impl NetrustApp {
                 EngineEvent::Disconnected => {
                     self.state.mark_disconnected();
                     self.state.shrink_log_buffers();
-                    self.connected_trim_at = None;
-                    // TLS and routing setup pages are dead once the route is
-                    // gone; return them before the next foreground frame.
-                    crate::memory::trim_process_working_set();
+                    // Return the setup pages a moment later instead of paying
+                    // a working-set trim on the frame that paints Disconnected.
+                    // The scheduled wake still runs it exactly once.
+                    self.connected_trim_at = Some(Instant::now() + Duration::from_millis(500));
                 }
                 EngineEvent::SudoAuthFailed => {
                     self.state.handle_sudo_auth_failed();
@@ -603,6 +628,7 @@ impl NetrustApp {
             );
             self.state
                 .notify(ToastKind::Warning, "Engine is busy; try again");
+            self.state.restore_after_failed_stop();
         }
         if let Some(request) = self.state.take_pending_connection()
             && !self.engine.connect(
@@ -920,6 +946,11 @@ impl eframe::App for NetrustApp {
             // Tray actions can queue a connect/disconnect or change the proxy
             // mode; flush them before returning to the 30 s timer.
             self.dispatch_pending();
+            // Apply lifecycle events even while hidden, otherwise a tray
+            // Connect/Disconnect leaves the icon and tooltip on Starting or
+            // Stopping until the window is restored. The queue is bounded and
+            // the busy wake below limits this to 4 Hz during a transition.
+            self.drain_engine_events(&ctx);
             self.sync_system_proxy();
             self.sync_tray(&ctx);
             // The window is off-screen: do not build any UI, animate, or poll.
@@ -927,6 +958,9 @@ impl eframe::App for NetrustApp {
             // burst must not keep its peak capacity until the next restore.
             self.state.shrink_log_buffers();
             self.schedule_hidden_wake(&ctx);
+            if self.state.is_busy() {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
             return;
         }
         self.sync_tray(&ctx);
@@ -953,7 +987,7 @@ impl eframe::App for NetrustApp {
                             Page::Profiles => profiles::show(ui, &mut self.state),
                             Page::Routing => routing::show(ui, &mut self.state),
                             Page::Tools => tools::show(ui, &mut self.state, &mut self.bulk_tools),
-                            Page::Logs => logs::show(ui, &mut self.state),
+                            Page::Logs => logs::show(ui, &mut self.state, &mut self.log_view),
                             Page::Settings => settings::show(ui, &mut self.state, &mut self.update),
                             Page::Info => info::show(ui, &mut self.update),
                         }
@@ -1353,7 +1387,7 @@ fn nav_icon(page: Page) -> &'static str {
 pub fn status_color(status: ConnectionStatus) -> Color32 {
     match status {
         ConnectionStatus::Disconnected => FAINT,
-        ConnectionStatus::Connecting => AMBER,
+        ConnectionStatus::Connecting | ConnectionStatus::Disconnecting => AMBER,
         ConnectionStatus::Connected => GREEN,
     }
 }

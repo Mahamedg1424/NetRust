@@ -109,7 +109,13 @@ const EVENT_QUEUE_CAPACITY: usize = 4_096;
 const EVENT_DROPPABLE_HEADROOM: usize = 512;
 const COMMAND_QUEUE_CAPACITY: usize = 256;
 const STARTUP_READY_CAPACITY: usize = 8;
-const PROXY_STOP_GRACE: Duration = Duration::from_secs(2);
+/// How long the proxy accept loop may take to abort live relays after STOP.
+/// `serve` cancels every task on the shutdown watch, so anything above a
+/// scheduler round-trip is an upstream future ignoring its own abort.
+const PROXY_STOP_GRACE: Duration = Duration::from_millis(200);
+/// Final wait after aborting a proxy task that missed the grace period. This
+/// is a drop confirmation, not a network timeout.
+const PROXY_ABORT_GRACE: Duration = Duration::from_millis(50);
 
 /// A validated destination requested by the loopback proxy client.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -673,17 +679,27 @@ struct ActiveRoute {
 
 impl ActiveRoute {
     async fn stop(mut self) {
+        // Cancel first and release the source pin in the same poll: every
+        // relay and pending dial observes the shutdown watch on its next
+        // await, and a queued dial can no longer bind to the disappearing
+        // physical interface.
         let _ = self.shutdown.send(true);
-        if timeout(PROXY_STOP_GRACE, &mut self.task).await.is_err() {
-            self.task.abort();
-            let _ = timeout(Duration::from_secs(1), &mut self.task).await;
-        }
-        if let Some(tun) = self.tun.take() {
-            tun.stop().await;
-        }
-        // No active TUN route remains, so upstream sockets must stop pinning
-        // themselves to the old physical interface.
         outbound_iface::clear_pin();
+        let tun = self.tun.take();
+        // TUN route removal shells out per route. Run it concurrently with the
+        // relay drain instead of serializing two independent teardowns.
+        let stop_tun = async move {
+            if let Some(tun) = tun {
+                tun.stop().await;
+            }
+        };
+        let stop_proxy = async {
+            if timeout(PROXY_STOP_GRACE, &mut self.task).await.is_err() {
+                self.task.abort();
+                let _ = timeout(PROXY_ABORT_GRACE, &mut self.task).await;
+            }
+        };
+        tokio::join!(stop_proxy, stop_tun);
         // Session boundary: the TUN is gone, so are its DNS answers.
         self.dns_cache.clear();
     }
@@ -698,7 +714,7 @@ impl Drop for ActiveRoute {
     }
 }
 
-const PROBE_CANCEL_GRACE: Duration = Duration::from_millis(600);
+const PROBE_CANCEL_GRACE: Duration = Duration::from_millis(200);
 
 struct ProbeBatch {
     cancel: tokio::sync::watch::Sender<bool>,
@@ -1340,14 +1356,21 @@ async fn run_engine(
                         })));
                     }
                     Some(EngineCommand::Disconnect) => {
-                        probes.cancel_all().await;
                         generation = generation.wrapping_add(1);
-                        stop_startup(startup.take()).await;
-                        if let Some(active) = active.take() {
-                            active.stop().await;
-                        }
-                        tun_failure = None;
+                        // Publish the status before teardown. The UI swaps to
+                        // STOPPING at click time and to Disconnected here, so
+                        // route cleanup and the desktop-proxy restore can run
+                        // in parallel instead of stretching the visible stop.
                         let _ = events.send(EngineEvent::Disconnected);
+                        let cancel_probes = probes.cancel_all();
+                        let stop_startup_task = stop_startup(startup.take());
+                        let stop_active = async {
+                            if let Some(active) = active.take() {
+                                active.stop().await;
+                            }
+                        };
+                        tokio::join!(cancel_probes, stop_startup_task, stop_active);
+                        tun_failure = None;
                         log(&events, LogLevel::Info, "CORE", "Route stopped.");
                     }
                     Some(EngineCommand::Probe(request)) => match request {
@@ -1452,8 +1475,11 @@ async fn stop_startup(startup: Option<(u64, tokio::task::JoinHandle<()>)>) {
     let Some((_, handle)) = startup else {
         return;
     };
+    // Abort first: a startup task blocked in a connect/route syscall still
+    // yields a cancelled JoinHandle immediately, so STOP never waits for its
+    // network timeout.
     handle.abort();
-    let _ = timeout(Duration::from_secs(1), handle).await;
+    let _ = timeout(PROXY_STOP_GRACE, handle).await;
 }
 
 async fn wait_for_tun_failure(

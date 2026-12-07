@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; seven UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; Slipstream (DNS-framed QUIC + TLS) and Slipstream + SSH chaining are wired into the engine and covered by loopback tests; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; version `0.31.3` adds a desktop Info page, serialized Android VPN restarts with listener address reuse, Android QUIC MTU/ECN hardening, green/yellow update banners on both platforms, and Windows TUN upstream interface pinning plus WebSocket path normalization and rate-limited outbound errors; the patch release restores the DNS QNAME-budget QUIC MTU on Android Slipstream and logs the first resolver RCODE once per socket; the CDN compatibility pass adds two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB `TCP_NODELAY` relay buffers; the 0.31.3 patch binds Windows TUN upstream sockets to the physical NIC source address and extends the only/final dial budget to 12 s. |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; seven UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; Slipstream (DNS-framed QUIC + TLS) and Slipstream + SSH chaining are wired into the engine and covered by loopback tests; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, Android QUIC MTU/ECN hardening, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, the DNS QNAME-budget QUIC MTU, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
 | Spec version | 0.21 |
-| Application version | 0.31.3 |
+| Application version | 0.32.0 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -117,14 +117,19 @@ the shared vocabulary between them; it contains data, not behavior that performs
   by the selected ID and a monotonic profile revision. A frame never clones the profile list or a
   complete `Profile` (which carries credentials, tags, and protocol options); the full profile is
   copied only when the editor opens.
-- Repaint cadence: 33 ms while connecting; 50 ms on Home while connected (breathing halo and
-  chart hover); 250 ms on other pages while connected; 100 ms only while a probe spinner or
-  clipboard import is pending; otherwise wake at the exact toast expiry or 1 s while a
-  disconnected traffic chart decays. With no toast, animation, or decaying chart, sleep idle.
-- Hiding the window into the tray suspends every UI repaint and animation tick. The only scheduled
-  wake is the 30 s working-set trim (plus the one-shot post-connect trim); tray clicks and the
-  single-instance signal still call `request_repaint()` from their own thread. Restoring the
-  window resumes the normal cadence and lazily reloads any purged textures.
+- Repaint cadence: 33 ms while connecting or stopping; 50 ms on Home while connected (breathing
+  halo and chart hover); 250 ms on other pages while connected; 100 ms only while a probe
+  spinner, clipboard import, or start/stop transition is pending; otherwise wake at the exact
+  toast expiry or 1 s while a disconnected traffic chart decays. With no toast, animation, or
+  decaying chart, sleep idle.
+- Hiding the window into the tray suspends every UI repaint and animation tick. The first
+  working-set trim is deferred five seconds so a quick restore touches warm pages, then the
+  hidden timer re-trims every 30 s (plus the one-shot post-connect trim); tray clicks and the
+  single-instance signal still call `request_repaint()` from their own thread. A hidden frame
+  still drains bounded engine events, and while a start or stop transition is settling it
+  schedules a 250 ms wake so the tray badge and tooltip track the engine instead of waiting for
+  the next trims. Restoring the window resumes the normal cadence and lazily reloads any purged
+  textures.
 
 ### 2.3 Async engine
 
@@ -230,8 +235,12 @@ models ---> std, serde, serde_json
   when the bounded command queue is full; dropping the command sender is the final signal. The
   engine aborts the startup task and the ingress `JoinSet`.
 - New commands are rejected after shutdown begins.
-- Resource stop order is the reverse of start order. The listener and TUN bridge stop before
-  route/DNS teardown, and route commands run on `spawn_blocking`.
+- Resource stop order is the reverse of start order. A disconnect publishes `Disconnected`
+  before teardown so the UI and the desktop-proxy restore are not serialized behind route
+  cleanup. The source-interface pin is cleared in the same step that sends the proxy shutdown
+  watch, the listener aborts its relay tasks and a startup dial within a 200 ms grace period,
+  and TUN route teardown runs concurrently with that drain. Route commands run on
+  `spawn_blocking`.
 - Bulk probe batches use an `AtomicBool` cancellation flag and a bounded
   `std::sync::mpsc::sync_channel` (512 events) from worker to UI, so a large paste applies
   backpressure instead of growing an event queue without limit. **Cancel** stops scheduling new
@@ -528,7 +537,7 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `v` + `BuildConfig.VERSION_NAME`, the `@net_rust` Telegram link (opened through
   an `ACTION_VIEW` intent), and the APK actions. Directly below **Check for Updates**, a
   successful check paints a green banner (`#163828` background, `#4ADE80` border/text)
-  reading `You are on the latest version (v0.31.3)`, or an amber banner (`#3A2E12`,
+  reading `You are on the latest version (v0.32.0)`, or an amber banner (`#3A2E12`,
   `#FACC15`) reading `Update available: v<new_version> — Please update to the latest
   release` with the changelog and **Update Now**; a failed check paints a red/amber error card
   with the reason. The card never renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
@@ -603,8 +612,8 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.31.3` (Android `versionCode = 3103`,
-`versionName = "0.31.3"`, with `buildConfig = true`) and expose only the project name
+Both applications report version `0.32.0` (Android `versionCode = 3200`,
+`versionName = "0.32.0"`, with `buildConfig = true`) and expose only the project name
 `NetRust`, that version, and the official Telegram channel
 `https://t.me/net_rust`. No repository URL is rendered in the desktop or
 Android UI, update dialog, error text, or user-visible log. The channel
@@ -844,19 +853,20 @@ foreground repaint. On the hide transition it keeps the egui GPU image cache and
 brand texture resident, so restoring never re-decodes the embedded icon or re-uploads a
 texture; `forget_all_images` and the former `drop_brand_texture` call are deliberately gone.
 It shrinks the log ring, search boxes, traffic chart, and bulk-tester buffers with
-`shrink_to_fit()`, and calls `trim_process_working_set()` immediately. A single timer then
-re-trims the process working set every 30 s; tray actions and the single-instance signal still
-wake the UI because they call `request_repaint()` from their own threads. Restoring the window
-clears the flag, resumes the normal repaint cadence, and paints with the already-resident
-textures.
+shrink_to_fit(). The first working-set trim is deferred five seconds so a quick restore touches
+warm pages; after that a single timer re-trims the process every 30 s. Tray actions and the
+single-instance signal still wake the UI because they call request_repaint() from their own
+threads. Hidden frames drain bounded engine events, and a 250 ms wake runs while a connection
+transition is settling so the tray state stays current. Restoring the window clears the flag,
+resumes the normal repaint cadence, and paints with the already-resident textures.
 
 `crates/netrust-desktop/src/memory.rs` implements `trim_process_working_set()` with direct
 `extern "system"` bindings and no new dependency. On Windows it calls
 `SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX)` and
 `K32EmptyWorkingSet`, which release residency without touching virtual memory; other platforms
 use a no-op because their allocators already return idle pages. The trim runs 3 s after a
-connection establishes, immediately on hide-to-tray and every 30 s while hidden, and immediately
-after disconnect.
+connection establishes, five seconds after hide-to-tray and every 30 s while hidden, and
+500 ms after disconnect so the Disconnected frame is not blocked by the trim.
 
 ### 5.1 Dashboard
 
@@ -899,8 +909,10 @@ after disconnect.
   fixed 28 px actions: Ping, Copy URI, QR, Connect/Disconnect, Edit, and Delete. Hovering an
   `error` latency badge shows the exact probe failure reason. Long titles and endpoints truncate
   inside their zone, so a row can never widen the list or overlap its
-  neighbour. Every row is scoped by `ui.push_id(profile.id)`, so identical action labels never
-  share widget ids. Latency and the probing marker are stored per profile id. **Ping** on a group
+  neighbour. Every row is scoped by ui.push_id(profile.id), so identical action labels never
+  share widget ids. The list is flattened to group-header and profile-row items and rendered with
+  ScrollArea::show_rows in fixed 80 px slots; only rows intersecting the viewport are laid out.
+  Latency and the probing marker are stored per profile id. **Ping** on a group
   header resets only that group's rows, and a row's **Ping** button probes that exact id and writes
   the result into its badge without touching another group. Deleting a profile or a whole group
   prunes that ID from both `PingAllState::results` and `PingAllState::probing` in the same
@@ -915,20 +927,22 @@ after disconnect.
   external encoder is involved in the QR path.
 - The empty list shows an onboarding card with **Import from Clipboard** and **Create Profile**
   instead of a "no matches" message.
-- The add/edit modal is a scrollable, sectioned form: **General** (name, protocol, address,
-  port), **Authentication** (protocol-specific: UUID/flow for VLESS, the ID for VMess, password
-  for Trojan, AEAD cipher dropdown plus password for Shadowsocks, username plus an auth-type
-  selector and password/key path for SSH, optional username and password for SOCKS5/HTTP).
-  Create and Edit use the same protocol-aware schema, so opening an existing Slipstream,
-  Slipstream + SSH, SSH, Shadowsocks, SOCKS5/HTTP, Trojan, VLESS, VMess, or XHTTP profile renders
-  its dedicated fields (including the optional outer Slipstream auth token) instead of a generic
-  UUID/password/SNI form. The remaining sections are **Transport & TLS Security** (transport,
-  security, SNI, ALPN, fingerprint, REALITY key/short id/spiderX, WS/gRPC/H2 host and path,
-  XHTTP host/path plus a mode selector and optional `extra` JSON, allow-insecure), and
-  **Multiplexing** (enable Mux plus a `1..=128` concurrency `DragValue`). The scroll area
-  shrinks with the window so the modal fits a 1000x640 desktop without clipping its footer,
-  and validation messages render in a footer banner outside the scroll area so they stay visible
-  wherever the form is scrolled.
+- The add/edit modal has a sticky header (profile name, group, live protocol/security pills,
+  **Copy URI**, **Cancel**, and primary **Save**) and four tabs: **Connection**, **Transport**,
+  **Security**, and **Advanced**. The header never scrolls. **Save** validates a non-empty
+  address and a port in `1..=65535` and keeps the inline error visible above the body.
+  **Connection** holds the address/port grid, protocol selector, and protocol-aware
+  authentication: UUID plus Flow for VLESS, the ID for VMess, password for Trojan, AEAD cipher
+  dropdown plus password for Shadowsocks, username plus password for SOCKS5/HTTP, and the
+  auth-type/password/private-key/passphrase block for SSH and Slipstream + SSH (including the
+  optional outer Slipstream auth token). **Transport** shows host/path for WS, H2, and XHTTP,
+  authority/mode for gRPC, XHTTP mode and optional `extra` JSON, and the custom CONNECT payload.
+  **Security** holds the security selector, SNI, ALPN, fingerprint, allow-insecure, and the
+  REALITY public key, short id, and spiderX. **Advanced** holds Mux (`1..=128` concurrency) and,
+  for Slipstream profiles, tunnel domain, resolver list, authoritative mode, congestion control,
+  keep-alive, MTU, certificate pin, GSO, and upstream SOCKS5 credentials. Only the active tab is
+  built per frame; the body is the single scroll area, so the modal has no nested scrolling and
+  fits a 1000x640 desktop.
 - Clipboard import accepts one URI at a time; **Bulk Import** accepts one URI per line with an
   optional target group and reports per-line errors.
 - Every modal closes on `Esc` without saving or deleting. The bulk-import and add/edit dialogs
@@ -1043,8 +1057,10 @@ after disconnect.
   ring`): no Unix-only `tail -f` hint is shown on Windows and no log file is implied on either
   platform.
 - Rows wrap long messages instead of ending them with an ellipsis. Because wrapped rows have
-  variable heights, the viewer computes each row's height from the monospace glyph width and
-  paints only the rows inside the scroll viewport, keeping a 1,000-entry ring at O(visible rows).
+  variable heights, the viewer caches the filtered indices, shared prefix width, row heights, and
+  cumulative offsets. The cache is keyed by a monotonic log revision, the level/search filters,
+  and the text width, so a normal repaint only binary-searches the offset table and paints the
+  rows inside the scroll viewport. A 1,000-entry ring stays O(visible rows) per frame.
 - The UI keeps its own 1,000-line bounded `VecDeque` display buffer and appends drained
   engine events, dropping the oldest entry first. Copy preallocates one string.
 - Autoscroll only when the user is already at the bottom.
@@ -1097,17 +1113,17 @@ after disconnect.
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
-  7. **About & Updates:** the project name `NetRust`, `Version v0.31.3` from
+  7. **About & Updates:** the project name `NetRust`, `Version v0.32.0` from
      `env!("CARGO_PKG_VERSION")`, the Telegram link `https://t.me/net_rust`, update status, release
      notes, download progress, and `Check for Updates` / `Update Now` /
      `Restart & Install` actions. A successful check paints a green
-     `You are on the latest version (v0.31.3)` banner; a newer release paints an amber
+     `You are on the latest version (v0.32.0)` banner; a newer release paints an amber
      `Update available: v<version> — Please update to the latest release` banner with the
      changelog and `Update Now`; a failed check paints a red error card with the reason.
      No GitHub or repository URL is rendered anywhere in this card.
 - The sidebar lists seven pages in this order: Home, Profiles, Routing, Tools, Logs, Settings,
   Info. **Info** sits directly below Settings with the info glyph and renders the project name
-  `NetRust`, `v0.31.3` from `env!("CARGO_PKG_VERSION")`, the
+  `NetRust`, `v0.32.0` from `env!("CARGO_PKG_VERSION")`, the
   `https://t.me/net_rust` Telegram link, and the same green/yellow/red update banners and
   `Check for Updates` / `Update Now` / `Restart & Install` controls as the Settings card.
   No GitHub or repository URL appears on this page or anywhere in the UI.
@@ -1133,17 +1149,21 @@ of trapping the UI.
   one warning and continues, and no test requires a desktop tray daemon.
 - Linux uses a StatusNotifierItem over D-Bus (`ksni`), which works on KDE and on GNOME/Wayland
   with an AppIndicator host extension; Windows uses the native Win32 tray (`tray-icon`).
-- The icon is the embedded `icon.png`, decoded once and resized to 32x32 with a connection-state
-  dot in the lower-right corner: green when `Connected`, amber when `Connecting`, and neutral when
-  `Disconnected`, so state stays visible at a glance. Linux sends it as an ARGB StatusNotifierItem
-  pixmap; Windows replaces the Win32 icon on every state transition. The tooltip is live and
-  reads `NetRust — <state>` (`Connected`, `Connecting`, `Disconnected`) plus the routing mode.
+- The icon is the embedded icon.png, decoded once and resized to 32x32 with a connection-state
+  dot in the lower-right corner: green when Connected, amber while Starting or Stopping, and
+  neutral when Disconnected, so state stays visible at a glance. Linux sends it as an ARGB
+  StatusNotifierItem pixmap; Windows replaces the Win32 icon on every state transition. The
+  tooltip is live and reads NetRust — <state> plus the routing mode.
 - Menu actions: **Show Window**, **Connect** / **Disconnect**, **Switch Mode (Proxy / TUN)**,
   and **Quit**. Quit stops an active route, restores the desktop proxy, and exits with status 0.
 - Activating the icon (left click) shows and focuses the window, exactly like the single-instance
-  `SHOW_WINDOW` signal. Windows additionally calls `ShowWindow(hwnd, SW_RESTORE)` and
-  `SetForegroundWindow(hwnd)` from the tray action, using the `HWND` captured from eframe's
-  first frame, so the native window loop wakes before egui drains its viewport commands.
+  SHOW_WINDOW signal. Windows installs TrayIconEvent::set_event_handler and
+  MenuEvent::set_event_handler at tray creation; each callback queues the action, clones the
+  shared egui::Context, and calls request_repaint immediately, so no frame polling is required.
+  The restore path then calls ShowWindow(hwnd, SW_RESTORE) and SetForegroundWindow(hwnd) with
+  the HWND captured from eframe's first frame, sends Visible(true), Minimized(false), and Focus,
+  and requests a follow-up repaint, so the native window loop wakes before egui drains its
+  viewport commands.
 
 ### 5.8 Interaction rules
 
@@ -1994,7 +2014,7 @@ through the active VPN without root:
   `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/netrust.exe` imports
   `libcrypto-3-x64.dll` and `libstdc++-6.dll` (which in turn imports `libgcc_s_seh-1.dll` and
   `libwinpthread-1.dll`). All four DLLs plus `wintun.dll`, `netrust.exe`, and `SPEC.md` are in
-  `dist/netrust-0.31.3-windows-x86_64.zip`; `libssl-3-x64.dll` is bundled as well. The Windows
+  `dist/netrust-0.32.0-windows-x86_64.zip`; `libssl-3-x64.dll` is bundled as well. The Windows
   auto-build path was exercised from an empty `vendor/slipstream-rust/.picoquic-build-win64`, so
   `slipstream-ffi` builds picoquic through the MinGW toolchain on demand.
 - **Still unvalidated:** no slipstream server was reachable from this host, so the engines are
@@ -2156,9 +2176,9 @@ included in the app's memory accounting.
 | Idle UI, engine stopped | under 1% of one CPU core; no scheduled redraws |
 | Active UI, stats visible | under 3% of one CPU core at 20 Hz on Home, 4 Hz elsewhere |
 | App RSS, window open | 55-80 MiB |
-| App RSS, hidden in tray | 15-25 MiB after the immediate trim |
+| App RSS, hidden in tray | 15-25 MiB after the deferred trim |
 | Tokio footprint | 2 workers, 16 blocking threads, 1 MiB stacks per runtime |
-| Relay buffers | 16 KiB per direction per connection |
+| Relay buffers | 64 KiB per direction per connection |
 | UI frame work | under 8 ms typical; never block on I/O |
 | Proxy CPU overhead | under 10% of one core at 100 Mbps loopback relay |
 | Log memory | bounded by the 1,000-entry ring and capped message sizes |
@@ -2205,7 +2225,7 @@ cargo test -p netrust-ffi
 
 The binary is `target/debug/netrust` or `target/release/netrust` (`netrust.exe` under the target
 triple directory on Windows). Windows release packaging copies
-`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.31.3-windows-x86_64/`
+`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.32.0-windows-x86_64/`
 next to `wintun.dll`, the MinGW/OpenSSL runtime DLLs, and `SPEC.md`, then zips that directory.
 
 ### 11.3 CI gates

@@ -3913,7 +3913,7 @@ dependencies = [
 
 [[package]]
 name = "netrust-core"
-version = "0.31.3"
+version = "0.32.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -3949,7 +3949,7 @@ dependencies = [
 
 [[package]]
 name = "netrust-desktop"
-version = "0.31.3"
+version = "0.32.0"
 dependencies = [
  "base64",
  "eframe",
@@ -3966,7 +3966,7 @@ dependencies = [
 
 [[package]]
 name = "netrust-ffi"
-version = "0.31.3"
+version = "0.32.0"
 dependencies = [
  "netrust-core",
  "serde",

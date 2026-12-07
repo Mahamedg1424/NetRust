@@ -2,7 +2,7 @@
 
 **Cross-platform Rust proxy and VPN client: one protocol engine, a native egui desktop app for Windows and Linux, and a Kotlin / Jetpack Compose Android app.**
 
-![Version](https://img.shields.io/badge/version-v0.31.3-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-v0.32.0-2ea44f?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android-3b82f6?style=flat-square)
 ![Core](https://img.shields.io/badge/core-Rust-EA580C?style=flat-square)
 ![Android UI](https://img.shields.io/badge/Android%20UI-Kotlin%20%2F%20Jetpack%20Compose-7F52FF?style=flat-square)
@@ -48,10 +48,13 @@ The client can run in three modes:
 ### Desktop app (`netrust-desktop`)
 
 - Native **eframe / egui** interface with seven pages: Home, Profiles, Routing, Tools, Logs, Settings, and Info.
-- **System tray** quick-hide and restore: native Win32 notification area on Windows, StatusNotifierItem over D-Bus on Linux.
+- **Virtualized, cached lists:** the Profiles and Logs pages render only visible rows, reuse filtered indices and wrapped-row geometry, and avoid per-frame profile clones.
+- **Tabbed profile editor:** sticky header with live protocol/security pills, Copy URI, Cancel, and Save; Connection, Transport, Security, and Advanced tabs with protocol-aware fields and no nested scroll.
+- **Immediate lifecycle feedback:** Start and Stop publish Starting / Stopping on the next frame; disconnect clears the source pin and aborts relays within a 200 ms grace period while TUN and system-proxy teardown run concurrently.
+- **System tray** quick-hide and restore: native Win32 notification area on Windows, StatusNotifierItem over D-Bus on Linux. Windows tray and menu events call the shared egui context directly, so icon clicks wake the UI immediately.
 - **Windows physical-NIC pinning** with `IP_UNICAST_IF` / `IPV6_UNICAST_IF` and an explicit bind to the physical LAN IPv4, preventing Wintun's metric-1 `198.19.255.1` from being selected as the source for upstream packets.
 - **Single-instance guard**, optional system-proxy control, QR export, profile editor, and a live traffic chart.
-- **Idle working-set trimming** while the window sits in the tray, so a background tunnel does not keep UI-era allocations resident.
+- **Idle working-set trimming** while the window sits in the tray, deferred five seconds after hiding so a quick restore stays warm and then re-trimmed every 30 seconds.
 
 ### Android app (`android/`)
 
@@ -94,7 +97,7 @@ The workspace is Rust 2024, pinned to Rust 1.95 or newer, with three members. Ve
 | **Linux** | x86-64, X11 or Wayland desktop libraries. TUN mode uses a sudo worker unless the process already runs as root. | `netrust-desktop-linux-x86_64` CI artifact, or build locally. |
 | **Android** | Android 8.0+ (API 26), arm64-v8a or x86_64. Android 11+ for the Shizuku hotspot bridge. | `netrust-android-arm64.apk` from GitHub Releases. |
 
-Current release: **NetRust 0.31.3**, Android `versionCode = 3103`, spec version **0.21**.
+Current release: **NetRust 0.32.0**, Android `versionCode = 3200`, spec version **0.21**.
 
 ## Installation and First Run
 
@@ -247,8 +250,8 @@ Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `AND
 
 | Component | Value |
 |---|---|
-| NetRust application and workspace | 0.31.3 |
-| Android `versionCode` / `versionName` | 3103 / `0.31.3` |
+| NetRust application and workspace | 0.32.0 |
+| Android `versionCode` / `versionName` | 3200 / `0.32.0` |
 | Spec version | 0.21 |
 | Rust edition / minimum toolchain | 2024 / 1.95 |
 | Android min / target SDK | 26 / 35 |

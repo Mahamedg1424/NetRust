@@ -10,7 +10,7 @@ use eframe::egui::{
     ScrollArea, Sense, Stroke, Ui, pos2, vec2,
 };
 
-use crate::models::{AppState, LogEntry, LogLevel, ToastKind};
+use crate::models::{AppState, LogEntry, LogFilters, LogLevel, ToastKind};
 use crate::ui::{
     ACCENT_BRIGHT, BORDER, CARD_RADIUS, COPY, FAINT, GREEN, MUTED, TERMINAL, TEXT, TRASH, chip,
     danger_button, empty_state, field_label, icon_text, log_color, page_heading_with_icon,
@@ -25,8 +25,112 @@ const BOTTOM_PADDING: f32 = 8.0;
 /// Minimum pixels reserved on the left for the time/level/target prefix.
 const PREFIX_GAP: f32 = 8.0;
 
-pub fn show(ui: &mut Ui, state: &mut AppState) {
-    let visible = state.visible_log_count();
+/// Cached filter output and wrapped-row geometry for the log viewer.
+///
+/// Rebuilding is keyed by the ring revision, the level/search filters, and the
+/// available text width. Normal repaints (traffic, hover, new frames) reuse
+/// the index list, prefix column, row heights, and cumulative offsets, so the
+/// page is O(visible rows) per frame instead of O(buffer).
+#[derive(Default)]
+pub struct LogViewCache {
+    revision: u64,
+    filters: LogFilters,
+    search: String,
+    width: f32,
+    char_width: f32,
+    indices: Vec<usize>,
+    starts: Vec<f32>,
+    heights: Vec<f32>,
+    total_height: f32,
+    prefix_columns: usize,
+    chars_per_line: usize,
+    initialized: bool,
+}
+
+impl LogViewCache {
+    fn sync(&mut self, state: &AppState, width: f32, char_width: f32) {
+        let revision = state.log_revision();
+        let search = state.log_search.trim();
+        if self.initialized
+            && self.revision == revision
+            && self.filters == state.log_filters
+            && self.search.as_str() == search
+            && self.width == width
+            && self.char_width == char_width
+        {
+            return;
+        }
+        self.initialized = true;
+        self.revision = revision;
+        self.filters = state.log_filters;
+        self.search.clear();
+        self.search.push_str(search);
+        self.width = width;
+        self.char_width = char_width;
+
+        self.indices.clear();
+        self.indices.extend(
+            state
+                .logs
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| state.log_is_visible(entry))
+                .map(|(index, _)| index),
+        );
+        self.prefix_columns = self
+            .indices
+            .iter()
+            .filter_map(|index| state.logs.get(*index))
+            .map(|entry| entry.target.chars().count())
+            .max()
+            .unwrap_or(6);
+        self.prefix_columns = (8 + 1 + 5 + 1 + self.prefix_columns + 1).min(40);
+
+        let prefix_width = self.prefix_columns as f32 * char_width + PREFIX_GAP;
+        let message_width = (width - prefix_width).max(80.0);
+        self.chars_per_line = (message_width / char_width).floor().max(12.0) as usize;
+
+        self.starts.clear();
+        self.heights.clear();
+        self.starts.reserve(self.indices.len());
+        self.heights.reserve(self.indices.len());
+        let mut y = 0.0_f32;
+        for index in &self.indices {
+            let Some(entry) = state.logs.get(*index) else {
+                continue;
+            };
+            let height =
+                wrapped_lines(&entry.message, self.chars_per_line) as f32 * LINE_HEIGHT + ROW_PAD;
+            self.starts.push(y);
+            self.heights.push(height);
+            y += height;
+        }
+        self.total_height = y;
+    }
+
+    fn len(&self) -> usize {
+        self.indices.len()
+    }
+
+    /// Index of the first row whose bottom edge is below `y`.
+    fn first_visible(&self, y: f32) -> usize {
+        if self.starts.is_empty() {
+            return 0;
+        }
+        self.starts
+            .partition_point(|start| *start <= y)
+            .saturating_sub(1)
+    }
+}
+
+pub fn show(ui: &mut Ui, state: &mut AppState, cache: &mut LogViewCache) {
+    // Sync before the header so the SHOWN counter is exact. The width mirrors
+    // the terminal body (card border plus the inner 14 px margins); the later
+    // in-card sync is a no-op unless the window resized mid-frame.
+    let char_width = glyph_width(ui.ctx(), 'M');
+    let body_width = (ui.available_width() - 28.0).max(120.0);
+    cache.sync(state, body_width, char_width);
+    let visible = cache.len();
     let total = state.logs.len();
     ui.horizontal(|ui| {
         page_heading_with_icon(
@@ -60,7 +164,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
                     clear.on_hover_text("Clear the 1,000-line in-memory buffer")
                 };
                 if clear.clicked() {
-                    state.logs.clear();
+                    state.clear_logs();
+                    ui.ctx().request_repaint();
                     state.notify(ToastKind::Info, "Logs cleared");
                 }
             });
@@ -159,26 +264,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
                 return;
             }
 
-            let entries: Vec<&LogEntry> = state
-                .logs
-                .iter()
-                .filter(|entry| state.log_is_visible(entry))
-                .collect();
-            let char_width = glyph_width(ui.ctx(), 'M');
-            let width = (ui.available_width() - 28.0).max(120.0);
-            let prefix_columns = prefix_chars(&entries);
-            let prefix_width = prefix_columns as f32 * char_width + PREFIX_GAP;
-            let message_width = (width - prefix_width).max(80.0);
-            let chars_per_line = (message_width / char_width).floor().max(12.0) as usize;
-
-            let heights: Vec<f32> = entries
-                .iter()
-                .map(|entry| {
-                    let lines = wrapped_lines(&entry.message, chars_per_line);
-                    lines as f32 * LINE_HEIGHT + ROW_PAD
-                })
-                .collect();
-            let total_height: f32 = heights.iter().sum();
+            let width = body_width;
 
             // Fill exactly the space the log header and separator left. The
             // bottom padding keeps the last visible row off the card border.
@@ -195,42 +281,39 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
                     // y` is the screen position of content row `y`. Keeping the
                     // cursor in content space top-aligns the first row and
                     // stops the last one from being pushed past the clip rect.
-                    let (area, _) =
-                        ui.allocate_exact_size(vec2(width, total_height), Sense::hover());
+                    let (area, _) = ui.allocate_exact_size(
+                        vec2(width, cache.total_height),
+                        Sense::hover(),
+                    );
                     let painter = ui.painter();
-                    let mut y = 0.0_f32;
-                    for (index, entry) in entries.iter().enumerate() {
-                        let row_height = heights[index];
-                        if y + row_height <= viewport.min.y {
-                            y += row_height;
-                            continue;
-                        }
+                    let start = cache.first_visible(viewport.min.y);
+                    let mut row = start;
+                    let mut y = cache
+                        .starts
+                        .get(start)
+                        .copied()
+                        .unwrap_or(cache.total_height);
+                    while row < cache.len() {
                         if y >= viewport.max.y {
                             break;
                         }
+                        let Some(entry) = state.logs.get(cache.indices[row]) else {
+                            row += 1;
+                            continue;
+                        };
                         paint_entry(
                             painter,
                             pos2(area.left(), area.top() + y),
                             entry,
                             char_width,
-                            prefix_columns,
-                            chars_per_line,
+                            cache.prefix_columns,
+                            cache.chars_per_line,
                         );
-                        y += row_height;
+                        y += cache.heights[row];
+                        row += 1;
                     }
                 });
         });
-}
-
-/// Number of characters the shared prefix needs, so every message starts at
-/// the same column.
-fn prefix_chars(entries: &[&LogEntry]) -> usize {
-    let target = entries
-        .iter()
-        .map(|entry| entry.target.chars().count())
-        .max()
-        .unwrap_or(6);
-    (8 + 1 + 5 + 1 + target + 1).min(40)
 }
 
 fn wrapped_lines(message: &str, chars_per_line: usize) -> usize {
@@ -403,7 +486,7 @@ mod tests {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
-                    show(ui, &mut state);
+                    show(ui, &mut state, &mut LogViewCache::default());
                     used = ui.min_rect();
                 });
         });

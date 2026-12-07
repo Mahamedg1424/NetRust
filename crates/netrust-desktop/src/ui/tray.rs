@@ -8,6 +8,9 @@
 
 use std::sync::mpsc::{self, Receiver, Sender};
 
+#[cfg(windows)]
+use std::sync::{Arc, Mutex};
+
 use eframe::egui;
 
 /// A menu or icon action the user requested from the tray.
@@ -106,10 +109,6 @@ impl TrayService {
 
     /// Actions requested since the last frame.
     pub fn drain(&mut self) -> Vec<TrayAction> {
-        #[cfg(windows)]
-        if let Some(windows) = self.windows.as_mut() {
-            windows.pump();
-        }
         let mut drained = Vec::new();
         while let Ok(action) = self.actions.try_recv() {
             drained.push(action);
@@ -144,8 +143,7 @@ impl TrayService {
         }
         #[cfg(windows)]
         if let Some(windows) = self.windows.as_mut() {
-            windows.update(&snapshot);
-            windows.ctx = self.ctx.clone();
+            windows.update(&snapshot, self.ctx.clone());
         }
     }
 
@@ -167,7 +165,8 @@ impl TrayService {
 fn tray_status_color(snapshot: &TraySnapshot) -> egui::Color32 {
     if snapshot.connected {
         crate::ui::GREEN
-    } else if snapshot.state.eq_ignore_ascii_case("Connecting") {
+    } else if !snapshot.state.eq_ignore_ascii_case("Disconnected") {
+        // Starting / Stopping both render amber; only the idle state is muted.
         crate::ui::AMBER
     } else {
         crate::ui::MUTED
@@ -337,14 +336,26 @@ pub fn restore_native_window(hwnd: Option<isize>) {
 #[cfg(windows)]
 struct WindowsTray {
     icon: tray_icon::TrayIcon,
-    ids: Vec<(tray_icon::menu::MenuId, TrayAction)>,
-    sender: Sender<TrayAction>,
-    ctx: Option<egui::Context>,
+    /// Shared with the tray event handlers. They clone the context and wake
+    /// the UI the instant an icon click or menu item arrives; nothing waits
+    /// for the next incidental eframe frame.
+    ctx: Arc<Mutex<Option<egui::Context>>>,
     connect_item: tray_icon::menu::MenuItem,
     proxy_item: tray_icon::menu::MenuItem,
     tun_item: tray_icon::menu::MenuItem,
     /// Last state string, so the status badge is only rebuilt on transitions.
     state: String,
+}
+
+/// Wake the UI from a tray callback. Runs on the tray thread; the context is
+/// only cloned under a short lock, then request_repaint is safe off-thread.
+#[cfg(windows)]
+fn wake_tray(ctx: &Arc<Mutex<Option<egui::Context>>>) {
+    if let Ok(slot) = ctx.lock()
+        && let Some(ctx) = slot.as_ref()
+    {
+        ctx.request_repaint();
+    }
 }
 
 #[cfg(windows)]
@@ -406,13 +417,49 @@ fn start_windows(sender: Sender<TrayAction>) -> (bool, Option<WindowsTray>) {
         (tun.id().clone(), TrayAction::SetTunMode),
         (quit.id().clone(), TrayAction::Quit),
     ];
+    let ctx: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+
+    // Install handlers once, before the icon can be clicked. tray-icon routes
+    // events exclusively to a handler when one is set, so the old polling
+    // pump path is gone.
+    {
+        let sender = sender.clone();
+        let ctx = Arc::clone(&ctx);
+        let ids = ids.clone();
+        tray_icon::menu::MenuEvent::set_event_handler(Some(
+            move |event: tray_icon::menu::MenuEvent| {
+                if let Some((_, action)) = ids.iter().find(|(id, _)| id == event.id()) {
+                    let _ = sender.send(*action);
+                    wake_tray(&ctx);
+                }
+            },
+        ));
+    }
+    {
+        let sender = sender.clone();
+        let ctx = Arc::clone(&ctx);
+        tray_icon::TrayIconEvent::set_event_handler(Some(
+            move |event: tray_icon::TrayIconEvent| {
+                if matches!(
+                    event,
+                    tray_icon::TrayIconEvent::Click {
+                        button: tray_icon::MouseButton::Left,
+                        button_state: tray_icon::MouseButtonState::Up,
+                        ..
+                    }
+                ) {
+                    let _ = sender.send(TrayAction::ShowWindow);
+                    wake_tray(&ctx);
+                }
+            },
+        ));
+    }
+
     (
         true,
         Some(WindowsTray {
             icon,
-            ids,
-            sender,
-            ctx: None,
+            ctx,
             connect_item: connect,
             proxy_item: proxy,
             tun_item: tun,
@@ -423,34 +470,10 @@ fn start_windows(sender: Sender<TrayAction>) -> (bool, Option<WindowsTray>) {
 
 #[cfg(windows)]
 impl WindowsTray {
-    /// Translate queued Win32 menu and icon events into tray actions.
-    fn pump(&mut self) {
-        let mut queued = false;
-        while let Ok(event) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-            if let Some((_, action)) = self.ids.iter().find(|(id, _)| id == event.id()) {
-                let _ = self.sender.send(*action);
-                queued = true;
-            }
+    fn update(&mut self, snapshot: &TraySnapshot, ctx: Option<egui::Context>) {
+        if let Ok(mut slot) = self.ctx.lock() {
+            *slot = ctx;
         }
-        while let Ok(event) = tray_icon::TrayIconEvent::receiver().try_recv() {
-            if matches!(
-                event,
-                tray_icon::TrayIconEvent::Click {
-                    button: tray_icon::MouseButton::Left,
-                    button_state: tray_icon::MouseButtonState::Up,
-                    ..
-                }
-            ) {
-                let _ = self.sender.send(TrayAction::ShowWindow);
-                queued = true;
-            }
-        }
-        if queued && let Some(ctx) = self.ctx.as_ref() {
-            ctx.request_repaint();
-        }
-    }
-
-    fn update(&mut self, snapshot: &TraySnapshot) {
         let _ = self.icon.set_tooltip(Some(snapshot.tooltip()));
         if self.state != snapshot.state {
             self.state.clone_from(&snapshot.state);

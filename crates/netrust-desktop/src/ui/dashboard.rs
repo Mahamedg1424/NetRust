@@ -250,6 +250,9 @@ fn session_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache)
         ui.spacing_mut().item_spacing.y = 1.0;
         if connect_orb(ui, state.status).clicked() {
             state.toggle_connection();
+            // Paint STARTING/STOPPING on the next frame instead of waiting
+            // for the engine event that completes the transition.
+            ui.ctx().request_repaint();
         }
         ui.add_space(2.0);
         ui.label(
@@ -291,6 +294,7 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
             ConnectionStatus::Disconnected => "Start the tunnel",
             ConnectionStatus::Connecting => "Cancel connection",
             ConnectionStatus::Connected => "Stop the tunnel",
+            ConnectionStatus::Disconnecting => "Finishing shutdown",
         });
     let center = rect.center();
     let hovered = response.hovered();
@@ -308,6 +312,9 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
         }
         ConnectionStatus::Connecting => (Color32::from_rgb(39, 32, 20), AMBER, AMBER, "CANCEL"),
         ConnectionStatus::Connected => (Color32::from_rgb(43, 21, 27), RED, RED, "STOP"),
+        ConnectionStatus::Disconnecting => {
+            (Color32::from_rgb(39, 32, 20), AMBER, AMBER, "STOPPING")
+        }
     };
 
     let radius = ORB_SIZE * 0.5 - 8.0;
@@ -326,7 +333,7 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
                 Stroke::new(1.0, RED.gamma_multiply(0.18 + 0.12 * breath)),
             );
         }
-        ConnectionStatus::Connecting => {
+        ConnectionStatus::Connecting | ConnectionStatus::Disconnecting => {
             painter.circle_stroke(center, radius + 6.0, Stroke::new(1.0, BORDER));
             let start = time * 4.2;
             let points = (0..=24)
@@ -361,7 +368,7 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
             let square = egui::Rect::from_center_size(icon_center, vec2(15.0, 15.0));
             painter.rect_filled(square, CornerRadius::same(3), foreground);
         }
-        ConnectionStatus::Connecting => {
+        ConnectionStatus::Connecting | ConnectionStatus::Disconnecting => {
             let start = time * 4.6;
             let points = (0..=16)
                 .map(|index| {
