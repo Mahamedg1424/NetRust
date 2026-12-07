@@ -1539,6 +1539,12 @@ mod tests {
             parse_uri(&format!("{base}&path=%252Fasta#Edge")).expect("double-encoded path");
         assert_eq!(profile.path, "/asta");
 
+        // The CDN speed profile form: path=%252fvless must request /vless,
+        // not the literal /%2fvless.
+        let profile =
+            parse_uri(&format!("{base}&path=%252fvless#Edge")).expect("double-encoded vless path");
+        assert_eq!(profile.path, "/vless");
+
         let profile = parse_uri(&format!("{base}&path=asta#Edge")).expect("relative ws path");
         assert_eq!(profile.path, "/asta");
     }
@@ -1549,6 +1555,12 @@ mod tests {
         let encoded = STANDARD.encode(json);
         let profile = parse_uri(&format!("vmess://{encoded}")).expect("VMess ws path");
         assert_eq!(profile.path, "/asta");
+
+        let json = r#"{"v":"2","add":"vmess.example.com","port":"443","id":"4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42","net":"ws","path":"%252fvless"}"#;
+        let encoded = STANDARD.encode(json);
+        let profile =
+            parse_uri(&format!("vmess://{encoded}")).expect("double-encoded VMess ws path");
+        assert_eq!(profile.path, "/vless");
     }
 
     #[test]

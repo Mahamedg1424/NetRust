@@ -55,6 +55,13 @@ use crate::models::{
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Per-address budget for one TCP attempt. A blocked or throttled CDN edge
+/// falls over to the next A record instead of consuming the caller's 20-25 s
+/// timeout.
+const DIAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+/// Delay before starting the next resolved address, so the first IPv4 edge
+/// gets the first chance while a blackholed edge is still being tried.
+const DIAL_STAGGER: Duration = Duration::from_millis(250);
 /// Maximum number of simultaneous outbound protocol handshakes. Startup can
 /// queue hundreds of browser connections; pacing the TCP+TLS+WebSocket
 /// handshakes avoids the upstream TLS EOF / WSAECONNRESET storm.
@@ -2330,10 +2337,11 @@ fn transport_authority(profile: &Profile) -> String {
 
 /// HTTP `Host` for the WebSocket upgrade.
 ///
-/// The configured `host` wins, then `sni`, then the server address. A port is
-/// appended only for a non-standard port because a CDN virtual host matches
-/// the bare name on 80/443. An explicit port in `host` is preserved, and a
-/// bare IPv6 literal is bracketed.
+/// The configured `host` wins, then `sni`, then the server address. The
+/// standard ports are never appended, and an explicit `:80`/`:443` that
+/// matches the dial port is dropped because a CDN virtual host matches the
+/// bare name. A non-standard port is included unless `host` already carries
+/// one, and a bare IPv6 literal is bracketed.
 fn ws_host_header(profile: &Profile) -> String {
     let raw = if !profile.host.trim().is_empty() {
         profile.host.trim()
@@ -2342,28 +2350,37 @@ fn ws_host_header(profile: &Profile) -> String {
     } else {
         profile.address.trim()
     };
-    let authority = format_authority(raw);
-    if authority_has_port(raw) || matches!(profile.port, 80 | 443) {
-        authority
-    } else {
-        format!("{authority}:{}", profile.port)
+    let (host, explicit_port) = split_authority_port(raw);
+    let host = format_authority(host);
+    match explicit_port {
+        Some(port) if matches!(port, 80 | 443) && port == profile.port => host,
+        Some(port) => format!("{host}:{port}"),
+        None if matches!(profile.port, 80 | 443) => host,
+        None => format!("{host}:{}", profile.port),
     }
 }
 
-/// True when an authority already carries an explicit `:port`.
-fn authority_has_port(authority: &str) -> bool {
-    if authority.starts_with('[') {
-        return match authority.split_once(']') {
-            Some((_, rest)) => rest.starts_with(':') && rest.len() > 1,
-            None => false,
+/// Split an authority into its host and explicit port, keeping IPv6 brackets.
+fn split_authority_port(authority: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return (authority, None);
         };
+        let host = &authority[..end + 2];
+        let port = authority[end + 2..]
+            .strip_prefix(':')
+            .and_then(|port| port.parse::<u16>().ok());
+        return (host, port);
     }
     if authority.parse::<IpAddr>().is_ok() {
-        return false;
+        return (authority, None);
     }
     match authority.rsplit_once(':') {
-        Some((host, port)) => !host.is_empty() && port.parse::<u16>().is_ok(),
-        None => false,
+        Some((host, port)) if !host.is_empty() => match port.parse::<u16>() {
+            Ok(port) => (host, Some(port)),
+            Err(_) => (authority, None),
+        },
+        _ => (authority, None),
     }
 }
 
@@ -2512,6 +2529,12 @@ fn build_transport_chain(profile: &Profile) -> Result<TransportChain, String> {
         let layer = WsLayer::new(WsConfig {
             path: normalize_ws_path(&profile.path),
             host_header: Some(ws_host_header(profile)),
+            // Xray-core's Go websocket dialer sends this UA. Matching it keeps
+            // ISP DPI from treating the upgrade as a generic Rust client.
+            extra_headers: vec![(
+                String::from("User-Agent"),
+                String::from("Go-http-client/1.1"),
+            )],
             // Never prepend early data to the upgrade request.
             max_early_data: 0,
             ..WsConfig::default()
@@ -2692,51 +2715,20 @@ impl PhysicalDialer {
 
 #[async_trait]
 impl TcpDialer for PhysicalDialer {
-    async fn dial(&self, host: &str, port: u16, internal: bool) -> io::Result<Box<dyn Stream>> {
-        let addresses = dns::resolve(host, port).await?;
-        let mut last_error = None;
-        for address in addresses {
-            if self.binds_ipv4() && !address.is_ipv4() {
-                continue;
-            }
-            match self.dial_addr(address, internal).await {
-                Ok(stream) => return Ok(stream),
-                Err(error) => last_error = Some(error),
-            }
-        }
-        Err(last_error.unwrap_or_else(|| {
-            io::Error::new(
+    async fn dial(&self, host: &str, port: u16, _internal: bool) -> io::Result<Box<dyn Stream>> {
+        let candidates = dial_candidates(dns::resolve(host, port).await?, self.local_ip);
+        if candidates.is_empty() {
+            return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("no usable address available for {host}:{port}"),
-            )
-        }))
+            ));
+        }
+        let stream = race_addresses(candidates, self.local_ip).await?;
+        Ok(Box::new(stream))
     }
 
     async fn dial_addr(&self, address: SocketAddr, _internal: bool) -> io::Result<Box<dyn Stream>> {
-        if self.binds_ipv4() && !address.is_ipv4() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                String::from("the physical dialer cannot bind an IPv6 socket"),
-            ));
-        }
-        let socket = if address.is_ipv4() {
-            TcpSocket::new_v4()?
-        } else {
-            TcpSocket::new_v6()?
-        };
-        // This dialer opens the TCP connection that carries the meow
-        // protocol, so a mobile VPN must protect it before `connect`.
-        socket_protect::guard_socket(&socket)?;
-        if let Some(bind) = self.bind_addr() {
-            socket.bind(bind)?;
-        }
-        if address.is_ipv4() {
-            outbound_iface::pin_ipv4(&socket)?;
-        } else {
-            outbound_iface::pin_ipv6(&socket)?;
-        }
-        let stream = socket.connect(address).await?;
-        stream.set_nodelay(true)?;
+        let stream = connect_address(address, self.local_ip).await?;
         Ok(Box::new(stream))
     }
 
@@ -2955,50 +2947,112 @@ fn target_socket_addr(target: &Target) -> SocketAddr {
     }
 }
 
-/// Connect from a socket pinned to the physical interface address. Tokio's
-/// `TcpSocket` allows the bind before `connect`, which `TcpStream::connect`
-/// cannot express.
-async fn connect_tcp(host: &str, port: u16, bind_ip: Option<Ipv4Addr>) -> io::Result<TcpStream> {
-    // Desktop fast path: with no physical bind and no injected protector there
-    // is no descriptor to guard before `connect`.
-    if bind_ip.is_none() && !socket_protect::protection_enabled() {
-        return TcpStream::connect((host, port)).await;
-    }
-    let addresses = dns::resolve(host, port).await?;
-    let mut last_error = None;
+/// IPv4-first, duplicate-free dial order. Resolver order is preserved within
+/// each family because the system resolver may already rank the fastest edge
+/// first. When a physical IPv4 bind is in use (TUN mode), IPv6 candidates
+/// cannot be bound and are dropped.
+fn dial_candidates(
+    addresses: impl IntoIterator<Item = SocketAddr>,
+    bind_ip: Option<Ipv4Addr>,
+) -> Vec<SocketAddr> {
+    let mut candidates = Vec::new();
     for address in addresses {
         if bind_ip.is_some() && !address.is_ipv4() {
             continue;
         }
-        let socket = if address.is_ipv4() {
-            TcpSocket::new_v4()?
-        } else {
-            TcpSocket::new_v6()?
-        };
-        // A mobile VPN must protect the descriptor before it can route.
-        socket_protect::guard_socket(&socket)?;
-        if let Some(bind_ip) = bind_ip {
-            socket.bind(SocketAddr::new(IpAddr::V4(bind_ip), 0))?;
-        }
-        // In Windows TUN mode the source bind is not enough; the unicast
-        // interface option forces the physical NIC even when Wintun owns a
-        // matching route. Outside TUN mode both helpers are no-ops.
-        if address.is_ipv4() {
-            outbound_iface::pin_ipv4(&socket)?;
-        } else {
-            outbound_iface::pin_ipv6(&socket)?;
-        }
-        match socket.connect(address).await {
-            Ok(stream) => return Ok(stream),
-            Err(error) => last_error = Some(error),
+        if !candidates.contains(&address) {
+            candidates.push(address);
         }
     }
-    Err(last_error.unwrap_or_else(|| {
-        io::Error::new(
+    candidates.sort_by_key(|address| !address.is_ipv4());
+    candidates
+}
+
+/// Create, protect, bind, and pin one socket before connecting. The stream is
+/// returned with `TCP_NODELAY` set so the protocol handshake and relay never
+/// sit in Nagle's queue on a proxy hop.
+async fn connect_address(address: SocketAddr, bind_ip: Option<Ipv4Addr>) -> io::Result<TcpStream> {
+    if bind_ip.is_some() && !address.is_ipv4() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            String::from("the physical dialer cannot bind an IPv6 socket"),
+        ));
+    }
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    // A mobile VPN must protect the descriptor before it can route.
+    socket_protect::guard_socket(&socket)?;
+    if let Some(bind_ip) = bind_ip {
+        socket.bind(SocketAddr::new(IpAddr::V4(bind_ip), 0))?;
+    }
+    // In Windows TUN mode the source bind is not enough; the unicast
+    // interface option forces the physical NIC even when Wintun owns a
+    // matching route. Outside TUN mode both helpers are no-ops.
+    if address.is_ipv4() {
+        outbound_iface::pin_ipv4(&socket)?;
+    } else {
+        outbound_iface::pin_ipv6(&socket)?;
+    }
+    let stream = socket.connect(address).await?;
+    stream.set_nodelay(true)?;
+    Ok(stream)
+}
+
+/// Happy-eyeballs dial: start the IPv4-first list with a 250 ms stagger and
+/// cap each attempt at 4 s. The first success wins; the remaining tasks are
+/// aborted, so a blocked CDN edge cannot hold the whole dial.
+async fn race_addresses(
+    addresses: Vec<SocketAddr>,
+    bind_ip: Option<Ipv4Addr>,
+) -> io::Result<TcpStream> {
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, address) in addresses.into_iter().enumerate() {
+        tasks.spawn(async move {
+            if index > 0 {
+                tokio::time::sleep(DIAL_STAGGER * index as u32).await;
+            }
+            match timeout(DIAL_ATTEMPT_TIMEOUT, connect_address(address, bind_ip)).await {
+                Ok(result) => result,
+                Err(_) => Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "connect to {address} timed out after {}s",
+                        DIAL_ATTEMPT_TIMEOUT.as_secs()
+                    ),
+                )),
+            }
+        });
+    }
+    let mut last_error = None;
+    while let Some(joined) = tasks.join_next().await {
+        match joined {
+            Ok(Ok(stream)) => {
+                tasks.abort_all();
+                return Ok(stream);
+            }
+            Ok(Err(error)) => last_error = Some(error),
+            Err(error) => {
+                last_error = Some(io::Error::other(format!("dial task failed: {error}")));
+            }
+        }
+    }
+    Err(last_error
+        .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no dial address available")))
+}
+
+/// Resolve and dial with IPv4-first failover.
+async fn connect_tcp(host: &str, port: u16, bind_ip: Option<Ipv4Addr>) -> io::Result<TcpStream> {
+    let candidates = dial_candidates(dns::resolve(host, port).await?, bind_ip);
+    if candidates.is_empty() {
+        return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("no IPv4 address available for {host}:{port}"),
-        )
-    }))
+            format!("no usable address available for {host}:{port}"),
+        ));
+    }
+    race_addresses(candidates, bind_ip).await
 }
 
 /// Dial one destination without the tunnel.
@@ -3718,17 +3772,26 @@ fn parse_alpn(raw: &str) -> Result<Vec<String>, String> {
 /// link (`%252Fasta`) used to leave the literal `%2F` in the stored profile
 /// and made the WebSocket Upgrade request a 404. Decoding again here heals
 /// profiles saved before that fix; well-formed paths pass through unchanged.
+/// A residual `%2f` after the first pass (`%252fvless` -> `%2fvless`) is
+/// decoded a second time so the request is `/vless`, not `/%2fvless`; the
+/// query string is never decoded a second time.
 /// Xray `?ed=<n>` early-data hints are removed because NetRust never sends
 /// early data: several CDN edges accept the upgrade and then reset the stream
 /// when a `Sec-WebSocket-Protocol` payload is attached. Other query pairs are
 /// preserved.
 fn normalize_ws_path(raw: &str) -> String {
-    let decoded = percent_decode_str(raw).decode_utf8_lossy();
+    let decoded = percent_decode_str(raw).decode_utf8_lossy().into_owned();
     let trimmed = decoded.trim();
     let (path, query) = match trimmed.split_once('?') {
         Some((path, query)) => (path, Some(query)),
         None => (trimmed, None),
     };
+    let path = if starts_with_encoded_slash(path) {
+        percent_decode_str(path).decode_utf8_lossy().into_owned()
+    } else {
+        path.to_owned()
+    };
+    let path = path.trim();
     let mut normalized = if path.is_empty() {
         String::from("/")
     } else if path.starts_with('/') {
@@ -3755,6 +3818,15 @@ fn normalize_ws_path(raw: &str) -> String {
         }
     }
     normalized
+}
+
+/// True when a path still starts with a literal percent-encoded slash after
+/// the first decode layer.
+fn starts_with_encoded_slash(value: &str) -> bool {
+    value
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"%2f"))
 }
 
 /// Resolve a VLESS/VMess id to the 16-byte value used on the wire.
@@ -4094,6 +4166,29 @@ mod tests {
         assert_eq!(normalize_ws_path("/ws?ED=2048"), "/ws");
         assert_eq!(normalize_ws_path("/ws?ed=2048&token=abc"), "/ws?token=abc");
         assert_eq!(normalize_ws_path("/ws?token=abc&ed=1"), "/ws?token=abc");
+        // A stored double-encoded path keeps one literal layer after the first
+        // decode; the second pass must not touch the query string.
+        assert_eq!(normalize_ws_path("%252fvless"), "/vless");
+        assert_eq!(normalize_ws_path("%252Fvless"), "/vless");
+        assert_eq!(normalize_ws_path("%252Fws%3Fed%3D2048"), "/ws");
+        assert_eq!(
+            normalize_ws_path("%252fvless?token=%252f"),
+            "/vless?token=%2f"
+        );
+    }
+
+    #[test]
+    fn dial_candidates_prefer_ipv4_and_drop_ipv6_when_bound() {
+        let v4_fast: SocketAddr = "104.21.1.1:443".parse().expect("v4 fast");
+        let v4_slow: SocketAddr = "172.67.69.52:443".parse().expect("v4 slow");
+        let v6: SocketAddr = "[2606:4700::1]:443".parse().expect("v6");
+        let candidates = dial_candidates(vec![v6, v4_fast, v4_slow, v4_fast], None);
+        assert_eq!(candidates, vec![v4_fast, v4_slow, v6]);
+        let bound = dial_candidates(
+            vec![v6, v4_slow, v4_fast],
+            Some(Ipv4Addr::new(192, 0, 2, 10)),
+        );
+        assert_eq!(bound, vec![v4_slow, v4_fast], "resolver order is preserved");
     }
 
     #[test]
@@ -4114,6 +4209,17 @@ mod tests {
         assert_eq!(ws_host_header(&profile), "[2001:db8::1]");
         profile.sni = String::from("[2001:db8::1]:8443");
         assert_eq!(ws_host_header(&profile), "[2001:db8::1]:8443");
+        // Standard ports are never appended, and an explicit matching
+        // standard port is dropped.
+        profile.host = String::from("cdn.example");
+        profile.sni = String::new();
+        profile.port = 80;
+        assert_eq!(ws_host_header(&profile), "cdn.example");
+        profile.host = String::from("cdn.example:80");
+        assert_eq!(ws_host_header(&profile), "cdn.example");
+        profile.port = 443;
+        profile.host = String::from("cdn.example:443");
+        assert_eq!(ws_host_header(&profile), "cdn.example");
     }
 
     #[test]

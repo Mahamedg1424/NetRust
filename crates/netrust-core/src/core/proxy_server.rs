@@ -34,10 +34,11 @@ use crate::core::xray_engine::{
 use crate::models::LogLevel;
 
 const MAX_CONNECTIONS: usize = 256;
-/// Per-direction copy buffer. 16 KiB keeps the common case fast while a few
-/// dozen concurrent relays stay inside a couple of megabytes instead of the
-/// 6-12 MiB a pair of 64 KiB buffers per connection would reserve.
-const RELAY_BUFFER: usize = 16 * 1024;
+/// Per-direction copy buffer. 64 KiB matches a full TCP window on high-BDP
+/// broadband, so a multi-hundred-Mbit relay is not split into 16 KiB
+/// userspace round trips. The 256-connection cap bounds the worst-case
+/// buffering at 32 MiB (two buffers per relay).
+const RELAY_BUFFER: usize = 64 * 1024;
 const CONNECT_WAIT: Duration = Duration::from_secs(25);
 const CLIENT_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HTTP_HEAD: usize = 16 * 1024;

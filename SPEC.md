@@ -2,8 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; seven UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; Slipstream (DNS-framed QUIC + TLS) and Slipstream + SSH chaining are wired into the engine and covered by loopback tests; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; version `0.31.1` adds a desktop Info page, serialized Android VPN restarts with listener address reuse, Android QUIC MTU/ECN hardening, green/yellow update banners on both platforms, and Windows TUN upstream interface pinning plus WebSocket path normalization and rate-limited outbound errors; the patch release restores the DNS QNAME-budget QUIC MTU on Android Slipstream and logs the first resolver RCODE once per socket. |
-| Spec version | 0.19 |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; seven UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; Slipstream (DNS-framed QUIC + TLS) and Slipstream + SSH chaining are wired into the engine and covered by loopback tests; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; version `0.31.1` adds a desktop Info page, serialized Android VPN restarts with listener address reuse, Android QUIC MTU/ECN hardening, green/yellow update banners on both platforms, and Windows TUN upstream interface pinning plus WebSocket path normalization and rate-limited outbound errors; the patch release restores the DNS QNAME-budget QUIC MTU on Android Slipstream and logs the first resolver RCODE once per socket; the CDN compatibility pass adds two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB `TCP_NODELAY` relay buffers. |
+| Spec version | 0.20 |
 | Application version | 0.31.1 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
@@ -1264,10 +1264,11 @@ It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hot
   IPv4-mapped IPv6 literal is judged by its IPv4 value, so `::ffff:127.0.0.1` is blocked too. SOCKS5
   answers `0x02` (not allowed by ruleset), HTTP answers `403`, and UDP associations drop the
   datagram; each rejection is logged at debug level so an mDNS burst cannot flood the Logs page.
-- Relay bytes with two 16 KiB `copy_bidirectional_with_sizes` buffers per connection and
-  half-close propagation. A 16 KiB buffer keeps loopback throughput high while dozens of
-  concurrent relays stay inside a few megabytes instead of reserving 128 KiB each. Set
-  `TCP_NODELAY` on accepted clients and upstream sockets. Enforce a 10 s client header timeout,
+- Relay bytes with two 64 KiB `copy_bidirectional_with_sizes` buffers per connection and
+  half-close propagation. 64 KiB matches a full TCP window on high-BDP broadband, so a
+  multi-hundred-Mbit relay is not split into 16 KiB userspace round trips; the 256-connection
+  cap bounds worst-case buffering at 32 MiB. Set `TCP_NODELAY` on every accepted client and
+  every outbound TCP socket, including happy-eyeballs dial attempts. Enforce a 10 s client header timeout,
   a 25 s connect deadline, and a 256-connection cap. Request and
   reply heads are read in buffered chunks with a 16 KiB cap, never one byte per syscall. Only the
   request line must be UTF-8; header values are forwarded as opaque bytes (RFC 9110 obs-text), so
@@ -1341,12 +1342,15 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
   the method from `username` and the password from `credential`. TLS and REALITY use
   `meow-transport` with SNI, ALPN, browser fingerprint, REALITY public key, and short ID.
   WebSocket uses the configured `Host` and decoded path, and is layered after TLS when both are
-  present. The upgrade `Host` defaults to `host`, then `sni`, then `address`; a port is
-  appended only for a non-standard port (not 80/443) unless the configured name already carries
-  one, and a bare IPv6 literal is bracketed. Xray early-data hints (`?ed=2048`) are stripped
-  from the request path and early data stays disabled: CDN edges that reject a
-  `Sec-WebSocket-Protocol` payload otherwise answer `101 Switching Protocols` and then drop
-  the VLESS stream. Other query parameters pass through unchanged. gRPC uses `path` as the service name and h2 uses `path` plus `host` as the authority
+  present. The upgrade `Host` defaults to `host`, then `sni`, then `address`; port 80 and 443
+  are never appended, an explicit matching `:80`/`:443` is dropped, a non-standard port is kept,
+  and a bare IPv6 literal is bracketed. A stored double-encoded path is decoded up to two
+  layers (`%252fvless` becomes `/vless`); only the path is re-decoded on the second pass, so
+  query parameters are preserved. The upgrade sends `User-Agent: Go-http-client/1.1`, matching
+  Xray-core's Go dialer so ISP DPI classifies the request the same way. Xray early-data hints
+  (`?ed=2048`) are stripped from the request path and early data stays disabled: CDN edges that
+  reject a `Sec-WebSocket-Protocol` payload otherwise answer `101 Switching Protocols` and then
+  drop the VLESS stream. Other query parameters pass through unchanged. gRPC uses `path` as the service name and h2 uses `path` plus `host` as the authority
   candidates, both layered after TLS. XHTTP (SplitHTTP) is layered after TLS/REALITY when the
   profile has either and otherwise runs plain HTTP. Its `:authority` and `Host` come from
   `host`, then `sni`, then `address`. Over HTTP/2, `mode=stream-one` sends one bidirectional
@@ -1395,6 +1399,13 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
   use TLS, so a Shadowsocks profile with `security` other than `none` is rejected rather than
   silently downgraded. An unknown Shadowsocks method fails at connector build time with the
   adapter's own cipher error.
+- Every TCP dial resolves the name once, removes duplicate addresses, orders IPv4 before IPv6,
+  and races the candidates happy-eyeballs style: the first attempt starts immediately, each
+  next one 250 ms later, and every attempt has a 4 s budget. The first success wins and the
+  remaining attempts are aborted, so a blocked or throttled CDN edge (for example
+  `172.67.69.52`) fails over to a healthy A record (`104.21.x.x`) instead of holding the dial
+  for the caller's 20-25 s timeout. TUN sessions still filter IPv6 and bind/pin IPv4, and every
+  connected socket sets `TCP_NODELAY`.
 - Ordered routing rules are evaluated in the outbound forwarder for every new destination, after
   the preflight probe, so a rule can never cut NetRust's own handshake to its server. Rules are
   compiled once into an `Arc<CompiledRoutingPolicy>`: suffix, exact, keyword, and CIDR patterns
