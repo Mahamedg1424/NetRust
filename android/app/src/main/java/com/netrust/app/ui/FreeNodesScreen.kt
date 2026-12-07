@@ -97,6 +97,7 @@ class FreeNodesController {
     private var latencies by mutableStateOf<Map<String, UInt>>(emptyMap())
     private var started = false
     private var pendingConnect = false
+    private var queuedCountry: String? = null
 
     fun ensureStarted(scope: CoroutineScope, context: android.content.Context) {
         if (started) return
@@ -116,6 +117,10 @@ class FreeNodesController {
     fun selectCountry(scope: CoroutineScope, context: android.content.Context, code: String) {
         if (country == code) return
         country = code
+        if (loading) {
+            queuedCountry = code
+            return
+        }
         refresh(scope, context)
     }
 
@@ -135,9 +140,19 @@ class FreeNodesController {
                         latencies = emptyMap()
                     }
                     loading = false
+                    val queued = queuedCountry
+                    queuedCountry = null
+                    if (queued != null && queued != requested) {
+                        refresh(scope, context)
+                    }
                 }.onFailure { failure ->
                     error = describeThrowable(failure)
                     loading = false
+                    val queued = queuedCountry
+                    queuedCountry = null
+                    if (queued != null && queued != requested) {
+                        refresh(scope, context)
+                    }
                 }
             }
         }

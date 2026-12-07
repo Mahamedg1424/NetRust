@@ -497,7 +497,7 @@ fn extract_v2nodes_key(html: &str) -> Option<String> {
             let key: String = value
                 .chars()
                 .take_while(|character| {
-                    character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+                    !character.is_whitespace() && !matches!(character, '"' | '\'' | '<' | '>' | '&')
                 })
                 .collect();
             if key.len() >= 8 {
