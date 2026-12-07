@@ -11,6 +11,7 @@ pub mod host_checker;
 pub mod hotspot;
 pub mod instance;
 pub mod lan;
+pub mod outbound_iface;
 pub mod proxy_server;
 pub mod slipstream;
 pub mod socket_protect;

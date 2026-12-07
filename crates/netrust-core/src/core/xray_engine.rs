@@ -42,6 +42,7 @@ use tokio::time::timeout;
 use crate::core::dns;
 use crate::core::dns_cache::{DNS_CACHE_CAPACITY, DnsCache};
 use crate::core::host_checker;
+use crate::core::outbound_iface;
 use crate::core::proxy_server;
 use crate::core::slipstream;
 use crate::core::socket_protect;
@@ -668,6 +669,9 @@ impl ActiveRoute {
         if let Some(tun) = self.tun.take() {
             tun.stop().await;
         }
+        // No active TUN route remains, so upstream sockets must stop pinning
+        // themselves to the old physical interface.
+        outbound_iface::set_interface_index(None);
         // Session boundary: the TUN is gone, so are its DNS answers.
         self.dns_cache.clear();
     }
@@ -678,6 +682,7 @@ impl Drop for ActiveRoute {
         let _ = self.shutdown.send(true);
         self.task.abort();
         self.tun.take();
+        outbound_iface::set_interface_index(None);
     }
 }
 
@@ -1481,6 +1486,11 @@ async fn prepare_route(
     events: &EventSender,
 ) -> Result<PreparedRoute, PrepareError> {
     let original_summary = profile.summary();
+    // A previous TUN session may have pinned upstream sockets to a NIC that is
+    // no longer correct. Only the TUN branch below installs a new index.
+    outbound_iface::set_interface_index(None);
+    #[cfg(target_os = "windows")]
+    let mut interface_pin: Option<outbound_iface::PinGuard> = None;
     log(
         events,
         LogLevel::Info,
@@ -1576,6 +1586,30 @@ async fn prepare_route(
         }
         None => None,
     };
+    #[cfg(target_os = "windows")]
+    if let Some(server_ip) = tun_server {
+        // Source-address binding alone can still let Windows pick Wintun for a
+        // tunnel socket. Pin every upstream socket to the physical NIC so the
+        // TUN adapter cannot capture its own transport.
+        match tun_mode::physical_interface_index(server_ip) {
+            Ok(index) => {
+                interface_pin = Some(outbound_iface::PinGuard::new(index));
+                log(
+                    events,
+                    LogLevel::Info,
+                    "TUN",
+                    format!(
+                        "Pinning upstream sockets to physical interface IF {index} with IP_UNICAST_IF."
+                    ),
+                );
+            }
+            Err(message) => {
+                let message = format!("cannot detect the physical interface index: {message}");
+                log(events, LogLevel::Error, "TUN", message.clone());
+                return Err(PrepareError::Failed(message));
+            }
+        }
+    }
     // A new route starts a new session meter even when the same host-owned
     // counters are reused across reconnects.
     traffic.reset();
@@ -1825,6 +1859,10 @@ async fn prepare_route(
     };
 
     let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+    #[cfg(target_os = "windows")]
+    if let Some(pin) = interface_pin.as_mut() {
+        pin.commit();
+    }
     Ok(PreparedRoute {
         connector,
         relay,
@@ -2290,6 +2328,45 @@ fn transport_authority(profile: &Profile) -> String {
     format_authority(host)
 }
 
+/// HTTP `Host` for the WebSocket upgrade.
+///
+/// The configured `host` wins, then `sni`, then the server address. A port is
+/// appended only for a non-standard port because a CDN virtual host matches
+/// the bare name on 80/443. An explicit port in `host` is preserved, and a
+/// bare IPv6 literal is bracketed.
+fn ws_host_header(profile: &Profile) -> String {
+    let raw = if !profile.host.trim().is_empty() {
+        profile.host.trim()
+    } else if !profile.sni.trim().is_empty() {
+        profile.sni.trim()
+    } else {
+        profile.address.trim()
+    };
+    let authority = format_authority(raw);
+    if authority_has_port(raw) || matches!(profile.port, 80 | 443) {
+        authority
+    } else {
+        format!("{authority}:{}", profile.port)
+    }
+}
+
+/// True when an authority already carries an explicit `:port`.
+fn authority_has_port(authority: &str) -> bool {
+    if authority.starts_with('[') {
+        return match authority.split_once(']') {
+            Some((_, rest)) => rest.starts_with(':') && rest.len() > 1,
+            None => false,
+        };
+    }
+    if authority.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    match authority.rsplit_once(':') {
+        Some((host, port)) => !host.is_empty() && port.parse::<u16>().is_ok(),
+        None => false,
+    }
+}
+
 /// Format a host as an HTTP authority, bracketing a bare IPv6 literal.
 fn format_authority(host: &str) -> String {
     if host.starts_with('[') {
@@ -2428,22 +2505,15 @@ fn build_transport_chain(profile: &Profile) -> Result<TransportChain, String> {
     }
 
     if profile.transport == Transport::Ws {
-        let path = normalize_ws_path(&profile.path);
-        let host = if !profile.host.trim().is_empty() {
-            profile.host.trim().to_owned()
-        } else if !profile.sni.trim().is_empty() {
-            profile.sni.trim().to_owned()
-        } else {
-            profile.address.clone()
-        };
-        let host = if host.contains(':') && !host.starts_with('[') {
-            format!("[{host}]")
-        } else {
-            host
-        };
+        // Early-data query parameters are stripped from the request path and
+        // early data stays disabled: CDN fronts that reject a
+        // `Sec-WebSocket-Protocol` early-data header accept the upgrade and
+        // then drop the VLESS stream after `101 Switching Protocols`.
         let layer = WsLayer::new(WsConfig {
-            path,
-            host_header: Some(host),
+            path: normalize_ws_path(&profile.path),
+            host_header: Some(ws_host_header(profile)),
+            // Never prepend early data to the upgrade request.
+            max_early_data: 0,
             ..WsConfig::default()
         })
         .map_err(|error| format!("WS layer: {error}"))?;
@@ -2660,6 +2730,11 @@ impl TcpDialer for PhysicalDialer {
         if let Some(bind) = self.bind_addr() {
             socket.bind(bind)?;
         }
+        if address.is_ipv4() {
+            outbound_iface::pin_ipv4(&socket)?;
+        } else {
+            outbound_iface::pin_ipv6(&socket)?;
+        }
         let stream = socket.connect(address).await?;
         stream.set_nodelay(true)?;
         Ok(Box::new(stream))
@@ -2693,6 +2768,15 @@ impl TcpDialer for PhysicalDialer {
                 }
             };
             if let Err(error) = socket_protect::guard_socket(&socket) {
+                last_error = Some(error);
+                continue;
+            }
+            if remote.is_ipv4() {
+                if let Err(error) = outbound_iface::pin_ipv4(&socket) {
+                    last_error = Some(error);
+                    continue;
+                }
+            } else if let Err(error) = outbound_iface::pin_ipv6(&socket) {
                 last_error = Some(error);
                 continue;
             }
@@ -2896,6 +2980,14 @@ async fn connect_tcp(host: &str, port: u16, bind_ip: Option<Ipv4Addr>) -> io::Re
         if let Some(bind_ip) = bind_ip {
             socket.bind(SocketAddr::new(IpAddr::V4(bind_ip), 0))?;
         }
+        // In Windows TUN mode the source bind is not enough; the unicast
+        // interface option forces the physical NIC even when Wintun owns a
+        // matching route. Outside TUN mode both helpers are no-ops.
+        if address.is_ipv4() {
+            outbound_iface::pin_ipv4(&socket)?;
+        } else {
+            outbound_iface::pin_ipv6(&socket)?;
+        }
         match socket.connect(address).await {
             Ok(stream) => return Ok(stream),
             Err(error) => last_error = Some(error),
@@ -3008,6 +3100,13 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
         .map_err(|error| ConnectError::new("direct udp bind", error.to_string()))?;
     socket_protect::guard_socket(&socket)
         .map_err(|error| ConnectError::new("direct udp protect", error.to_string()))?;
+    if remote.is_ipv4() {
+        outbound_iface::pin_ipv4(&socket)
+            .map_err(|error| ConnectError::new("direct udp interface", error.to_string()))?;
+    } else {
+        outbound_iface::pin_ipv6(&socket)
+            .map_err(|error| ConnectError::new("direct udp interface", error.to_string()))?;
+    }
     socket
         .connect(remote)
         .await
@@ -3409,6 +3508,12 @@ impl OutboundConnector for Socks5Route {
             .map_err(|error| ConnectError::new("socks5 udp socket", error.to_string()))?;
         socket_protect::guard_socket(&socket)
             .map_err(|error| ConnectError::new("socks5 udp protect", error.to_string()))?;
+        if bind.is_ipv4() {
+            outbound_iface::pin_ipv4(&socket)
+                .map_err(|error| ConnectError::new("socks5 udp interface", error.to_string()))?;
+        } else if let Err(error) = outbound_iface::pin_ipv6(&socket) {
+            return Err(ConnectError::new("socks5 udp interface", error.to_string()));
+        }
         Ok(Box::new(Socks5Udp {
             _control: control,
             socket,
@@ -3613,16 +3718,43 @@ fn parse_alpn(raw: &str) -> Result<Vec<String>, String> {
 /// link (`%252Fasta`) used to leave the literal `%2F` in the stored profile
 /// and made the WebSocket Upgrade request a 404. Decoding again here heals
 /// profiles saved before that fix; well-formed paths pass through unchanged.
+/// Xray `?ed=<n>` early-data hints are removed because NetRust never sends
+/// early data: several CDN edges accept the upgrade and then reset the stream
+/// when a `Sec-WebSocket-Protocol` payload is attached. Other query pairs are
+/// preserved.
 fn normalize_ws_path(raw: &str) -> String {
     let decoded = percent_decode_str(raw).decode_utf8_lossy();
-    let path = decoded.trim();
-    if path.is_empty() {
+    let trimmed = decoded.trim();
+    let (path, query) = match trimmed.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (trimmed, None),
+    };
+    let mut normalized = if path.is_empty() {
         String::from("/")
     } else if path.starts_with('/') {
         path.to_owned()
     } else {
         format!("/{path}")
+    };
+    if let Some(query) = query {
+        // Drop Xray early-data hints (`?ed=2048`). The upgrade request must
+        // not advertise early data: several CDN edges answer 101 and then
+        // reset the stream when the first WebSocket frame is prepended to the
+        // upgrade. Other query pairs are passed through unchanged.
+        let kept: Vec<&str> = query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .filter(|pair| {
+                let key = pair.split_once('=').map_or(*pair, |(key, _)| key);
+                !key.eq_ignore_ascii_case("ed")
+            })
+            .collect();
+        if !kept.is_empty() {
+            normalized.push('?');
+            normalized.push_str(&kept.join("&"));
+        }
     }
+    normalized
 }
 
 /// Resolve a VLESS/VMess id to the 16-byte value used on the wire.
@@ -3958,7 +4090,30 @@ mod tests {
     fn websocket_paths_are_normalized() {
         assert_eq!(normalize_ws_path(""), "/");
         assert_eq!(normalize_ws_path("ws"), "/ws");
-        assert_eq!(normalize_ws_path("/ws?ed=2048"), "/ws?ed=2048");
+        assert_eq!(normalize_ws_path("/ws?ed=2048"), "/ws");
+        assert_eq!(normalize_ws_path("/ws?ED=2048"), "/ws");
+        assert_eq!(normalize_ws_path("/ws?ed=2048&token=abc"), "/ws?token=abc");
+        assert_eq!(normalize_ws_path("/ws?token=abc&ed=1"), "/ws?token=abc");
+    }
+
+    #[test]
+    fn websocket_host_header_uses_configured_name_and_standard_port() {
+        let mut profile = Profile::new(7, Protocol::Vless, "test", "server.example", 443);
+        profile.credential = String::from("test");
+        profile.sni = String::from("cdn.example");
+        assert_eq!(ws_host_header(&profile), "cdn.example");
+        profile.port = 8443;
+        assert_eq!(ws_host_header(&profile), "cdn.example:8443");
+        profile.host = String::from("front.example:2053");
+        assert_eq!(ws_host_header(&profile), "front.example:2053");
+        profile.host = String::new();
+        profile.sni = String::from("2001:db8::1");
+        profile.port = 443;
+        assert_eq!(ws_host_header(&profile), "[2001:db8::1]");
+        profile.port = 80;
+        assert_eq!(ws_host_header(&profile), "[2001:db8::1]");
+        profile.sni = String::from("[2001:db8::1]:8443");
+        assert_eq!(ws_host_header(&profile), "[2001:db8::1]:8443");
     }
 
     #[test]
@@ -4028,7 +4183,7 @@ mod tests {
         // A share link can arrive percent-encoded twice (`%252Fasta`); the
         // stored profile must still request `/asta`, not the literal `%2Fasta`.
         assert_eq!(normalize_ws_path("%2Fasta"), "/asta");
-        assert_eq!(normalize_ws_path("%2Fws%3Fed%3D2048"), "/ws?ed=2048");
+        assert_eq!(normalize_ws_path("%2Fws%3Fed%3D2048"), "/ws");
         assert_eq!(normalize_ws_path("/asta"), "/asta");
         assert_eq!(normalize_ws_path("asta"), "/asta");
         assert_eq!(normalize_ws_path(""), "/");

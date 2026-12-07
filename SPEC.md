@@ -2,8 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; seven UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; Slipstream (DNS-framed QUIC + TLS) and Slipstream + SSH chaining are wired into the engine and covered by loopback tests; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; version `0.31.0` adds a desktop Info page, serialized Android VPN restarts with listener address reuse, Android QUIC MTU/ECN hardening, and green/yellow update banners on both platforms. |
-| Spec version | 0.17 |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; seven UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; Slipstream (DNS-framed QUIC + TLS) and Slipstream + SSH chaining are wired into the engine and covered by loopback tests; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; version `0.31.0` adds a desktop Info page, serialized Android VPN restarts with listener address reuse, Android QUIC MTU/ECN hardening, green/yellow update banners on both platforms, and Windows TUN upstream interface pinning plus WebSocket path normalization and rate-limited outbound errors. |
+| Spec version | 0.18 |
 | Application version | 0.31.0 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
@@ -1280,6 +1280,10 @@ It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hot
   info/warn so the Logs page stays actionable.
   Unsupported upstreams are rejected with SOCKS5 status `0x07` and a debug log; per-target
   failures cool down for 5 s instead of spawning a handshake per datagram.
+- Identical outbound error lines (for example `VLESS WS NONE ... timed out after 25s` or
+  `os error 10060`) are rate-limited to one entry per 5 s. Repeats inside the window are
+  counted, and the next accepted line carries `(<n> identical repeats suppressed)`, so a dead
+  upstream cannot flush the 1,000-entry log ring with one line per client connection.
 - Count bytes atomically in both directions of the outbound transport and sample them every
   250 ms. A one-second four-bucket window divides by exact `Instant` elapsed time and applies a
   `0.4 * window + 0.6 * previous` EMA; idle directions snap to zero after one second. When the
@@ -1337,7 +1341,12 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
   the method from `username` and the password from `credential`. TLS and REALITY use
   `meow-transport` with SNI, ALPN, browser fingerprint, REALITY public key, and short ID.
   WebSocket uses the configured `Host` and decoded path, and is layered after TLS when both are
-  present; gRPC uses `path` as the service name and h2 uses `path` plus `host` as the authority
+  present. The upgrade `Host` defaults to `host`, then `sni`, then `address`; a port is
+  appended only for a non-standard port (not 80/443) unless the configured name already carries
+  one, and a bare IPv6 literal is bracketed. Xray early-data hints (`?ed=2048`) are stripped
+  from the request path and early data stays disabled: CDN edges that reject a
+  `Sec-WebSocket-Protocol` payload otherwise answer `101 Switching Protocols` and then drop
+  the VLESS stream. Other query parameters pass through unchanged. gRPC uses `path` as the service name and h2 uses `path` plus `host` as the authority
   candidates, both layered after TLS. XHTTP (SplitHTTP) is layered after TLS/REALITY when the
   profile has either and otherwise runs plain HTTP. Its `:authority` and `Host` come from
   `host`, then `sni`, then `address`. Over HTTP/2, `mode=stream-one` sends one bidirectional
@@ -1508,7 +1517,15 @@ A password is never passed in argv or written to a log.
   every installed route are emitted to the Logs tab.
 - In TUN mode, bind outbound TCP and UDP sockets to the detected physical local IPv4 address
   before connecting, including the VLESS/VMess direct dialer and the SOCKS5/HTTP proxy sockets.
-  Limit simultaneous VLESS/VMess TCP+TLS+WebSocket handshakes to 16 with a Tokio semaphore so a
+  On Windows, also set `IP_UNICAST_IF` (IPv4) or `IPV6_UNICAST_IF` (IPv6) on every upstream
+  socket before `connect` with the interface index returned by `GetBestInterface(server_ip)`.
+  The `/32` bypass route already keeps the server out of the TUN route table; the unicast
+  option closes the remaining gap where Windows sources a socket from Wintun even though the
+  physical route is correct, which produced `timed out after 25s` / `os error 10060` loops.
+  The same pin applies to the Slipstream DNS-framed QUIC socket and its resolvers. The index is
+  cleared when a route is prepared and when it stops or fails, so Proxy Mode never inherits a
+  TUN interface and a failed start cannot leave a stale pin. Limit
+  simultaneous VLESS/VMess TCP+TLS+WebSocket handshakes to 16 with a Tokio semaphore so a
   large browser startup burst does not trigger upstream TLS EOF or WSAECONNRESET errors.
 - While TUN is active, always point `::/1` and `8000::/1` at the TUN device. When
   `block_ipv6_in_tun` is enabled (the default) that is the whole story: no IPv6 address is
@@ -2088,6 +2105,9 @@ netrust handles credentials and listens on the user's machine. Safe defaults are
 - Event publication is sampled only for byte traffic (250 ms, one-second window, EMA smoothed).
   Lifecycle transitions are prioritized; log and traffic events may be dropped when the bounded
   event queue is nearly full so the UI can always catch up.
+- Identical `error` lines from the mixed proxy are collapsed to at most one entry per 5 s with
+  a suppressed-repeat count on the next accepted line. The limiter is in-process, keyed by the
+  exact message, and never hides a different failure.
 - Default `info` output is reserved for actions and failures: route lifecycle, listener state,
   rejections, and errors. Per-connection and per-datagram detail (SOCKS5/HTTP CONNECT
   opened/established/closed, SOCKS5 UDP ASSOCIATE opened/closed, datagram drops, per-target

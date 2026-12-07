@@ -194,6 +194,14 @@ pub(crate) fn physical_local_ipv4(server_ip: Ipv4Addr) -> Result<Ipv4Addr, Strin
     }
 }
 
+/// Windows interface index the OS would use to reach `server_ip` before the
+/// TUN routes are installed. The engine passes it to `IP_UNICAST_IF` so an
+/// upstream socket cannot be sourced from Wintun.
+#[cfg(target_os = "windows")]
+pub(crate) fn physical_interface_index(server_ip: Ipv4Addr) -> Result<u32, String> {
+    windows_best_interface_index(server_ip)
+}
+
 /// Privilege guidance shown when TUN is selected or setup is denied.
 pub const fn privilege_guidance() -> &'static str {
     #[cfg(target_os = "linux")]

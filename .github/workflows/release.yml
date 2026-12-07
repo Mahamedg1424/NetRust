@@ -24,6 +24,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Disable Windows Defender real-time scanning
+        # MSVC, vcpkg, and cargo otherwise compete with antivirus I/O scanning
+        # on the shared runner; the setting is best-effort because some images
+        # already disable it or deny the change to a non-admin context.
+        continue-on-error: true
+        shell: powershell
+        run: Set-MpPreference -DisableRealtimeMonitoring $true
+
       - name: Remove host-specific Cargo config
         shell: pwsh
         run: if (Test-Path .cargo/config.toml) { Remove-Item .cargo/config.toml }
@@ -59,13 +67,38 @@ jobs:
           "PKG_CONFIG_EXECUTABLE=$($pkgconfig.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Split-Path -Parent $pkgconfig.FullName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
-      - name: Install OpenSSL (vcpkg, dynamic)
+      - name: Resolve vcpkg root
+        # The Windows runner exports VCPKG_INSTALLATION_ROOT, but fall back to
+        # the documented C:\vcpkg location. Later steps and the cache path read
+        # the resolved value from GITHUB_ENV instead of guessing.
         shell: pwsh
         run: |
           $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
-          & "$vcpkg\vcpkg.exe" install openssl:x64-windows --clean-after-build
+          "VCPKG_ROOT=$vcpkg" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Cache vcpkg OpenSSL
+        # openssl:x64-windows is the slowest non-Rust dependency in this job.
+        # The key covers every workflow file so a toolchain or step change
+        # invalidates the cached MSVC import libraries and DLLs.
+        id: vcpkg-openssl
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.VCPKG_ROOT }}\installed
+          key: ${{ runner.os }}-vcpkg-openssl-${{ hashFiles('.github/workflows/*.yml') }}
+
+      - name: Install OpenSSL (vcpkg, dynamic)
+        # A restored installation tree is complete, so skip vcpkg entirely on
+        # an exact cache hit; the export step below still runs in milliseconds.
+        if: steps.vcpkg-openssl.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_ROOT\vcpkg.exe" install openssl:x64-windows --clean-after-build
           if ($LASTEXITCODE -ne 0) { throw "vcpkg failed to install OpenSSL" }
-          $root = Join-Path $vcpkg "installed\x64-windows"
+
+      - name: Export OpenSSL environment
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:VCPKG_ROOT "installed\x64-windows"
           $lib = Join-Path $root "lib"
           $pkgconfig = Join-Path $lib "pkgconfig"
           New-Item -ItemType Directory -Force -Path $pkgconfig | Out-Null

@@ -2091,6 +2091,21 @@ impl DnsQuicSocket {
             slipstream_log(&log, LogLevel::Error, message.clone());
             io::Error::new(error.kind(), message)
         })?;
+        // Windows TUN mode needs one more step than the address bind: the
+        // unicast-interface option keeps the QUIC socket on the physical NIC
+        // even when Wintun owns a matching route. No-op outside TUN mode and
+        // on other platforms.
+        let pinned = if bind.is_ipv4() {
+            crate::core::outbound_iface::pin_ipv4(&std_socket)
+        } else {
+            crate::core::outbound_iface::pin_ipv6(&std_socket)
+        };
+        if let Err(error) = pinned {
+            let message =
+                format!("cannot pin the Slipstream UDP socket to the physical interface: {error}");
+            slipstream_log(&log, LogLevel::Error, message.clone());
+            return Err(io::Error::new(error.kind(), message));
+        }
         // The DNS tunnel's QUIC socket leaves through the physical network;
         // protect it before it starts sending on a mobile VPN host. Without
         // this, every resolver packet loops back into tun0 and the QUIC

@@ -1963,7 +1963,79 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Identical error lines are collapsed for this window. A dead upstream used
+/// to append one line per client connection, which flushed the 1,000-entry log
+/// ring in seconds and hid the first, actionable failure.
+const ERROR_LOG_WINDOW: Duration = Duration::from_secs(5);
+
+struct ErrorLogLimiter {
+    message: String,
+    last: Option<Instant>,
+    suppressed: u64,
+}
+
+impl ErrorLogLimiter {
+    const fn new() -> Self {
+        Self {
+            message: String::new(),
+            last: None,
+            suppressed: 0,
+        }
+    }
+
+    /// Return the lines to publish for one error. A repeat inside the window
+    /// yields nothing; the next accepted line carries the suppressed count.
+    fn observe(&mut self, message: String, now: Instant) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(last) = self.last {
+            if self.message == message && now.duration_since(last) < ERROR_LOG_WINDOW {
+                self.suppressed += 1;
+                return lines;
+            }
+            if self.suppressed > 0 {
+                if self.message == message {
+                    // Fold the previous window's count into the next
+                    // occurrence so an outage still costs one entry per 5 s.
+                    let repeat = self.suppressed;
+                    self.message = message.clone();
+                    self.last = Some(now);
+                    self.suppressed = 0;
+                    lines.push(format!("{message} ({repeat} identical repeats suppressed)"));
+                    return lines;
+                }
+                lines.push(format!(
+                    "{} ({} identical repeats suppressed)",
+                    self.message, self.suppressed
+                ));
+            }
+        }
+        self.message = message.clone();
+        self.last = Some(now);
+        self.suppressed = 0;
+        lines.push(message);
+        lines
+    }
+}
+
+static ERROR_LOG_LIMITER: std::sync::Mutex<ErrorLogLimiter> =
+    std::sync::Mutex::new(ErrorLogLimiter::new());
+
 fn log(events: &EventSender, level: LogLevel, target: &'static str, message: String) {
+    if level == LogLevel::Error {
+        let now = Instant::now();
+        let lines = match ERROR_LOG_LIMITER.lock() {
+            Ok(mut limiter) => limiter.observe(message, now),
+            Err(poisoned) => poisoned.into_inner().observe(message, now),
+        };
+        for message in lines {
+            let _ = events.send(EngineEvent::Log {
+                level,
+                target,
+                message,
+            });
+        }
+        return;
+    }
     let _ = events.send(EngineEvent::Log {
         level,
         target,
@@ -1976,6 +2048,28 @@ mod tests {
     use super::*;
     use crate::core::xray_engine::{BoxedUdp, OutboundUdp};
     use tokio::sync::Mutex;
+
+    #[test]
+    fn repeated_outbound_errors_are_rate_limited() {
+        let mut limiter = ErrorLogLimiter::new();
+        let start = Instant::now();
+        let message = String::from("VLESS WS NONE for example.com:443 timed out after 25s.");
+        assert_eq!(limiter.observe(message.clone(), start).len(), 1);
+        assert!(
+            limiter
+                .observe(message.clone(), start + Duration::from_secs(1))
+                .is_empty()
+        );
+        assert!(
+            limiter
+                .observe(message.clone(), start + Duration::from_secs(2))
+                .is_empty()
+        );
+        let lines = limiter.observe(message, start + Duration::from_secs(6));
+        assert_eq!(lines.len(), 1, "one entry per window, with the count");
+        assert!(lines[0].contains("2 identical repeats suppressed"));
+        assert!(lines[0].contains("timed out after 25s"));
+    }
 
     #[test]
     fn lan_http_basic_auth_accepts_only_the_configured_pair() {
