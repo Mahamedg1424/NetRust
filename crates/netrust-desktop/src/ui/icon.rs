@@ -162,17 +162,6 @@ pub fn brand_texture(ctx: &egui::Context) -> TextureHandle {
     handle
 }
 
-/// Release the cached brand texture while the window is in the tray.
-///
-/// The next visible frame calls [`brand_texture`] again, which reloads the
-/// embedded bitmap from the already-decoded RGBA buffer.
-pub fn drop_brand_texture(ctx: &egui::Context) {
-    let id = egui::Id::unique("netrust_brand_texture");
-    ctx.data_mut(|data| {
-        let _ = data.remove_temp::<Option<TextureHandle>>(id);
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

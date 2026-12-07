@@ -23,10 +23,12 @@ use eframe::egui::{
 
 pub use egui_phosphor::regular::{
     ARROW_CLOCKWISE, ARROW_DOWN, ARROW_UP, CARET_DOWN, CARET_RIGHT, CHART_LINE, CHECK,
-    CLIPBOARD_TEXT, COPY, FOLDER, GEAR, GLOBE, HOUSE, LIGHTNING, MAGNIFYING_GLASS, PLUS, POWER,
-    QR_CODE, SHIELD_CHECK, SIGNPOST, TERMINAL_WINDOW, TRASH, WARNING, WRENCH, X,
+    CLIPBOARD_TEXT, COPY, FOLDER, GEAR, GLOBE, HOUSE, INFO, LIGHTNING, MAGNIFYING_GLASS, PLUS,
+    POWER, QR_CODE, SHIELD_CHECK, SIGNPOST, TERMINAL_WINDOW, TRASH, WARNING, WRENCH, X,
 };
 pub use flags::{FLAG_HEIGHT, FLAG_WIDTH, paint_country_flag};
+#[cfg(windows)]
+use raw_window_handle::HasWindowHandle as _;
 
 use crate::core::system_proxy::{SystemProxyAction, SystemProxyController, SystemProxyEvent};
 use crate::core::xray_engine::{EngineEvent, EngineHandle};
@@ -35,6 +37,7 @@ use crate::models::{AppState, ConnectionStatus, LogLevel, Page, Protocol, ToastK
 pub mod dashboard;
 pub mod flags;
 pub mod icon;
+pub mod info;
 pub mod logs;
 pub mod profiles;
 pub mod routing;
@@ -137,6 +140,11 @@ pub struct NetrustApp {
     /// successful connection updates `AppSettings`; this field makes the app
     /// persist that change once instead of on every frame.
     persisted_selection: (Option<u64>, Option<u64>),
+    /// Native main-window handle, resolved on the first Windows frame. The
+    /// tray click handler restores the window with Win32 directly so Windows
+    /// wakes the message loop before the queued viewport commands run.
+    #[cfg(windows)]
+    main_hwnd: Option<isize>,
 }
 
 impl NetrustApp {
@@ -281,6 +289,8 @@ impl NetrustApp {
             update: crate::updater::UpdateUi::default(),
             pending_install: None,
             persisted_selection,
+            #[cfg(windows)]
+            main_hwnd: None,
         }
     }
 
@@ -390,14 +400,20 @@ impl NetrustApp {
     /// sequence is repeated for a few frames because Wayland compositors can
     /// drop the first request while re-configuring the surface.
     fn show_window(&mut self, ctx: &egui::Context) {
-        Self::send_restore_commands(ctx);
+        // Publish the visible state first: a frame that arrives while the
+        // window is waking must render the page instead of taking the
+        // hidden-in-tray early return.
         self.hidden_in_tray = false;
         self.hidden_trim_at = None;
-        self.restore_nudge_frames = RESTORE_NUDGE_FRAMES;
-        // Textures and chart/log capacities were released on hide. Pages load
-        // the images they need on the next frame; the repaint below makes that
-        // frame happen immediately.
+        Self::send_restore_commands(ctx);
         ctx.request_repaint();
+        // Windows restores the native window synchronously from the tray
+        // handler. The viewport commands alone can sit in the event queue
+        // until the compositor schedules another frame, which is what made a
+        // double-click on the tray icon take seconds to raise the window.
+        #[cfg(windows)]
+        tray::restore_native_window(self.main_hwnd);
+        self.restore_nudge_frames = RESTORE_NUDGE_FRAMES;
     }
 
     fn send_restore_commands(ctx: &egui::Context) {
@@ -445,10 +461,9 @@ impl NetrustApp {
         self.hidden_in_tray = true;
         self.connected_trim_at = None;
         self.hidden_trim_at = Some(Instant::now() + HIDDEN_TRIM_INTERVAL);
-        // Drop GPU-side image caches and the cached brand handle. The next
-        // visible frame rehydrates only the textures the current page uses.
-        ctx.forget_all_images();
-        icon::drop_brand_texture(ctx);
+        // Keep the GPU-side textures resident. Re-decoding the embedded icon
+        // and uploading the brand texture was the visible stall on restore;
+        // the working-set trim below still returns the unreachable pages.
         // Release capacities in the log ring, search boxes, bulk tester, and
         // chart so a long session does not keep its peak UI heap while hidden.
         self.state.shrink_ui_buffers();
@@ -835,6 +850,16 @@ pub(crate) fn persist_profiles(state: &mut AppState) {
 impl eframe::App for NetrustApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Resolve the native handle once, on the first rendered frame. The
+        // tray thread cannot obtain it, so the UI thread stores it for the
+        // synchronous Win32 restore path.
+        #[cfg(windows)]
+        if self.main_hwnd.is_none()
+            && let Ok(handle) = _frame.window_handle()
+            && let raw_window_handle::RawWindowHandle::Win32(handle) = handle.as_raw()
+        {
+            self.main_hwnd = Some(handle.hwnd.get());
+        }
         if self.last_page != self.state.page {
             // A host check belongs to the Tools page; leaving it cancels the
             // in-flight request instead of letting it finish invisibly.
@@ -930,6 +955,7 @@ impl eframe::App for NetrustApp {
                             Page::Tools => tools::show(ui, &mut self.state, &mut self.bulk_tools),
                             Page::Logs => logs::show(ui, &mut self.state),
                             Page::Settings => settings::show(ui, &mut self.state, &mut self.update),
+                            Page::Info => info::show(ui, &mut self.update),
                         }
                     });
             });
@@ -1320,6 +1346,7 @@ fn nav_icon(page: Page) -> &'static str {
         Page::Tools => WRENCH,
         Page::Logs => TERMINAL_WINDOW,
         Page::Settings => GEAR,
+        Page::Info => INFO,
     }
 }
 

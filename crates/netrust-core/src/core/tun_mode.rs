@@ -1903,6 +1903,9 @@ pub async fn start(
 /// routes then act as a blackhole), while disabling the block keeps tun2proxy
 /// dual-stack so IPv6 flows reach the local listener.
 fn bridge_args(options: &TunOptions) -> Result<Args, String> {
+    // Always use the loopback listener, even when the public listener is bound
+    // to 0.0.0.0 with LAN credentials. The mixed proxy exempts loopback from
+    // authentication, so tun2proxy never needs the LAN username/password.
     let proxy_url = format!("socks5://127.0.0.1:{}", options.socks_port);
     let proxy = ProxyParameters::try_from(proxy_url.as_str())
         .map_err(|error| format!("invalid local SOCKS5 endpoint {proxy_url}: {error}"))?;

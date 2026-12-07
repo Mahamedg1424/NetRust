@@ -41,9 +41,12 @@ pub fn show(ui: &mut Ui, state: &mut AppState, update: &mut crate::updater::Upda
             ui.set_min_width(ui.available_width());
             network_card(ui, state);
             ui.add_space(14.0);
-            lan_card(ui, state);
-            ui.add_space(14.0);
+            // DNS sits above LAN sharing: the resolvers apply to every TUN
+            // session, while LAN sharing only changes who may reach the
+            // listener.
             dns_card(ui, state);
+            ui.add_space(14.0);
+            lan_card(ui, state);
             ui.add_space(14.0);
             // The sudo password card is Linux-only: Windows elevates the whole
             // process through UAC at launch and never stores or replays a

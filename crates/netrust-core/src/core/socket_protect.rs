@@ -83,6 +83,19 @@ pub(crate) fn guard_socket<S: std::os::fd::AsRawFd + ?Sized>(socket: &S) -> std:
     protect_fd(socket.as_raw_fd())
 }
 
+/// Protect one socket and return the host's raw boolean decision.
+///
+/// Unlike guard_socket, this reports the protector's own true/false result so
+/// callers can log that a descriptor was actually accepted before the first
+/// packet is sent.
+#[cfg(unix)]
+pub(crate) fn protect_socket<S: std::os::fd::AsRawFd + ?Sized>(socket: &S) -> bool {
+    match PROTECTOR.get() {
+        Some(protector) => protector.protect_fd(socket.as_raw_fd()),
+        None => true,
+    }
+}
+
 /// Non-Unix platforms have no file descriptors to protect.
 #[cfg(not(unix))]
 pub(crate) fn guard_socket<S: ?Sized>(_socket: &S) -> std::io::Result<()> {
