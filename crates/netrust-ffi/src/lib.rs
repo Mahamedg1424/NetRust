@@ -21,7 +21,7 @@ use netrust_core::core::hotspot::HotspotTunRuntime;
 use netrust_core::core::socket_protect::SocketProtector;
 use netrust_core::core::tun_mode::{LogSink, TUN_MTU, TunOptions};
 use netrust_core::core::xray_engine::{
-    EngineEvent, EngineHandle, TrafficCounters, probe_profile_latency,
+    EngineEvent, EngineHandle, TrafficCounters, probe_profile_latency_with_log,
 };
 use netrust_core::install_socket_protector;
 use netrust_core::models::{
@@ -199,10 +199,10 @@ impl Session {
     ///
     /// Android keeps the `tun` interface and its status-bar key alive until the
     /// descriptor is closed, so teardown is capped at [`TUN_STOP_TIMEOUT`] and
-    /// a bridge that misses that bound is aborted outright. Dropping the
-    /// runtime below then drops the remaining tun2proxy task, which releases
-    /// its `AsyncDevice` (and therefore the kernel descriptor) before this
-    /// method returns.
+    /// a bridge that misses that bound is aborted outright. The core's
+    /// `TunRuntime::stop` owns the kernel descriptor and closes it before it
+    /// waits on tun2proxy, so a wedged bridge can no longer hold the VPN key
+    /// open. Dropping the runtime below then releases the remaining task.
     fn shut_down(&mut self) {
         if let Some(runtime) = self.runtime.take() {
             runtime.block_on(async {
@@ -639,7 +639,32 @@ impl NetRustEngine {
                     profile.protocol.label()
                 ),
             );
+            self.host.on_log(
+                String::from("info"),
+                String::from("SLIPSTREAM"),
+                if netrust_core::core::socket_protect::protection_enabled() {
+                    String::from(
+                        "Slipstream probe: a host socket protector is installed; the UDP socket is protected before its first QUIC packet.",
+                    )
+                } else {
+                    String::from(
+                        "Slipstream probe: no host socket protector is installed; the UDP socket uses the physical network.",
+                    )
+                },
+            );
         }
+        // Slipstream probes build a temporary connector; forward its transport
+        // diagnostics to the same engine log the VPN start path uses.
+        let probe_log: Option<LogSink> = profile.protocol.is_slipstream().then(|| {
+            let host = Arc::clone(&self.host);
+            Arc::new(move |level, message| {
+                host.on_log(
+                    log_level_label(level).to_owned(),
+                    String::from("SLIPSTREAM"),
+                    message,
+                );
+            }) as LogSink
+        });
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .max_blocking_threads(16)
@@ -650,19 +675,30 @@ impl NetRustEngine {
                 message: format!("failed to create the probe runtime: {error}"),
             })?;
         runtime.block_on(async {
-            let result =
-                match tokio::time::timeout(PING_TIMEOUT, probe_profile_latency(&profile, None))
-                    .await
-                {
-                    Ok(Ok(milliseconds)) => Ok(milliseconds),
-                    Ok(Err(message)) => Err(FfiError::Probe { message }),
-                    Err(_) => Err(FfiError::Timeout {
-                        message: format!(
-                            "the latency probe did not finish within {} seconds",
-                            PING_TIMEOUT.as_secs()
-                        ),
-                    }),
-                };
+            let result = match tokio::time::timeout(
+                PING_TIMEOUT,
+                probe_profile_latency_with_log(&profile, None, probe_log.clone()),
+            )
+            .await
+            {
+                Ok(Ok(milliseconds)) => {
+                    if profile.protocol.is_slipstream() {
+                        self.host.on_log(
+                            String::from("info"),
+                            String::from("SLIPSTREAM"),
+                            format!("Slipstream probe completed in {milliseconds} ms."),
+                        );
+                    }
+                    Ok(milliseconds)
+                }
+                Ok(Err(message)) => Err(FfiError::Probe { message }),
+                Err(_) => Err(FfiError::Timeout {
+                    message: format!(
+                        "the latency probe did not finish within {} seconds",
+                        PING_TIMEOUT.as_secs()
+                    ),
+                }),
+            };
             if let Err(error) = &result
                 && profile.protocol.is_slipstream()
             {
@@ -825,9 +861,9 @@ impl NetRustEngine {
             }
         };
         let (tun_stop, tun_stop_rx) = oneshot::channel();
-        // Hand the descriptor to the core exactly once. `tun` wraps the raw fd
-        // with close-on-drop enabled, so dropping the bridge closes it; Kotlin
-        // must not close the raw fd it detached.
+        // Hand the descriptor to the core exactly once. `start_with_fd`
+        // wraps it in its own close-on-drop guard, so dropping the bridge
+        // closes it; Kotlin must not close the raw fd it detached.
         #[cfg(target_os = "android")]
         let tun_fd = std::os::fd::IntoRawFd::into_raw_fd(tun_fd);
         let tun_task = match runtime.block_on(attach_tun(

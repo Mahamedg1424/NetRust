@@ -55,6 +55,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.netrust.app.NetRustVpnService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
@@ -86,6 +88,7 @@ fun SettingsScreen() {
     var lanPassword by remember { mutableStateOf("") }
     var lanAddresses by remember { mutableStateOf<List<LanAddress>>(emptyList()) }
     var lanRefresh by remember { mutableStateOf(0) }
+    var lanSyncJob by remember { mutableStateOf<Job?>(null) }
     var hotspotEnabled by remember { mutableStateOf(false) }
     var shizukuStatus by remember { mutableStateOf(ShizukuHotspotStatus.RequiresAndroid11) }
     var hotspotNote by remember { mutableStateOf<String?>(null) }
@@ -178,6 +181,58 @@ fun SettingsScreen() {
         if (NetRustState.snapshot.value.connected) {
             runCatching {
                 context.startService(NetRustVpnService.hotspotSyncIntent(context))
+            }
+        }
+    }
+
+    /**
+     * Persist the LAN card on every edit, not only on Save.
+     *
+     * The tab is rebuilt from `SettingsStore` whenever the user returns from
+     * Home or Profiles; without an immediate write the switch came back as the
+     * default OFF. A live session is asked to rebind after a short quiet period
+     * so typing a port does not restart the tunnel on every keystroke.
+     */
+    fun persistLan(
+        nextAllowLan: Boolean = allowLan,
+        nextPort: String = lanPort,
+        nextUsername: String = lanUsername,
+        nextPassword: String = lanPassword,
+        syncNow: Boolean = false,
+    ) {
+        val typedPort = nextPort.toIntOrNull()
+        val username = nextUsername.trim()
+        // A half-entered credential pair makes the engine reject the next
+        // start, so persist it but leave the running tunnel alone.
+        val authValid = username.isEmpty() == nextPassword.isEmpty()
+        // Write synchronously: `apply()` updates the in-memory preferences
+        // before returning, so a tab switch can never observe the old value.
+        val current = SettingsStore.load(context)
+        SettingsStore.save(
+            context,
+            current.copy(
+                allowLan = nextAllowLan,
+                lanPort = typedPort
+                    ?.coerceIn(SettingsStore.MIN_LAN_PORT, SettingsStore.MAX_LAN_PORT)
+                    ?: current.lanPort,
+                lanUsername = username,
+                lanPassword = nextPassword,
+            ),
+        )
+        val snapshot = NetRustState.snapshot.value
+        val live = snapshot.connected || snapshot.state == "connecting"
+        if (!live || !authValid) return
+        if (syncNow) {
+            runCatching {
+                context.startService(NetRustVpnService.lanSyncIntent(context))
+            }
+        } else {
+            lanSyncJob?.cancel()
+            lanSyncJob = scope.launch {
+                delay(700L)
+                runCatching {
+                    context.startService(NetRustVpnService.lanSyncIntent(context))
+                }
             }
         }
     }
@@ -398,7 +453,12 @@ fun SettingsScreen() {
                     }
                     Switch(
                         checked = allowLan,
-                        onCheckedChange = { allowLan = it },
+                        onCheckedChange = { checked ->
+                            allowLan = checked
+                            // Rebind immediately: the listener's bind address is
+                            // fixed for the lifetime of the engine session.
+                            persistLan(nextAllowLan = checked, syncNow = true)
+                        },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
                             checkedTrackColor = NetRustBlue,
@@ -409,7 +469,11 @@ fun SettingsScreen() {
                 }
                 OutlinedTextField(
                     value = lanPort,
-                    onValueChange = { lanPort = it.filter(Char::isDigit).take(5) },
+                    onValueChange = { raw ->
+                        val value = raw.filter(Char::isDigit).take(5)
+                        lanPort = value
+                        persistLan(nextPort = value)
+                    },
                     label = { Text("Proxy port") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -419,7 +483,10 @@ fun SettingsScreen() {
                 )
                 OutlinedTextField(
                     value = lanUsername,
-                    onValueChange = { lanUsername = it },
+                    onValueChange = { value ->
+                        lanUsername = value
+                        persistLan(nextUsername = value)
+                    },
                     label = { Text("Proxy auth username (optional)") },
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
@@ -427,7 +494,10 @@ fun SettingsScreen() {
                 )
                 OutlinedTextField(
                     value = lanPassword,
-                    onValueChange = { lanPassword = it },
+                    onValueChange = { value ->
+                        lanPassword = value
+                        persistLan(nextPassword = value)
+                    },
                     label = { Text("Proxy auth password (optional)") },
                     singleLine = true,
                     visualTransformation = PasswordVisualTransformation(),

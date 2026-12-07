@@ -409,7 +409,11 @@ protector installation, idempotent stop, and argument rejection without a real `
 The TUN descriptor is passed to `tun_mode::start_with_fd(fd, mtu, options, logs)`, which takes
 ownership and closes it on stop; hosts must pass `ParcelFileDescriptor.detachFd()` and must not
 close the descriptor themselves. The MTU must match `VpnService.Builder.setMtu`, so the
-Android interface, `tun` device buffer, and tun2proxy all agree (1280–1500).
+Android interface, `tun` device buffer, and tun2proxy all agree (1280–1500). `start_with_fd`
+wraps the raw fd in a `std::fs::File` guard before `create_as_async` can fail and configures
+the `tun` crate with `close_fd_on_drop(false)`. `TunRuntime::stop` and `Drop` close that
+guard first, before cancelling or waiting for tun2proxy; a wedged or aborted bridge task can no
+longer keep the kernel descriptor (and the Android status-bar VPN key) alive after Disconnect.
 
 `start_hotspot_tun` is a second, independent bridge for Shizuku's test-network descriptor. It
 wraps `tun_fd` in an `OwnedFd` before any fallible work, validates the port against
@@ -461,13 +465,23 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   logs and stats to the UI state, and runs a one-second meter that polls the FFI cumulative
   `trafficSnapshot()`, falls back to `TrafficStats` UID counters minus a start baseline when
   the engine reports zero, applies a `0.65/0.35` EMA, and publishes live rates plus session
-  totals to Home and the speed notification. It also handles `onRevoke`. `MainActivity`
-  requests VPN consent, notification permission, and the start/stop intents. The service
-  applies `SettingsStore` (DNS pair, MTU, bypass apps, auto-reconnect) on start.
+  totals to Home and the speed notification. The notification's Disconnect action targets the
+  service directly with `FLAG_UPDATE_CURRENT or FLAG_IMMUTABLE`; `ACTION_STOP` runs one
+  serialized `stopVpnAndService()` that stops the Shizuku bridge, calls `engine.stopVpn()`,
+  closes and nulls any Kotlin-owned `tunInterface` in `try/catch`, resets `NetRustState`
+  to Disconnected with zero speeds, then calls `stopForeground(STOP_FOREGROUND_REMOVE)`,
+  cancels `NOTIFICATION_ID` explicitly, and stops the service. `onRevoke` reuses the same
+  path, and `onDestroy` closes the descriptor and cancels the notification synchronously.
+  It also handles `ACTION_SYNC_LAN`: when the persisted LAN share switch, port, or
+  credentials differ from the live session it stops the old engine and rebuilds the session so
+  the mixed listener rebinds between `127.0.0.1` and `0.0.0.0:<lan_port>` without a manual
+  disconnect. `MainActivity` requests VPN consent, notification permission, and the
+  start/stop intents. The service applies `SettingsStore` (DNS pair, MTU, bypass apps,
+  auto-reconnect, and the LAN fields, read at connect time) on start.
   It also owns the optional Shizuku hotspot bridge: `shizukuHotspot` is persisted in
   `netrust_prefs` (default false), the bridge starts after `connected` when the flag is set,
   `ACTION_SYNC_HOTSPOT` starts or stops only the secondary bridge when the Settings switch
-  changes, and `stopVpn`, `fail`, `onRevoke`, and `onDestroy` always stop it. A reconnect
+  changes, and `stopVpnAndService`, `fail`, `onRevoke`, and `onDestroy` always stop it. A reconnect
   stops the old bridge before the engine stops and starts a fresh one after the replacement
   connects, so the bridge never points at a dead listener.
   Starts are strictly single-flight: duplicate consent-result `ACTION_START` deliveries for the
@@ -497,7 +511,12 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   by level and can copy or clear them. Settings persists the primary/secondary DNS pair,
   MTU (1280–1500), per-app bypass, log level, auto-reconnect, LAN sharing
   (`allowLan`, `lanPort` clamped to `1024..=65535`, `lanUsername`, `lanPassword`), and
-  the Shizuku hotspot switch, and renders detected Wi-Fi/hotspot IPv4 addresses with a
+  the Shizuku hotspot switch. Every LAN control writes `SettingsStore` immediately on change
+  (not only through Save), so leaving Settings and returning rehydrates the persisted switch
+  instead of the default OFF. While a tunnel is live, changes are debounced and sent as
+  `ACTION_SYNC_LAN`, which rebuilds the session so the listener moves between
+  `127.0.0.1` and `0.0.0.0:<lan_port>` without a manual reconnect. The card renders detected
+  Wi-Fi/hotspot IPv4 addresses with a
   one-tap `Copy IP:Port`; DNS preset chips (Cloudflare, Google, Quad9, AdGuard, Gcore)
   save immediately and default to `1.1.1.1` / `1.0.0.1`. The Shizuku card shows one
   live status - `Requires Android 11+`, `Shizuku Not Installed`, `Shizuku Service
@@ -1467,7 +1486,8 @@ through the active VPN without root:
   in any step are collected with `runCatching` so one bad handle cannot block the rest.
 - The bridge is independent of the primary VpnService tunnel. `NetRustVpnService` starts it
   after the engine reports `connected` when `shizuku_hotspot` is persisted, reacts to the
-  Settings switch through `ACTION_SYNC_HOTSPOT`, and always stops it in `stopVpn`, `fail`,
+  Settings switch through `ACTION_SYNC_HOTSPOT`, and always stops it in
+  `stopVpnAndService`, `fail`,
   `onRevoke`, and `onDestroy`. A reconnect stops the bridge before the old engine stops and
   starts a fresh one only after the replacement session is connected.
 - Core `hotspot::start` owns the second tun2proxy task on its own two-worker runtime. It
@@ -1596,7 +1616,11 @@ through the active VPN without root:
   straight to `address:port` in `slipstream_authoritative` mode), decodes and reassembles inbound
   responses, and reports the real peer address to quinn. In TUN mode the UDP socket binds the
   physical IPv4 address from `NetworkOptions`, so Slipstream packets cannot loop back into the
-  TUN device.
+  TUN device. On Android (and any host without a TUN bind) the wildcard family mirrors the
+  first DNS target: IPv4 resolvers such as `1.1.1.1:53` get `0.0.0.0:0`, and only an IPv6
+  first target gets `[::]:0`. Targets of the other family are filtered out of the round-robin
+  list, because many Android kernels treat a wildcard IPv6 socket as IPv6-only and blackhole
+  IPv4 resolver traffic.
 - `SlipstreamConnector` is the native `QUIC + TLS` outbound. On Windows and other non-Linux
   targets, TLS comes from `rustls` (ring provider) with the profile SNI, the ALPN list
   (defaulting to the single upstream value `picoquic_sample`), an accept-any verifier for
@@ -1611,7 +1635,16 @@ through the active VPN without root:
   interval, a 30 s idle timeout, a BBR, Cubic, or `dcubic` congestion controller (dcubic maps to
   quinn's Cubic controller, the closest available implementation), and UDP segmentation offload
   disabled by default (`slipstream_disable_gso`), controlled through
-  `TransportConfig::enable_segmentation_offload`. The connection is pooled per profile; each
+  `TransportConfig::enable_segmentation_offload`. Android always forces
+  `enable_segmentation_offload(false)` regardless of the profile flag: carrier kernels commonly
+  drop `sendmsg` batches carrying `UDP_SEGMENT`, and this custom `AsyncUdpSocket` maps one
+  `Transmit` to one DNS query, so a GSO batch could never be decoded. The socket is protected
+  with `VpnService.protect` immediately after `bind`, before the first QUIC packet, on both
+  the VPN-start and latency-probe paths (the FFI installs one process-wide protector at engine
+  construction). Handshake-phase diagnostics - bind address and target count, protect status,
+  first DNS query/reply, QNAME-budget drops, and handshake timeout/failure - are written to the
+  engine log as `SLIPSTREAM` entries; endpoints, tokens, and credentials are never logged. The
+  connection is pooled per profile; each
   proxied TCP target opens one bidirectional stream and runs the RFC 1928/1929 SOCKS5 handshake
   inside it when the profile carries a `socks_user`, matching the upstream server's expectation
   that the tunnelled stream reaches a SOCKS5 endpoint. The endpoint and UDP driver are created

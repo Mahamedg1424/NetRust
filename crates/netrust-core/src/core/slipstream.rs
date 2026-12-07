@@ -783,7 +783,8 @@ mod tests {
             disable_gso: true,
             mtu: None,
         };
-        let socket = DnsQuicSocket::start(&config, SocketRole::Client).expect("slipstream socket");
+        let socket =
+            DnsQuicSocket::start(&config, SocketRole::Client, None).expect("slipstream socket");
         // One DNS query carries one raw QUIC datagram; stay inside the QNAME
         // budget the way a real sub-1200-byte Initial does.
         let datagram: Vec<u8> = (0..100u32).map(|value| (value % 241) as u8).collect();
@@ -897,7 +898,7 @@ mod tests {
                 disable_gso: true,
                 mtu: None,
             };
-            DnsQuicSocket::start(&config, SocketRole::Server).expect("server socket")
+            DnsQuicSocket::start(&config, SocketRole::Server, None).expect("server socket")
         };
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
@@ -1196,6 +1197,40 @@ mod tests {
                 assert!(quinn_client_config(&config).is_ok());
             }
         }
+    }
+
+    #[test]
+    fn udp_bind_address_matches_the_resolver_family() {
+        let mut config = SlipstreamConfig {
+            domain: String::from("t.example.com"),
+            resolvers: Vec::new(),
+            server: SocketAddr::from(([127, 0, 0, 1], 53)),
+            server_name: String::from("t.example.com"),
+            alpn: DEFAULT_SLIPSTREAM_ALPN
+                .iter()
+                .map(|v| (*v).to_owned())
+                .collect(),
+            insecure: true,
+            cert_pin: String::new(),
+            congestion: String::from("bbr"),
+            keep_alive: Duration::from_millis(400),
+            authoritative: false,
+            token: String::new(),
+            bind_ip: Some(std::net::Ipv4Addr::LOCALHOST),
+            socks_username: String::new(),
+            socks_password: String::new(),
+            disable_gso: true,
+            mtu: None,
+        };
+        config.resolvers = vec!["1.1.1.1:53".parse().expect("IPv4 resolver")];
+        assert_eq!(
+            config.udp_bind_addr(),
+            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+        );
+        config.bind_ip = None;
+        assert!(config.udp_bind_addr().is_ipv4());
+        config.resolvers = vec!["[2606:4700:4700::1111]:53".parse().expect("IPv6 resolver")];
+        assert!(config.udp_bind_addr().is_ipv6());
     }
 
     #[test]
@@ -1827,9 +1862,18 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::mpsc;
 
+use crate::core::ssh_tunnel::LogSink;
 use crate::core::xray_engine::{
     BoxedStream, ConnectError, OutboundConnector, Target, TrafficCounters,
 };
+use crate::models::LogLevel;
+
+/// Emit a Slipstream transport diagnostic when the host installed a log sink.
+fn slipstream_log(log: &Option<LogSink>, level: LogLevel, message: impl Into<String>) {
+    if let Some(sink) = log {
+        sink(level, message.into());
+    }
+}
 
 /// Default ALPN list advertised to the Slipstream server.
 pub const DEFAULT_SLIPSTREAM_ALPN: [&str; 1] = ["picoquic_sample"];
@@ -1967,6 +2011,23 @@ impl SlipstreamConfig {
             self.resolvers.clone()
         }
     }
+
+    /// UDP bind address whose family matches the first DNS destination.
+    ///
+    /// Android treats a wildcard IPv6 socket as IPv6-only on many carrier
+    /// networks, so `[::]:0` for an IPv4 resolver such as `1.1.1.1:53`
+    /// blackholes every QUIC datagram. Bind `0.0.0.0:0` for IPv4 targets and
+    /// `[::]:0` only when the first target is IPv6.
+    fn udp_bind_addr(&self) -> SocketAddr {
+        let ipv6 = matches!(self.send_targets().first(), Some(SocketAddr::V6(_)));
+        match (self.bind_ip, ipv6) {
+            (Some(ip), false) => SocketAddr::new(std::net::IpAddr::V4(ip), 0),
+            (_, true) => SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
+            (None, false) => {
+                SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
+            }
+        }
+    }
 }
 
 /// One outbound QUIC datagram waiting to be fragmented and DNS-encoded.
@@ -2000,27 +2061,54 @@ impl DnsQuicSocket {
     ///
     /// The driver owns the `UdpSocket`, encodes outbound QUIC datagrams into
     /// DNS queries, decodes DNS responses, and reassembles chunked datagrams.
-    fn start(config: &SlipstreamConfig, role: SocketRole) -> io::Result<Arc<Self>> {
-        let bind: SocketAddr = match config.bind_ip {
-            Some(ip) => SocketAddr::new(std::net::IpAddr::V4(ip), 0),
-            None => SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0),
-        };
+    fn start(
+        config: &SlipstreamConfig,
+        role: SocketRole,
+        log: Option<LogSink>,
+    ) -> io::Result<Arc<Self>> {
+        // Mirror the destination family. An IPv4 resolver reached from a
+        // wildcard IPv6 socket is blackholed on many Android carrier networks.
+        let bind = config.udp_bind_addr();
+        let mut targets: Vec<SocketAddr> = config
+            .send_targets()
+            .into_iter()
+            .filter(|target| target.is_ipv4() == bind.is_ipv4())
+            .collect();
+        if targets.is_empty() {
+            targets = config.send_targets();
+        }
+        slipstream_log(
+            &log,
+            LogLevel::Info,
+            format!(
+                "Slipstream: binding the DNS-framed UDP socket to {bind} for {} {} target(s).",
+                targets.len(),
+                if bind.is_ipv4() { "IPv4" } else { "IPv6" },
+            ),
+        );
         let std_socket = std::net::UdpSocket::bind(bind).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("cannot bind the Slipstream UDP socket on {bind}: {error}"),
-            )
+            let message = format!("cannot bind the Slipstream UDP socket on {bind}: {error}");
+            slipstream_log(&log, LogLevel::Error, message.clone());
+            io::Error::new(error.kind(), message)
         })?;
         // The DNS tunnel's QUIC socket leaves through the physical network;
         // protect it before it starts sending on a mobile VPN host. Without
         // this, every resolver packet loops back into tun0 and the QUIC
         // handshake fails with no useful diagnostic.
-        crate::core::socket_protect::guard_socket(&std_socket).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("VpnService.protect rejected the Slipstream UDP socket: {error}"),
-            )
-        })?;
+        if let Err(error) = crate::core::socket_protect::guard_socket(&std_socket) {
+            let message = format!("VpnService.protect rejected the Slipstream UDP socket: {error}");
+            slipstream_log(&log, LogLevel::Error, message.clone());
+            return Err(io::Error::new(error.kind(), message));
+        }
+        slipstream_log(
+            &log,
+            LogLevel::Info,
+            if crate::core::socket_protect::protection_enabled() {
+                "Slipstream: UDP socket protected with VpnService.protect; resolver traffic bypasses tun0."
+            } else {
+                "Slipstream: no host socket protector installed; the UDP socket uses the physical network."
+            },
+        );
         std_socket.set_nonblocking(true).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -2045,7 +2133,7 @@ impl DnsQuicSocket {
             inbound: in_tx,
             waker: Arc::clone(&waker),
             remote: Arc::clone(&remote),
-            targets: config.send_targets(),
+            targets,
             domain: config.domain.clone(),
             next_target: 0,
             reassembler: DatagramReassembler::new(MAX_DNS_DATAGRAM),
@@ -2059,6 +2147,11 @@ impl DnsQuicSocket {
                 .min(Duration::from_millis(40))
                 .max(Duration::from_millis(20)),
             poll_counter: 0,
+            log,
+            sent_packets: 0,
+            received_packets: 0,
+            encode_failures: 0,
+            decode_failures: 0,
         };
         tokio::spawn(driver.run());
         Ok(Arc::new(Self {
@@ -2149,6 +2242,12 @@ struct DnsDriver {
     peer: Option<SocketAddr>,
     keep_alive: Duration,
     poll_counter: u16,
+    /// Engine log sink for handshake-phase diagnostics.
+    log: Option<LogSink>,
+    sent_packets: u64,
+    received_packets: u64,
+    encode_failures: u64,
+    decode_failures: u64,
 }
 
 impl DnsDriver {
@@ -2181,20 +2280,44 @@ impl DnsDriver {
                         SocketRole::Client => {
                             // Upstream Slipstream wire format: the raw QUIC
                             // datagram is Base32-encoded into a single query.
-                            let Ok(query) = encode_query(chunk_id, &self.domain, &datagram)
-                            else {
-                                continue;
+                            let query = match encode_query(chunk_id, &self.domain, &datagram) {
+                                Ok(query) => query,
+                                Err(error) => {
+                                    self.encode_failures =
+                                        self.encode_failures.saturating_add(1);
+                                    if self.encode_failures == 1 {
+                                        slipstream_log(
+                                            &self.log,
+                                            LogLevel::Warn,
+                                            format!(
+                                                "Slipstream: dropping a {} byte QUIC datagram that does not fit one DNS query ({error}); the QNAME budget is {} bytes.",
+                                                datagram.len(),
+                                                max_datagram_for_domain(&self.domain),
+                                            ),
+                                        );
+                                    }
+                                    continue;
+                                }
                             };
-                            let queries = [query];
                             if self.targets.is_empty() {
                                 continue;
                             }
                             let target = self.targets[self.next_target % self.targets.len()];
                             self.next_target = self.next_target.wrapping_add(1);
-                            for query in queries {
-                                if self.socket.send_to(&query, target).await.is_err() {
-                                    break;
-                                }
+                            if self.socket.send_to(&query, target).await.is_err() {
+                                continue;
+                            }
+                            self.sent_packets = self.sent_packets.saturating_add(1);
+                            if self.sent_packets == 1 {
+                                slipstream_log(
+                                    &self.log,
+                                    LogLevel::Info,
+                                    format!(
+                                        "Slipstream: first QUIC datagram sent through DNS ({} bytes framed as a {} byte query).",
+                                        datagram.len(),
+                                        query.len(),
+                                    ),
+                                );
                             }
                         }
                         SocketRole::Server => {
@@ -2216,9 +2339,33 @@ impl DnsDriver {
                             decode_query_payload(&buffer[..len], &self.domain)
                         }
                     };
-                    let Ok(payload) = payload else {
-                        continue;
+                    let payload = match payload {
+                        Ok(payload) => payload,
+                        Err(error) => {
+                            self.decode_failures = self.decode_failures.saturating_add(1);
+                            if self.decode_failures == 1 {
+                                slipstream_log(
+                                    &self.log,
+                                    LogLevel::Debug,
+                                    format!(
+                                        "Slipstream: ignoring a DNS reply that does not carry a QUIC datagram: {error}"
+                                    ),
+                                );
+                            }
+                            continue;
+                        }
                     };
+                    self.received_packets = self.received_packets.saturating_add(1);
+                    if self.received_packets == 1 {
+                        slipstream_log(
+                            &self.log,
+                            LogLevel::Info,
+                            format!(
+                                "Slipstream: first DNS reply decoded into a {} byte QUIC datagram.",
+                                payload.len(),
+                            ),
+                        );
+                    }
                     {
                         if self.inbound.send(payload).is_err() {
                             break;
@@ -2383,6 +2530,10 @@ pub fn parse_cert_pin(pin: &str) -> Result<Vec<u8>, String> {
 }
 
 fn tls_client_config(config: &SlipstreamConfig) -> Result<rustls::ClientConfig, String> {
+    // Build with an explicit ring provider instead of relying on the
+    // process-wide default: Android hosts load several TLS stacks, and
+    // `CryptoProvider::install_default` can already have been claimed by
+    // another one before the first Slipstream connection.
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -2471,7 +2622,13 @@ fn transport_config(config: &SlipstreamConfig) -> Result<quinn::TransportConfig,
         Arc::new(quinn::congestion::CubicConfig::default())
     });
     // `-gso`: segmentation offload is on by default in quinn, so disable it
-    // when the profile asks for it.
+    // when the profile asks for it. Android kernels and carrier networks
+    // routinely drop `sendmsg` batches carrying `UDP_SEGMENT`, and this custom
+    // `AsyncUdpSocket` treats one `Transmit` as one DNS query, so a GSO batch
+    // could never be decoded. Force it off there regardless of the profile.
+    #[cfg(target_os = "android")]
+    transport.enable_segmentation_offload(false);
+    #[cfg(not(target_os = "android"))]
     transport.enable_segmentation_offload(!config.disable_gso);
     Ok(transport)
 }
@@ -3270,9 +3427,9 @@ pub struct SlipstreamConnector {
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     tunnel: AsyncMutex<Option<Arc<UpstreamTunnelPool>>>,
     traffic: Arc<TrafficCounters>,
-    /// Engine log sink; the upstream daemon reports fatal exits and restarts.
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    log: Option<crate::core::ssh_tunnel::LogSink>,
+    /// Engine log sink; the native QUIC path reports handshake diagnostics and
+    /// the upstream daemon reports fatal exits and restarts through it.
+    log: Option<LogSink>,
 }
 
 impl SlipstreamConnector {
@@ -3285,9 +3442,6 @@ impl SlipstreamConnector {
         let config = Arc::new(SlipstreamConfig::from_profile(profile, bind_ip)?);
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let client = quinn_client_config(&config)?;
-        // Only the picoquic engine targets report through the UI log sink.
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        let _ = log;
         Ok(Self {
             config,
             #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -3297,7 +3451,6 @@ impl SlipstreamConnector {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             tunnel: AsyncMutex::new(None),
             traffic,
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
             log,
         })
     }
@@ -3311,8 +3464,6 @@ impl SlipstreamConnector {
     ) -> Self {
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let client = quinn_client_config(&config).expect("validated Slipstream configuration");
-        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-        let _ = log;
         Self {
             config,
             #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -3322,7 +3473,6 @@ impl SlipstreamConnector {
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             tunnel: AsyncMutex::new(None),
             traffic,
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
             log,
         }
     }
@@ -3353,12 +3503,20 @@ impl SlipstreamConnector {
         {
             return Ok(connection.clone());
         }
-        let socket = DnsQuicSocket::start(&self.config, SocketRole::Client).map_err(|error| {
-            ConnectError::new(
-                "slipstream socket",
-                format!("cannot start the Slipstream DNS socket: {error}"),
-            )
-        })?;
+        slipstream_log(
+            &self.log,
+            LogLevel::Info,
+            format!(
+                "Slipstream: opening a QUIC connection through {} DNS target(s).",
+                self.config.send_targets().len(),
+            ),
+        );
+        let socket = DnsQuicSocket::start(&self.config, SocketRole::Client, self.log.clone())
+            .map_err(|error| {
+                let message = format!("cannot start the Slipstream DNS socket: {error}");
+                slipstream_log(&self.log, LogLevel::Error, message.clone());
+                ConnectError::new("slipstream socket", message)
+            })?;
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             None,
@@ -3366,8 +3524,15 @@ impl SlipstreamConnector {
             Arc::new(quinn::TokioRuntime),
         )
         .map_err(|error| {
-            ConnectError::new("slipstream endpoint", format!("QUIC endpoint: {error}"))
+            let message = format!("QUIC endpoint: {error}");
+            slipstream_log(&self.log, LogLevel::Error, message.clone());
+            ConnectError::new("slipstream endpoint", message)
         })?;
+        slipstream_log(
+            &self.log,
+            LogLevel::Debug,
+            "Slipstream: QUIC endpoint ready; sending the TLS Initial inside DNS queries.",
+        );
         let connection = timeout(
             QUIC_HANDSHAKE_TIMEOUT,
             endpoint
@@ -3381,10 +3546,24 @@ impl SlipstreamConnector {
                 })?,
         )
         .await
-        .map_err(|_| ConnectError::new("slipstream connect", "QUIC handshake timed out"))?
+        .map_err(|_| {
+            let message = format!(
+                "QUIC handshake timed out after {} seconds",
+                QUIC_HANDSHAKE_TIMEOUT.as_secs(),
+            );
+            slipstream_log(&self.log, LogLevel::Error, message.clone());
+            ConnectError::new("slipstream connect", message)
+        })?
         .map_err(|error| {
-            ConnectError::new("slipstream connect", format!("QUIC handshake: {error}"))
+            let message = format!("QUIC handshake: {error}");
+            slipstream_log(&self.log, LogLevel::Error, message.clone());
+            ConnectError::new("slipstream connect", message)
         })?;
+        slipstream_log(
+            &self.log,
+            LogLevel::Info,
+            "Slipstream: QUIC handshake completed.",
+        );
         *guard = Some(connection.clone());
         Ok(connection)
     }

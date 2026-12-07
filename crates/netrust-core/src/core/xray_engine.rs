@@ -786,7 +786,7 @@ async fn run_profile_batch(
             let permit = semaphore.acquire_owned().await.ok()?;
             let result = tokio::select! {
                 _ = wait_for_probe_cancel(&mut task_cancel) => return None,
-                result = real_delay(&profile, via_listener) => result,
+                result = real_delay(&profile, via_listener, None) => result,
             };
             drop(permit);
             Some((profile_id, result))
@@ -872,7 +872,21 @@ pub async fn probe_profile_latency(
     profile: &Profile,
     via_listener: Option<u16>,
 ) -> Result<u32, String> {
-    real_delay(profile, via_listener).await
+    probe_profile_latency_with_log(profile, via_listener, None).await
+}
+
+/// Embedder variant of [`probe_profile_latency`] with a transport log sink.
+///
+/// The Android FFI bridge uses this so a Slipstream probe reports the socket
+/// bind, protect, first DNS query/reply, and handshake phase through
+/// `engine_logs` even though a probe builds a temporary connector instead of
+/// a listener.
+pub async fn probe_profile_latency_with_log(
+    profile: &Profile,
+    via_listener: Option<u16>,
+    log: Option<crate::core::tun_mode::LogSink>,
+) -> Result<u32, String> {
+    real_delay(profile, via_listener, log).await
 }
 
 /// Fetch one HTTP resource through a profile's real outbound tunnel.
@@ -932,12 +946,15 @@ pub(crate) async fn tunnel_http_get(
     }
 }
 
-async fn real_delay(profile: &Profile, via_listener: Option<u16>) -> Result<u32, String> {
+async fn real_delay(
+    profile: &Profile,
+    via_listener: Option<u16>,
+    log: Option<ssh_tunnel::LogSink>,
+) -> Result<u32, String> {
     if let Some(port) = via_listener {
         return measure_listener_rtt(port).await;
     }
-    let connector =
-        build_connector_with(profile, None, Arc::new(TrafficCounters::default()), None)?;
+    let connector = build_connector_with(profile, None, Arc::new(TrafficCounters::default()), log)?;
     // Slipstream is DNS-over-QUIC: its handshake and steady-state exchanges
     // need a larger budget than a direct TCP/TLS profile.
     let (handshake_timeout, rtt_timeout) = if profile.protocol.is_slipstream() {

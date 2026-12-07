@@ -1069,6 +1069,13 @@ pub struct TunRuntime {
     cancel: CancellationToken,
     task: Option<JoinHandle<Result<(), String>>>,
     routes: Option<RouteGuard>,
+    /// Kernel descriptor handed in by the host (Android `VpnService`).
+    ///
+    /// The tun crate opens this descriptor with `close_fd_on_drop(false)`, so
+    /// this guard is the one deterministic closer. Dropping it tears down
+    /// `tun0` and the status-bar VPN key even if the tun2proxy task leaks or
+    /// ignores its abort.
+    device_fd: Option<std::fs::File>,
     failure: tokio::sync::watch::Receiver<Option<String>>,
     _failure_tx: tokio::sync::watch::Sender<Option<String>>,
     logs: LogSink,
@@ -1094,6 +1101,10 @@ impl TunRuntime {
             LogLevel::Info,
             "Stopping the TUN bridge and restoring physical routes.",
         );
+        // Close the host descriptor first. Android tears down the interface
+        // (and removes the VPN key) as soon as the last descriptor closes, and
+        // this does not depend on the tun2proxy task observing its abort.
+        drop(self.device_fd.take());
         // Stop the bridge before touching the route table so no packet is
         // written into a device whose routes are disappearing.
         self.cancel.cancel();
@@ -1130,6 +1141,7 @@ impl TunRuntime {
 
 impl Drop for TunRuntime {
     fn drop(&mut self) {
+        drop(self.device_fd.take());
         if let Some(mut routes) = self.routes.take() {
             // Teardown shells out to ip/netsh; never let that block the engine
             // runtime worker that happened to drop this session.
@@ -1876,7 +1888,7 @@ pub async fn start(
             options.dns_server
         ),
     );
-    run_bridge(device, TUN_MTU, options, Some(routes), logs).await
+    run_bridge(device, TUN_MTU, options, Some(routes), logs, None).await
 }
 
 /// Start tun2proxy over an already-created device and own the bridge task.
@@ -1923,6 +1935,7 @@ async fn run_bridge(
     options: TunOptions,
     routes: Option<RouteGuard>,
     logs: LogSink,
+    device_fd: Option<std::fs::File>,
 ) -> Result<TunRuntime, String> {
     let proxy_url = format!("socks5://127.0.0.1:{}", options.socks_port);
     let args = bridge_args(&options)?;
@@ -1988,6 +2001,7 @@ async fn run_bridge(
         cancel,
         task: Some(task),
         routes,
+        device_fd,
         failure,
         _failure_tx: failure_tx,
         logs,
@@ -2027,13 +2041,20 @@ pub async fn start_with_fd(
     // The `tun` crate's Android backend always constructs the device with
     // `packet_information = false`, so no explicit flag exists here.
     let mut configuration = tun::Configuration::default();
-    // Ownership hand-off is explicit: `raw_fd` plus the default
-    // `close_fd_on_drop = true` makes tun's `Fd::drop` the one and only
-    // closer of this descriptor after `create_as_async` succeeds. Callers must
-    // detach their `ParcelFileDescriptor` and never close the raw fd again.
+    // Keep the one deterministic closer in `TunRuntime`, not in tun2proxy.
+    // The `tun` crate must not close this descriptor itself
+    // (`close_fd_on_drop(false)`) because an aborted or wedged tun2proxy task
+    // would otherwise leave the kernel fd open and the Android VPN key visible
+    // after Disconnect. Callers detach their `ParcelFileDescriptor` exactly
+    // once; this guard and nothing else closes the raw fd.
+    //
+    // SAFETY: the descriptor is a valid, exclusively owned VpnService fd and
+    // is wrapped before `create_as_async` can fail, so every error path drops
+    // the guard and closes it.
+    let device_fd = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
     configuration
         .raw_fd(fd)
-        .close_fd_on_drop(true)
+        .close_fd_on_drop(false)
         .mtu(mtu)
         .layer(tun::Layer::L3);
     let device = tun::create_as_async(&configuration)
@@ -2043,7 +2064,7 @@ pub async fn start_with_fd(
         LogLevel::Success,
         format!("VpnService TUN descriptor is ready ({mtu} MTU)."),
     );
-    run_bridge(device, mtu, options, None, logs).await
+    run_bridge(device, mtu, options, None, logs, Some(device_fd)).await
 }
 
 fn emit(logs: &LogSink, level: LogLevel, message: impl Into<String>) {
@@ -3823,6 +3844,7 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
             cancel,
             task: Some(task),
             routes: None,
+            device_fd: None,
             failure,
             _failure_tx: failure_tx,
             logs,
