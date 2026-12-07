@@ -124,11 +124,15 @@ impl DnsCache {
 
     /// Drop every cached answer. Called when a VPN session stops or switches.
     pub fn clear(&self) {
-        self.state
+        let mut state = self
+            .state
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .entries
-            .clear();
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.entries.clear();
+        // A long-lived tunnel can grow this map past its typical size; release
+        // the buckets at the session boundary instead of keeping them until the
+        // next profile fills them again.
+        state.entries.shrink_to_fit();
     }
 
     /// Return a cached raw response for the given query, with the query's

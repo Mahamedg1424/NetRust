@@ -48,9 +48,9 @@ use crate::core::socket_protect;
 use crate::core::ssh_tunnel;
 use crate::core::tun_mode;
 use crate::models::{
-    ConnectionMode, HostCheckResult, LogLevel, NetworkOptions, PROBE_CONCURRENCY, ProbeKind,
-    ProbeOutcome, ProbeRequest, Profile, Protocol, RouteAction, RoutingPolicy, Security, Transport,
-    normalize_connection_id, normalize_vless_flow, standard_uuid_bytes,
+    CompiledRoutingPolicy, ConnectionMode, HostCheckResult, LogLevel, NetworkOptions,
+    PROBE_CONCURRENCY, ProbeKind, ProbeOutcome, ProbeRequest, Profile, Protocol, RouteAction,
+    Security, Transport, normalize_connection_id, normalize_vless_flow, standard_uuid_bytes,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -466,7 +466,7 @@ enum EngineCommand {
         profile: Box<Profile>,
         mode: ConnectionMode,
         network: NetworkOptions,
-        routing: RoutingPolicy,
+        routing_plan: Arc<CompiledRoutingPolicy>,
         sudo_password: Option<String>,
         dns_cache: Arc<DnsCache>,
         traffic: Arc<TrafficCounters>,
@@ -507,6 +507,11 @@ impl EngineHandle {
             .spawn(move || {
                 let runtime = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
+                    // The engine is I/O-bound; two workers plus a small blocking
+                    // pool cover DNS, file, and TLS setup without reserving a
+                    // 2 MiB stack per default Tokio thread.
+                    .max_blocking_threads(16)
+                    .thread_stack_size(1024 * 1024)
                     .enable_all()
                     .build();
                 match runtime {
@@ -544,7 +549,7 @@ impl EngineHandle {
         profile: Profile,
         mode: ConnectionMode,
         network: NetworkOptions,
-        routing: RoutingPolicy,
+        routing_plan: Arc<CompiledRoutingPolicy>,
         sudo_password: Option<String>,
     ) -> bool {
         self.commands.as_ref().is_some_and(|commands| {
@@ -553,7 +558,7 @@ impl EngineHandle {
                     profile: Box::new(profile),
                     mode,
                     network,
-                    routing,
+                    routing_plan,
                     sudo_password,
                     dns_cache: Arc::clone(&self.dns_cache),
                     traffic: Arc::clone(&self.traffic),
@@ -1263,7 +1268,7 @@ async fn run_engine(
                         profile,
                         mode,
                         network,
-                        routing,
+                        routing_plan,
                         sudo_password,
                         dns_cache,
                         traffic,
@@ -1285,7 +1290,7 @@ async fn run_engine(
                                 *profile,
                                 mode,
                                 network,
-                                routing,
+                                routing_plan,
                                 sudo_password,
                                 dns_cache,
                                 traffic,
@@ -1452,7 +1457,7 @@ async fn prepare_route(
     profile: Profile,
     mode: ConnectionMode,
     network: NetworkOptions,
-    routing: RoutingPolicy,
+    routing_plan: Arc<CompiledRoutingPolicy>,
     sudo_password: Option<String>,
     dns_cache: Arc<DnsCache>,
     traffic: Arc<TrafficCounters>,
@@ -1616,7 +1621,7 @@ async fn prepare_route(
         "CORE",
         format!("Transport ready: {}.", connector.describe()),
     );
-    if routing.is_passthrough() {
+    if routing_plan.is_passthrough() {
         log(
             events,
             LogLevel::Debug,
@@ -1624,15 +1629,15 @@ async fn prepare_route(
             "No outbound rules are enabled; every destination uses the tunnel as-is.",
         );
     } else {
-        let enabled = routing.rules.iter().filter(|rule| rule.enabled).count();
         log(
             events,
             LogLevel::Info,
             "ROUTING",
             format!(
-                "{enabled} of {} rule(s) enabled; unmatched destinations use {}.",
-                routing.rules.len(),
-                routing.default_action.label()
+                "{} of {} rule(s) enabled; unmatched destinations use {}.",
+                routing_plan.enabled_rule_count(),
+                routing_plan.rule_count(),
+                routing_plan.default_action.label()
             ),
         );
     }
@@ -1740,10 +1745,10 @@ async fn prepare_route(
             address: crate::core::tun_mode::DNS_ADDRESS,
             upstream: network.tun_dns,
             upstream_secondary: network.tun_dns_secondary,
-            policy: routing.clone(),
+            policy: Arc::clone(&routing_plan),
             cache: Arc::clone(&dns_cache),
         }),
-        sniff_domains: tun_server.is_some() && !routing.is_passthrough(),
+        sniff_domains: tun_server.is_some() && !routing_plan.is_passthrough(),
         block_quic: tun_server.is_some() && network.block_quic,
         auth: network
             .lan_auth
@@ -1753,7 +1758,7 @@ async fn prepare_route(
                 password: auth.password,
             }),
     };
-    let connector = wrap_with_routing(connector, &routing, outbound_bind, events.clone());
+    let connector = wrap_with_routing(connector, routing_plan, outbound_bind, events.clone());
 
     let (tun, tun_failure) = if let Some(server_ip) = tun_server {
         let sink: tun_mode::LogSink = {
@@ -2969,7 +2974,7 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
 /// pays nothing per connection.
 struct RoutingRoute {
     inner: Arc<dyn OutboundConnector>,
-    policy: RoutingPolicy,
+    policy: Arc<CompiledRoutingPolicy>,
     /// Physical IPv4 address of a TUN session, reused for direct dials.
     direct_bind: Option<Ipv4Addr>,
     events: EventSender,
@@ -2982,10 +2987,7 @@ impl RoutingRoute {
 
     /// Name the rule a decision came from, or the fallback policy.
     fn rule_label(&self, index: Option<usize>) -> String {
-        match index.and_then(|index| self.policy.rules.get(index)) {
-            Some(rule) => format!("rule \"{}\"", rule.name),
-            None => format!("the default {} policy", self.policy.default_action.label()),
-        }
+        self.policy.rule_label(index)
     }
 
     fn blocked(&self, target: &Target, index: Option<usize>) -> ConnectError {
@@ -3067,11 +3069,7 @@ impl OutboundConnector for RoutingRoute {
     fn supports_udp(&self) -> bool {
         self.inner.supports_udp()
             || self.policy.default_action == RouteAction::Direct
-            || self
-                .policy
-                .rules
-                .iter()
-                .any(|rule| rule.enabled && rule.action == RouteAction::Direct)
+            || self.policy.has_direct_rule()
     }
 
     async fn connect_udp(&self, target: &Target) -> Result<BoxedUdp, ConnectError> {
@@ -3107,7 +3105,7 @@ impl OutboundConnector for RoutingRoute {
 /// Layer the saved routing policy over the live connector.
 fn wrap_with_routing(
     connector: Arc<dyn OutboundConnector>,
-    policy: &RoutingPolicy,
+    policy: Arc<CompiledRoutingPolicy>,
     direct_bind: Option<Ipv4Addr>,
     events: EventSender,
 ) -> Arc<dyn OutboundConnector> {
@@ -3116,7 +3114,7 @@ fn wrap_with_routing(
     }
     Arc::new(RoutingRoute {
         inner: connector,
-        policy: policy.clone(),
+        policy,
         direct_bind,
         events,
     })
@@ -4448,7 +4446,7 @@ mod tests {
         assert!(error.contains("REALITY public key"));
     }
 
-    use crate::models::{RoutingRule, RuleMatchType};
+    use crate::models::{RoutingPolicy, RoutingRule, RuleMatchType};
 
     /// Tunnel stub that fails loudly: a routing decision that reaches it by
     /// mistake fails the test instead of silently succeeding.
@@ -4510,7 +4508,7 @@ mod tests {
         (
             RoutingRoute {
                 inner: tunnel.clone(),
-                policy,
+                policy: Arc::new(CompiledRoutingPolicy::compile(&policy)),
                 direct_bind: None,
                 events: EventSender::new(tx),
             },
@@ -4545,7 +4543,7 @@ mod tests {
         (
             RoutingRoute {
                 inner: Arc::new(TunnelNeverUsed),
-                policy,
+                policy: Arc::new(CompiledRoutingPolicy::compile(&policy)),
                 direct_bind: None,
                 events: EventSender::new(tx),
             },
@@ -4782,7 +4780,7 @@ mod tests {
         let plain: Arc<dyn OutboundConnector> = Arc::new(TunnelNeverUsed);
         let unwrapped = wrap_with_routing(
             Arc::clone(&plain),
-            &RoutingPolicy::default(),
+            Arc::new(CompiledRoutingPolicy::compile(&RoutingPolicy::default())),
             None,
             events.clone(),
         );
@@ -4798,7 +4796,12 @@ mod tests {
         disabled.enabled = false;
         let policy = routing_policy(vec![disabled], RouteAction::ProxyAuto);
         assert!(policy.is_passthrough());
-        let unwrapped = wrap_with_routing(Arc::clone(&plain), &policy, None, events.clone());
+        let unwrapped = wrap_with_routing(
+            Arc::clone(&plain),
+            Arc::new(CompiledRoutingPolicy::compile(&policy)),
+            None,
+            events.clone(),
+        );
         assert_eq!(unwrapped.describe(), "unused tunnel");
 
         let policy = routing_policy(
@@ -4810,7 +4813,12 @@ mod tests {
             RouteAction::ProxyAuto,
         );
         assert!(!policy.is_passthrough());
-        let wrapped = wrap_with_routing(plain, &policy, None, events);
+        let wrapped = wrap_with_routing(
+            plain,
+            Arc::new(CompiledRoutingPolicy::compile(&policy)),
+            None,
+            events,
+        );
         assert_eq!(wrapped.describe(), "unused tunnel (routing rules)");
     }
 

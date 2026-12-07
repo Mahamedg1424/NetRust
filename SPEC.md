@@ -91,7 +91,8 @@ These rules are requirements, not suggestions. Any change requires a SPEC update
                               v
 +--------------------------------------------------------------+
 | netrust-engine thread (std::thread, fixed name)              |
-| Tokio multi-thread runtime, 2 workers, enable_all()          |
+| Tokio multi-thread runtime, 2 workers, 16 blocking threads,  |
+| 1 MiB worker stacks, enable_all()                            |
 | engine supervisor + native outbound connectors + ingress     |
 +--------------------------------------------------------------+
 ```
@@ -121,12 +122,19 @@ the shared vocabulary between them; it contains data, not behavior that performs
   chart hover); 250 ms on other pages while connected; 100 ms only while a probe spinner or
   clipboard import is pending; otherwise wake at the exact toast expiry or 1 s while a
   disconnected traffic chart decays. With no toast, animation, or decaying chart, sleep idle.
+- Hiding the window into the tray suspends every UI repaint and animation tick. The only scheduled
+  wake is the 30 s working-set trim (plus the one-shot post-connect trim); tray clicks and the
+  single-instance signal still call `request_repaint()` from their own thread. Restoring the
+  window resumes the normal cadence and lazily reloads any purged textures.
 
 ### 2.3 Async engine
 
 - `main` creates exactly one dedicated OS thread named `netrust-engine`.
-- That thread builds a Tokio **multi-thread** runtime with two worker threads, `enable_all()`, and
-  runs the engine supervisor. Do not put `#[tokio::main]` on the GUI entry point.
+- That thread builds a Tokio **multi-thread** runtime with two worker threads, `enable_all()`,
+  `max_blocking_threads(16)`, and `thread_stack_size(1024 * 1024)`, and runs the engine
+  supervisor. Do not put `#[tokio::main]` on the GUI entry point. The same bounded shape is used
+  by the hotspot, bulk-probe, Slipstream, FFI probe, and desktop TUN-worker runtimes so no
+  default 8-16 worker pool with 512 blocking slots and 2 MiB stacks is ever reserved.
 - All application async tasks (outbound handshakes, proxy listener, per-connection relays, timers)
   are spawned on that runtime.
 - Blocking calls that cannot be made async must run through a bounded `spawn_blocking` section
@@ -612,7 +620,7 @@ Conceptual command surface:
 
 ```text
 EngineCommand
-  Connect(Profile, ConnectionMode, NetworkOptions, RoutingPolicy, Option<String>)
+  Connect(Profile, ConnectionMode, NetworkOptions, Arc<CompiledRoutingPolicy>, Option<String>)
   Disconnect
 ```
 
@@ -622,9 +630,11 @@ primary/secondary TUN DNS resolvers, `bypass_lan`, and `block_ipv6_in_tun` — s
 `AppSettings` when the UI queues the command, so a settings edit never mutates a running
 connection. When LAN sharing is enabled the effective port is the validated `lan_port`;
 otherwise it is the loopback `local_socks_port`.
-`RoutingPolicy` is the same snapshot for the ordered routing rules: the list plus the fallback
-action captured when the attempt was queued, so editing rules never changes the policy of a live
-route. An empty list with the `ProxyAuto` default is a passthrough that installs no routing layer.
+`CompiledRoutingPolicy` is the same snapshot for the ordered routing rules: every pattern is
+pre-parsed once and the plan is shared behind an `Arc` with the queued command, the live route,
+and the TUN DNS interceptor, so editing rules never changes the policy of a live route and a
+connection never clones the rule vector. An empty plan with the `ProxyAuto` default is a
+passthrough that installs no routing layer.
 The optional string is the sudo password for a Linux TUN worker. It is never placed in argv,
 logged, or returned in an event. `EngineEvent::SudoAuthFailed` distinguishes rejected sudo
 credentials from a generic start failure. Other events carry lifecycle transitions, traffic
@@ -719,6 +729,23 @@ Tray actions arrive on the tray service thread, so the tray keeps a cloned `egui
 the first status update and calls `request_repaint()` as soon as a menu item or icon click is
 handled. That wakes `eframe` even when the compositor throttled rendering for a minimized window,
 so `SHOW_WINDOW` is applied within one frame instead of waiting for the next incidental repaint.
+
+While `hidden_in_tray` is set the app builds no widgets, runs no animation, and schedules no
+foreground repaint. On the hide transition it releases every cached egui image
+(`forget_all_images`), drops the cached brand texture handle, shrinks the log ring, search
+boxes, traffic chart, and bulk-tester buffers with `shrink_to_fit()`, and calls
+`trim_process_working_set()` immediately. A single timer then re-trims the process working set
+every 30 s; tray actions and the single-instance signal still wake the UI because they call
+`request_repaint()` from their own threads. Restoring the window clears the flag, resumes the
+normal repaint cadence, and lazily reloads the brand texture and page images on the next frame.
+
+`crates/netrust-desktop/src/memory.rs` implements `trim_process_working_set()` with direct
+`extern "system"` bindings and no new dependency. On Windows it calls
+`SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX)` and
+`K32EmptyWorkingSet`, which release residency without touching virtual memory; other platforms
+use a no-op because their allocators already return idle pages. The trim runs 3 s after a
+connection establishes, immediately on hide-to-tray and every 30 s while hidden, and immediately
+after disconnect.
 
 ### 5.1 Dashboard
 
@@ -1103,9 +1130,11 @@ It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hot
   IPv4-mapped IPv6 literal is judged by its IPv4 value, so `::ffff:127.0.0.1` is blocked too. SOCKS5
   answers `0x02` (not allowed by ruleset), HTTP answers `403`, and UDP associations drop the
   datagram; each rejection is logged at debug level so an mDNS burst cannot flood the Logs page.
-- Relay bytes with two 64 KiB `copy_bidirectional_with_sizes` buffers per connection and
-  half-close propagation. Set `TCP_NODELAY` on accepted clients and upstream sockets. Enforce a
-  10 s client header timeout, a 25 s connect deadline, and a 256-connection cap. Request and
+- Relay bytes with two 16 KiB `copy_bidirectional_with_sizes` buffers per connection and
+  half-close propagation. A 16 KiB buffer keeps loopback throughput high while dozens of
+  concurrent relays stay inside a few megabytes instead of reserving 128 KiB each. Set
+  `TCP_NODELAY` on accepted clients and upstream sockets. Enforce a 10 s client header timeout,
+  a 25 s connect deadline, and a 256-connection cap. Request and
   reply heads are read in buffered chunks with a 16 KiB cap, never one byte per syscall. Only the
   request line must be UTF-8; header values are forwarded as opaque bytes (RFC 9110 obs-text), so
   a Latin-1 header never turns a valid request into `400`. Idle timeout and an active-connection
@@ -1224,8 +1253,13 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
   silently downgraded. An unknown Shadowsocks method fails at connector build time with the
   adapter's own cipher error.
 - Ordered routing rules are evaluated in the outbound forwarder for every new destination, after
-  the preflight probe, so a rule can never cut NetRust's own handshake to its server. The first
-  enabled match wins and unmatched destinations use `default_route_action`: `ProxyAuto` keeps the
+  the preflight probe, so a rule can never cut NetRust's own handshake to its server. Rules are
+  compiled once into an `Arc<CompiledRoutingPolicy>`: suffix, exact, keyword, and CIDR patterns
+  are parsed up front, and every connection shares that immutable snapshot. The plan is rebuilt
+  only when a saved rule, its enabled flag, the default action, or the loaded settings change;
+  the live route and the TUN DNS interceptor hold the same `Arc`, so no connection clones the
+  rule vector or re-parses a CIDR. The first enabled match wins and unmatched destinations use
+  `default_route_action`: `ProxyAuto` keeps the
   existing dual-stack path, `Block` rejects before any socket opens and logs one `WARN` line on
   the `ROUTING` target, `Direct` dials without the tunnel (bound to the physical interface
   address in TUN mode so the adapter cannot capture it), `ProxyIpv4Only` resolves only `A`
@@ -1235,8 +1269,10 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
   trade-off for never letting the upstream pick the wrong family. UDP follows the same decisions
   and `Direct` opens a plain UDP socket instead of a tunnel association. A policy with no enabled
   rules and a `ProxyAuto` default installs no wrapper at all.
-- Run on one named `netrust-engine` thread with a two-worker Tokio runtime. Commands arrive on a
-  bounded channel; events leave on a bounded channel drained by the UI. Lifecycle events take
+- Run on one named `netrust-engine` thread with a two-worker Tokio runtime capped at 16 blocking
+  threads and 1 MiB worker stacks. Commands arrive on a bounded channel; events leave on a
+  bounded channel drained by the UI. The DNS cache drops its entries and shrinks the map when a
+  session stops, so a long-lived process does not keep peak-session buckets. Lifecycle events take
   priority over droppable logs and traffic samples when the queue is under pressure.
 - Start order: validate profile -> build connector -> bind `127.0.0.1:<local_socks_port>` or
   `0.0.0.0:<lan_port>` when LAN sharing is enabled
@@ -1666,8 +1702,9 @@ through the active VPN without root:
   must not be used.
 - **Loopback stream buffering.** The dial side and the upstream daemon's accepted socket both set
   `TCP_NODELAY` and 256 KiB `SO_RCVBUF`/`SO_SNDBUF` through `socket2`; the engine relay and the
-  SSH bridge copy with 64 KiB buffers. A download burst therefore queues in the kernel instead of
-  making the daemon's writer fail with `tcp write error ... queued=...` and resetting the stream.
+  SSH bridge copy with 16 KiB buffers, matching the mixed listener's per-stream budget. A
+  download burst therefore queues in the kernel instead of making the daemon's writer fail with
+  `tcp write error ... queued=...` and resetting the stream.
 - **Stream failures never restart the daemon.** `connect()` keeps one tunnel and never replaces it,
   because dropping the handle stops that daemon's listener and every concurrent stream. A refused
   loopback dial is retried across the healthy pool (two passes with multiple workers, three passes
@@ -1771,9 +1808,10 @@ event reports the first actionable error.
 - Parsing reuses `parser::parse_uri`; blank lines and `#` comments are skipped, invalid lines are
   reported by line number, and deduplication (optional, default on) keeps the first entry for the
   same protocol, address, port, credential, legacy username, SNI, path, transport, and security.
-- The probe worker owns one dedicated thread with its own Tokio runtime and a semaphore bound
-  (default 10). Each entry runs `xray_engine::probe_profile_latency` with a 5-second outer
-  deadline and reports `Working(ms)` or `Dead(reason)`; cancellation is an `AtomicBool` that
+- The probe worker owns one dedicated thread with its own two-worker Tokio runtime (16 blocking
+  threads, 1 MiB stacks) and a semaphore bound (default 10). Each entry runs
+  `xray_engine::probe_profile_latency` with a 5-second outer deadline and reports `Working(ms)`
+  or `Dead(reason)`; cancellation is an `AtomicBool` that
   stops scheduling new probes and lets in-flight probes finish. The probe is identical to a
   disconnected Profiles row: build the real outbound connector, complete the proxy handshake,
   then time one `generate_204` request over that stream. A failed handshake or HTTP check is
@@ -1874,7 +1912,10 @@ included in the app's memory accounting.
 | First frame after launch | under 1.5 s from process start on SSD |
 | Idle UI, engine stopped | under 1% of one CPU core; no scheduled redraws |
 | Active UI, stats visible | under 3% of one CPU core at 20 Hz on Home, 4 Hz elsewhere |
-| App RSS, idle | under 120 MiB |
+| App RSS, window open | 55-80 MiB |
+| App RSS, hidden in tray | 15-25 MiB after the immediate trim |
+| Tokio footprint | 2 workers, 16 blocking threads, 1 MiB stacks per runtime |
+| Relay buffers | 16 KiB per direction per connection |
 | UI frame work | under 8 ms typical; never block on I/O |
 | Proxy CPU overhead | under 10% of one core at 100 Mbps loopback relay |
 | Log memory | bounded by the 1,000-entry ring and capped message sizes |

@@ -78,7 +78,7 @@ fn default_card(ui: &mut Ui, state: &mut AppState) -> bool {
                 let selected = state.settings.default_route_action == action;
                 let response = strategy_button(ui, action, selected);
                 if response.clicked() && !selected {
-                    state.settings.default_route_action = action;
+                    state.set_default_route_action(action);
                     changed = true;
                 }
             }

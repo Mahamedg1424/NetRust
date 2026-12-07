@@ -25,9 +25,9 @@ use netrust_core::core::xray_engine::{
 };
 use netrust_core::install_socket_protector;
 use netrust_core::models::{
-    ConnectionMode, DEFAULT_TUN_DNS, DEFAULT_TUN_DNS_SECONDARY, LanCredentials, LogLevel,
-    MAX_ROUTING_RULES, MIN_LOCAL_PORT, NetworkOptions, Profile, RouteAction, RoutingPolicy,
-    RoutingRule, validate_rule_pattern,
+    CompiledRoutingPolicy, ConnectionMode, DEFAULT_TUN_DNS, DEFAULT_TUN_DNS_SECONDARY,
+    LanCredentials, LogLevel, MAX_ROUTING_RULES, MIN_LOCAL_PORT, NetworkOptions, Profile,
+    RouteAction, RoutingPolicy, RoutingRule, validate_rule_pattern,
 };
 use netrust_core::parser;
 use tokio::runtime::Runtime;
@@ -642,6 +642,8 @@ impl NetRustEngine {
         }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
+            .max_blocking_threads(16)
+            .thread_stack_size(1024 * 1024)
             .enable_all()
             .build()
             .map_err(|error| FfiError::Engine {
@@ -741,7 +743,8 @@ impl NetRustEngine {
             block_ipv6_in_tun: ipv6_leak_block,
             block_quic: block_quic_udp,
         };
-        if !engine.connect(profile, ConnectionMode::Proxy, network, routing, None) {
+        let routing_plan = Arc::new(CompiledRoutingPolicy::compile(&routing));
+        if !engine.connect(profile, ConnectionMode::Proxy, network, routing_plan, None) {
             engine.shutdown();
             if slipstream_label.is_some() {
                 self.host.on_log(
@@ -807,6 +810,8 @@ impl NetRustEngine {
         });
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .max_blocking_threads(16)
+            .thread_stack_size(1024 * 1024)
             .enable_all()
             .build()
         {

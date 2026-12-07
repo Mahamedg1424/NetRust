@@ -93,6 +93,10 @@ const RAIL_ITEM_GAP: f32 = 3.0;
 const SYSTEM_PROXY_RESTORE_RETRY: Duration = Duration::from_secs(5);
 /// How many frames re-send the restore sequence after a `SHOW_WINDOW` request.
 const RESTORE_NUDGE_FRAMES: u8 = 4;
+/// Wait after a successful connection before trimming temporary setup pages.
+const CONNECT_TRIM_DELAY: Duration = Duration::from_secs(3);
+/// Working-set trim cadence while the window sits in the system tray.
+const HIDDEN_TRIM_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The eframe application. All durable widget state lives in [`AppState`].
 pub struct NetrustApp {
@@ -108,8 +112,13 @@ pub struct NetrustApp {
     /// Set when the tray asked for a real quit; allows the close request.
     quit_requested: bool,
     /// True while the window is hidden (Windows) or minimized (Linux) by the
-    /// close-to-tray behaviour.
-    window_hidden: bool,
+    /// close-to-tray behaviour. Frames stop scheduling repaints in this state;
+    /// only the periodic working-set trim wakes the UI.
+    hidden_in_tray: bool,
+    /// When the next hidden-window working-set trim is due.
+    hidden_trim_at: Option<Instant>,
+    /// One-shot trim scheduled a few seconds after a connection establishes.
+    connected_trim_at: Option<Instant>,
     /// Remaining frames that re-send the restore sequence. Some Wayland
     /// compositors drop an un-minimize request while they are still
     /// re-configuring the surface, so the sequence is repeated briefly.
@@ -258,7 +267,9 @@ impl NetrustApp {
             instance,
             tray,
             quit_requested: false,
-            window_hidden: false,
+            hidden_in_tray: false,
+            hidden_trim_at: None,
+            connected_trim_at: None,
             restore_nudge_frames: 0,
             last_page: initial_page,
             bulk_tools: tools::BulkToolsUi::default(),
@@ -282,7 +293,14 @@ impl NetrustApp {
     fn apply_tray_action(&mut self, action: tray::TrayAction, ctx: &egui::Context) {
         match action {
             tray::TrayAction::ShowWindow => self.show_window(ctx),
-            tray::TrayAction::ToggleConnection => self.state.toggle_connection(),
+            tray::TrayAction::ToggleConnection => {
+                self.state.toggle_connection();
+                if self.hidden_in_tray {
+                    // Wake once after the handshake so the post-connect trim
+                    // can run without resuming the foreground repaint loop.
+                    self.hidden_trim_at = Some(Instant::now() + CONNECT_TRIM_DELAY);
+                }
+            }
             tray::TrayAction::SetProxyMode => {
                 self.state.set_mode(crate::models::ConnectionMode::Proxy);
                 persist_settings(&mut self.state);
@@ -296,7 +314,8 @@ impl NetrustApp {
                 // route, or desktop proxy outlives the process.
                 self.state.stop_connection();
                 self.quit_requested = true;
-                self.window_hidden = false;
+                self.hidden_in_tray = false;
+                self.hidden_trim_at = None;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
@@ -325,8 +344,7 @@ impl NetrustApp {
         );
         if action == CloseAction::HideToTray {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            Self::hide_to_tray(ctx);
-            self.window_hidden = true;
+            self.hide_to_tray(ctx);
         }
     }
 
@@ -340,8 +358,12 @@ impl NetrustApp {
     /// drop the first request while re-configuring the surface.
     fn show_window(&mut self, ctx: &egui::Context) {
         Self::send_restore_commands(ctx);
-        self.window_hidden = false;
+        self.hidden_in_tray = false;
+        self.hidden_trim_at = None;
         self.restore_nudge_frames = RESTORE_NUDGE_FRAMES;
+        // Textures and chart/log capacities were released on hide. Pages load
+        // the images they need on the next frame; the repaint below makes that
+        // frame happen immediately.
         ctx.request_repaint();
     }
 
@@ -382,11 +404,59 @@ impl NetrustApp {
     /// Wayland compositors ignore `Visible(false)` for a mapped surface, so the
     /// window would stay on screen after clicking `X`; minimizing is the
     /// supported primitive there. Windows hides it from the taskbar instead.
-    fn hide_to_tray(ctx: &egui::Context) {
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
         #[cfg(target_os = "linux")]
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         #[cfg(not(target_os = "linux"))]
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        self.hidden_in_tray = true;
+        self.connected_trim_at = None;
+        self.hidden_trim_at = Some(Instant::now() + HIDDEN_TRIM_INTERVAL);
+        // Drop GPU-side image caches and the cached brand handle. The next
+        // visible frame rehydrates only the textures the current page uses.
+        ctx.forget_all_images();
+        icon::drop_brand_texture(ctx);
+        // Release capacities in the log ring, search boxes, bulk tester, and
+        // chart so a long session does not keep its peak UI heap while hidden.
+        self.state.shrink_ui_buffers();
+        self.bulk_tools.shrink_buffers();
+        // Hand the now-unreferenced pages back to the OS immediately.
+        crate::memory::trim_process_working_set();
+    }
+
+    /// Schedule the only wake-up a hidden window is allowed: a working-set
+    /// trim every HIDDEN_TRIM_INTERVAL, or the pending post-connect trim.
+    fn schedule_hidden_wake(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let mut wake = self.hidden_trim_at.unwrap_or(now + HIDDEN_TRIM_INTERVAL);
+        if wake <= now {
+            crate::memory::trim_process_working_set();
+            wake = now + HIDDEN_TRIM_INTERVAL;
+            self.hidden_trim_at = Some(wake);
+        }
+        if let Some(at) = self.connected_trim_at {
+            if at <= now {
+                crate::memory::trim_process_working_set();
+                self.connected_trim_at = None;
+            } else {
+                wake = wake.min(at);
+            }
+        }
+        ctx.request_repaint_after(wake.saturating_duration_since(now));
+    }
+
+    /// Trim temporary allocations a few seconds after a route comes up.
+    fn schedule_connected_trim(&mut self, ctx: &egui::Context) {
+        let Some(at) = self.connected_trim_at else {
+            return;
+        };
+        let now = Instant::now();
+        if at <= now {
+            crate::memory::trim_process_working_set();
+            self.connected_trim_at = None;
+        } else {
+            ctx.request_repaint_after(at.saturating_duration_since(now));
+        }
     }
 
     fn consume_clipboard_paste(&mut self, ctx: &egui::Context) {
@@ -422,8 +492,16 @@ impl NetrustApp {
                 EngineEvent::Connected => {
                     self.state.mark_connected();
                     self.state.notify(ToastKind::Success, "Tunnel connected");
+                    self.connected_trim_at = Some(Instant::now() + CONNECT_TRIM_DELAY);
                 }
-                EngineEvent::Disconnected => self.state.mark_disconnected(),
+                EngineEvent::Disconnected => {
+                    self.state.mark_disconnected();
+                    self.state.shrink_log_buffers();
+                    self.connected_trim_at = None;
+                    // TLS and routing setup pages are dead once the route is
+                    // gone; return them before the next foreground frame.
+                    crate::memory::trim_process_working_set();
+                }
                 EngineEvent::SudoAuthFailed => {
                     self.state.handle_sudo_auth_failed();
                     persist_settings_quiet(&mut self.state);
@@ -463,7 +541,9 @@ impl NetrustApp {
                 }
             }
         }
-        ctx.request_repaint();
+        if !self.hidden_in_tray {
+            ctx.request_repaint();
+        }
     }
 
     fn dispatch_pending(&mut self) {
@@ -481,7 +561,7 @@ impl NetrustApp {
                 request.profile,
                 request.mode,
                 request.network,
-                request.routing,
+                request.routing_plan,
                 request.sudo_password,
             )
         {
@@ -755,6 +835,19 @@ impl eframe::App for NetrustApp {
         for action in self.tray.drain() {
             self.apply_tray_action(action, &ctx);
         }
+        if self.hidden_in_tray {
+            // Tray actions can queue a connect/disconnect or change the proxy
+            // mode; flush them before returning to the 30 s timer.
+            self.dispatch_pending();
+            self.sync_system_proxy();
+            self.sync_tray(&ctx);
+            // The window is off-screen: do not build any UI, animate, or poll.
+            // One timer drives the periodic working-set trim. A drained log
+            // burst must not keep its peak capacity until the next restore.
+            self.state.shrink_log_buffers();
+            self.schedule_hidden_wake(&ctx);
+            return;
+        }
         self.sync_tray(&ctx);
 
         let rail_status = nav_rail(ui, &mut self.state);
@@ -833,11 +926,7 @@ impl eframe::App for NetrustApp {
             // frame while the tunnel is idle.
             ctx.request_repaint_after(retry_at.saturating_duration_since(Instant::now()));
         }
-        if self.window_hidden {
-            // A hidden window still has to drain tray actions and keep the
-            // tooltip current; half a second is cheap and imperceptible.
-            ctx.request_repaint_after(Duration::from_millis(500));
-        }
+        self.schedule_connected_trim(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

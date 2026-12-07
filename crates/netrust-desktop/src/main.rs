@@ -17,6 +17,7 @@
 //! itself through sudo with `--tun-worker`; that process creates the TUN
 //! bridge, reports readiness on stdout, and waits for a STOP line on stdin.
 
+mod memory;
 mod ui;
 
 // The desktop shell consumes the engine library; these re-exports keep the
@@ -158,6 +159,8 @@ fn main() -> eframe::Result<()> {
 fn run_tun_worker(options: crate::core::tun_mode::WorkerOptions) -> eframe::Result<()> {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
+        .max_blocking_threads(16)
+        .thread_stack_size(1024 * 1024)
         .enable_all()
         .build()
     {

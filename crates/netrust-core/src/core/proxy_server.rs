@@ -34,7 +34,10 @@ use crate::core::xray_engine::{
 use crate::models::LogLevel;
 
 const MAX_CONNECTIONS: usize = 256;
-const RELAY_BUFFER: usize = 64 * 1024;
+/// Per-direction copy buffer. 16 KiB keeps the common case fast while a few
+/// dozen concurrent relays stay inside a couple of megabytes instead of the
+/// 6-12 MiB a pair of 64 KiB buffers per connection would reserve.
+const RELAY_BUFFER: usize = 16 * 1024;
 const CONNECT_WAIT: Duration = Duration::from_secs(25);
 const CLIENT_HEAD_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_HTTP_HEAD: usize = 16 * 1024;
@@ -2931,7 +2934,7 @@ mod tests {
                 address: Ipv4Addr::new(198, 18, 0, 1),
                 upstream: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 upstream_secondary: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                policy,
+                policy: Arc::new(crate::models::CompiledRoutingPolicy::compile(&policy)),
                 cache: Arc::new(crate::core::dns_cache::DnsCache::new(8)),
             }),
             sniff_domains: false,

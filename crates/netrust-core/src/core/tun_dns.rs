@@ -27,7 +27,7 @@ use tokio::time::timeout;
 
 use crate::core::dns_cache::DnsCache;
 use crate::core::xray_engine::{BoxedStream, ConnectError, EventSender, OutboundConnector, Target};
-use crate::models::{LogLevel, RouteAction, RoutingPolicy};
+use crate::models::{CompiledRoutingPolicy, LogLevel, RouteAction};
 
 /// UDP/TCP port every forwarded DNS message uses.
 pub const DNS_PORT: u16 = 53;
@@ -54,8 +54,8 @@ pub struct DnsIntercept {
     pub upstream: IpAddr,
     /// Fallback resolver tried when the primary connection or exchange fails.
     pub upstream_secondary: IpAddr,
-    /// Snapshot of the rules that decide which records are suppressed.
-    pub policy: RoutingPolicy,
+    /// Pre-parsed rules that decide which records are suppressed.
+    pub policy: Arc<CompiledRoutingPolicy>,
     /// Bounded TTL cache shared by every DNS connection of this session.
     pub cache: Arc<DnsCache>,
 }
@@ -218,7 +218,7 @@ pub(crate) async fn serve_stream(
                     "Answered {} {} with an empty NOERROR ({}).",
                     question.name,
                     record_label(question.query_type),
-                    rule_label(&intercept.policy, index)
+                    intercept.policy.rule_label(index)
                 ),
             );
             write_frame(stream, &response).await?;
@@ -392,13 +392,6 @@ fn record_label(query_type: u16) -> &'static str {
     }
 }
 
-fn rule_label(policy: &RoutingPolicy, index: Option<usize>) -> String {
-    match index.and_then(|index| policy.rules.get(index)) {
-        Some(rule) => format!("rule \"{}\"", rule.name),
-        None => format!("the default {} policy", policy.default_action.label()),
-    }
-}
-
 fn note(events: &EventSender, level: LogLevel, message: String) {
     let _ = events.send(crate::core::xray_engine::EngineEvent::Log {
         level,
@@ -410,7 +403,7 @@ fn note(events: &EventSender, level: LogLevel, message: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{RoutingRule, RuleMatchType};
+    use crate::models::{RoutingPolicy, RoutingRule, RuleMatchType};
     use async_trait::async_trait;
 
     /// Build a query with one question, optionally with another record type.

@@ -3129,6 +3129,7 @@ fn spawn_upstream_worker(
                         return;
                     }
                     let runtime = match tokio::runtime::Builder::new_current_thread()
+                        .max_blocking_threads(16)
                         .enable_all()
                         .build()
                     {
@@ -3820,11 +3821,13 @@ impl SlipstreamSshConnector {
                     continue;
                 };
                 tokio::spawn(async move {
+                    // Match the mixed listener: 16 KiB per direction keeps a
+                    // busy SSH bridge inside the same per-stream budget.
                     let _ = tokio::io::copy_bidirectional_with_sizes(
                         &mut socket,
                         &mut tunnel,
-                        64 * 1024,
-                        64 * 1024,
+                        16 * 1024,
+                        16 * 1024,
                     )
                     .await;
                 });

@@ -468,6 +468,8 @@ pub fn spawn_bulk_test(
             let runtime = match tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .thread_name("netrust-bulk-probe")
+                .max_blocking_threads(16)
+                .thread_stack_size(1024 * 1024)
                 .enable_all()
                 .build()
             {

@@ -621,6 +621,26 @@ impl Default for BulkToolsUi {
 }
 
 impl BulkToolsUi {
+    /// Release capacity held by the bulk-test buffers while the window is
+    /// hidden. Rows and text stay available for a later restore.
+    pub(crate) fn shrink_buffers(&mut self) {
+        self.input.shrink_to_fit();
+        self.group.shrink_to_fit();
+        self.entries.shrink_to_fit();
+        for entry in &mut self.entries {
+            entry.uri.shrink_to_fit();
+            entry.country_code.shrink_to_fit();
+            entry.country.shrink_to_fit();
+        }
+        self.errors.shrink_to_fit();
+        for error in &mut self.errors {
+            error.shrink_to_fit();
+        }
+        if let Some(status) = self.status.as_mut() {
+            status.shrink_to_fit();
+        }
+    }
+
     fn parse(&mut self) {
         if self.testing {
             return;

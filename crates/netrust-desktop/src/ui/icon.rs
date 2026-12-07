@@ -148,15 +148,29 @@ fn over(pixel: &mut [u8], color: [u8; 3], coverage: f32) {
 /// Load and cache the sidebar brand texture in the egui context.
 pub fn brand_texture(ctx: &egui::Context) -> TextureHandle {
     let id = egui::Id::unique("netrust_brand_texture");
-    if let Some(handle) = ctx.data(|data| data.get_temp::<TextureHandle>(id)) {
+    if let Some(handle) = ctx
+        .data(|data| data.get_temp::<Option<TextureHandle>>(id))
+        .flatten()
+    {
         return handle;
     }
     let size = BRAND_TEXTURE_SIZE;
     let image =
         egui::ColorImage::from_rgba_unmultiplied([size as usize, size as usize], &rgba(size));
     let handle = ctx.load_texture("netrust-brand", image, TextureOptions::LINEAR);
-    ctx.data_mut(|data| data.insert_temp(id, handle.clone()));
+    ctx.data_mut(|data| data.insert_temp(id, Some(handle.clone())));
     handle
+}
+
+/// Release the cached brand texture while the window is in the tray.
+///
+/// The next visible frame calls [`brand_texture`] again, which reloads the
+/// embedded bitmap from the already-decoded RGBA buffer.
+pub fn drop_brand_texture(ctx: &egui::Context) {
+    let id = egui::Id::unique("netrust_brand_texture");
+    ctx.data_mut(|data| {
+        let _ = data.remove_temp::<Option<TextureHandle>>(id);
+    });
 }
 
 #[cfg(test)]

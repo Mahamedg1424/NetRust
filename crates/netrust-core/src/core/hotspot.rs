@@ -145,6 +145,8 @@ pub fn start(
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("netrust-hotspot")
+        .max_blocking_threads(16)
+        .thread_stack_size(1024 * 1024)
         .enable_all()
         .build()
         .map_err(|error| format!("failed to create the hotspot runtime: {error}"))?;

@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -422,8 +423,10 @@ pub struct ConnectionRequest {
     pub mode: ConnectionMode,
     pub network: NetworkOptions,
     /// Routing rules captured when the attempt was queued, so editing the list
-    /// while connected cannot change the policy of a live tunnel.
-    pub routing: RoutingPolicy,
+    /// while connected cannot change the policy of a live tunnel. The plan is
+    /// pre-parsed and shared with the engine route; cloning the request or
+    /// queueing it behind another retry only bumps an `Arc`.
+    pub routing_plan: Arc<CompiledRoutingPolicy>,
     pub sudo_password: Option<String>,
 }
 
@@ -434,7 +437,7 @@ impl std::fmt::Debug for ConnectionRequest {
             .field("profile", &self.profile.name)
             .field("mode", &self.mode)
             .field("network", &self.network)
-            .field("routing", &self.routing.rules.len())
+            .field("routing", &self.routing_plan.rule_count())
             .field(
                 "sudo_password",
                 &self.sudo_password.as_ref().map(|_| Redacted),
@@ -1081,6 +1084,156 @@ impl RoutingPolicy {
         match self.rule_for(host) {
             Some((index, rule)) => (rule.action, Some(index)),
             None => (self.default_action, None),
+        }
+    }
+}
+
+/// One rule with its match pattern parsed once for repeated destination checks.
+#[derive(Clone, Debug)]
+struct CompiledRouteRule {
+    name: String,
+    action: RouteAction,
+    enabled: bool,
+    matcher: Option<CompiledRouteMatcher>,
+}
+
+#[derive(Clone, Debug)]
+enum CompiledRouteMatcher {
+    DomainSuffix(String),
+    DomainExact(String),
+    DomainKeyword(String),
+    IpCidr(IpAddr, u8),
+}
+
+/// Snapshot of a routing policy with every pattern pre-parsed.
+///
+/// The engine keeps one of these per route behind an `Arc`; connections only
+/// run comparisons and IP prefix checks, never rule-vector clones or CIDR
+/// parsing. Rebuilding the plan is the invalidation point when the user edits
+/// the routing rules or starts a new connection.
+#[derive(Clone, Debug, Default)]
+pub struct CompiledRoutingPolicy {
+    pub default_action: RouteAction,
+    rules: Vec<CompiledRouteRule>,
+}
+
+impl CompiledRoutingPolicy {
+    /// Compile every rule. Disabled or invalid rules stay in place so the
+    /// index returned by [`Self::action_for`] still identifies the saved rule.
+    pub fn compile(policy: &RoutingPolicy) -> Self {
+        let rules = policy
+            .rules
+            .iter()
+            .map(|rule| {
+                let matcher = if rule.enabled {
+                    compile_route_matcher(rule.match_type, &rule.pattern)
+                } else {
+                    None
+                };
+                CompiledRouteRule {
+                    name: rule.name.clone(),
+                    action: rule.action,
+                    enabled: rule.enabled,
+                    matcher,
+                }
+            })
+            .collect();
+        Self {
+            default_action: policy.default_action,
+            rules,
+        }
+    }
+
+    /// True when no enabled rule can change the default tunnel path.
+    pub fn is_passthrough(&self) -> bool {
+        self.default_action == RouteAction::ProxyAuto && !self.rules.iter().any(|rule| rule.enabled)
+    }
+
+    /// Number of rules retained from the source policy, for diagnostics.
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
+    }
+
+    /// Number of enabled rules, for diagnostics.
+    pub fn enabled_rule_count(&self) -> usize {
+        self.rules.iter().filter(|rule| rule.enabled).count()
+    }
+
+    /// True when any enabled rule dials directly, so UDP support must be
+    /// advertised even when the wrapped tunnel is TCP-only.
+    pub fn has_direct_rule(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.enabled && rule.action == RouteAction::Direct)
+    }
+
+    /// Human-readable rule name for a decision index.
+    pub fn rule_label(&self, index: Option<usize>) -> String {
+        match index.and_then(|index| self.rules.get(index)) {
+            Some(rule) => format!("rule \"{}\"", rule.name),
+            None => format!("the default {} policy", self.default_action.label()),
+        }
+    }
+
+    /// First enabled match, else the default action.
+    pub fn action_for(&self, host: &str) -> (RouteAction, Option<usize>) {
+        let host = trim_fqdn_dot(host.trim());
+        if host.is_empty() {
+            return (self.default_action, None);
+        }
+        for (index, rule) in self.rules.iter().enumerate() {
+            if rule.enabled
+                && rule
+                    .matcher
+                    .as_ref()
+                    .is_some_and(|matcher| matcher.matches(host))
+            {
+                return (rule.action, Some(index));
+            }
+        }
+        (self.default_action, None)
+    }
+}
+
+impl CompiledRouteMatcher {
+    fn matches(&self, host: &str) -> bool {
+        match self {
+            Self::DomainSuffix(suffix) => domain_suffix_matches(host, suffix),
+            Self::DomainExact(pattern) => host.eq_ignore_ascii_case(pattern),
+            Self::DomainKeyword(pattern) => contains_ascii_case_insensitive(host, pattern),
+            Self::IpCidr(prefix, bits) => host
+                .parse::<IpAddr>()
+                .is_ok_and(|address| ip_in_prefix(*prefix, *bits, address)),
+        }
+    }
+}
+
+fn compile_route_matcher(match_type: RuleMatchType, pattern: &str) -> Option<CompiledRouteMatcher> {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return None;
+    }
+    match match_type {
+        RuleMatchType::DomainSuffix => {
+            let suffix = pattern
+                .strip_prefix("*.")
+                .or_else(|| pattern.strip_prefix('.'))
+                .unwrap_or(pattern);
+            let suffix = trim_fqdn_dot(suffix);
+            if suffix.is_empty() {
+                None
+            } else {
+                Some(CompiledRouteMatcher::DomainSuffix(String::from(suffix)))
+            }
+        }
+        RuleMatchType::DomainExact => Some(CompiledRouteMatcher::DomainExact(String::from(
+            trim_fqdn_dot(pattern),
+        ))),
+        RuleMatchType::DomainKeyword => {
+            Some(CompiledRouteMatcher::DomainKeyword(String::from(pattern)))
+        }
+        RuleMatchType::IpCidr => {
+            parse_ip_cidr(pattern).map(|(prefix, bits)| CompiledRouteMatcher::IpCidr(prefix, bits))
         }
     }
 }
@@ -2009,6 +2162,11 @@ pub struct AppState {
     running_allow_lan: bool,
     last_traffic_at: Option<Instant>,
     traffic_history_at: Option<Instant>,
+    /// Bumped whenever the saved routing policy changes. The compiled plan is
+    /// rebuilt only when this revision differs.
+    routing_revision: u64,
+    /// Cached pre-parsed routing plan shared with the queued connection.
+    routing_plan: Option<(u64, Arc<CompiledRoutingPolicy>)>,
 }
 
 /// Case-insensitive ASCII substring test that never allocates.
@@ -2086,6 +2244,8 @@ impl AppState {
             running_allow_lan: false,
             last_traffic_at: None,
             traffic_history_at: None,
+            routing_revision: 0,
+            routing_plan: None,
         };
         state.push_log(
             LogLevel::Info,
@@ -2223,6 +2383,75 @@ impl AppState {
         Ok(())
     }
 
+    /// Invalidate the compiled routing plan after any saved-rule change.
+    fn bump_routing_revision(&mut self) {
+        self.routing_revision = self.routing_revision.wrapping_add(1);
+        // Drop the stale snapshot now; the next connection rebuilds it from
+        // the edited list.
+        self.routing_plan = None;
+    }
+
+    /// Return the cached compiled plan, rebuilding it only after a routing
+    /// edit. The plan is `Arc`-shared with the live route, so connections do
+    /// not clone the rule vector or re-parse CIDRs.
+    pub fn compiled_routing(&mut self) -> Arc<CompiledRoutingPolicy> {
+        if let Some((revision, plan)) = &self.routing_plan
+            && *revision == self.routing_revision
+        {
+            return Arc::clone(plan);
+        }
+        // Compile only after an edit; the hot path above returns the shared
+        // plan without cloning the saved rule vector.
+        let policy = RoutingPolicy::from_settings(&self.settings);
+        let plan = Arc::new(CompiledRoutingPolicy::compile(&policy));
+        self.routing_plan = Some((self.routing_revision, Arc::clone(&plan)));
+        plan
+    }
+
+    /// Change the unmatched-destination action and invalidate the plan cache.
+    pub fn set_default_route_action(&mut self, action: RouteAction) {
+        if self.settings.default_route_action != action {
+            self.settings.default_route_action = action;
+            self.bump_routing_revision();
+        }
+    }
+
+    /// Release the log ring's peak capacity after a session ends.
+    ///
+    /// Entries keep their contents; only spare buckets and over-allocated
+    /// strings are returned, so a burst that filled the 1,000-line ring does
+    /// not stay resident for the rest of the process lifetime.
+    pub fn shrink_log_buffers(&mut self) {
+        self.logs.shrink_to_fit();
+        for entry in &mut self.logs {
+            entry.time.shrink_to_fit();
+            entry.target.shrink_to_fit();
+            entry.message.shrink_to_fit();
+        }
+    }
+
+    /// Shrink UI-only buffers after the window leaves the screen.
+    ///
+    /// Capacities, not contents, are released: the log ring, traffic chart,
+    /// search boxes, bulk-import form, and password draft reopen with the same
+    /// data and a fresh allocation only when they grow again.
+    pub fn shrink_ui_buffers(&mut self) {
+        self.shrink_log_buffers();
+        self.traffic_history.shrink_to_fit();
+        self.log_search.shrink_to_fit();
+        self.profile_search.shrink_to_fit();
+        self.sudo_password_draft.shrink_to_fit();
+        self.import.text.shrink_to_fit();
+        self.import.group.shrink_to_fit();
+        self.import.errors.shrink_to_fit();
+        for error in &mut self.import.errors {
+            error.shrink_to_fit();
+        }
+        if let Some(summary) = self.import.summary.as_mut() {
+            summary.shrink_to_fit();
+        }
+    }
+
     /// Next free routing rule id.
     pub fn next_routing_rule_id(&self) -> u64 {
         self.settings
@@ -2245,6 +2474,7 @@ impl AppState {
             Some(existing) => *existing = rule,
             None => self.settings.routing_rules.push(rule),
         }
+        self.bump_routing_revision();
     }
 
     /// Remove one rule and return it so the caller can name it in a toast.
@@ -2255,6 +2485,7 @@ impl AppState {
             .iter()
             .position(|rule| rule.id == id)?;
         let rule = self.settings.routing_rules.remove(index);
+        self.bump_routing_revision();
         self.push_log(
             LogLevel::Info,
             "ROUTING",
@@ -2273,17 +2504,23 @@ impl AppState {
             return;
         }
         self.settings.routing_rules.swap(index, target as usize);
+        self.bump_routing_revision();
     }
 
     /// Toggle one rule without opening the editor.
     pub fn set_routing_rule_enabled(&mut self, id: u64, enabled: bool) {
-        if let Some(rule) = self
+        let changed = self
             .settings
             .routing_rules
             .iter_mut()
             .find(|rule| rule.id == id)
-        {
-            rule.enabled = enabled;
+            .is_some_and(|rule| {
+                let changed = rule.enabled != enabled;
+                rule.enabled = enabled;
+                changed
+            });
+        if changed {
+            self.bump_routing_revision();
         }
     }
 
@@ -2307,6 +2544,7 @@ impl AppState {
         let added = rules.len();
         self.settings.routing_rules.extend(rules);
         self.settings.normalize_routing_rules();
+        self.bump_routing_revision();
         self.notify(ToastKind::Success, format!("{label}: {added} rules"));
         self.push_log(
             LogLevel::Info,
@@ -2425,6 +2663,7 @@ impl AppState {
         // Reopen in the routing mode used during the last session.
         self.mode = settings.connection_mode;
         self.settings = settings;
+        self.bump_routing_revision();
     }
 
     /// The saved password, only while the save toggle is enabled.
@@ -2726,11 +2965,12 @@ impl AppState {
         if self.status != ConnectionStatus::Disconnected {
             return;
         }
+        let routing_plan = self.compiled_routing();
         let mut request = ConnectionRequest {
             profile,
             mode: self.mode,
             network: NetworkOptions::from_settings(&self.settings),
-            routing: RoutingPolicy::from_settings(&self.settings),
+            routing_plan,
             sudo_password: None,
         };
         if request.mode == ConnectionMode::Tun && crate::core::tun_mode::sudo_required() {
@@ -4777,6 +5017,38 @@ mod tests {
         assert!(state.remove_routing_rule(first).is_some());
         assert_eq!(state.settings.routing_rules.len(), 5);
         assert!(state.remove_routing_rule(first).is_none());
+    }
+
+    #[test]
+    fn compiled_routing_is_cached_and_refreshes_after_an_edit() {
+        let mut state = AppState::new();
+        state.apply_google_gemini_preset();
+        let policy = RoutingPolicy::from_settings(&state.settings);
+        let first = state.compiled_routing();
+        for host in ["gemini.google.com", "example.org", "203.0.113.7"] {
+            assert_eq!(
+                first.action_for(host),
+                policy.action_for(host),
+                "compiled plan disagrees for {host}"
+            );
+        }
+        let cached = state.compiled_routing();
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &cached),
+            "an unchanged policy must reuse the cached plan"
+        );
+
+        state.set_default_route_action(RouteAction::Block);
+        let refreshed = state.compiled_routing();
+        assert!(
+            !std::sync::Arc::ptr_eq(&first, &refreshed),
+            "editing the default action must invalidate the plan"
+        );
+        assert_eq!(refreshed.default_action, RouteAction::Block);
+        assert_eq!(
+            refreshed.action_for("example.org"),
+            (RouteAction::Block, None)
+        );
     }
 
     #[test]
