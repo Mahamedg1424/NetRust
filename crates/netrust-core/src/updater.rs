@@ -273,7 +273,9 @@ pub fn download_verified_update_with_progress(
 
     let result = (|| -> Result<(), String> {
         loop {
-            let read = body.read(&mut buffer)?;
+            let read = body
+                .read(&mut buffer)
+                .map_err(|err| format!("Failed reading update stream: {err}"))?;
             if read == 0 {
                 break;
             }

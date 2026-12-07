@@ -276,6 +276,11 @@ fn worker(commands: Receiver<Command>, events: Sender<Event>) {
     }
 }
 
+/// Remove the old/new images left behind by a previous self-update.
+pub fn cleanup_previous_update() -> Result<(), String> {
+    updater::cleanup_previous_update()
+}
+
 #[cfg(windows)]
 fn extract_desktop_executable(archive: &Path, directory: &Path) -> Result<PathBuf, String> {
     use std::os::windows::process::CommandExt;
