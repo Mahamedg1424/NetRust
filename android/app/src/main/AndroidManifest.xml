@@ -8,8 +8,11 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
-    <!-- Shizuku forwards binder transactions from its shell-UID process. -->
+    <!-- Shizuku forwards binder transactions from its shell-UID process.
+         API_V23 is the current permission used by Shizuku, Nightzuku, Sui,
+         and compatible forks; the legacy API permission stays for old builds. -->
     <uses-permission android:name="moe.shizuku.manager.permission.API" />
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
     <!-- Android 11+ package visibility for the bypass picker and Shizuku. -->
     <queries>
@@ -18,6 +21,11 @@
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
         <package android:name="moe.shizuku.privileged.api" />
+        <!-- Lets Android 11+ expose Nightzuku, Sui, and forks without
+             hardcoding their package names. -->
+        <intent>
+            <action android:name="moe.shizuku.manager.intent.action.REQUEST_BINDER" />
+        </intent>
     </queries>
 
     <application

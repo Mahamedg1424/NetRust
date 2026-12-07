@@ -67,8 +67,9 @@ object ShizukuHotspotManager {
      * and [secondaryDns] are the Settings resolvers; tun2proxy forwards
      * intercepted DNS-over-TCP to the primary and records the secondary.
      *
-     * Throws [IllegalStateException] with a user-readable reason when Shizuku
-     * is unavailable or the platform rejects the test network.
+     * Throws [IllegalStateException] with a user-readable reason when the
+     * Shizuku-compatible manager (Shizuku, Nightzuku, Sui, or a fork) is
+     * unavailable or the platform rejects the test network.
      */
     fun start(context: Context, socksPort: Int, primaryDns: String, secondaryDns: String) {
         synchronized(lock) {
@@ -77,12 +78,12 @@ object ShizukuHotspotManager {
                 "Shizuku hotspot requires Android 11 or newer"
             }
             check(Shizuku.pingBinder()) {
-                "Shizuku service is stopped. Start Shizuku, then try again."
+                "Shizuku / Nightzuku service is stopped. Start it, then try again."
             }
             check(
                 Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED,
             ) {
-                "Shizuku permission is required for the hotspot bridge."
+                "Shizuku / Nightzuku permission is required for the hotspot bridge."
             }
 
             val app = context.applicationContext

@@ -528,10 +528,17 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `127.0.0.1` and `0.0.0.0:<lan_port>` without a manual reconnect. The card renders detected
   Wi-Fi/hotspot IPv4 addresses with a
   one-tap `Copy IP:Port`; DNS preset chips (Cloudflare, Google, Quad9, AdGuard, Gcore)
-  save immediately and default to `1.1.1.1` / `1.0.0.1`. The Shizuku card shows one
-  live status - `Requires Android 11+`, `Shizuku Not Installed`, `Shizuku Service
-  Stopped`, `Permission Required`, or `Authorized (Ready)`. Turning it on with missing
-  permission keeps the switch off and calls `Shizuku.requestPermission(4001)`; a grant
+  save immediately and default to `1.1.1.1` / `1.0.0.1`. The Shizuku card is
+  binder-first: `Shizuku.pingBinder()` alone decides that a manager is installed and
+  running, so Shizuku, Nightzuku, Sui, and compatible forks work without a package-name
+  gate. The card shows one live status - `Requires Android 11+`, `Shizuku / Nightzuku
+  Service Stopped (Start Shizuku/Nightzuku first)`, `Permission Required`, or
+  `Shizuku / Nightzuku Ready`. While the binder is down, PackageManager discovery follows
+  the `REQUEST_BINDER` action and the `API_V23` permission instead of one hardcoded
+  package; `Open Manager` opens the discovered manager, `Re-check` repeats detection,
+  and `Get Shizuku` appears only when no compatible manager is visible. Turning it on
+  with missing permission keeps the switch off and calls
+  `Shizuku.requestPermission(4001)`; a grant
   persists the flag and starts the bridge immediately while connected, and a denial leaves
   the switch off with a `Grant Shizuku Permission` retry. Binder-received, binder-dead, and
   permission-result listeners are registered while Settings is composed and removed in
@@ -1541,11 +1548,21 @@ through the active VPN without root:
 
 - The app registers Shizuku's provider (`${applicationId}.shizuku`,
   `multiprocess=false`, `exported=true`, `android.permission.INTERACT_ACROSS_USERS_FULL`),
-  the `moe.shizuku.manager.permission.API` permission, and a `<queries>` entry for
-  `moe.shizuku.privileged.api`. Gradle adds `dev.rikka.shizuku:api:13.1.5`,
-  `dev.rikka.shizuku:provider:13.1.5`, and `hiddenapibypass`; the service passes
-  `Landroid/net/` to `HiddenApiBypass.addHiddenApiExemptions` so the reflection blocklist
-  does not hide the test-network classes.
+  the `moe.shizuku.manager.permission.API` and `API_V23` permissions, and a `<queries>`
+  section holding the official `moe.shizuku.privileged.api` package plus the
+  `moe.shizuku.manager.intent.action.REQUEST_BINDER` intent. The intent query exposes
+  Nightzuku, Sui, and forks on Android 11+ without hardcoding their package names. Gradle
+  adds `dev.rikka.shizuku:api:13.1.5`, `dev.rikka.shizuku:provider:13.1.5`, and
+  `hiddenapibypass`; the service passes `Landroid/net/` to
+  `HiddenApiBypass.addHiddenApiExemptions` so the reflection blocklist does not hide the
+  test-network classes.
+- Detection is binder-first and never gates on a package name: a live
+  `Shizuku.pingBinder()` immediately allows `checkSelfPermission()` and
+  `requestPermission()`, so the running manager's own dialog opens. Only while the binder
+  is dead does `findShizukuManagerPackage` query activities, services, content providers,
+  and broadcast receivers for `REQUEST_BINDER`, then installed packages declaring the
+  `API_V23` permission. No manager found still reports `ServiceStopped` with a Re-check
+  action rather than locking the switch; `Get Shizuku` is a fallback, not a requirement.
 - `ShizukuHotspotManager` wraps `ServiceManager.getService("test_network")` in
   `ShizukuBinderWrapper`, casts it through `ITestNetworkManager$Stub.asInterface`, and
   constructs `TestNetworkManager`. It calls

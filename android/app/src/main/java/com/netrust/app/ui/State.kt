@@ -1,6 +1,7 @@
 package com.netrust.app.ui
 
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
@@ -366,29 +367,95 @@ object HotspotStore {
     }
 }
 
-/** Real-time Shizuku availability shown by the hotspot Settings card. */
+/** Real-time Shizuku/Nightzuku availability shown by the hotspot card. */
 enum class ShizukuHotspotStatus {
     RequiresAndroid11,
-    NotInstalled,
     ServiceStopped,
     PermissionRequired,
     Authorized,
 }
 
-fun detectShizukuHotspotStatus(context: Context): ShizukuHotspotStatus {
+/** Binder state plus the manager package visible to this app, when stopped. */
+data class ShizukuHotspotAvailability(
+    val status: ShizukuHotspotStatus,
+    val managerPackage: String?,
+)
+
+/** Action and permission shared by Shizuku, Nightzuku, Sui, and their forks. */
+private const val SHIZUKU_BINDER_ACTION = "moe.shizuku.manager.intent.action.REQUEST_BINDER"
+private const val SHIZUKU_API_PERMISSION = "moe.shizuku.manager.permission.API_V23"
+
+/**
+ * Binder-first availability. A live binder means the service is installed,
+ * running, and ready for a permission check, whatever manager package
+ * delivered it; package visibility is never allowed to hide it.
+ */
+fun detectShizukuHotspotStatus(): ShizukuHotspotStatus {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
         return ShizukuHotspotStatus.RequiresAndroid11
     }
-    val installed = runCatching {
-        context.packageManager.getPackageInfo("moe.shizuku.privileged.api", 0)
-    }.isSuccess
-    if (!installed) return ShizukuHotspotStatus.NotInstalled
     val binderAlive = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
     if (!binderAlive) return ShizukuHotspotStatus.ServiceStopped
     val granted = runCatching {
         Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
     }.getOrDefault(false)
     return if (granted) ShizukuHotspotStatus.Authorized else ShizukuHotspotStatus.PermissionRequired
+}
+
+/**
+ * Find an installed Shizuku-compatible manager without hardcoding a package.
+ *
+ * The binder action catches Shizuku, Nightzuku, Sui, and forks even when an
+ * OEM package-visibility filter hides their names. Managers that do not
+ * advertise the action are found by the permission they declare, never by a
+ * package name.
+ */
+@Suppress("DEPRECATION")
+fun findShizukuManagerPackage(context: Context): String? {
+    val manager = context.packageManager
+    val action = Intent(SHIZUKU_BINDER_ACTION)
+    val handlers = LinkedHashSet<String>()
+    val declarePermission = LinkedHashSet<String>()
+
+    fun addHandler(packageName: String?) {
+        if (!packageName.isNullOrEmpty() && packageName != context.packageName) {
+            handlers.add(packageName)
+        }
+    }
+
+    runCatching {
+        manager.queryIntentActivities(action, PackageManager.MATCH_ALL)
+    }.getOrDefault(emptyList()).forEach { addHandler(it.activityInfo?.packageName) }
+    runCatching {
+        manager.queryIntentServices(action, PackageManager.MATCH_ALL)
+    }.getOrDefault(emptyList()).forEach { addHandler(it.serviceInfo?.packageName) }
+    runCatching {
+        manager.queryIntentContentProviders(action, PackageManager.MATCH_ALL)
+    }.getOrDefault(emptyList()).forEach { addHandler(it.providerInfo?.packageName) }
+    runCatching {
+        manager.queryBroadcastReceivers(action, PackageManager.MATCH_ALL)
+    }.getOrDefault(emptyList()).forEach { addHandler(it.activityInfo?.packageName) }
+
+    runCatching {
+        manager.getInstalledPackages(PackageManager.GET_PERMISSIONS)
+    }.getOrDefault(emptyList()).forEach { info ->
+        if (info.packageName == context.packageName) return@forEach
+        val declares = info.permissions?.any { it.name == SHIZUKU_API_PERMISSION } == true
+        if (declares) declarePermission.add(info.packageName)
+    }
+
+    return handlers.firstOrNull() ?: declarePermission.firstOrNull()
+}
+
+/** Detect the status and the manager package only while the binder is down. */
+fun detectShizukuHotspotAvailability(context: Context): ShizukuHotspotAvailability {
+    val status = detectShizukuHotspotStatus()
+    val managerPackage = if (status == ShizukuHotspotStatus.ServiceStopped) {
+        findShizukuManagerPackage(context)
+    } else {
+        null
+    }
+    return ShizukuHotspotAvailability(status, managerPackage)
 }
 
 /** Persistent profile list; credentials stay in app-private storage. */

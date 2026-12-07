@@ -656,6 +656,19 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                     )
                     return@launch
                 }
+                val binderAlive = runCatching {
+                    rikka.shizuku.Shizuku.pingBinder()
+                }.getOrDefault(false)
+                if (!binderAlive) {
+                    NetRustState.publishHotspot(false)
+                    NetRustState.log(
+                        "warn",
+                        "HOTSPOT",
+                        "Shizuku / Nightzuku service is stopped. Start it, " +
+                            "then retry the hotspot bridge.",
+                    )
+                    return@launch
+                }
                 val engine = EngineHolder.active()
                     ?: error("The native engine is not available.")
                 val port = engine.activeListenerPort().toInt()

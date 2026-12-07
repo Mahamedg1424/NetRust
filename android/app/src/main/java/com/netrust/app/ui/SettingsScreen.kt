@@ -95,6 +95,7 @@ fun SettingsScreen() {
     var lanSyncJob by remember { mutableStateOf<Job?>(null) }
     var hotspotEnabled by remember { mutableStateOf(false) }
     var shizukuStatus by remember { mutableStateOf(ShizukuHotspotStatus.RequiresAndroid11) }
+    var shizukuManagerPackage by remember { mutableStateOf<String?>(null) }
     var hotspotNote by remember { mutableStateOf<String?>(null) }
     var hotspotRequestPending by remember { mutableStateOf(false) }
     var logExpanded by remember { mutableStateOf(false) }
@@ -116,7 +117,12 @@ fun SettingsScreen() {
         lanUsername = initial.lanUsername
         lanPassword = initial.lanPassword
         val hotspot = withContext(Dispatchers.IO) {
-            HotspotStore.enabled(context) to detectShizukuHotspotStatus(context)
+            val availability = detectShizukuHotspotAvailability(context)
+            Triple(
+                HotspotStore.enabled(context),
+                availability.status,
+                availability.managerPackage,
+            )
         }
         // A persisted ON switch is only honoured while Shizuku is actually
         // authorized; an unavailable service must never leave the UI claiming
@@ -127,18 +133,26 @@ fun SettingsScreen() {
             HotspotStore.setEnabled(context, false)
         }
         shizukuStatus = hotspot.second
+        shizukuManagerPackage = hotspot.third
         loaded = true
+    }
+
+    fun refreshShizukuStatus(): ShizukuHotspotStatus {
+        val availability = detectShizukuHotspotAvailability(context)
+        shizukuStatus = availability.status
+        shizukuManagerPackage = availability.managerPackage
+        return availability.status
     }
 
     // Shizuku's binder comes and goes with the service process; keep the card
     // honest without requiring the user to leave and re-enter Settings.
     DisposableEffect(Unit) {
         val binderReceived = Shizuku.OnBinderReceivedListener {
-            shizukuStatus = detectShizukuHotspotStatus(context)
+            refreshShizukuStatus()
         }
         val binderDead = Shizuku.OnBinderDeadListener {
             hotspotRequestPending = false
-            shizukuStatus = detectShizukuHotspotStatus(context)
+            refreshShizukuStatus()
         }
         val permissionResult =
             Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
@@ -173,12 +187,6 @@ fun SettingsScreen() {
                 runCatching { Shizuku.removeRequestPermissionResultListener(permissionResult) }
             }
         }
-    }
-
-    fun refreshShizukuStatus(): ShizukuHotspotStatus {
-        val status = detectShizukuHotspotStatus(context)
-        shizukuStatus = status
-        return status
     }
 
     /** Ask a live VPN service to start or stop only the hotspot bridge. */
@@ -249,13 +257,9 @@ fun SettingsScreen() {
                 hotspotEnabled = false
                 hotspotNote = "Requires Android 11+"
             }
-            ShizukuHotspotStatus.NotInstalled -> {
-                hotspotEnabled = false
-                hotspotNote = "Shizuku Not Installed"
-            }
             ShizukuHotspotStatus.ServiceStopped -> {
                 hotspotEnabled = false
-                hotspotNote = "Shizuku Service Stopped"
+                hotspotNote = "Start Shizuku / Nightzuku, then turn this on again."
             }
             ShizukuHotspotStatus.PermissionRequired -> {
                 hotspotEnabled = false
@@ -590,10 +594,11 @@ fun SettingsScreen() {
                 }
                 val statusText = when (shizukuStatus) {
                     ShizukuHotspotStatus.RequiresAndroid11 -> "Requires Android 11+"
-                    ShizukuHotspotStatus.NotInstalled -> "Shizuku Not Installed"
-                    ShizukuHotspotStatus.ServiceStopped -> "Shizuku Service Stopped"
+                    ShizukuHotspotStatus.ServiceStopped ->
+                        "Shizuku / Nightzuku Service Stopped " +
+                            "(Start Shizuku/Nightzuku first)"
                     ShizukuHotspotStatus.PermissionRequired -> "Permission Required"
-                    ShizukuHotspotStatus.Authorized -> "Authorized (Ready)"
+                    ShizukuHotspotStatus.Authorized -> "Shizuku / Nightzuku Ready"
                 }
                 Text(
                     statusText,
@@ -631,33 +636,38 @@ fun SettingsScreen() {
                             )
                         }
                     }
-                    if (shizukuStatus == ShizukuHotspotStatus.NotInstalled) {
-                        OutlinedButton(
-                            onClick = {
-                                runCatching {
-                                    context.startActivity(
-                                        Intent(
-                                            Intent.ACTION_VIEW,
-                                            android.net.Uri.parse(
-                                                "https://shizuku.rikka.app/download/",
-                                            ),
-                                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                                    )
-                                }
-                            },
-                        ) { Text("Get Shizuku") }
-                    }
                     if (shizukuStatus == ShizukuHotspotStatus.ServiceStopped) {
-                        OutlinedButton(
-                            onClick = {
-                                val launch = context.packageManager
-                                    .getLaunchIntentForPackage("moe.shizuku.privileged.api")
-                                if (launch != null) {
-                                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                    runCatching { context.startActivity(launch) }
-                                }
-                            },
-                        ) { Text("Open Shizuku") }
+                        OutlinedButton(onClick = { refreshShizukuStatus() }) {
+                            Text("Re-check")
+                        }
+                        val managerPackage = shizukuManagerPackage
+                        if (managerPackage != null) {
+                            OutlinedButton(
+                                onClick = {
+                                    val launch = context.packageManager
+                                        .getLaunchIntentForPackage(managerPackage)
+                                    if (launch != null) {
+                                        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        runCatching { context.startActivity(launch) }
+                                    }
+                                },
+                            ) { Text("Open Manager") }
+                        } else {
+                            OutlinedButton(
+                                onClick = {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(
+                                                Intent.ACTION_VIEW,
+                                                android.net.Uri.parse(
+                                                    "https://shizuku.rikka.app/download/",
+                                                ),
+                                            ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                        )
+                                    }
+                                },
+                            ) { Text("Get Shizuku") }
+                        }
                     }
                     if (shizukuStatus == ShizukuHotspotStatus.RequiresAndroid11) {
                         Text(
