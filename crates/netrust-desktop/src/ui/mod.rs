@@ -769,7 +769,7 @@ impl NetrustApp {
 /// repaints every 50 ms while connected, so the list is reused for five
 /// seconds and refreshed on the next frame after that.
 pub(crate) fn detected_lan_addresses(ui: &Ui) -> Vec<crate::models::LanInterfaceInfo> {
-    let id = Id::new("netrust_lan_addresses");
+    let id = Id::unique("netrust_lan_addresses");
     let now = Instant::now();
     if let Some((Some(checked), addresses)) =
         ui.data(|data| data.get_temp::<(Option<Instant>, Vec<crate::models::LanInterfaceInfo>)>(id))

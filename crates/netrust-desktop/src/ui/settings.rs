@@ -333,7 +333,7 @@ fn lan_card(ui: &mut Ui, state: &mut AppState) {
                 if secondary_button(ui, icon_text(ARROW_CLOCKWISE, "Refresh")).clicked() {
                     ui.data_mut(|data| {
                         data.insert_temp(
-                            Id::new("netrust_lan_addresses"),
+                            Id::unique("netrust_lan_addresses"),
                             (
                                 None::<Instant>,
                                 Vec::<crate::models::LanInterfaceInfo>::new(),

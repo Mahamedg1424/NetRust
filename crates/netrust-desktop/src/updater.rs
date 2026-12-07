@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
-use std::process::Command;
+use std::process::Command as ProcessCommand;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -296,7 +296,7 @@ fn extract_desktop_executable(archive: &Path, directory: &Path) -> Result<PathBu
         archive.display().to_string().replace('\'', "''"),
         extract_dir.display().to_string().replace('\'', "''")
     );
-    let status = Command::new("powershell.exe")
+    let status = ProcessCommand::new("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -369,7 +369,7 @@ pub fn install_update(new_executable: &Path) -> Result<(), String> {
         let _ = std::fs::rename(&old, &current);
         return Err(format!("Could not install the new executable: {error}"));
     }
-    Command::new(&current)
+    ProcessCommand::new(&current)
         .spawn()
         .map_err(|error| format!("Could not start the updated NetRust: {error}"))?;
     Ok(())
@@ -529,7 +529,7 @@ pub fn show_dialog(ctx: &egui::Context, update: &mut UpdateUi) {
     }
     let mut open = true;
     egui::Window::new("About & Updates")
-        .id(egui::Id::new("netrust_update_dialog"))
+        .id(egui::Id::unique("netrust_update_dialog"))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
