@@ -6,7 +6,7 @@
 //! proxy have already stopped.
 
 use std::path::{Path, PathBuf};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use std::process::Command as ProcessCommand;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -253,7 +253,9 @@ fn worker(commands: Receiver<Command>, events: Sender<Event>) {
             }
             Command::Download { url, sha256 } => {
                 let directory = std::env::temp_dir().join(UPDATE_FOLDER);
-                let archive = directory.join("netrust-desktop-windows-x86_64.zip");
+                // Follow the manifest filename so the staging path matches the
+                // versioned release asset instead of a fixed legacy name.
+                let archive = directory.join(update_archive_name(&url));
                 let progress_events = events.clone();
                 let result = updater::download_verified_update_with_progress(
                     &url,
@@ -273,6 +275,26 @@ fn worker(commands: Receiver<Command>, events: Sender<Event>) {
                 }
             }
         }
+    }
+}
+
+/// Turn a release URL's final path segment into a safe local file name.
+///
+/// The manifest is the only source of update URLs, but the file is written
+/// under the user temp directory, so reject separators, queries, and other
+/// characters that a path segment must not contain. A malformed name falls
+/// back to a neutral archive name.
+fn update_archive_name(url: &str) -> String {
+    let name = url.rsplit('/').next().unwrap_or_default();
+    let safe = !name.is_empty()
+        && name.len() <= 160
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'));
+    if safe {
+        name.to_owned()
+    } else {
+        String::from("netrust-update.zip")
     }
 }
 
@@ -315,10 +337,33 @@ fn extract_desktop_executable(archive: &Path, directory: &Path) -> Result<PathBu
         .ok_or_else(|| String::from("The update archive does not contain netrust.exe"))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn extract_desktop_executable(archive: &Path, directory: &Path) -> Result<PathBuf, String> {
+    let extract_dir = directory.join("extracted");
+    let _ = std::fs::remove_dir_all(&extract_dir);
+    std::fs::create_dir_all(&extract_dir)
+        .map_err(|error| format!("Could not create the update folder: {error}"))?;
+    // Linux releases are zip archives, matching the other desktop packages.
+    // unzip is part of the base system on common distributions; a missing
+    // executable reports a clear installation error instead of a bad image.
+    let status = ProcessCommand::new("unzip")
+        .args(["-q", "-o"])
+        .arg(archive)
+        .arg("-d")
+        .arg(&extract_dir)
+        .status()
+        .map_err(|error| format!("Could not run unzip to extract the update archive: {error}"))?;
+    if !status.success() {
+        return Err(String::from("Could not extract the update archive"));
+    }
+    find_linux_executable(&extract_dir)
+        .ok_or_else(|| String::from("The update archive does not contain netrust"))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn extract_desktop_executable(_archive: &Path, _directory: &Path) -> Result<PathBuf, String> {
     Err(String::from(
-        "Automatic updates are supported on Windows only",
+        "Automatic updates are supported on Windows and Linux only",
     ))
 }
 
@@ -343,12 +388,33 @@ fn find_executable(root: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(target_os = "linux")]
+fn find_linux_executable(root: &Path) -> Option<PathBuf> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = std::fs::read_dir(&directory).ok()?;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name == "netrust")
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 /// Replace the running executable and launch the new build.
 ///
 /// The old image is renamed first, the extracted image is copied into place,
 /// and the new process is spawned before the caller closes the window. A
 /// failed rename restores the previous executable so the app remains runnable.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn install_update(new_executable: &Path) -> Result<(), String> {
     let current = std::env::current_exe()
         .map_err(|error| format!("Could not locate the running executable: {error}"))?;
@@ -363,6 +429,12 @@ pub fn install_update(new_executable: &Path) -> Result<(), String> {
 
     std::fs::copy(new_executable, &staged)
         .map_err(|error| format!("Could not stage the new executable: {error}"))?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+            .map_err(|error| format!("Could not make the new executable runnable: {error}"))?;
+    }
     std::fs::rename(&current, &old)
         .map_err(|error| format!("Could not move the running executable aside: {error}"))?;
     if let Err(error) = std::fs::rename(&staged, &current) {
@@ -375,10 +447,10 @@ pub fn install_update(new_executable: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn install_update(_new_executable: &Path) -> Result<(), String> {
     Err(String::from(
-        "Automatic updates are supported on Windows only",
+        "Automatic updates are supported on Windows and Linux only",
     ))
 }
 
@@ -642,4 +714,33 @@ pub fn about_card(ui: &mut Ui, update: &mut UpdateUi) {
         ui.add_space(10.0);
         show_update_status(ui, update);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::update_archive_name;
+
+    #[test]
+    fn archive_name_follows_the_versioned_manifest_asset() {
+        assert_eq!(
+            update_archive_name(
+                "https://github.com/Mahamedg1424/NetRust/releases/download/v0.32.0/netrust-0.32.0-desktop-windows-x86_64.zip"
+            ),
+            "netrust-0.32.0-desktop-windows-x86_64.zip"
+        );
+        assert_eq!(
+            update_archive_name(
+                "https://github.com/Mahamedg1424/NetRust/releases/download/v0.32.0/netrust-0.32.0-desktop-linux-x86_64.zip"
+            ),
+            "netrust-0.32.0-desktop-linux-x86_64.zip"
+        );
+        assert_eq!(
+            update_archive_name("https://example.test/"),
+            "netrust-update.zip"
+        );
+        assert_eq!(
+            update_archive_name("https://example.test/a.zip?token=secret"),
+            "netrust-update.zip"
+        );
+    }
 }

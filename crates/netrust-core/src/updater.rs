@@ -48,6 +48,8 @@ pub struct UpdateManifest {
     pub mandatory: bool,
     /// Release notes shown in the update card.
     pub changelog: String,
+    /// Linux desktop archive.
+    pub linux: Option<UpdateAsset>,
     /// Windows desktop archive.
     pub windows: Option<UpdateAsset>,
     /// Android APK.
@@ -135,6 +137,8 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<UpdateManifest, String> {
         #[serde(default)]
         changelog: String,
         #[serde(default)]
+        linux: Option<RawAsset>,
+        #[serde(default)]
         windows: Option<RawAsset>,
         #[serde(default)]
         android: Option<RawAsset>,
@@ -172,6 +176,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<UpdateManifest, String> {
         android_version_code: raw.android_version_code,
         mandatory: raw.mandatory,
         changelog: raw.changelog.trim().to_owned(),
+        linux: raw.linux.map(asset).transpose()?,
         windows: raw.windows.map(asset).transpose()?,
         android: raw.android.map(asset).transpose()?,
     })
@@ -218,7 +223,17 @@ fn platform_asset(manifest: &UpdateManifest) -> Option<&UpdateAsset> {
     {
         manifest.android.as_ref()
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(target_os = "linux")]
+    {
+        manifest.linux.as_ref()
+    }
+    #[cfg(windows)]
+    {
+        manifest.windows.as_ref()
+    }
+    // Other desktop targets keep the Windows archive as the historical
+    // fallback; no shipped build currently uses this branch.
+    #[cfg(not(any(target_os = "android", target_os = "linux", windows)))]
     {
         manifest.windows.as_ref()
     }
@@ -657,12 +672,19 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     Ok(Arc::new(config))
 }
 
-/// Remove a leftover netrust.exe.old left by a previous self-update.
+/// Remove a leftover self-update image from a previous run.
+///
+/// Windows stages netrust.exe.old/netrust.exe.new; Linux stages the
+/// extensionless binary as netrust.old/netrust.new.
 pub fn cleanup_previous_update() -> Result<(), String> {
     let current = std::env::current_exe()
         .map_err(|error| format!("could not locate the running executable: {error}"))?;
-    for suffix in ["old", "new"] {
-        let path = current.with_extension(format!("exe.{suffix}"));
+    #[cfg(windows)]
+    let extensions = ["exe.old", "exe.new"];
+    #[cfg(not(windows))]
+    let extensions = ["old", "new"];
+    for extension in extensions {
+        let path = current.with_extension(extension);
         if path.exists() {
             fs::remove_file(&path)
                 .map_err(|error| format!("could not remove {}: {error}", path.display()))?;
@@ -702,7 +724,8 @@ mod tests {
                 "android_version_code": 3002,
                 "mandatory": true,
                 "changelog": "Fixes and improvements",
-                "windows": { "url": "https://example.test/netrust.zip", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
+                "linux": { "url": "https://example.test/netrust-linux.zip", "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" },
+                "windows": { "url": "https://example.test/netrust-windows.zip", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" },
                 "android": { "url": "https://example.test/netrust.apk", "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
             }"#,
         )
@@ -715,7 +738,9 @@ mod tests {
         assert_eq!(check.latest_version, "0.30.2");
         #[cfg(target_os = "android")]
         assert_eq!(check.sha256, "b".repeat(64));
-        #[cfg(not(target_os = "android"))]
+        #[cfg(target_os = "linux")]
+        assert_eq!(check.sha256, "c".repeat(64));
+        #[cfg(windows)]
         assert_eq!(check.sha256, "a".repeat(64));
     }
 

@@ -67,8 +67,8 @@ The client can run in three modes:
 ### Built-in updater
 
 - Both apps read the same `latest.json` release manifest from GitHub Releases.
-- The manifest carries the release version, Android `versionCode`, mandatory flag, changelog, and per-platform URL plus SHA-256 digest.
-- Downloads are hashed before use. Desktop replaces its executable after the tunnel and system proxy stop; Android hands the verified APK to the system package installer.
+- The manifest carries the release version, Android `versionCode`, mandatory flag, changelog, and Linux, Windows, and Android URLs plus SHA-256 digests.
+- Downloads are hashed before use. Windows and Linux desktop builds replace their executable after the tunnel and system proxy stop; Android hands the verified APK to the system package installer.
 - Desktop checks shortly after the first frame and every 12 hours; both apps also expose a manual **Check for Updates** action.
 
 ## Project Architecture
@@ -93,9 +93,9 @@ The workspace is Rust 2024, pinned to Rust 1.95 or newer, with three members. Ve
 
 | Platform | Requirements | Distribution |
 |---|---|---|
-| **Windows** | Windows 10 or 11, x86-64. The executable requests Administrator at launch for TUN route changes. | `netrust-desktop-windows-x86_64.zip` from GitHub Releases. |
-| **Linux** | x86-64, X11 or Wayland desktop libraries. TUN mode uses a sudo worker unless the process already runs as root. | `netrust-desktop-linux-x86_64` CI artifact, or build locally. |
-| **Android** | Android 8.0+ (API 26), arm64-v8a or x86_64. Android 11+ for the Shizuku hotspot bridge. | `netrust-android-arm64.apk` from GitHub Releases. |
+| **Windows** | Windows 10 or 11, x86-64. The executable requests Administrator at launch for TUN route changes. | `netrust-<version>-desktop-windows-x86_64.zip` from GitHub Releases. |
+| **Linux** | x86-64, X11 or Wayland desktop libraries. TUN mode uses a sudo worker unless the process already runs as root. | `netrust-<version>-desktop-linux-x86_64.zip` from GitHub Releases. |
+| **Android** | Android 8.0+ (API 26), arm64-v8a or x86_64. Android 11+ for the Shizuku hotspot bridge. | `netrust-<version>-android-arm64.apk` from GitHub Releases. |
 
 Current release: **NetRust 0.32.0**, Android `versionCode = 3200`, spec version **0.21**.
 
@@ -103,14 +103,14 @@ Current release: **NetRust 0.32.0**, Android `versionCode = 3200`, spec version 
 
 ### Windows desktop
 
-1. Download `netrust-desktop-windows-x86_64.zip` from the latest GitHub Release.
+1. Download `netrust-<version>-desktop-windows-x86_64.zip` from the latest GitHub Release and replace `<version>` with the release version.
 2. Extract the whole archive. Keep `netrust.exe`, `wintun.dll`, and the bundled OpenSSL DLLs in the same folder.
 3. Run `netrust.exe`. Windows shows the UAC prompt because the embedded manifest requests Administrator for TUN route changes.
 4. Open **Profiles**, paste one or more share URIs, then connect from **Home**.
 
 ### Android
 
-1. Download `netrust-android-arm64.apk` from the latest GitHub Release.
+1. Download `netrust-<version>-android-arm64.apk` from the latest GitHub Release and replace `<version>` with the release version.
 2. Allow installation from the browser or file manager, then open the APK.
 3. Grant the VPN consent prompt and the notification permission used by the foreground service.
 4. Import a profile by URI, batch paste, or Base64 subscription, then connect.
@@ -118,7 +118,7 @@ Current release: **NetRust 0.32.0**, Android `versionCode = 3200`, spec version 
 
 ### Linux desktop
 
-The desktop workflow publishes a `netrust-desktop-linux-x86_64` artifact containing `netrust`, `SPEC.md`, and the portable OpenSSL 3 shared libraries. Keep `libssl.so.3` and `libcrypto.so.3` next to the binary, then run `./netrust`. Alternatively, build from source as described below. TUN mode starts a sudo worker; the local proxy mode does not.
+Download `netrust-<version>-desktop-linux-x86_64.zip` from the latest GitHub Release and replace `<version>` with the release version. The archive contains `netrust`, `SPEC.md`, and the portable OpenSSL 3 shared libraries. Extract the whole archive, keep `libssl.so.3` and `libcrypto.so.3` next to the binary, then run `./netrust`. Alternatively, build from source as described below. TUN mode starts a sudo worker; the local proxy mode does not.
 
 ### Updates
 
@@ -184,7 +184,8 @@ New-Item -ItemType Directory -Force staging | Out-Null
 Copy-Item target\release\netrust.exe staging\
 Copy-Item release_builds\wintun.dll staging\
 Copy-Item "$env:OPENSSL_ROOT_DIR\bin\*.dll" staging\
-Compress-Archive -Path staging\* -DestinationPath netrust-desktop-windows-x86_64.zip -Force
+$version = "0.32.0"
+Compress-Archive -Path staging\* -DestinationPath "netrust-$version-desktop-windows-x86_64.zip" -Force
 ```
 
 The release workflow builds with `RUSTFLAGS="-C target-cpu=x86-64"` so the binary runs on pre-AVX2 CPUs.

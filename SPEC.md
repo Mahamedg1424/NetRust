@@ -626,13 +626,15 @@ constant lives in `netrust-core::updater` and is exposed to Android as
   release. It is a network endpoint only and is never shown to the user.
 - `parse_manifest` accepts the documented schema:
   `version`, `android_version_code`, `mandatory`, `changelog`,
-  `windows { url, sha256 }`, and `android { url, sha256 }`. Artifact URLs must
-  use HTTPS and each digest must be 64 hex characters.
+  `linux { url, sha256 }`, `windows { url, sha256 }`, and
+  `android { url, sha256 }`. Artifact URLs must use HTTPS and each digest must
+  be 64 hex characters.
 - `parse_version`/`is_newer_version` compare strictly numeric
   `major.minor.patch` values (one leading `v` is stripped). Equal or older
   versions report up to date; malformed or four-component versions fail closed.
-- `check_for_update` selects the Windows archive on desktop and the APK on
-  Android, returning empty artifact fields when no update is available.
+- `check_for_update` selects the Linux archive on Linux desktop, the Windows
+  archive on Windows desktop, and the APK on Android, returning empty artifact
+  fields when no update is available.
 - `download_verified_update_with_progress` streams with a
   `callback(downloaded, total)`, writes a sibling `.part` file, enforces the
   size cap, verifies SHA-256, and only then renames the accepted file into
@@ -644,13 +646,16 @@ constant lives in `netrust-core::updater` and is exposed to Android as
 Desktop checks the manifest in a named worker thread 5 seconds after startup
 and every 12 hours, and offers a manual `Check for Updates` action. An
 available release appears as a top banner and the About dialog/card.
-`Update Now` downloads to `%TEMP%\netrust_update\netrust-desktop-windows-x86_64.zip`,
-verifies it, and extracts `netrust.exe` with the Windows `Expand-Archive`
-command. Installation first stops the active tunnel and restores the system
-proxy, then copies the new image to `netrust.exe.new`, renames the running
-image to `netrust.exe.old`, moves the new image into place, spawns it, and
-closes the old process. The next startup deletes any leftover
-`netrust.exe.old`/`netrust.exe.new`.
+`Update Now` downloads the versioned archive named by `latest.json` under
+`%TEMP%\netrust_update`, verifies it, and extracts the platform executable.
+Windows uses `netrust-<version>-desktop-windows-x86_64.zip` and
+`Expand-Archive` for `netrust.exe`; Linux uses
+`netrust-<version>-desktop-linux-x86_64.zip` and `unzip` for `netrust`.
+Installation first stops the active tunnel and restores the system proxy, then
+copies the new image to `netrust.new`/`netrust.exe.new`, renames the running
+image to `netrust.old`/`netrust.exe.old`, moves the new image into place,
+spawns it, and closes the old process. Linux marks the new image `0755` before
+the rename. The next startup deletes any leftover old/new image.
 
 Android declares `REQUEST_INSTALL_PACKAGES` and registers
 `androidx.core.content.FileProvider` under
@@ -2091,8 +2096,9 @@ used by network code and is not rendered. `latest.json` is the only accepted
 source of artifact URLs and hashes; a caller cannot substitute a URL from the
 UI. SHA-256 comparison happens only after the full stream has been written to
 a sibling `.part` file, and the final path is created only on success. The
-Windows extractor rejects archives without `netrust.exe`; Android never
-extracts the APK, it hands the verified file to the package installer.
+Windows and Linux extractors reject archives without `netrust.exe` or
+`netrust`; Android never extracts the APK, it hands the verified file to the
+package installer.
 
 ## 8. Security and Privacy
 
@@ -2127,10 +2133,10 @@ netrust handles credentials and listens on the user's machine. Safe defaults are
   digests are validated as 64 hex characters before use. A downloaded file is written to
   `.part`, hashed while streaming, and renamed only after SHA-256 matches. The manifest
   request and explicit update checks are the only remote update traffic; automatic failure
-  is silent, and no repository URL is displayed. Desktop extraction runs
-  `powershell.exe Expand-Archive` with fixed local paths and rejects archives without
-  `netrust.exe`; Android passes only a verified `cache/updates` file to the package
-  installer through the non-exported FileProvider.
+  is silent, and no repository URL is displayed. Windows extraction runs
+  `powershell.exe Expand-Archive` and Linux extraction runs `unzip`, both with fixed local
+  paths, and both reject archives without their platform executable; Android passes only a
+  verified `cache/updates` file to the package installer through the non-exported FileProvider.
 - **Privacy:** no telemetry, analytics, or remote logging. The app contacts only the configured
   endpoint, its own loopback listener, the update manifest/artifact while checking or
   installing an explicit update, and (after the explicit **Test All** action)
@@ -2250,13 +2256,13 @@ SIGILL on pre-Haswell CPUs, so it is neither linked nor bundled. `OPENSSL_ROOT_D
 `OPENSSL_DIR`, `OPENSSL_INCLUDE_DIR`, and `OPENSSL_LIB_DIR` point at that prefix, and its
 `lib` directory contains only shared libraries, so `openssl-sys` and picoquic link the portable
 OpenSSL while `boring-sys`' static lookup still resolves its own `libssl.a`/`libcrypto.a`. The
-artifact `netrust-desktop-linux-x86_64` contains `netrust`, `SPEC.md`, and the portable
+CI artifact `netrust-desktop-linux-x86_64` (unversioned, not a release asset) contains `netrust`, `SPEC.md`, and the portable
 `libssl.so.3`/`libcrypto.so.3` that the `$ORIGIN` runpath loads. `build-windows` builds with the
 MSVC toolchain, installs dynamic OpenSSL from vcpkg (its `libssl.lib`/`libcrypto.lib` names do not
 collide with BoringSSL's static `ssl.lib`/`crypto.lib`), provides MinGW `windres` so the icon and
 the `requireAdministrator` manifest are embedded, and locates MSYS2 at the path reported by
 `msys2/setup-msys2` (it may be under `$RUNNER_TEMP` rather than `C:\msys64`) so `windres` and
-`pkgconf.exe` are found. It uploads `netrust-desktop-windows-x86_64` with `netrust.exe`,
+`pkgconf.exe` are found. It uploads the CI artifact `netrust-desktop-windows-x86_64` with `netrust.exe`,
 `wintun.dll` (resolved next to the executable by the TUN backend), the OpenSSL runtime DLLs, and
 `SPEC.md`. Both desktop jobs pin the portable x86-64 baseline
 (`-C target-cpu=x86-64`, and `-march=x86-64 -mtune=generic` for the C/C++ dependencies), disable
@@ -2270,26 +2276,39 @@ boundary. Prefer `#[expect]` over `#[allow]` for any intentional lint suppressio
 ### 11.4 Release workflow (`.github/workflows/release.yml`)
 
 The release workflow runs on a `v*` tag push and on manual dispatch with a
-`version` input. It builds:
+`version` input. A `version` job validates the version once and exports it to
+every build job. It builds:
 
-- `netrust-desktop-windows-x86_64.zip` on `windows-latest` with the same
-  MSVC/vcpkg OpenSSL, MinGW `windres`, libclang, and picoquic setup as the
+- `netrust-<version>-desktop-linux-x86_64.zip` on `ubuntu-latest` with the
+  same portable OpenSSL 3, libdbus, X11/Wayland, CMake, and libclang setup as
+  the desktop CI, bundling `netrust`, `SPEC.md`, and
+  `libssl.so.3`/`libcrypto.so.3`.
+- `netrust-<version>-desktop-windows-x86_64.zip` on `windows-latest` with the
+  same MSVC/vcpkg OpenSSL, MinGW `windres`, libclang, and picoquic setup as the
   desktop CI, bundling `netrust.exe`, `wintun.dll`, OpenSSL DLLs, and
   `SPEC.md`.
-- `netrust-android-arm64.apk` on Ubuntu with JDK 17, NDK 27.2, cargo-ndk, and
-  `./gradlew assembleRelease`. The release build type uses
+- `netrust-<version>-android-arm64.apk` on Ubuntu with JDK 17, NDK 27.2,
+  cargo-ndk, and `./gradlew assembleRelease`. The release build type uses
   `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`,
   and `ANDROID_KEY_PASSWORD` when present; otherwise it uses the committed,
   network-free fallback key at `.github/release-fallback.keystore` so a tag
   always yields an installable, upgrade-compatible APK.
 
-The publish job computes `sha256sum` for both artifacts, writes
-`latest.json` with the exact schema above and `android_version_code` as
-`major*10000 + minor*100 + patch`, and publishes `latest.json` plus both
-artifacts with `softprops/action-gh-release@v2`. Version strings are read from
-`GITHUB_REF_NAME` with a leading `v` stripped. The fallback signing key is a
-CI convenience, not a store key; production tags should set all four signing
-secrets.
+The publish job computes SHA-256 for all three artifacts, writes `latest.json`
+with the exact schema above and `android_version_code` as
+`major*10000 + minor*100 + patch`, and publishes `latest.json` plus the
+three versioned artifacts with `softprops/action-gh-release@v2`. Version
+strings are read from `GITHUB_REF_NAME` with a leading `v` stripped.
+
+The same job checks out full history (`fetch-depth: 0`) and runs
+`.github/scripts/generate_release_notes.py --output release_notes.md`.
+The script lists `v*` tags with `git tag --sort=-v:refname`, compares the
+current version with the next older tag, reads non-merge commit subjects in
+`previous..HEAD`, skips release/version/lockfile noise, and writes two
+bilingual sections (`What's New / ما الجديد` and
+`What's Fixed / الإصلاحات`) plus the Telegram footer. The release step uses
+`body_path: release_notes.md`. The fallback signing key is a CI convenience,
+not a store key; production tags should set all four signing secrets.
 
 ### 11.5 Dependency policy
 

@@ -17,9 +17,34 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  version:
+    name: Resolve release version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - name: Resolve release version
+        id: resolve
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            VERSION=$(printf '%s' "$GITHUB_REF_NAME" | sed 's/^v//')
+          else
+            VERSION=$(printf '%s' "$INPUT_VERSION" | sed 's/^v//')
+          fi
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "invalid release version: $VERSION" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
   build-windows:
     name: Build Windows desktop
+    needs: version
     runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -163,18 +188,23 @@ jobs:
           Copy-Item release_builds/wintun.dll staging/
           $opensslBin = Join-Path $env:OPENSSL_ROOT_DIR "bin"
           Copy-Item (Join-Path $opensslBin "*.dll") staging/ -ErrorAction SilentlyContinue
-          Compress-Archive -Path staging/* -DestinationPath netrust-desktop-windows-x86_64.zip -Force
+          $archive = "netrust-$env:VERSION-desktop-windows-x86_64.zip"
+          Compress-Archive -Path staging/* -DestinationPath $archive -Force
+          Get-Item $archive
 
       - name: Upload Windows package
         uses: actions/upload-artifact@v4
         with:
           name: windows-package
-          path: netrust-desktop-windows-x86_64.zip
+          path: netrust-${{ env.VERSION }}-desktop-windows-x86_64.zip
           if-no-files-found: error
 
   build-android:
     name: Build Android APK
+    needs: version
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -239,22 +269,180 @@ jobs:
           ./gradlew assembleRelease
 
       - name: Stage APK
-        run: cp android/app/build/outputs/apk/release/app-release.apk netrust-android-arm64.apk
+        run: |
+          cp android/app/build/outputs/apk/release/app-release.apk "netrust-${VERSION}-android-arm64.apk"
+          ls -l "netrust-${VERSION}-android-arm64.apk"
 
       - name: Upload Android package
         uses: actions/upload-artifact@v4
         with:
           name: android-package
-          path: netrust-android-arm64.apk
+          path: netrust-${{ env.VERSION }}-android-arm64.apk
+          if-no-files-found: error
+
+  build-linux:
+    name: Build Linux desktop
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Remove host-specific Cargo config
+        run: rm -f .cargo/config.toml
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libdbus-1-dev \
+            cmake \
+            clang \
+            libclang-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libxinerama-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            unzip \
+            zip
+          libclang_path="$(find /usr/lib/llvm-* -name 'libclang.so*' -print -quit 2>/dev/null | xargs -r dirname)"
+          if [ -n "$libclang_path" ]; then
+            echo "LIBCLANG_PATH=$libclang_path" >> "$GITHUB_ENV"
+          fi
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-linux
+
+      - name: Cache portable OpenSSL 3
+        id: openssl-cache
+        uses: actions/cache@v4
+        with:
+          path: target/portable-openssl
+          key: portable-openssl-3.5.5-linux-x86_64-baseline-v1
+
+      - name: Build portable OpenSSL 3 (baseline x86-64)
+        # Ubuntu's system libcrypto is built for x86-64-v3 (BMI2/shlx) and
+        # SIGILLs on pre-Haswell CPUs. Build OpenSSL from source with the
+        # portable baseline and bundle the resulting shared libraries.
+        if: steps.openssl-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          prefix="$GITHUB_WORKSPACE/target/portable-openssl"
+          tarball="$RUNNER_TEMP/openssl-3.5.5.tar.gz"
+          src="$RUNNER_TEMP/openssl-3.5.5"
+          rm -rf "$prefix" "$src" "$tarball"
+          if ! curl -fsSL --retry 3 --retry-delay 2 -o "$tarball" \
+            https://github.com/openssl/openssl/releases/download/openssl-3.5.5/openssl-3.5.5.tar.gz; then
+            curl -fsSL --retry 3 --retry-delay 2 -o "$tarball" \
+              https://www.openssl.org/source/openssl-3.5.5.tar.gz
+          fi
+          tar -xzf "$tarball" -C "$RUNNER_TEMP"
+          cd "$src"
+          ./Configure linux-x86_64 no-tests no-docs \
+            --prefix="$prefix" \
+            --libdir=lib \
+            --openssldir="$prefix/ssl" \
+            -march=x86-64 -mtune=generic
+          make -j"$(nproc)" build_sw
+          make install_sw
+          if [ ! -f "$prefix/lib/libssl.so.3" ] || [ ! -f "$prefix/lib/libcrypto.so.3" ]; then
+            echo "portable OpenSSL 3 shared libraries were not installed" >&2
+            exit 1
+          fi
+
+      - name: Clean native picoquic build artifacts
+        run: |
+          rm -rf vendor/slipstream-rust/.picoquic-build vendor/slipstream-rust/.picoquic-build-win64
+          rm -rf target/release/build/slipstream-ffi*
+
+      - name: Prepare portable OpenSSL
+        run: |
+          set -euo pipefail
+          prefix="$GITHUB_WORKSPACE/target/portable-openssl"
+          libssl="$prefix/lib/libssl.so.3"
+          libcrypto="$prefix/lib/libcrypto.so.3"
+          if [ ! -f "$libssl" ] || [ ! -f "$libcrypto" ]; then
+            echo "portable OpenSSL 3 shared libraries are missing" >&2
+            exit 1
+          fi
+          rm -f "$prefix/lib/libssl.a" "$prefix/lib/libcrypto.a"
+          {
+            echo "OPENSSL_ROOT_DIR=$prefix"
+            echo "OPENSSL_DIR=$prefix"
+            echo "OPENSSL_INCLUDE_DIR=$prefix/include"
+            echo "OPENSSL_LIB_DIR=$prefix/lib"
+            echo "OPENSSL_NO_VENDOR=1"
+            echo "OPENSSL_NO_PKG_CONFIG=1"
+          } >> "$GITHUB_ENV"
+
+      - name: Build netrust desktop (release)
+        env:
+          CFLAGS: "-march=x86-64 -mtune=generic"
+          CXXFLAGS: "-march=x86-64 -mtune=generic"
+          RUSTFLAGS: "-L native=${{ github.workspace }}/target/portable-openssl/lib -C link-arg=-L${{ github.workspace }}/target/portable-openssl/lib -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-Wl,-rpath-link,${{ github.workspace }}/target/portable-openssl/lib -C target-cpu=x86-64"
+        run: cargo build --release -p netrust-desktop --locked
+
+      - name: Stage and zip release
+        run: |
+          set -euo pipefail
+          mkdir -p staging
+          cp target/release/netrust staging/
+          cp SPEC.md staging/
+          prefix="$GITHUB_WORKSPACE/target/portable-openssl"
+          for lib in libssl.so.3 libcrypto.so.3; do
+            if [ ! -f "$prefix/lib/$lib" ]; then
+              echo "portable OpenSSL library $lib is missing" >&2
+              exit 1
+            fi
+            cp -L "$prefix/lib/$lib" staging/
+          done
+          if ldd staging/netrust | grep -q "not found"; then
+            ldd staging/netrust
+            echo "the release binary has unresolved shared libraries" >&2
+            exit 1
+          fi
+          archive="netrust-${VERSION}-desktop-linux-x86_64.zip"
+          rm -f "$archive"
+          (cd staging && zip -q -r "../$archive" .)
+          unzip -l "$archive"
+
+      - name: Upload Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-package
+          path: netrust-${{ env.VERSION }}-desktop-linux-x86_64.zip
           if-no-files-found: error
 
   publish:
     name: Publish release and latest.json
-    needs: [build-windows, build-android]
+    needs: [version, build-linux, build-windows, build-android]
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # The release notes generator needs the previous version tags and
+          # the commit subjects between that tag and HEAD.
+          fetch-depth: 0
+
+      - name: Download Linux package
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-package
+          path: dist/linux
 
       - name: Download Windows package
         uses: actions/download-artifact@v4
@@ -268,21 +456,6 @@ jobs:
           name: android-package
           path: dist/android
 
-      - name: Resolve release version
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            VERSION=$(printf '%s' "$GITHUB_REF_NAME" | sed 's/^v//')
-          else
-            VERSION=$(printf '%s' "$INPUT_VERSION" | sed 's/^v//')
-          fi
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "invalid release version: $VERSION" >&2
-            exit 1
-          fi
-          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
-
       - name: Generate latest.json
         run: |
           python3 - <<'PY'
@@ -292,8 +465,9 @@ jobs:
           from pathlib import Path
 
           version = os.environ["VERSION"]
-          windows = Path("dist/windows/netrust-desktop-windows-x86_64.zip")
-          android = Path("dist/android/netrust-android-arm64.apk")
+          linux = Path(f"dist/linux/netrust-{version}-desktop-linux-x86_64.zip")
+          windows = Path(f"dist/windows/netrust-{version}-desktop-windows-x86_64.zip")
+          android = Path(f"dist/android/netrust-{version}-android-arm64.apk")
           repo = os.environ["GITHUB_REPOSITORY"]
           base = f"https://github.com/{repo}/releases/download/v{version}"
           parts = [int(part) for part in version.split(".")]
@@ -302,12 +476,16 @@ jobs:
               "android_version_code": parts[0] * 10000 + parts[1] * 100 + parts[2],
               "mandatory": False,
               "changelog": f"NetRust {version} release with the latest fixes and improvements.",
+              "linux": {
+                  "url": f"{base}/netrust-{version}-desktop-linux-x86_64.zip",
+                  "sha256": hashlib.sha256(linux.read_bytes()).hexdigest(),
+              },
               "windows": {
-                  "url": f"{base}/netrust-desktop-windows-x86_64.zip",
+                  "url": f"{base}/netrust-{version}-desktop-windows-x86_64.zip",
                   "sha256": hashlib.sha256(windows.read_bytes()).hexdigest(),
               },
               "android": {
-                  "url": f"{base}/netrust-android-arm64.apk",
+                  "url": f"{base}/netrust-{version}-android-arm64.apk",
                   "sha256": hashlib.sha256(android.read_bytes()).hexdigest(),
               },
           }
@@ -315,19 +493,18 @@ jobs:
           PY
           cat latest.json
 
+      - name: Generate bilingual release notes
+        run: python3 .github/scripts/generate_release_notes.py --output release_notes.md
+
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ env.VERSION }}
           name: NetRust v${{ env.VERSION }}
-          body: |
-            NetRust v${{ env.VERSION }}
-
-            See the About & Updates card in the app for the latest version,
-            SHA-256 verified downloads, and the official Telegram channel:
-            https://t.me/net_rust
+          body_path: release_notes.md
           files: |
-            dist/windows/netrust-desktop-windows-x86_64.zip
-            dist/android/netrust-android-arm64.apk
+            dist/linux/netrust-${{ env.VERSION }}-desktop-linux-x86_64.zip
+            dist/windows/netrust-${{ env.VERSION }}-desktop-windows-x86_64.zip
+            dist/android/netrust-${{ env.VERSION }}-android-arm64.apk
             latest.json
           fail_on_unmatched_files: true
