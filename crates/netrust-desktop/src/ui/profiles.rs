@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Rect, Response,
-    RichText, Sense, Stroke, Ui, pos2, vec2,
+    RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 
 use crate::models::{
@@ -23,8 +23,7 @@ use crate::ui::{
 
 pub fn show(ui: &mut Ui, state: &mut AppState) {
     // The page header stays fixed; only the saved-profile list scrolls. The
-    // list uses show_rows so a large profile library lays out just the rows
-    // intersecting the viewport.
+    // list renders just the rows intersecting the viewport.
     show_inner(ui, state);
 }
 
@@ -149,8 +148,11 @@ fn show_inner(ui: &mut Ui, state: &mut AppState) {
         return;
     }
 
-    let (items, visible_profiles) = filtered_profiles(ui, state);
+    let (items, offsets, visible_profiles) = filtered_profiles(ui, state);
     card(ui, |ui| {
+        // The search bar's own row is followed by exactly an 8 px gutter;
+        // the viewport rows then manage their spacing inside the list.
+        ui.spacing_mut().item_spacing.y = PROFILE_LIST_GAP;
         ui.horizontal(|ui| {
             ui.label(RichText::new(GLOBE).size(11.0).color(ACCENT_BRIGHT));
             field_label(ui, "SAVED PROFILES");
@@ -180,7 +182,6 @@ fn show_inner(ui: &mut Ui, state: &mut AppState) {
                 );
             });
         });
-        ui.add_space(10.0);
         if items.is_empty() {
             empty_state(
                 ui,
@@ -190,44 +191,54 @@ fn show_inner(ui: &mut Ui, state: &mut AppState) {
             return;
         }
 
-        // One uniform slot per flattened item keeps show_rows exact: group
-        // headers center their compact bar in the same slot as a profile card.
         let height = (ui.available_height() - 2.0).max(180.0);
         ui.spacing_mut().item_spacing.y = 0.0;
+        // Variable row heights: group headers are shorter than profile
+        // cards, so the viewport binary-searches the cached offsets instead
+        // of forcing every item into one fixed stride.
+        let total_height = (offsets.last().copied().unwrap_or(0.0)
+            - items.last().map_or(0.0, ProfileListItem::trailing_gap))
+        .max(0.0);
         egui::ScrollArea::vertical()
             .id_salt("profiles_list_scroll")
             .auto_shrink([false, false])
             .max_height(height)
-            .show_rows(
-                ui,
-                PROFILE_LIST_SLOT,
-                items.len(),
-                |ui, row_range| {
-                    let width = ui.available_width();
-                    for index in row_range {
+            .show_viewport(ui, |ui, viewport| {
+                ui.set_height(total_height);
+                let start = offsets
+                    .partition_point(|top| *top <= viewport.min.y)
+                    .saturating_sub(1)
+                    .min(items.len().saturating_sub(1));
+                let end = offsets
+                    .partition_point(|top| *top < viewport.max.y)
+                    .max(start + 1)
+                    .min(items.len());
+                let top = ui.max_rect().top() + offsets[start];
+                let bottom = ui.max_rect().top() + offsets[end].min(total_height);
+                let rect = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=bottom);
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |viewport_ui| {
+                    // Keep widget ids stable while scrolling, exactly like
+                    // ScrollArea::show_rows does.
+                    viewport_ui.skip_ahead_auto_ids(start);
+                    let width = viewport_ui.available_width();
+                    for index in start..end {
                         match &items[index] {
                             ProfileListItem::Header {
                                 group,
                                 count,
                                 collapsed,
                             } => {
-                                ui.allocate_ui_with_layout(
-                                    vec2(width, PROFILE_LIST_SLOT),
+                                viewport_ui.allocate_ui_with_layout(
+                                    vec2(width, PROFILE_GROUP_HEADER_HEIGHT),
                                     Layout::top_down(Align::Min),
                                     |ui| {
-                                        ui.add_space((PROFILE_LIST_SLOT - 40.0) * 0.5);
-                                        group_header(
-                                            ui, state, group, *count, *collapsed,
-                                        );
+                                        group_header(ui, state, group, *count, *collapsed);
                                     },
                                 );
+                                viewport_ui.add_space(PROFILE_GROUP_GAP);
                             }
                             ProfileListItem::Profile(profile) => {
-                                // Render the card in the top card_height of
-                                // its slot, then spend the rest on an explicit
-                                // gutter. Rows therefore never touch even
-                                // though show_rows keeps a fixed stride.
-                                ui.allocate_ui_with_layout(
+                                viewport_ui.allocate_ui_with_layout(
                                     vec2(width, PROFILE_CARD_HEIGHT),
                                     Layout::top_down(Align::Min),
                                     |ui| {
@@ -252,12 +263,12 @@ fn show_inner(ui: &mut Ui, state: &mut AppState) {
                                         );
                                     },
                                 );
-                                ui.add_space(PROFILE_CARD_GAP);
+                                viewport_ui.add_space(PROFILE_CARD_GAP);
                             }
                         }
                     }
-                },
-            );
+                });
+            });
     });
 }
 
@@ -365,9 +376,14 @@ const PROFILE_ROW_GAP: f32 = 12.0;
 const PROFILE_FILTER_WIDTH: f32 = 132.0;
 /// Width reserved for the X OF Y SAVED counter chip.
 const PROFILE_COUNTER_WIDTH: f32 = 104.0;
-/// Fixed show_rows slot: the card height plus the explicit inter-card gutter.
-/// Group headers render their compact bar centered in the same slot.
-const PROFILE_LIST_SLOT: f32 = PROFILE_CARD_HEIGHT + PROFILE_CARD_GAP;
+/// Height of a group header bar: 34 px controls plus the frame's 6 px margins.
+const PROFILE_GROUP_HEADER_HEIGHT: f32 = 46.0;
+/// Tight gutter between a group header and its first profile card.
+const PROFILE_GROUP_GAP: f32 = 8.0;
+/// Gap between the list controls and the first visible row.
+const PROFILE_LIST_GAP: f32 = 8.0;
+/// Height of one profile card plus the gutter before the next row.
+const PROFILE_ROW_SLOT: f32 = PROFILE_CARD_HEIGHT + PROFILE_CARD_GAP;
 
 /// Flattened list item: one collapsible group header or one profile row.
 #[derive(Clone)]
@@ -378,6 +394,24 @@ enum ProfileListItem {
         collapsed: bool,
     },
     Profile(ProfileRow),
+}
+
+impl ProfileListItem {
+    /// Vertical slot reserved for this item, including its trailing gutter.
+    fn height(&self) -> f32 {
+        match self {
+            Self::Header { .. } => PROFILE_GROUP_HEADER_HEIGHT + PROFILE_GROUP_GAP,
+            Self::Profile(_) => PROFILE_ROW_SLOT,
+        }
+    }
+
+    /// Gutter after the item; the last row omits it so the list ends flush.
+    fn trailing_gap(&self) -> f32 {
+        match self {
+            Self::Header { .. } => PROFILE_GROUP_GAP,
+            Self::Profile(_) => PROFILE_CARD_GAP,
+        }
+    }
 }
 
 /// Cached filtered rows. Rebuilding is keyed by the search text, a monotonic
@@ -394,6 +428,9 @@ struct FilterCache {
     protocol_filter: Option<Protocol>,
     collapsed_groups: std::collections::BTreeSet<String>,
     items: Arc<[ProfileListItem]>,
+    /// Cumulative top offset of every item plus a final total, so the
+    /// viewport can binary-search its visible range with variable row heights.
+    offsets: Arc<[f32]>,
     visible_profiles: usize,
 }
 
@@ -448,7 +485,7 @@ fn protocol_filter(ui: &mut Ui, state: &mut AppState) {
     });
 }
 
-fn filtered_profiles(ui: &Ui, state: &AppState) -> (Arc<[ProfileListItem]>, usize) {
+fn filtered_profiles(ui: &Ui, state: &AppState) -> (Arc<[ProfileListItem]>, Arc<[f32]>, usize) {
     let raw_query = state.profile_search.trim();
     let revision = state.profile_revision();
     let id = Id::unique("profiles_filter_cache");
@@ -459,6 +496,7 @@ fn filtered_profiles(ui: &Ui, state: &AppState) -> (Arc<[ProfileListItem]>, usiz
             protocol_filter: None,
             collapsed_groups: std::collections::BTreeSet::new(),
             items: Arc::from(Vec::new()),
+            offsets: Arc::from(Vec::new()),
             visible_profiles: 0,
         });
         if cache.raw_query != raw_query
@@ -486,6 +524,13 @@ fn filtered_profiles(ui: &Ui, state: &AppState) -> (Arc<[ProfileListItem]>, usiz
                     );
                 }
             }
+            let mut offsets = Vec::with_capacity(items.len() + 1);
+            let mut offset = 0.0;
+            for item in &items {
+                offsets.push(offset);
+                offset += item.height();
+            }
+            offsets.push(offset);
             cache.raw_query.clear();
             cache.raw_query.push_str(raw_query);
             cache.revision = revision;
@@ -493,8 +538,13 @@ fn filtered_profiles(ui: &Ui, state: &AppState) -> (Arc<[ProfileListItem]>, usiz
             cache.collapsed_groups.clone_from(&state.collapsed_groups);
             cache.visible_profiles = rows.len();
             cache.items = Arc::from(items);
+            cache.offsets = Arc::from(offsets);
         }
-        (Arc::clone(&cache.items), cache.visible_profiles)
+        (
+            Arc::clone(&cache.items),
+            Arc::clone(&cache.offsets),
+            cache.visible_profiles,
+        )
     })
 }
 
@@ -954,6 +1004,15 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
     let mut cancel = false;
     let mut copy_uri = false;
 
+    // The modal fills most of the window so the form never gets cut off at
+    // the bottom; the body scrolls inside a fixed viewport while the title,
+    // identity row, tabs, and actions stay pinned.
+    let window_height = ctx.content_rect().height();
+    let modal_height = (window_height * 0.88)
+        .max(420.0)
+        .min((window_height - 24.0).max(420.0));
+    let inner_height = (modal_height - 44.0).max(320.0);
+
     let response = egui::Modal::new(Id::unique("profile_editor_modal"))
         .frame(
             Frame::new()
@@ -964,6 +1023,8 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
         )
         .show(ctx, |ui| {
             ui.set_width(720.0);
+            ui.set_min_height(inner_height);
+            let content_top = ui.cursor().top();
 
             // Sticky header: identity and every primary action in one place.
             ui.horizontal(|ui| {
@@ -1009,49 +1070,76 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                     }
                 });
             });
-            ui.add_space(12.0);
 
+            // Compact identity bar: one 30 px input row, no helper paragraph.
             let gap = 12.0;
-            let group_width = 220.0;
+            let group_width = 200.0;
             let name_width = (ui.available_width() - group_width - gap).max(240.0);
             ui.horizontal_top(|ui| {
                 field_col(ui, name_width, |ui| {
                     field_label(ui, "PROFILE NAME");
-                    text_input(ui, &mut editor.profile.name, "Tokyo Edge");
+                    editor_text_input(ui, &mut editor.profile.name, "Tokyo Edge");
                 });
-                ui.add_space(gap);
+                ui.add_space((gap - ui.spacing().item_spacing.x).max(0.0));
                 field_col(ui, group_width, |ui| {
                     field_label(ui, "GROUP");
-                    text_input(ui, &mut editor.group, DEFAULT_PROFILE_GROUP);
+                    editor_text_input(ui, &mut editor.group, DEFAULT_PROFILE_GROUP)
+                        .on_hover_text(format!(
+                            "Leave empty for {DEFAULT_PROFILE_GROUP}; groups become folders on the Profiles page."
+                        ));
                 });
             });
-            ui.label(
-                RichText::new(format!(
-                    "Leave the group empty for {DEFAULT_PROFILE_GROUP}; groups become folders on the Profiles page."
-                ))
-                .size(10.0)
-                .color(FAINT),
-            );
-            ui.add_space(10.0);
 
             let advanced_label = if editor.profile.protocol.is_slipstream() {
                 "Slipstream"
             } else {
                 "Advanced"
             };
+            let advanced_hint = if editor.profile.protocol.is_slipstream() {
+                "Tunnel domain and tuning"
+            } else {
+                "Mux and tuning"
+            };
+            // Four equal cells fill the modal width, so the bar has no dead
+            // space to the right of the last tab.
+            let tab_gap = 8.0;
+            let tab_width = ((ui.available_width() - tab_gap * 3.0) / 4.0).max(80.0);
             ui.horizontal(|ui| {
-                for (index, label) in [
-                    (0u8, "Connection"),
-                    (1, "Transport"),
-                    (2, "Security"),
-                    (3, advanced_label),
+                ui.spacing_mut().item_spacing.x = tab_gap;
+                for (index, title, subtitle, hint) in [
+                    (
+                        0u8,
+                        "Connection",
+                        "Host, port, credentials",
+                        "Endpoint and authentication fields",
+                    ),
+                    (
+                        1,
+                        "Transport",
+                        "Network and path",
+                        "TCP, WebSocket, gRPC, HTTP/2, XHTTP, or QUIC",
+                    ),
+                    (
+                        2,
+                        "Security",
+                        "TLS, SNI, REALITY",
+                        "TLS mode, SNI, fingerprint, ALPN, and REALITY keys",
+                    ),
+                    (
+                        3,
+                        advanced_label,
+                        advanced_hint,
+                        "Multiplexing and protocol-specific tuning",
+                    ),
                 ] {
-                    if editor_tab_button(ui, label, tab == index).clicked() {
+                    if editor_tab_button(ui, tab_width, title, subtitle, tab == index)
+                        .on_hover_text(hint)
+                        .clicked()
+                    {
                         tab = index;
                     }
                 }
             });
-            ui.add_space(8.0);
 
             if let Some(error) = &editor.error {
                 Frame::new()
@@ -1062,14 +1150,15 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                     .show(ui, |ui| {
                         ui.label(RichText::new(error.as_str()).size(11.0).color(RED));
                     });
-                ui.add_space(8.0);
             }
 
-            let max_height = (ctx.content_rect().height() - 330.0).clamp(200.0, 460.0);
+            let used = ui.cursor().top() - content_top;
+            let scroll_height = (inner_height - used - ui.spacing().item_spacing.y).max(180.0);
             let mut scroll = egui::ScrollArea::vertical()
                 .id_salt("profile_editor_scroll")
-                .max_height(max_height)
-                .auto_shrink([false, false]);
+                .max_height(scroll_height)
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);
             if first_frame {
                 scroll = scroll.vertical_scroll_offset(0.0);
             }
@@ -1132,26 +1221,70 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
     }
 }
 
-fn editor_tab_button(ui: &mut Ui, label: &str, selected: bool) -> Response {
-    let (fill, color, stroke) = if selected {
-        (ACCENT, Color32::WHITE, Stroke::new(1.0, ACCENT_BRIGHT))
-    } else {
-        (CARD_ALT, MUTED, Stroke::new(1.0, BORDER))
-    };
+/// One cell of the full-width segmented tab bar: a title, a subtitle hint,
+/// and a selected fill that stretches across an equal quarter of the modal.
+fn editor_tab_button(
+    ui: &mut Ui,
+    width: f32,
+    title: &str,
+    subtitle: &str,
+    selected: bool,
+) -> Response {
+    const HEIGHT: f32 = 44.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, HEIGHT), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let (fill, stroke) = if selected {
+            (ACCENT.gamma_multiply(0.18), Stroke::new(1.0, ACCENT))
+        } else if response.hovered() {
+            (CARD_ALT, Stroke::new(1.0, ACCENT.gamma_multiply(0.55)))
+        } else {
+            (CARD_ALT.gamma_multiply(0.65), Stroke::new(1.0, BORDER))
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+        ui.painter()
+            .rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
+        ui.painter().text(
+            rect.left_top() + vec2(12.0, 8.0),
+            Align2::LEFT_TOP,
+            title,
+            FontId::proportional(12.5),
+            if selected { Color32::WHITE } else { TEXT },
+        );
+        ui.painter().text(
+            rect.left_top() + vec2(12.0, 26.0),
+            Align2::LEFT_TOP,
+            subtitle,
+            FontId::proportional(9.5),
+            if selected { ACCENT_BRIGHT } else { FAINT },
+        );
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, title)
+    });
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Compact 30 px single-line input used by the editor's identity row and
+/// connection grid, where vertical room matters more than a roomy margin.
+fn editor_text_input(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
     ui.add(
-        egui::Button::new(RichText::new(label).size(11.5).strong().color(color))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(7))
-            .min_size(vec2(96.0, 30.0)),
+        egui::TextEdit::singleline(value)
+            .hint_text(hint)
+            .desired_width(f32::INFINITY)
+            .margin(Margin::symmetric(10, 7))
+            .font(egui::TextStyle::Body),
     )
 }
 
 fn two_columns(ui: &mut Ui, gap: f32, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
+    // egui inserts item_spacing between the two columns, so the explicit
+    // spacer only tops the gap up to `gap`. Without this the right column
+    // runs one item_spacing past the available width and gets clipped.
+    let spacing = ui.spacing().item_spacing.x;
     let width = ((ui.available_width() - gap) / 2.0).max(160.0);
     ui.horizontal_top(|ui| {
         field_col(ui, width, left);
-        ui.add_space(gap);
+        ui.add_space((gap - spacing).max(0.0));
         field_col(ui, width, right);
     });
 }
@@ -1185,47 +1318,12 @@ fn secret_field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, visibl
 }
 
 fn editor_connection_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
-    editor_section(ui, GLOBE, "ENDPOINT");
-    let port_width = 110.0;
-    let address_width = (ui.available_width() - port_width - gap).max(220.0);
-    ui.horizontal_top(|ui| {
-        field_col(ui, address_width, |ui| {
-            field_label(ui, "ADDRESS");
-            text_input(ui, &mut editor.profile.address, "server.example.com");
-        });
-        ui.add_space(gap);
-        field_col(ui, port_width, |ui| {
-            field_label(ui, "PORT");
-            ui.add(
-                egui::DragValue::new(&mut editor.profile.port)
-                    .range(1..=65535)
-                    .speed(1.0),
-            );
-        });
-    });
-    if editor.profile.address.trim().is_empty() {
-        ui.label(
-            RichText::new("Server address is required")
-                .size(10.5)
-                .color(RED),
-        );
-    }
-    if editor.profile.port == 0 {
-        ui.label(
-            RichText::new("Port must be between 1 and 65535")
-                .size(10.5)
-                .color(RED),
-        );
-    }
-    ui.add_space(8.0);
+    // The essentials fit one compact screen: protocol, address, port, the
+    // credential, and the protocol's extra authentication field.
+    ui.spacing_mut().item_spacing.y = 6.0;
 
     let previous = editor.profile.protocol;
-    // Snapshot the read-only preview fields: the left column mutates the
-    // protocol inside the same two-column layout, and a method call such as
-    // endpoint() would borrow the whole profile across both closures.
-    let endpoint_preview = editor.profile.endpoint();
-    let default_port = editor.profile.protocol.default_port();
-    let transport_label = editor.profile.transport.display();
+    editor_section(ui, GLOBE, "ENDPOINT");
     two_columns(
         ui,
         gap,
@@ -1245,23 +1343,56 @@ fn editor_connection_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
                 });
         },
         |ui| {
+            field_label(ui, "ADDRESS");
+            editor_text_input(ui, &mut editor.profile.address, "server.example.com");
+            if editor.profile.address.trim().is_empty() {
+                ui.label(
+                    RichText::new("Server address is required")
+                        .size(10.0)
+                        .color(RED),
+                );
+            }
+        },
+    );
+
+    // Snapshot the read-only preview fields after the protocol combo has run:
+    // the closures above only borrow the fields they mutate, so the profile
+    // itself stays available here.
+    let protocol = editor.profile.protocol;
+    let endpoint_preview = editor.profile.endpoint();
+    let default_port = protocol.default_port();
+    let transport_label = editor.profile.transport.display();
+    two_columns(
+        ui,
+        gap,
+        |ui| {
+            field_label(ui, "PORT");
+            ui.add(
+                egui::DragValue::new(&mut editor.profile.port)
+                    .range(1..=65535)
+                    .speed(1.0),
+            );
+            if editor.profile.port == 0 {
+                ui.label(RichText::new("Port must be 1-65535").size(10.0).color(RED));
+            }
+        },
+        |ui| {
             field_label(ui, "ENDPOINT PREVIEW");
             ui.label(
                 RichText::new(endpoint_preview)
                     .monospace()
-                    .size(11.5)
+                    .size(11.0)
                     .color(TEXT),
             );
-            ui.label(
-                RichText::new(format!("Default port {default_port} · {transport_label}"))
-                    .size(10.0)
-                    .color(FAINT),
+            editor_hint(
+                ui,
+                &format!("Default port {default_port} · {transport_label}"),
             );
         },
     );
     normalize_protocol_change(&mut editor.profile, previous);
     editor.profile.normalize_slipstream();
-    ui.add_space(10.0);
+    ui.add_space(6.0);
 
     editor_section(ui, WRENCH, "AUTHENTICATION");
     let protocol = editor.profile.protocol;
@@ -1317,7 +1448,7 @@ fn editor_connection_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
                 gap,
                 |ui| {
                     field_label(ui, "PROXY USERNAME");
-                    text_input(ui, &mut editor.profile.username, "Optional username");
+                    editor_text_input(ui, &mut editor.profile.username, "Optional username");
                 },
                 |ui| {
                     secret_field(
@@ -1343,7 +1474,7 @@ fn editor_connection_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
                     "Slipstream auth token",
                     &mut editor.show_secret,
                 );
-                ui.add_space(8.0);
+                ui.add_space(4.0);
             }
             editor_ssh_auth(ui, editor, gap);
         }
@@ -1364,11 +1495,18 @@ fn editor_connection_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
                     },
                     |ui| {
                         field_label(ui, "FLOW");
-                        text_input(ui, &mut editor.profile.flow, "xtls-rprx-vision (optional)");
+                        editor_text_input(
+                            ui,
+                            &mut editor.profile.flow,
+                            "xtls-rprx-vision (optional)",
+                        );
                         editor_hint(ui, "VLESS only. Empty means no XTLS flow.");
                     },
                 );
             } else {
+                // Trojan, VMess, and Slipstream carry only a credential.
+                // VMess uses AEAD with a fixed cipher and the model has no
+                // alterId column, so the hint names that explicitly.
                 secret_field(
                     ui,
                     label,
@@ -1376,6 +1514,21 @@ fn editor_connection_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
                     "ID, UUID, or password",
                     &mut editor.show_secret,
                 );
+                match protocol {
+                    Protocol::Vmess => editor_hint(
+                        ui,
+                        "VMess AEAD (aes-128-gcm); the legacy alterId field is not used.",
+                    ),
+                    Protocol::Trojan => editor_hint(
+                        ui,
+                        "TLS is required for Trojan over TCP; set SNI in Security.",
+                    ),
+                    Protocol::Slipstream => editor_hint(
+                        ui,
+                        "Configure the tunnel domain and resolvers in the Slipstream tab.",
+                    ),
+                    _ => {}
+                }
             }
         }
     }
