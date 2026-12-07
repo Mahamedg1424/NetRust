@@ -59,7 +59,7 @@ import uniffi.netrust_ffi.freeNodeCountries
 
 private val PROTOCOL_FILTERS = listOf("All", "VLESS", "VMess", "Trojan", "Shadowsocks")
 
-private data class UiFreeNode(
+internal data class UiFreeNode(
     val id: String,
     val name: String,
     val address: String,
@@ -74,7 +74,7 @@ private data class UiFreeNode(
 )
 
 /** One free-node directory state holder for the Free Nodes tab. */
-class FreeNodesController {
+internal class FreeNodesController {
     var nodes by mutableStateOf<List<UiFreeNode>>(emptyList())
         private set
     var countries by mutableStateOf<List<Pair<String, String>>>(listOf("ALL" to "All Countries"))
