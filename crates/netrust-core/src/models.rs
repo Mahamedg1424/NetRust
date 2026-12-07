@@ -2128,6 +2128,8 @@ pub struct AppState {
     pub ping: PingState,
     pub ping_all: PingAllState,
     pub profile_search: String,
+    /// Optional protocol filter applied to the Profiles list.
+    pub profile_protocol_filter: Option<Protocol>,
     /// Multi-line bulk import modal and its last result.
     pub import: BulkImportForm,
     /// Groups the user collapsed in the profile list.
@@ -2231,6 +2233,7 @@ impl AppState {
             ping: PingState::default(),
             ping_all: PingAllState::default(),
             profile_search: String::new(),
+            profile_protocol_filter: None,
             import: BulkImportForm::default(),
             collapsed_groups: BTreeSet::new(),
             group_delete_confirm: None,
@@ -2310,6 +2313,7 @@ impl AppState {
         self.host_check_batch = None;
         self.running_profile_id = None;
         self.profile_search.clear();
+        self.profile_protocol_filter = None;
         self.bump_profile_revision();
     }
 

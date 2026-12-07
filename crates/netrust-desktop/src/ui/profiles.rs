@@ -155,8 +155,12 @@ fn show_inner(ui: &mut Ui, state: &mut AppState) {
             ui.label(RichText::new(GLOBE).size(11.0).color(ACCENT_BRIGHT));
             field_label(ui, "SAVED PROFILES");
             ui.add_space(8.0);
+            // Reserve the filter and counter, then give every remaining pixel
+            // to the search field instead of leaving a dead gap in the header.
+            let trailing_width = PROFILE_FILTER_WIDTH + PROFILE_COUNTER_WIDTH + 20.0;
+            let search_width = (ui.available_width() - trailing_width).max(180.0);
             ui.allocate_ui_with_layout(
-                vec2(250.0, 30.0),
+                vec2(search_width, 32.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     search_input(
@@ -166,6 +170,8 @@ fn show_inner(ui: &mut Ui, state: &mut AppState) {
                     );
                 },
             );
+            ui.add_space(8.0);
+            protocol_filter(ui, state);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 chip(
                     ui,
@@ -217,8 +223,12 @@ fn show_inner(ui: &mut Ui, state: &mut AppState) {
                                 );
                             }
                             ProfileListItem::Profile(profile) => {
+                                // Render the card in the top card_height of
+                                // its slot, then spend the rest on an explicit
+                                // gutter. Rows therefore never touch even
+                                // though show_rows keeps a fixed stride.
                                 ui.allocate_ui_with_layout(
-                                    vec2(width, PROFILE_LIST_SLOT),
+                                    vec2(width, PROFILE_CARD_HEIGHT),
                                     Layout::top_down(Align::Min),
                                     |ui| {
                                         // Every row renders the same action
@@ -242,6 +252,7 @@ fn show_inner(ui: &mut Ui, state: &mut AppState) {
                                         );
                                     },
                                 );
+                                ui.add_space(PROFILE_CARD_GAP);
                             }
                         }
                     }
@@ -332,12 +343,16 @@ fn short_label(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Inner padding of a profile row card (14 horizontal, 12 vertical).
-const PROFILE_ROW_PADDING: Margin = Margin::symmetric(14, 12);
+/// Inner padding of a profile row card (12 horizontal, 10 vertical).
+const PROFILE_ROW_PADDING: Margin = Margin::symmetric(12, 10);
 /// Height shared by both row zones: two identity lines with the 28 px action
 /// zone vertically centred inside. Fixing it on both sides keeps the zones
 /// aligned to the same baseline and stops the card from growing.
 const PROFILE_ROW_CONTENT_HEIGHT: f32 = 50.0;
+/// Height of the card itself: shared content height plus vertical padding.
+const PROFILE_CARD_HEIGHT: f32 = PROFILE_ROW_CONTENT_HEIGHT + 20.0;
+/// Vertical gutter between consecutive profile cards.
+const PROFILE_CARD_GAP: f32 = 10.0;
 /// Height shared by every row action and the latency pill.
 const ROW_ACTION_HEIGHT: f32 = 28.0;
 /// Horizontal space reserved for the right-hand action zone.
@@ -346,9 +361,13 @@ const PROFILE_ROW_ACTIONS_WIDTH: f32 = 430.0;
 const PROFILE_ROW_MIN_IDENTITY: f32 = 220.0;
 /// Gap between the identity and action zones.
 const PROFILE_ROW_GAP: f32 = 12.0;
-/// Fixed show_rows slot: the 74 px profile card plus a 6 px gutter. Group
-/// headers render their compact bar centered in the same slot.
-const PROFILE_LIST_SLOT: f32 = 80.0;
+/// Width reserved for the compact protocol filter in the list header.
+const PROFILE_FILTER_WIDTH: f32 = 132.0;
+/// Width reserved for the X OF Y SAVED counter chip.
+const PROFILE_COUNTER_WIDTH: f32 = 104.0;
+/// Fixed show_rows slot: the card height plus the explicit inter-card gutter.
+/// Group headers render their compact bar centered in the same slot.
+const PROFILE_LIST_SLOT: f32 = PROFILE_CARD_HEIGHT + PROFILE_CARD_GAP;
 
 /// Flattened list item: one collapsible group header or one profile row.
 #[derive(Clone)]
@@ -372,6 +391,7 @@ enum ProfileListItem {
 struct FilterCache {
     raw_query: String,
     revision: u64,
+    protocol_filter: Option<Protocol>,
     collapsed_groups: std::collections::BTreeSet<String>,
     items: Arc<[ProfileListItem]>,
     visible_profiles: usize,
@@ -408,6 +428,26 @@ impl ProfileRow {
     }
 }
 
+fn protocol_filter(ui: &mut Ui, state: &mut AppState) {
+    let selected = state.profile_protocol_filter.map_or("All", Protocol::label);
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 32.0;
+        egui::ComboBox::from_id_salt("profile_protocol_filter")
+            .selected_text(selected)
+            .width(PROFILE_FILTER_WIDTH - 8.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut state.profile_protocol_filter, None, "All");
+                for protocol in Protocol::ALL {
+                    ui.selectable_value(
+                        &mut state.profile_protocol_filter,
+                        Some(protocol),
+                        protocol.label(),
+                    );
+                }
+            });
+    });
+}
+
 fn filtered_profiles(ui: &Ui, state: &AppState) -> (Arc<[ProfileListItem]>, usize) {
     let raw_query = state.profile_search.trim();
     let revision = state.profile_revision();
@@ -416,15 +456,17 @@ fn filtered_profiles(ui: &Ui, state: &AppState) -> (Arc<[ProfileListItem]>, usiz
         let cache = data.get_temp_mut_or_insert_with(id, || FilterCache {
             raw_query: String::new(),
             revision: u64::MAX,
+            protocol_filter: None,
             collapsed_groups: std::collections::BTreeSet::new(),
             items: Arc::from(Vec::new()),
             visible_profiles: 0,
         });
         if cache.raw_query != raw_query
             || cache.revision != revision
+            || cache.protocol_filter != state.profile_protocol_filter
             || cache.collapsed_groups != state.collapsed_groups
         {
-            let rows = matching_profiles(&state.profiles, raw_query)
+            let rows = matching_profiles(&state.profiles, raw_query, state.profile_protocol_filter)
                 .map(ProfileRow::new)
                 .collect::<Vec<_>>();
             let mut items = Vec::with_capacity(rows.len() + 1);
@@ -447,6 +489,7 @@ fn filtered_profiles(ui: &Ui, state: &AppState) -> (Arc<[ProfileListItem]>, usiz
             cache.raw_query.clear();
             cache.raw_query.push_str(raw_query);
             cache.revision = revision;
+            cache.protocol_filter = state.profile_protocol_filter;
             cache.collapsed_groups.clone_from(&state.collapsed_groups);
             cache.visible_profiles = rows.len();
             cache.items = Arc::from(items);
@@ -458,11 +501,13 @@ fn filtered_profiles(ui: &Ui, state: &AppState) -> (Arc<[ProfileListItem]>, usiz
 fn matching_profiles<'a>(
     profiles: &'a [Profile],
     query: &str,
+    protocol_filter: Option<Protocol>,
 ) -> impl Iterator<Item = &'a Profile> {
     let query = query.trim().to_lowercase();
-    profiles
-        .iter()
-        .filter(move |profile| profile_matches(profile, &query))
+    profiles.iter().filter(move |profile| {
+        protocol_filter.is_none_or(|protocol| profile.protocol == protocol)
+            && profile_matches(profile, &query)
+    })
 }
 
 fn profile_matches(profile: &Profile, query: &str) -> bool {
@@ -571,7 +616,7 @@ fn identity_zone(ui: &mut Ui, profile: &ProfileRow, active: bool, selected: bool
     // Fill the shared row height so the action zone's vertical centring lines
     // up with this column, and so the card never gains dead bottom space.
     ui.set_min_height(PROFILE_ROW_CONTENT_HEIGHT);
-    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+    ui.spacing_mut().item_spacing = vec2(8.0, 5.0);
     ui.horizontal(|ui| {
         protocol_badge(ui, profile.protocol);
         if let Some(code) = profile
@@ -632,7 +677,7 @@ fn identity_zone(ui: &mut Ui, profile: &ProfileRow, active: bool, selected: bool
 /// right-to-left; the on-screen order is latency, Ping, URI, QR, Connect/Edit,
 /// Delete.
 fn actions_zone(ui: &mut Ui, state: &mut AppState, profile: &ProfileRow, active: bool) {
-    ui.spacing_mut().item_spacing = vec2(6.0, 0.0);
+    ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
     ui.spacing_mut().button_padding = vec2(8.0, 3.0);
     ui.spacing_mut().interact_size.y = ROW_ACTION_HEIGHT;
 
@@ -3064,11 +3109,22 @@ mod tests {
         let mut profile = Profile::new(1, Protocol::Vless, "Tokyo Edge", "tokyo.example.com", 443);
         profile.security = Security::Tls;
         let profiles = std::slice::from_ref(&profile);
-        assert_eq!(matching_profiles(profiles, "").count(), 1);
-        assert_eq!(matching_profiles(profiles, "tokyo").count(), 1);
-        assert_eq!(matching_profiles(profiles, "VLESS").count(), 1);
-        assert_eq!(matching_profiles(profiles, "TOKYO.EXAMPLE.COM").count(), 1);
-        assert_eq!(matching_profiles(profiles, "443").count(), 1);
-        assert_eq!(matching_profiles(profiles, "berlin").count(), 0);
+        assert_eq!(matching_profiles(profiles, "", None).count(), 1);
+        assert_eq!(matching_profiles(profiles, "tokyo", None).count(), 1);
+        assert_eq!(matching_profiles(profiles, "VLESS", None).count(), 1);
+        assert_eq!(
+            matching_profiles(profiles, "TOKYO.EXAMPLE.COM", None).count(),
+            1
+        );
+        assert_eq!(matching_profiles(profiles, "443", None).count(), 1);
+        assert_eq!(matching_profiles(profiles, "berlin", None).count(), 0);
+        assert_eq!(
+            matching_profiles(profiles, "", Some(Protocol::Vless)).count(),
+            1
+        );
+        assert_eq!(
+            matching_profiles(profiles, "", Some(Protocol::Trojan)).count(),
+            0
+        );
     }
 }

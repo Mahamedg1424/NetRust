@@ -1,5 +1,21 @@
 # Repository guidance
 
+## Mandatory session rules
+
+1. **Local build constraints.** This Windows machine does NOT have `NASM` or
+   `vcpkg` installed (GitHub Actions CI compiles `boring-sys`). Never run a
+   full `cargo build` or `cargo test` command that compiles `boring-sys`.
+   Always verify changes with `cargo fmt --all -- --check`,
+   `cargo metadata --locked --no-deps`, and `git diff --check`.
+2. **Automatic git commit, push, and release tagging.** After every completed
+   task, once verification passes, automatically run `git status -s`,
+   `git add -A`, `git commit -m "<clear descriptive summary>"`, and
+   `git push` without waiting for the user to run git commands manually.
+   Whenever a task bumps the project version to `<VERSION>` (for example
+   `0.32.1`), also run `git tag -f v<VERSION>` and
+   `git push -f origin v<VERSION>` automatically. Never write or log
+   credentials/tokens into any tracked file.
+
 ## Commands
 - Requires Rust stable 1.95+, `rustfmt`, and `clippy`; native builds also need CMake, a C/C++ toolchain, and libclang for BoringSSL/bindgen. Linux additionally needs the eframe X11/Wayland development libraries. Set `LIBCLANG_PATH` (and, if needed, `BINDGEN_EXTRA_CLANG_ARGS`) when libclang or headers are outside detected paths.
 - Quality gates, in order: `cargo fmt --all -- --check` → `cargo clippy --workspace --all-targets --all-features -- -D warnings` → `cargo test --workspace --all-features` → `cargo build --release -p netrust-desktop`. Run one test with `cargo test <filter>`; tests are mostly inline `#[cfg(test)]` modules.

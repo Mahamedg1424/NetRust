@@ -1553,21 +1553,37 @@ pub fn search_input(ui: &mut Ui, value: &mut String, hint: &str) -> Response {
         .fill(INPUT)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 5))
+        .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
-            // 220 px of field plus the frame's 20 px margins stays inside the
-            // 250 px container used by the Profiles header.
-            ui.set_min_width(220.0);
+            // Fill the width the caller reserved. The 20 px content height and
+            // 6 px vertical margins make the whole control 32 px tall.
+            ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(MAGNIFYING_GLASS).size(13.0).color(FAINT));
-                ui.add(
+                let clear_width = if value.is_empty() { 0.0 } else { 30.0 };
+                let field_width = (ui.available_width() - clear_width - 2.0).max(60.0);
+                ui.add_sized(
+                    [field_width, 20.0],
                     egui::TextEdit::singleline(value)
                         .hint_text(hint)
                         .desired_width(f32::INFINITY)
                         .frame(egui::Frame::NONE)
                         .margin(Margin::ZERO)
                         .font(TextStyle::Body),
-                )
+                );
+                if !value.is_empty()
+                    && ui
+                        .add(
+                            egui::Button::new(RichText::new("×").size(15.0).color(MUTED))
+                                .frame(false)
+                                .min_size(vec2(20.0, 20.0)),
+                        )
+                        .on_hover_text("Clear search")
+                        .clicked()
+                {
+                    value.clear();
+                    ui.ctx().request_repaint();
+                }
             })
             .inner
         })
