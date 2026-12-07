@@ -59,6 +59,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// falls over to the next A record instead of consuming the caller's 20-25 s
 /// timeout.
 const DIAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+/// Budget for the only candidate, or for the final fallback when several
+/// addresses were resolved. A single-IP server on a throttled ISP link needs
+/// more than the fast failover budget, but racing candidates should still
+/// abandon a blocked edge after four seconds.
+const DIAL_FINAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(12);
 /// Delay before starting the next resolved address, so the first IPv4 edge
 /// gets the first chance while a blackholed edge is still being tried.
 const DIAL_STAGGER: Duration = Duration::from_millis(250);
@@ -678,7 +683,7 @@ impl ActiveRoute {
         }
         // No active TUN route remains, so upstream sockets must stop pinning
         // themselves to the old physical interface.
-        outbound_iface::set_interface_index(None);
+        outbound_iface::clear_pin();
         // Session boundary: the TUN is gone, so are its DNS answers.
         self.dns_cache.clear();
     }
@@ -689,7 +694,7 @@ impl Drop for ActiveRoute {
         let _ = self.shutdown.send(true);
         self.task.abort();
         self.tun.take();
-        outbound_iface::set_interface_index(None);
+        outbound_iface::clear_pin();
     }
 }
 
@@ -1495,7 +1500,7 @@ async fn prepare_route(
     let original_summary = profile.summary();
     // A previous TUN session may have pinned upstream sockets to a NIC that is
     // no longer correct. Only the TUN branch below installs a new index.
-    outbound_iface::set_interface_index(None);
+    outbound_iface::clear_pin();
     #[cfg(target_os = "windows")]
     let mut interface_pin: Option<outbound_iface::PinGuard> = None;
     log(
@@ -1595,18 +1600,25 @@ async fn prepare_route(
     };
     #[cfg(target_os = "windows")]
     if let Some(server_ip) = tun_server {
-        // Source-address binding alone can still let Windows pick Wintun for a
-        // tunnel socket. Pin every upstream socket to the physical NIC so the
-        // TUN adapter cannot capture its own transport.
+        // Both halves are required: the source bind fixes Windows source
+        // selection, and IP_UNICAST_IF forces the physical NIC even when the
+        // Wintun adapter owns a matching route. Pin every upstream socket so
+        // the TUN adapter cannot capture its own transport.
         match tun_mode::physical_interface_index(server_ip) {
             Ok(index) => {
-                interface_pin = Some(outbound_iface::PinGuard::new(index));
+                let Some(local_ipv4) = outbound_bind else {
+                    let message =
+                        String::from("physical IPv4 address is unavailable for interface pinning");
+                    log(events, LogLevel::Error, "TUN", message.clone());
+                    return Err(PrepareError::Failed(message));
+                };
+                interface_pin = Some(outbound_iface::PinGuard::new(index, local_ipv4));
                 log(
                     events,
                     LogLevel::Info,
                     "TUN",
                     format!(
-                        "Pinning upstream sockets to physical interface IF {index} with IP_UNICAST_IF."
+                        "Pinning upstream sockets to physical interface IF {index} from source {local_ipv4} with IP_UNICAST_IF."
                     ),
                 );
             }
@@ -2704,11 +2716,12 @@ impl PhysicalDialer {
     }
 
     fn binds_ipv4(&self) -> bool {
-        self.local_ip.is_some()
+        self.local_ip.is_some() || outbound_iface::local_ipv4().is_some()
     }
 
     fn bind_addr(&self) -> Option<SocketAddr> {
         self.local_ip
+            .or_else(outbound_iface::local_ipv4)
             .map(|address| SocketAddr::new(IpAddr::V4(address), 0))
     }
 }
@@ -2716,14 +2729,15 @@ impl PhysicalDialer {
 #[async_trait]
 impl TcpDialer for PhysicalDialer {
     async fn dial(&self, host: &str, port: u16, _internal: bool) -> io::Result<Box<dyn Stream>> {
-        let candidates = dial_candidates(dns::resolve(host, port).await?, self.local_ip);
+        let bind_ip = self.local_ip.or_else(outbound_iface::local_ipv4);
+        let candidates = dial_candidates(dns::resolve(host, port).await?, bind_ip);
         if candidates.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("no usable address available for {host}:{port}"),
             ));
         }
-        let stream = race_addresses(candidates, self.local_ip).await?;
+        let stream = race_addresses(candidates, bind_ip).await?;
         Ok(Box::new(stream))
     }
 
@@ -2972,6 +2986,11 @@ fn dial_candidates(
 /// returned with `TCP_NODELAY` set so the protocol handshake and relay never
 /// sit in Nagle's queue on a proxy hop.
 async fn connect_address(address: SocketAddr, bind_ip: Option<Ipv4Addr>) -> io::Result<TcpStream> {
+    // The explicit physical bind wins. If a TUN session pinned the physical
+    // interface but a caller did not thread its address through, recover it
+    // from the shared pin state: setting IP_UNICAST_IF on an unbound socket
+    // lets Windows source the SYN from Wintun's lower-metric 198.19.255.1.
+    let bind_ip = bind_ip.or_else(outbound_iface::local_ipv4);
     if bind_ip.is_some() && !address.is_ipv4() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -3001,26 +3020,40 @@ async fn connect_address(address: SocketAddr, bind_ip: Option<Ipv4Addr>) -> io::
     Ok(stream)
 }
 
-/// Happy-eyeballs dial: start the IPv4-first list with a 250 ms stagger and
-/// cap each attempt at 4 s. The first success wins; the remaining tasks are
-/// aborted, so a blocked CDN edge cannot hold the whole dial.
+/// Per-attempt budget: fast failover for every raced candidate, but a full
+/// 12 s for the only address or the final fallback.
+fn dial_attempt_timeout(index: usize, total: usize) -> Duration {
+    if index + 1 >= total {
+        DIAL_FINAL_ATTEMPT_TIMEOUT
+    } else {
+        DIAL_ATTEMPT_TIMEOUT
+    }
+}
+
+/// Happy-eyeballs dial: start the IPv4-first list with a 250 ms stagger. The
+/// first success wins and the remaining tasks are aborted, so a blocked CDN
+/// edge cannot hold the whole dial. Raced attempts use 4 s; the last
+/// candidate gets 12 s so a single-IP or final fallback server is not cut off
+/// prematurely.
 async fn race_addresses(
     addresses: Vec<SocketAddr>,
     bind_ip: Option<Ipv4Addr>,
 ) -> io::Result<TcpStream> {
     let mut tasks = tokio::task::JoinSet::new();
+    let total = addresses.len();
     for (index, address) in addresses.into_iter().enumerate() {
+        let attempt_timeout = dial_attempt_timeout(index, total);
         tasks.spawn(async move {
             if index > 0 {
                 tokio::time::sleep(DIAL_STAGGER * index as u32).await;
             }
-            match timeout(DIAL_ATTEMPT_TIMEOUT, connect_address(address, bind_ip)).await {
+            match timeout(attempt_timeout, connect_address(address, bind_ip)).await {
                 Ok(result) => result,
                 Err(_) => Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
                         "connect to {address} timed out after {}s",
-                        DIAL_ATTEMPT_TIMEOUT.as_secs()
+                        attempt_timeout.as_secs()
                     ),
                 )),
             }
@@ -3045,6 +3078,7 @@ async fn race_addresses(
 
 /// Resolve and dial with IPv4-first failover.
 async fn connect_tcp(host: &str, port: u16, bind_ip: Option<Ipv4Addr>) -> io::Result<TcpStream> {
+    let bind_ip = bind_ip.or_else(outbound_iface::local_ipv4);
     let candidates = dial_candidates(dns::resolve(host, port).await?, bind_ip);
     if candidates.is_empty() {
         return Err(io::Error::new(
@@ -3110,6 +3144,7 @@ impl OutboundUdp for DirectUdp {
 
 /// Open a direct UDP association for a `Direct` rule.
 async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedUdp, ConnectError> {
+    let bind_ip = bind_ip.or_else(outbound_iface::local_ipv4);
     let remote = match target.host.parse::<IpAddr>() {
         Ok(address) => SocketAddr::new(address, target.port),
         Err(_) => {
@@ -3552,7 +3587,8 @@ impl OutboundConnector for Socks5Route {
         .await
         .map_err(|_| ConnectError::new("socks5 handshake", "proxy handshake timed out"))??;
 
-        let bind = match (endpoint.is_ipv4(), self.bind_ip) {
+        let bind_ip = self.bind_ip.or_else(outbound_iface::local_ipv4);
+        let bind = match (endpoint.is_ipv4(), bind_ip) {
             (true, Some(address)) => SocketAddr::new(IpAddr::V4(address), 0),
             (true, None) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             (false, _) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
@@ -4189,6 +4225,14 @@ mod tests {
             Some(Ipv4Addr::new(192, 0, 2, 10)),
         );
         assert_eq!(bound, vec![v4_slow, v4_fast], "resolver order is preserved");
+    }
+
+    #[test]
+    fn dial_timeout_is_longer_for_the_only_or_final_candidate() {
+        assert_eq!(dial_attempt_timeout(0, 1), DIAL_FINAL_ATTEMPT_TIMEOUT);
+        assert_eq!(dial_attempt_timeout(0, 3), DIAL_ATTEMPT_TIMEOUT);
+        assert_eq!(dial_attempt_timeout(1, 3), DIAL_ATTEMPT_TIMEOUT);
+        assert_eq!(dial_attempt_timeout(2, 3), DIAL_FINAL_ATTEMPT_TIMEOUT);
     }
 
     #[test]

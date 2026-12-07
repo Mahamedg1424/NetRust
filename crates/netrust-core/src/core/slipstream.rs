@@ -2069,7 +2069,14 @@ impl SlipstreamConfig {
     /// `[::]:0` only when the first target is IPv6.
     fn udp_bind_addr(&self) -> SocketAddr {
         let ipv6 = matches!(self.send_targets().first(), Some(SocketAddr::V6(_)));
-        match (self.bind_ip, ipv6) {
+        // TUN mode passes the physical IPv4 explicitly. Fall back to the
+        // shared pin state for any caller that only installed the interface
+        // pin; without the source bind Windows could stamp Wintun's
+        // 198.19.255.1 on the DNS-framed QUIC socket.
+        let bind_ip = self
+            .bind_ip
+            .or_else(crate::core::outbound_iface::local_ipv4);
+        match (bind_ip, ipv6) {
             (Some(ip), false) => SocketAddr::new(std::net::IpAddr::V4(ip), 0),
             (_, true) => SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
             (None, false) => {

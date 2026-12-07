@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; seven UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; Slipstream (DNS-framed QUIC + TLS) and Slipstream + SSH chaining are wired into the engine and covered by loopback tests; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; version `0.31.2` adds a desktop Info page, serialized Android VPN restarts with listener address reuse, Android QUIC MTU/ECN hardening, green/yellow update banners on both platforms, and Windows TUN upstream interface pinning plus WebSocket path normalization and rate-limited outbound errors; the patch release restores the DNS QNAME-budget QUIC MTU on Android Slipstream and logs the first resolver RCODE once per socket; the CDN compatibility pass adds two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB `TCP_NODELAY` relay buffers. |
-| Spec version | 0.20 |
-| Application version | 0.31.2 |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; seven UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; Slipstream (DNS-framed QUIC + TLS) and Slipstream + SSH chaining are wired into the engine and covered by loopback tests; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; version `0.31.3` adds a desktop Info page, serialized Android VPN restarts with listener address reuse, Android QUIC MTU/ECN hardening, green/yellow update banners on both platforms, and Windows TUN upstream interface pinning plus WebSocket path normalization and rate-limited outbound errors; the patch release restores the DNS QNAME-budget QUIC MTU on Android Slipstream and logs the first resolver RCODE once per socket; the CDN compatibility pass adds two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB `TCP_NODELAY` relay buffers; the 0.31.3 patch binds Windows TUN upstream sockets to the physical NIC source address and extends the only/final dial budget to 12 s. |
+| Spec version | 0.21 |
+| Application version | 0.31.3 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -528,7 +528,7 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `v` + `BuildConfig.VERSION_NAME`, the `@net_rust` Telegram link (opened through
   an `ACTION_VIEW` intent), and the APK actions. Directly below **Check for Updates**, a
   successful check paints a green banner (`#163828` background, `#4ADE80` border/text)
-  reading `You are on the latest version (v0.31.2)`, or an amber banner (`#3A2E12`,
+  reading `You are on the latest version (v0.31.3)`, or an amber banner (`#3A2E12`,
   `#FACC15`) reading `Update available: v<new_version> — Please update to the latest
   release` with the changelog and **Update Now**; a failed check paints a red/amber error card
   with the reason. The card never renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
@@ -603,8 +603,8 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.31.2` (Android `versionCode = 3102`,
-`versionName = "0.31.2"`, with `buildConfig = true`) and expose only the project name
+Both applications report version `0.31.3` (Android `versionCode = 3103`,
+`versionName = "0.31.3"`, with `buildConfig = true`) and expose only the project name
 `NetRust`, that version, and the official Telegram channel
 `https://t.me/net_rust`. No repository URL is rendered in the desktop or
 Android UI, update dialog, error text, or user-visible log. The channel
@@ -1097,17 +1097,17 @@ after disconnect.
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
-  7. **About & Updates:** the project name `NetRust`, `Version v0.31.2` from
+  7. **About & Updates:** the project name `NetRust`, `Version v0.31.3` from
      `env!("CARGO_PKG_VERSION")`, the Telegram link `https://t.me/net_rust`, update status, release
      notes, download progress, and `Check for Updates` / `Update Now` /
      `Restart & Install` actions. A successful check paints a green
-     `You are on the latest version (v0.31.2)` banner; a newer release paints an amber
+     `You are on the latest version (v0.31.3)` banner; a newer release paints an amber
      `Update available: v<version> — Please update to the latest release` banner with the
      changelog and `Update Now`; a failed check paints a red error card with the reason.
      No GitHub or repository URL is rendered anywhere in this card.
 - The sidebar lists seven pages in this order: Home, Profiles, Routing, Tools, Logs, Settings,
   Info. **Info** sits directly below Settings with the info glyph and renders the project name
-  `NetRust`, `v0.31.2` from `env!("CARGO_PKG_VERSION")`, the
+  `NetRust`, `v0.31.3` from `env!("CARGO_PKG_VERSION")`, the
   `https://t.me/net_rust` Telegram link, and the same green/yellow/red update banners and
   `Check for Updates` / `Update Now` / `Restart & Install` controls as the Settings card.
   No GitHub or repository URL appears on this page or anywhere in the UI.
@@ -1401,11 +1401,13 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
   adapter's own cipher error.
 - Every TCP dial resolves the name once, removes duplicate addresses, orders IPv4 before IPv6,
   and races the candidates happy-eyeballs style: the first attempt starts immediately, each
-  next one 250 ms later, and every attempt has a 4 s budget. The first success wins and the
-  remaining attempts are aborted, so a blocked or throttled CDN edge (for example
-  `172.67.69.52`) fails over to a healthy A record (`104.21.x.x`) instead of holding the dial
-  for the caller's 20-25 s timeout. TUN sessions still filter IPv6 and bind/pin IPv4, and every
-  connected socket sets `TCP_NODELAY`.
+  next one 250 ms later, and raced attempts have a 4 s budget. The only candidate, or the
+  final fallback in a multi-address race, gets a 12 s budget so a single-IP server on a
+  throttled ISP link is not cut off prematurely. The first success wins and the remaining
+  attempts are aborted, so a blocked or throttled CDN edge (for example `172.67.69.52`)
+  fails over to a healthy A record (`104.21.x.x`) instead of holding the dial for the caller's
+  20-25 s timeout. TUN sessions still filter IPv6 and bind/pin IPv4, and every connected
+  socket sets `TCP_NODELAY`.
 - Ordered routing rules are evaluated in the outbound forwarder for every new destination, after
   the preflight probe, so a rule can never cut NetRust's own handshake to its server. Rules are
   compiled once into an `Arc<CompiledRoutingPolicy>`: suffix, exact, keyword, and CIDR patterns
@@ -1528,14 +1530,19 @@ A password is never passed in argv or written to a log.
   every installed route are emitted to the Logs tab.
 - In TUN mode, bind outbound TCP and UDP sockets to the detected physical local IPv4 address
   before connecting, including the VLESS/VMess direct dialer and the SOCKS5/HTTP proxy sockets.
-  On Windows, also set `IP_UNICAST_IF` (IPv4) or `IPV6_UNICAST_IF` (IPv6) on every upstream
-  socket before `connect` with the interface index returned by `GetBestInterface(server_ip)`.
-  The `/32` bypass route already keeps the server out of the TUN route table; the unicast
-  option closes the remaining gap where Windows sources a socket from Wintun even though the
-  physical route is correct, which produced `timed out after 25s` / `os error 10060` loops.
-  The same pin applies to the Slipstream DNS-framed QUIC socket and its resolvers. The index is
-  cleared when a route is prepared and when it stops or fails, so Proxy Mode never inherits a
-  TUN interface and a failed start cannot leave a stale pin. Limit
+  On Windows, store the local IPv4 together with the interface index returned by
+  `GetBestInterface(server_ip)`, then bind that exact source address before setting
+  `IP_UNICAST_IF` (IPv4) or `IPV6_UNICAST_IF` (IPv6) and calling `connect`. The bind is
+  mandatory: `IP_UNICAST_IF` chooses the outgoing NIC but leaves Windows source-address
+  selection active, and Wintun's metric-1 `198.19.255.1` can otherwise be stamped on packets
+  that leave the physical NIC. The `/32` bypass route already keeps the server out of the TUN
+  route table; the unicast option plus source bind close the remaining gap that produced
+  `timed out after 25s` / `os error 10060` loops when the LAN gateway dropped those packets.
+  Every `connect_tcp` / `connect_address` dial and every outbound UDP association recovers
+  the stored source address if a caller did not thread it through explicitly. The same pin
+  and source bind apply to the Slipstream DNS-framed QUIC socket and its resolvers. The pin
+  is cleared when a route is prepared and when it stops or fails, so Proxy Mode never
+  inherits a TUN interface and a failed start cannot leave a stale pin. Limit
   simultaneous VLESS/VMess TCP+TLS+WebSocket handshakes to 16 with a Tokio semaphore so a
   large browser startup burst does not trigger upstream TLS EOF or WSAECONNRESET errors.
 - While TUN is active, always point `::/1` and `8000::/1` at the TUN device. When
@@ -1772,8 +1779,9 @@ through the active VPN without root:
   sends outbound QUIC datagrams one per query, round-robin across `slipstream_resolvers` (or
   straight to `address:port` in `slipstream_authoritative` mode), decodes and reassembles inbound
   responses, and reports the real peer address to quinn. In TUN mode the UDP socket binds the
-  physical IPv4 address from `NetworkOptions`, so Slipstream packets cannot loop back into the
-  TUN device. On Android (and any host without a TUN bind) the wildcard family mirrors the
+  physical IPv4 address from `NetworkOptions`, falling back to the shared Windows pin state,
+  so Slipstream packets cannot loop back into the TUN device or be sourced from Wintun. On
+  Android (and any host without a TUN bind) the wildcard family mirrors the
   first DNS target: IPv4 resolvers such as `1.1.1.1:53` get `0.0.0.0:0`, and only an IPv6
   first target gets `[::]:0`. Targets of the other family are filtered out of the round-robin
   list, because many Android kernels treat a wildcard IPv6 socket as IPv6-only and blackhole
@@ -1986,7 +1994,7 @@ through the active VPN without root:
   `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/netrust.exe` imports
   `libcrypto-3-x64.dll` and `libstdc++-6.dll` (which in turn imports `libgcc_s_seh-1.dll` and
   `libwinpthread-1.dll`). All four DLLs plus `wintun.dll`, `netrust.exe`, and `SPEC.md` are in
-  `dist/netrust-0.31.2-windows-x86_64.zip`; `libssl-3-x64.dll` is bundled as well. The Windows
+  `dist/netrust-0.31.3-windows-x86_64.zip`; `libssl-3-x64.dll` is bundled as well. The Windows
   auto-build path was exercised from an empty `vendor/slipstream-rust/.picoquic-build-win64`, so
   `slipstream-ffi` builds picoquic through the MinGW toolchain on demand.
 - **Still unvalidated:** no slipstream server was reachable from this host, so the engines are
@@ -2197,7 +2205,7 @@ cargo test -p netrust-ffi
 
 The binary is `target/debug/netrust` or `target/release/netrust` (`netrust.exe` under the target
 triple directory on Windows). Windows release packaging copies
-`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.31.2-windows-x86_64/`
+`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.31.3-windows-x86_64/`
 next to `wintun.dll`, the MinGW/OpenSSL runtime DLLs, and `SPEC.md`, then zips that directory.
 
 ### 11.3 CI gates

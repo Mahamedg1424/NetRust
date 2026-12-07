@@ -7,20 +7,45 @@
 //! and `IPV6_UNICAST_IF` pin each upstream socket to the physical interface,
 //! so the adapter can never capture the tunnel's own transport.
 //!
-//! The engine records the interface index for the active TUN session. Outside
-//! TUN mode the value is unset and every helper is a no-op, which also keeps
-//! non-Windows builds free of platform code.
+//! The engine records the interface index and local IPv4 address for the
+//! active TUN session. Outside TUN mode both values are unset and every helper
+//! is a no-op, which also keeps non-Windows builds free of platform code.
 
 use std::io;
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Interface index of the active TUN session's physical NIC, or zero.
 static INTERFACE_INDEX: AtomicU32 = AtomicU32::new(0);
+/// Local IPv4 address of the same physical NIC, or zero when unset.
+///
+/// `IP_UNICAST_IF` alone only chooses an outgoing interface. Windows still
+/// selects the source address, and Wintun's lower interface metric can make it
+/// stamp `198.19.255.1` on packets that leave the physical NIC. Every outbound
+/// socket must therefore bind this address before the interface option is set.
+static LOCAL_IPV4: AtomicU32 = AtomicU32::new(0);
 
-/// Record the physical interface index for the active TUN session, or `None`
-/// when TUN mode is not active.
-pub(crate) fn set_interface_index(index: Option<u32>) {
-    INTERFACE_INDEX.store(index.unwrap_or(0), Ordering::Relaxed);
+/// Clear the active physical-interface pin and its source address.
+pub(crate) fn clear_pin() {
+    INTERFACE_INDEX.store(0, Ordering::Relaxed);
+    LOCAL_IPV4.store(0, Ordering::Relaxed);
+}
+
+/// Record the physical interface index and local IPv4 for the active session.
+#[cfg(windows)]
+fn set_pin(index: u32, local_ipv4: Ipv4Addr) {
+    LOCAL_IPV4.store(u32::from(local_ipv4), Ordering::Relaxed);
+    INTERFACE_INDEX.store(index, Ordering::Relaxed);
+}
+
+/// The physical NIC's local IPv4 address, if a TUN session pinned one.
+///
+/// Non-Windows builds never set a pin, so this always returns `None` there.
+pub(crate) fn local_ipv4() -> Option<Ipv4Addr> {
+    match LOCAL_IPV4.load(Ordering::Relaxed) {
+        0 => None,
+        address => Some(Ipv4Addr::from(address)),
+    }
 }
 
 /// Interface index the next outbound socket must use, if TUN mode pinned one.
@@ -40,8 +65,8 @@ pub(crate) struct PinGuard {
 
 #[cfg(windows)]
 impl PinGuard {
-    pub(crate) fn new(index: u32) -> Self {
-        set_interface_index(Some(index));
+    pub(crate) fn new(index: u32, local_ipv4: Ipv4Addr) -> Self {
+        set_pin(index, local_ipv4);
         Self { committed: false }
     }
 
@@ -54,7 +79,7 @@ impl PinGuard {
 impl Drop for PinGuard {
     fn drop(&mut self) {
         if !self.committed {
-            set_interface_index(None);
+            clear_pin();
         }
     }
 }

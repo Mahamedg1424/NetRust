@@ -175,7 +175,9 @@ impl PhysicalRoute {
 /// A UDP `connect` does not send a packet; it only asks the routing table for
 /// the route (and therefore the preferred source address) that TCP would use.
 /// Call this before TUN routes are installed so it cannot select the Wintun
-/// adapter.
+/// adapter. The address is stored with the Windows interface pin and must be
+/// bound on every upstream socket: `IP_UNICAST_IF` chooses the NIC but does
+/// not override Windows source-address selection.
 pub(crate) fn physical_local_ipv4(server_ip: Ipv4Addr) -> Result<Ipv4Addr, String> {
     let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
         .map_err(|error| format!("cannot create a route-probe socket: {error}"))?;
@@ -195,8 +197,9 @@ pub(crate) fn physical_local_ipv4(server_ip: Ipv4Addr) -> Result<Ipv4Addr, Strin
 }
 
 /// Windows interface index the OS would use to reach `server_ip` before the
-/// TUN routes are installed. The engine passes it to `IP_UNICAST_IF` so an
-/// upstream socket cannot be sourced from Wintun.
+/// TUN routes are installed. The engine pairs it with
+/// [`physical_local_ipv4`] and passes both to `IP_UNICAST_IF` plus an explicit
+/// source bind, so an upstream socket cannot be sourced from Wintun.
 #[cfg(target_os = "windows")]
 pub(crate) fn physical_interface_index(server_ip: Ipv4Addr) -> Result<u32, String> {
     windows_best_interface_index(server_ip)
