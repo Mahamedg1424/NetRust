@@ -388,13 +388,16 @@ fun FreeNodesScreen(active: Boolean, onConnect: () -> Unit) {
             }
             Button(
                 onClick = {
-                    if (active) return@Button
-                    val fastest = controller.fastestVisible()
-                    if (fastest != null) {
-                        connectNode(fastest)
-                    } else {
-                        controller.queueConnectFastest()
-                        controller.pingVisible(scope) { node -> node?.let(::connectNode) }
+                    if (!active) {
+                        val fastest = controller.fastestVisible()
+                        if (fastest != null) {
+                            connectNode(fastest)
+                        } else {
+                            controller.queueConnectFastest()
+                            controller.pingVisible(scope) { node ->
+                                if (node != null) connectNode(node)
+                            }
+                        }
                     }
                 },
                 enabled = !active,
