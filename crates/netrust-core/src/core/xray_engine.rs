@@ -44,7 +44,6 @@ use crate::core::dns_cache::{DNS_CACHE_CAPACITY, DnsCache};
 use crate::core::host_checker;
 use crate::core::outbound_iface;
 use crate::core::proxy_server;
-use crate::core::slipstream;
 use crate::core::socket_protect;
 use crate::core::ssh_tunnel;
 use crate::core::tun_mode;
@@ -77,21 +76,13 @@ const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(25);
 const LATENCY_PROBE_HOST: &str = "www.gstatic.com";
 const LATENCY_PROBE_PORT: u16 = 80;
 const LATENCY_PROBE_PATH: &str = "/generate_204";
-/// Upper bound for building the probe transport (TCP + TLS/QUIC + protocol
+/// Upper bound for building the probe transport (TCP + TLS + protocol
 /// setup). Handshake time is setup cost and is never part of the reported RTT.
 const DELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(3_500);
-/// Slipstream handshakes are DNS-framed QUIC exchanges through a recursive
-/// resolver, so they take several round trips and routinely exceed the TCP
-/// 3.5-second budget. Keep this below the FFI `PING_TIMEOUT` while leaving
-/// the connector's own 10-second QUIC handshake room to finish.
-const SLIPSTREAM_DELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
 /// Upper bound for the warm-up plus the timed request/response exchange.
 const DELAY_RTT_TIMEOUT: Duration = Duration::from_millis(2_500);
-/// Slipstream RTT exchanges also cross the DNS tunnel, so a single request
-/// needs more than the direct TCP 2.5-second budget.
-const SLIPSTREAM_DELAY_RTT_TIMEOUT: Duration = Duration::from_secs(6);
 /// Upper bound for an explicit connector shutdown after a measurement, so a
-/// probe instance (notably the Slipstream QUIC daemon) can never linger.
+/// probe instance can never linger.
 const DELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_DELAY_HEAD: usize = 16 * 1024;
 /// Largest warm-up response body drained so the timed request starts on a
@@ -910,10 +901,9 @@ pub async fn probe_profile_latency(
 
 /// Embedder variant of [`probe_profile_latency`] with a transport log sink.
 ///
-/// The Android FFI bridge uses this so a Slipstream probe reports the socket
-/// bind, protect, first DNS query/reply, and handshake phase through
-/// `engine_logs` even though a probe builds a temporary connector instead of
-/// a listener.
+/// The Android FFI bridge uses this so an SSH probe reports the socket bind,
+/// protect, and handshake phase through `engine_logs` even though a probe
+/// builds a temporary connector instead of a listener.
 pub async fn probe_profile_latency_with_log(
     profile: &Profile,
     via_listener: Option<u16>,
@@ -988,19 +978,13 @@ async fn real_delay(
         return measure_listener_rtt(port).await;
     }
     let connector = build_connector_with(profile, None, Arc::new(TrafficCounters::default()), log)?;
-    // Slipstream is DNS-over-QUIC: its handshake and steady-state exchanges
-    // need a larger budget than a direct TCP/TLS profile.
-    let (handshake_timeout, rtt_timeout) = if profile.protocol.is_slipstream() {
-        (
-            SLIPSTREAM_DELAY_HANDSHAKE_TIMEOUT,
-            SLIPSTREAM_DELAY_RTT_TIMEOUT,
-        )
-    } else {
-        (DELAY_HANDSHAKE_TIMEOUT, DELAY_RTT_TIMEOUT)
-    };
-    let result = measure_tunnel_rtt(connector.as_ref(), handshake_timeout, rtt_timeout).await;
-    // Never let a probe instance (notably the Slipstream QUIC daemon) outlive
-    // its single measurement.
+    let result = measure_tunnel_rtt(
+        connector.as_ref(),
+        DELAY_HANDSHAKE_TIMEOUT,
+        DELAY_RTT_TIMEOUT,
+    )
+    .await;
+    // Never let a probe instance outlive its single measurement.
     let _ = timeout(DELAY_SHUTDOWN_TIMEOUT, connector.shutdown()).await;
     result
 }
@@ -1583,11 +1567,7 @@ async fn prepare_route(
                 profile.address
             ),
         );
-        let bypass_ips = if profile.protocol.is_slipstream() {
-            tun_mode::bypass_ipv4_addresses(server_ip, &profile.slipstream_resolvers)
-        } else {
-            vec![server_ip]
-        };
+        let bypass_ips = vec![server_ip];
         profile = tun_mode::pin_server_ip(&profile, server_ip);
         (Some(server_ip), bypass_ips)
     } else {
@@ -1658,12 +1638,9 @@ async fn prepare_route(
     // A new route starts a new session meter even when the same host-owned
     // counters are reused across reconnects.
     traffic.reset();
-    // The SSH routes and the Slipstream engine report into the UI log through
-    // this sink; the label names the tunnel the message came from.
+    // The SSH route reports into the UI log through this sink.
     let tunnel_log_target = match profile.protocol {
         Protocol::Ssh => Some("SSH"),
-        Protocol::Slipstream => Some("Slipstream"),
-        Protocol::SlipstreamSsh => Some("Slipstream + SSH"),
         _ => None,
     };
     let ssh_log: Option<ssh_tunnel::LogSink> = tunnel_log_target.map(|target| {
@@ -1999,14 +1976,6 @@ fn build_connector_with(
         Protocol::Trojan => build_trojan_connector(profile, bind_ip),
         Protocol::Shadowsocks => build_shadowsocks_connector(profile, bind_ip)
             .map(|route| Arc::new(route) as Arc<dyn OutboundConnector>),
-        Protocol::Slipstream => {
-            slipstream::SlipstreamConnector::new(profile, bind_ip, traffic, ssh_log)
-                .map(|route| Arc::new(route) as Arc<dyn OutboundConnector>)
-        }
-        Protocol::SlipstreamSsh => {
-            slipstream::SlipstreamSshConnector::new(profile, bind_ip, traffic, ssh_log)
-                .map(|route| Arc::new(route) as Arc<dyn OutboundConnector>)
-        }
     }
 }
 
@@ -4510,35 +4479,6 @@ mod tests {
         let timed = requests.recv().await.expect("timed request");
         assert!(timed.starts_with("GET /generate_204"), "{timed}");
         server.abort();
-    }
-
-    #[test]
-    fn slipstream_probe_uses_quic_budgets_and_the_real_connector() {
-        assert!(SLIPSTREAM_DELAY_HANDSHAKE_TIMEOUT > DELAY_HANDSHAKE_TIMEOUT);
-        assert!(SLIPSTREAM_DELAY_RTT_TIMEOUT > DELAY_RTT_TIMEOUT);
-
-        let mut profile = Profile::new(
-            91,
-            Protocol::Slipstream,
-            "slipstream probe",
-            "198.51.100.7",
-            53,
-        );
-        profile.slipstream_domain = String::from("tunnel.example.com");
-        profile.slipstream_resolvers = vec![String::from("1.1.1.1:53")];
-        let connector = build_connector(&profile, None)
-            .expect("a Slipstream profile must build the real probe connector");
-        let description = connector.describe();
-        assert!(description.contains("Slipstream"), "{description}");
-
-        let mut ssh = profile;
-        ssh.protocol = Protocol::SlipstreamSsh;
-        ssh.ssh_username = String::from("deploy");
-        ssh.ssh_password = String::from("secret");
-        let connector = build_connector(&ssh, None)
-            .expect("Slipstream + SSH must use the same probe connector path");
-        let description = connector.describe();
-        assert!(description.contains("Slipstream"), "{description}");
     }
 
     #[test]

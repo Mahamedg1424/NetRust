@@ -113,13 +113,6 @@ pub fn parse_uri(input: &str) -> Result<Profile, String> {
     if lower.starts_with("ss://") {
         return parse_shadowsocks_uri(&main, fragment);
     }
-    if lower.starts_with("slipstream+ssh://") {
-        return parse_slipstream_uri(&main, fragment, true);
-    }
-    if lower.starts_with("slipstream://") {
-        return parse_slipstream_uri(&main, fragment, false);
-    }
-
     let url = Url::parse(&main).map_err(|error| format!("Invalid URI: {error}"))?;
     match url.scheme().to_ascii_lowercase().as_str() {
         "vless" => parse_vless(url, fragment),
@@ -137,12 +130,10 @@ pub fn parse_uri(input: &str) -> Result<Profile, String> {
 /// create profiles for them: a pasted block may mix supported and unsupported
 /// links, and an unsupported segment should be reported instead of swallowed
 /// into the previous link's remark.
-const LINK_SCHEMES: [&str; 11] = [
+const LINK_SCHEMES: [&str; 9] = [
     "vless://",
     "vmess://",
     "trojan://",
-    "slipstream+ssh://",
-    "slipstream://",
     "socks5://",
     "socks://",
     "ssr://",
@@ -503,111 +494,6 @@ fn parse_vmess(input: &str, fragment: Option<&str>) -> Result<Profile, String> {
         profile.mux_concurrency = value.clamp(1, crate::models::MAX_MUX_CONCURRENCY);
     }
     validate_reality_profile(&profile)?;
-    Ok(profile)
-}
-
-/// Parse `slipstream://` and `slipstream+ssh://` URIs.
-///
-/// `slipstream://token@host:53?domain=t.example.com&resolvers=8.8.8.8:53,...`
-/// uses the user info as the auth token; the SSH variant instead carries
-/// `sshuser:password` there. Unknown query keys are ignored so SlipNet files
-/// with extra parameters still import.
-fn parse_slipstream_uri(input: &str, fragment: Option<&str>, ssh: bool) -> Result<Profile, String> {
-    let url = Url::parse(input).map_err(|error| format!("Invalid URI: {error}"))?;
-    let address = url_host(&url, "Slipstream")?;
-    let port = url_port(&url, 53, "Slipstream")?;
-    let query = query_map(&url);
-    let name = profile_name(fragment, Protocol::Slipstream, &address)?;
-
-    let mut profile = Profile::new(
-        0,
-        if ssh {
-            Protocol::SlipstreamSsh
-        } else {
-            Protocol::Slipstream
-        },
-        name,
-        address,
-        port,
-    );
-    profile.normalize_slipstream();
-    profile.slipstream_domain = first_query(&query, &["domain", "tunnel", "host"]);
-    if profile.slipstream_domain.is_empty() {
-        return Err(String::from(
-            "Slipstream URIs need a tunnel domain (domain=…)",
-        ));
-    }
-    let resolvers = first_query(&query, &["resolvers", "resolver", "dns"]);
-    profile.slipstream_resolvers = resolvers
-        .split([',', ';', ' '])
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .collect();
-    let congestion = first_query(&query, &["cc", "congestion"]);
-    profile.slipstream_congestion = if congestion.is_empty() {
-        String::from(crate::models::DEFAULT_SLIPSTREAM_CONGESTION)
-    } else {
-        congestion.to_ascii_lowercase()
-    };
-    if let Ok(keep_alive) = first_query(&query, &["keepalive", "keep_alive"]).parse::<u64>() {
-        profile.slipstream_keep_alive_ms = keep_alive.clamp(
-            crate::models::MIN_SLIPSTREAM_KEEP_ALIVE_MS,
-            crate::models::MAX_SLIPSTREAM_KEEP_ALIVE_MS,
-        );
-    }
-    let mtu = first_query(&query, &["mtu"]);
-    if !mtu.is_empty() {
-        let mtu = mtu.parse::<u16>().map_err(|_| {
-            format!(
-                "Slipstream MTU must be between {} and {}",
-                crate::models::MIN_SLIPSTREAM_MTU,
-                crate::models::MAX_SLIPSTREAM_MTU
-            )
-        })?;
-        if !(crate::models::MIN_SLIPSTREAM_MTU..=crate::models::MAX_SLIPSTREAM_MTU).contains(&mtu) {
-            return Err(format!(
-                "Slipstream MTU must be between {} and {}",
-                crate::models::MIN_SLIPSTREAM_MTU,
-                crate::models::MAX_SLIPSTREAM_MTU
-            ));
-        }
-        profile.mtu = Some(mtu);
-    }
-    profile.slipstream_socks_username = first_query(&query, &["socks_user", "socks"]);
-    profile.slipstream_socks_password = first_query(&query, &["socks_pass", "socks_password"]);
-    // `gso=0` (or no `gso` key at all) means segmentation offload is disabled;
-    // `gso=1` re-enables it.
-    profile.slipstream_disable_gso = !query_flag(&query, &["gso"]);
-    profile.slipstream_authoritative = query_flag(&query, &["authoritative", "direct"]);
-    profile.slipstream_cert_pin = first_query(&query, &["pin", "cert"]);
-    profile.allow_insecure = query_flag(&query, &["insecure", "allowinsecure"]);
-    profile.sni = first_query(&query, &["sni", "servername"]);
-    profile.alpn = normalize_alpn(&first_query(&query, &["alpn"]));
-
-    let username = decode_component(url.username(), "Slipstream user info")?;
-    let password = match url.password() {
-        Some(password) => decode_component(password, "Slipstream password")?,
-        None => String::new(),
-    };
-    if ssh {
-        if username.is_empty() {
-            return Err(String::from(
-                "slipstream+ssh URIs need sshuser[:password] in the user info",
-            ));
-        }
-        profile.ssh_username = username;
-        profile.ssh_password = password;
-    } else if password.is_empty() {
-        profile.credential = username;
-    } else {
-        profile.credential = format!("{username}:{password}");
-    }
-    if profile.credential.is_empty() {
-        // SlipNet permits the token as a query parameter as well.
-        profile.credential = first_query(&query, &["auth", "token"]);
-    }
-    apply_mux_query(&mut profile, &query);
     Ok(profile)
 }
 
@@ -1268,79 +1154,6 @@ pub fn export_uri(profile: &Profile) -> Result<String, String> {
                 profile.port
             ))
         }
-        Protocol::Slipstream | Protocol::SlipstreamSsh => {
-            let ssh = profile.protocol == Protocol::SlipstreamSsh;
-            let userinfo = if ssh {
-                if profile.ssh_username.trim().is_empty() {
-                    return Err(String::from(
-                        "Slipstream + SSH profiles need an SSH username to export",
-                    ));
-                }
-                if profile.ssh_password.is_empty() {
-                    encode_component(profile.ssh_username.trim())
-                } else {
-                    format!(
-                        "{}:{}",
-                        encode_component(profile.ssh_username.trim()),
-                        encode_component(profile.ssh_password.as_str())
-                    )
-                }
-            } else {
-                encode_component(profile.credential.as_str())
-            };
-            let mut query = String::new();
-            // The outer auth token travels as `auth=` for the SSH variant (whose
-            // user info carries the SSH login) and whenever the user info is
-            // empty on the plain variant.
-            if !profile.credential.trim().is_empty() && (ssh || userinfo.is_empty()) {
-                push_query(&mut query, "auth", profile.credential.trim());
-            }
-            push_query(&mut query, "domain", profile.slipstream_domain.trim());
-            if !profile.slipstream_resolvers.is_empty() {
-                push_query(
-                    &mut query,
-                    "resolvers",
-                    &profile.slipstream_resolvers.join(","),
-                );
-            }
-            push_query(&mut query, "cc", profile.slipstream_congestion.trim());
-            push_query(
-                &mut query,
-                "keepalive",
-                &profile.slipstream_keep_alive_ms.to_string(),
-            );
-            if profile.slipstream_authoritative {
-                push_query(&mut query, "authoritative", "1");
-            }
-            if let Some(mtu) = profile.mtu {
-                push_query(&mut query, "mtu", &mtu.to_string());
-            }
-            push_query(&mut query, "sni", profile.sni.trim());
-            push_query(&mut query, "alpn", profile.alpn.trim());
-            push_query(&mut query, "pin", profile.slipstream_cert_pin.trim());
-            push_query(
-                &mut query,
-                "socks_user",
-                profile.slipstream_socks_username.trim(),
-            );
-            push_query(
-                &mut query,
-                "socks_pass",
-                profile.slipstream_socks_password.as_str(),
-            );
-            if profile.slipstream_disable_gso {
-                push_query(&mut query, "gso", "0");
-            }
-            if profile.allow_insecure {
-                push_query(&mut query, "insecure", "1");
-            }
-            push_mux_query(&mut query, profile);
-            let scheme = if ssh { "slipstream+ssh" } else { "slipstream" };
-            Ok(format!(
-                "{scheme}://{userinfo}@{host}:{}{query}{fragment}",
-                profile.port
-            ))
-        }
         Protocol::Shadowsocks => {
             let method = profile.username.trim();
             if method.is_empty() || profile.credential.is_empty() {
@@ -1915,162 +1728,6 @@ mod tests {
         let vmess = parse_uri(&format!("vmess://{}", STANDARD.encode(json))).expect("vmess parses");
         assert!(vmess.mux_enabled);
         assert_eq!(vmess.mux_concurrency, 12);
-    }
-
-    #[test]
-    fn slipstream_mtu_parses_validates_and_round_trips() {
-        let uri = "slipstream://t.example.com:53?domain=tunnel.example.com&mtu=1300";
-        let profile = parse_uri(uri).expect("mtu parses");
-        assert_eq!(profile.mtu, Some(1300));
-        let exported = export_uri(&profile).expect("slipstream exports");
-        assert!(exported.contains("mtu=1300"), "{exported}");
-        assert_eq!(parse_uri(&exported).expect("reparse").mtu, Some(1300));
-
-        let default = parse_uri("slipstream://t.example.com:53?domain=tunnel.example.com")
-            .expect("default mtu");
-        assert_eq!(default.mtu, None, "a missing mtu uses the runtime default");
-
-        for invalid in ["mtu=511", "mtu=1401", "mtu=abc"] {
-            let uri = format!("slipstream://t.example.com:53?domain=tunnel.example.com&{invalid}");
-            assert!(parse_uri(&uri).is_err(), "{invalid} must be rejected");
-        }
-    }
-
-    #[test]
-    fn slipstream_uris_round_trip_through_export() {
-        let uri = "slipstream://secret-token@t.example.com:53?domain=tunnel.example.com&resolvers=8.8.8.8:53,1.1.1.1:53&cc=cubic&keepalive=900&sni=front.example.com&alpn=h3,slipstream&insecure=1&authoritative=1&pin=sha256:abc#Slip%20Edge";
-        let profile = parse_uri(uri).expect("slipstream parses");
-        assert_eq!(profile.protocol, Protocol::Slipstream);
-        assert_eq!(profile.address, "t.example.com");
-        assert_eq!(profile.port, 53);
-        assert_eq!(profile.credential, "secret-token");
-        assert_eq!(profile.slipstream_domain, "tunnel.example.com");
-        assert_eq!(
-            profile.slipstream_resolvers,
-            vec![String::from("8.8.8.8:53"), String::from("1.1.1.1:53")]
-        );
-        assert_eq!(profile.slipstream_congestion, "cubic");
-        assert_eq!(profile.slipstream_keep_alive_ms, 900);
-        assert!(profile.slipstream_authoritative);
-        assert_eq!(profile.slipstream_cert_pin, "sha256:abc");
-        assert_eq!(profile.sni, "front.example.com");
-        assert_eq!(profile.alpn, "h3,slipstream");
-        assert!(profile.allow_insecure);
-        assert_eq!(
-            profile.transport,
-            Transport::Quic,
-            "Slipstream imports must normalize to the QUIC transport"
-        );
-        assert_eq!(
-            profile.security,
-            Security::None,
-            "the QUIC handshake owns TLS; the model has no outer security layer"
-        );
-        assert_eq!(profile.name, "Slip Edge");
-
-        let exported = export_uri(&profile).expect("slipstream exports");
-        assert!(exported.starts_with("slipstream://"), "{exported}");
-        assert!(exported.contains("domain=tunnel.example.com"), "{exported}");
-        let reparsed = parse_uri(&exported).expect("exported slipstream parses");
-        assert_eq!(reparsed.protocol, Protocol::Slipstream);
-        assert_eq!(reparsed.credential, profile.credential);
-        assert_eq!(reparsed.slipstream_domain, profile.slipstream_domain);
-        assert_eq!(reparsed.slipstream_resolvers, profile.slipstream_resolvers);
-        assert_eq!(
-            reparsed.slipstream_congestion,
-            profile.slipstream_congestion
-        );
-        assert_eq!(
-            reparsed.slipstream_keep_alive_ms,
-            profile.slipstream_keep_alive_ms
-        );
-        assert_eq!(
-            reparsed.slipstream_authoritative,
-            profile.slipstream_authoritative
-        );
-        assert_eq!(reparsed.allow_insecure, profile.allow_insecure);
-        assert_eq!(reparsed.sni, profile.sni);
-        assert_eq!(reparsed.alpn, profile.alpn);
-
-        // SOCKS5 auth, GSO, and dcubic round-trip through the query.
-        let mut extras = profile.clone();
-        extras.slipstream_congestion = String::from("dcubic");
-        extras.slipstream_socks_username = String::from("alice");
-        extras.slipstream_socks_password = String::from("p@ss word");
-        extras.slipstream_disable_gso = true;
-        let exported = export_uri(&extras).expect("slipstream exports");
-        assert!(exported.contains("cc=dcubic"), "{exported}");
-        assert!(exported.contains("socks_user=alice"), "{exported}");
-        assert!(exported.contains("gso=0"), "{exported}");
-        let reparsed = parse_uri(&exported).expect("exported slipstream parses");
-        assert_eq!(reparsed.slipstream_congestion, "dcubic");
-        assert_eq!(reparsed.slipstream_socks_username, "alice");
-        assert_eq!(reparsed.slipstream_socks_password, "p@ss word");
-        assert!(reparsed.slipstream_disable_gso);
-
-        // The default is `-gso`; `gso=1` re-enables segmentation offload.
-        let default_gso =
-            parse_uri("slipstream://h:53?domain=t.example.com#G").expect("slipstream parses");
-        assert!(default_gso.slipstream_disable_gso);
-        let gso_on =
-            parse_uri("slipstream://h:53?domain=t.example.com&gso=1#G").expect("slipstream parses");
-        assert!(!gso_on.slipstream_disable_gso);
-
-        // Missing tunnel domain is a clear error.
-        let error = parse_uri("slipstream://host:53").expect_err("domain is required");
-        assert!(error.contains("tunnel domain"), "{error}");
-    }
-
-    #[test]
-    fn slipstream_keep_alive_clamps_to_ten_ms_with_fifty_ms_default() {
-        let slow = parse_uri(
-            "slipstream://token@t.example.com:53?domain=tunnel.example.com&keepalive=1#Slow",
-        )
-        .expect("slipstream uri");
-        assert_eq!(
-            slow.slipstream_keep_alive_ms,
-            crate::models::MIN_SLIPSTREAM_KEEP_ALIVE_MS
-        );
-        assert_eq!(crate::models::MIN_SLIPSTREAM_KEEP_ALIVE_MS, 10);
-        assert_eq!(crate::models::DEFAULT_SLIPSTREAM_KEEP_ALIVE_MS, 50);
-
-        let default =
-            parse_uri("slipstream://token@t.example.com:53?domain=tunnel.example.com#Def")
-                .expect("slipstream uri");
-        assert_eq!(
-            default.slipstream_keep_alive_ms,
-            crate::models::DEFAULT_SLIPSTREAM_KEEP_ALIVE_MS
-        );
-    }
-
-    #[test]
-    fn slipstream_ssh_uris_carry_inner_ssh_credentials() {
-        let uri =
-            "slipstream+ssh://deploy:p%40ss@t.example.com:53?domain=tunnel.example.com#Bastion";
-        let profile = parse_uri(uri).expect("slipstream+ssh parses");
-        assert_eq!(profile.protocol, Protocol::SlipstreamSsh);
-        assert_eq!(profile.ssh_username, "deploy");
-        assert_eq!(profile.ssh_password, "p@ss");
-        assert_eq!(profile.slipstream_domain, "tunnel.example.com");
-        assert_eq!(profile.sni, "", "no SNI override was requested");
-
-        let exported = export_uri(&profile).expect("slipstream+ssh exports");
-        assert!(exported.starts_with("slipstream+ssh://"), "{exported}");
-        let reparsed = parse_uri(&exported).expect("exported slipstream+ssh parses");
-        assert_eq!(reparsed.protocol, Protocol::SlipstreamSsh);
-        assert_eq!(reparsed.ssh_username, "deploy");
-        assert_eq!(reparsed.ssh_password, "p@ss");
-        assert_eq!(reparsed.slipstream_domain, "tunnel.example.com");
-        assert_eq!(reparsed.credential, "");
-
-        // The outer auth token round-trips as `auth=` for the SSH variant.
-        let mut with_token = profile.clone();
-        with_token.credential = String::from("outer-token");
-        let exported = export_uri(&with_token).expect("slipstream+ssh exports");
-        assert!(exported.contains("auth=outer-token"), "{exported}");
-        let reparsed = parse_uri(&exported).expect("reparsed");
-        assert_eq!(reparsed.credential, "outer-token");
-        assert_eq!(reparsed.ssh_username, "deploy");
     }
 
     #[test]

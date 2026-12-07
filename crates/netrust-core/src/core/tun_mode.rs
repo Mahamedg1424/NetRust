@@ -1,8 +1,8 @@
 //! L3 TUN-to-SOCKS5 bridge and route lifecycle for TUN mode.
 //!
 //! The ordinary loopback SOCKS5 listener is still owned by the engine. TUN
-//! mode creates a TUN device, pins the tunnel server and every configured
-//! Slipstream resolver to the physical gateway with a /32 host route, and then
+//! mode creates a TUN device, pins the tunnel server to the physical gateway
+//! with a /32 host route, and then
 //! points the two /1 halves of the IPv4 default range at the TUN device. Windows also installs an on-link /24 for the virtual
 //! peer gateway and a physical multicast bypass. When IPv6 leak blocking is
 //! enabled (the default) the two IPv6 /1 halves are pointed at the TUN device
@@ -280,25 +280,6 @@ fn unbracket(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|value| value.strip_suffix(']'))
         .unwrap_or(host)
-}
-
-/// IPv4 endpoints that must stay on the physical interface while TUN mode is
-/// active: the tunnel server first, then every configured Slipstream resolver.
-/// Non-IPv4 and unparseable entries are ignored, and duplicates are removed.
-pub fn bypass_ipv4_addresses(server_ip: Ipv4Addr, resolvers: &[String]) -> Vec<Ipv4Addr> {
-    let mut addresses = vec![server_ip];
-    for resolver in resolvers {
-        let Ok(address) = crate::core::slipstream::parse_resolver(resolver) else {
-            continue;
-        };
-        let IpAddr::V4(ip) = address.ip() else {
-            continue;
-        };
-        if !addresses.contains(&ip) {
-            addresses.push(ip);
-        }
-    }
-    addresses
 }
 
 /// Build the final bypass list with the server first and every duplicate
@@ -1292,10 +1273,9 @@ impl RouteGuard {
         self.dns_override = platform_enable_dns(DNS_ADDRESS, &self.logs);
     }
 
-    /// Pin the tunnel server and every Slipstream resolver to the physical
-    /// gateway before the split defaults pull all other IPv4 traffic into the
-    /// TUN. A resolver left without a /32 would loop back into `netrust0` and
-    /// its DNS/QUIC datagrams would time out.
+    /// Pin the tunnel server to the physical gateway before the split defaults
+    /// pull all other IPv4 traffic into the TUN. A server left without a /32
+    /// would loop back into `netrust0` and its transport would time out.
     fn add_bypasses(&mut self) -> Result<(), String> {
         for index in 0..self.bypass_ips.len() {
             let ip = self.bypass_ips[index];
@@ -1811,8 +1791,8 @@ fn select_layout_with(probe: impl Fn(&str) -> Result<bool, String>, logs: &LogSi
     }
 }
 
-/// Start the TUN device, install a /32 bypass for the tunnel server and every
-/// Slipstream resolver, then the on-link subnet, multicast bypass and /1 split
+/// Start the TUN device, install a /32 bypass for the tunnel server, then the
+/// on-link subnet, multicast bypass and /1 split
 /// routes, and finally run tun2proxy into the already-bound loopback SOCKS5
 /// port.
 pub async fn start(
@@ -3345,21 +3325,8 @@ mod tests {
     }
 
     #[test]
-    fn slipstream_resolvers_join_the_primary_bypass() {
+    fn normalise_bypass_ips_deduplicates_and_keeps_the_server_first() {
         let server = Ipv4Addr::new(203, 0, 113, 7);
-        let resolvers = vec![
-            String::from("8.8.8.8"),
-            String::from("9.9.9.9:53"),
-            String::from("8.8.8.8:53"),
-            String::from("203.0.113.7"),
-            String::from("2001:4860:4860::8888"),
-            String::from("dns.google"),
-        ];
-        assert_eq!(
-            bypass_ipv4_addresses(server, &resolvers),
-            vec![server, Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(9, 9, 9, 9)],
-            "the server and each unique IPv4 resolver get one /32 bypass"
-        );
         assert_eq!(
             normalise_bypass_ips(
                 server,

@@ -551,23 +551,10 @@ pub enum Protocol {
     Ssh,
     Socks5,
     Http,
-    #[serde(alias = "slipstream", alias = "SLIPSTREAM")]
-    Slipstream,
-    /// `Slipstream + SSH`; alternate spellings keep profiles written by older
-    /// Android builds and hand-edited JSON loadable.
-    #[serde(
-        alias = "slipstream_ssh",
-        alias = "slipstream+ssh",
-        alias = "slipstreamssh",
-        alias = "SLIPSTREAMSSH",
-        alias = "Slipstream+SSH",
-        alias = "Slipstream + SSH"
-    )]
-    SlipstreamSsh,
 }
 
 impl Protocol {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 7] = [
         Self::Vless,
         Self::Vmess,
         Self::Trojan,
@@ -575,14 +562,7 @@ impl Protocol {
         Self::Ssh,
         Self::Socks5,
         Self::Http,
-        Self::Slipstream,
-        Self::SlipstreamSsh,
     ];
-
-    /// Whether this is a Slipstream (DNS-over-QUIC) protocol.
-    pub const fn is_slipstream(self) -> bool {
-        matches!(self, Self::Slipstream | Self::SlipstreamSsh)
-    }
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -593,8 +573,6 @@ impl Protocol {
             Self::Ssh => "SSH",
             Self::Socks5 => "SOCKS5",
             Self::Http => "HTTP",
-            Self::Slipstream => "SLIPSTREAM",
-            Self::SlipstreamSsh => "SLIPSTREAM + SSH",
         }
     }
 
@@ -602,8 +580,7 @@ impl Protocol {
         match self {
             Self::Vless | Self::Vmess => "ID / UUID",
             Self::Trojan | Self::Shadowsocks | Self::Socks5 | Self::Http => "Password",
-            Self::Ssh | Self::SlipstreamSsh => "SSH Password",
-            Self::Slipstream => "Auth Token",
+            Self::Ssh => "SSH Password",
         }
     }
 
@@ -612,7 +589,6 @@ impl Protocol {
             Self::Ssh => 22,
             Self::Socks5 => 1080,
             Self::Http => 8080,
-            Self::Slipstream | Self::SlipstreamSsh => 53,
             Self::Vless | Self::Vmess | Self::Trojan | Self::Shadowsocks => 443,
         }
     }
@@ -629,10 +605,6 @@ pub enum Transport {
     /// Xray XHTTP / SplitHTTP transport (`type=xhttp`, `type=splithttp`).
     #[serde(alias = "xhttp", alias = "splithttp")]
     Xhttp,
-    /// DNS-over-QUIC transport used by the Slipstream protocols. It is not
-    /// offered in the transport selector for the other protocols.
-    #[serde(rename = "quic")]
-    Quic,
 }
 
 impl Transport {
@@ -645,7 +617,6 @@ impl Transport {
             Self::Grpc => "grpc",
             Self::Http2 => "h2",
             Self::Xhttp => "xhttp",
-            Self::Quic => "quic",
         }
     }
 
@@ -656,13 +627,7 @@ impl Transport {
             Self::Grpc => "GRPC",
             Self::Http2 => "HTTP2",
             Self::Xhttp => "XHTTP",
-            Self::Quic => "QUIC",
         }
-    }
-
-    /// Transport caption for the Slipstream editor: `quic` or `quic + ssh`.
-    pub const fn slipstream_caption(ssh: bool) -> &'static str {
-        if ssh { "quic + ssh" } else { "quic" }
     }
 }
 
@@ -1437,70 +1402,10 @@ pub struct Profile {
     /// Maximum concurrent multiplexed streams (`1..=128`).
     #[serde(default = "default_mux_concurrency")]
     pub mux_concurrency: u16,
-    /// Authoritative Slipstream tunnel domain (`t.example.com`).
-    #[serde(default)]
-    pub slipstream_domain: String,
-    /// Resolver `ip:port` endpoints; empty means dial `address:port` directly.
-    #[serde(default)]
-    pub slipstream_resolvers: Vec<String>,
-    /// `bbr` (default) or `cubic`.
-    #[serde(default = "default_slipstream_congestion")]
-    pub slipstream_congestion: String,
-    /// QUIC keep-alive interval in milliseconds (`10..=10000`).
-    #[serde(default = "default_slipstream_keep_alive")]
-    pub slipstream_keep_alive_ms: u64,
-    /// Send DNS-framed packets straight to `address:port` instead of a resolver.
-    #[serde(default)]
-    pub slipstream_authoritative: bool,
-    /// Optional PEM certificate or SPKI pin for the QUIC TLS handshake.
-    #[serde(default)]
-    pub slipstream_cert_pin: String,
-    /// Optional upstream SOCKS5 username used inside the QUIC stream.
-    #[serde(default)]
-    pub slipstream_socks_username: String,
-    /// Optional upstream SOCKS5 password used inside the QUIC stream.
-    #[serde(default)]
-    pub slipstream_socks_password: String,
-    /// Disable UDP segmentation offload for the QUIC socket (`-gso`).
-    #[serde(default = "default_slipstream_disable_gso")]
-    pub slipstream_disable_gso: bool,
-    /// Optional QUIC MTU for the Slipstream tunnel (`512..=1400`). `None` uses
-    /// the 1200-byte runtime default; the transport still caps the effective
-    /// value at the largest datagram one DNS query can carry for the tunnel
-    /// domain, so every QUIC packet keeps fitting a single QNAME.
-    #[serde(default)]
-    pub mtu: Option<u16>,
 }
 
 /// Group shown for profiles that are not assigned to a named group.
 pub const DEFAULT_PROFILE_GROUP: &str = "Default";
-
-/// Default Slipstream congestion controller.
-pub const DEFAULT_SLIPSTREAM_CONGESTION: &str = "bbr";
-/// Default Slipstream QUIC keep-alive in milliseconds.
-pub const DEFAULT_SLIPSTREAM_KEEP_ALIVE_MS: u64 = 50;
-/// Lowest accepted Slipstream keep-alive.
-pub const MIN_SLIPSTREAM_KEEP_ALIVE_MS: u64 = 10;
-/// Highest accepted Slipstream keep-alive.
-pub const MAX_SLIPSTREAM_KEEP_ALIVE_MS: u64 = 10_000;
-/// QUIC MTU used when a Slipstream profile does not set `mtu`.
-pub const DEFAULT_SLIPSTREAM_MTU: u16 = 1200;
-/// Lowest accepted Slipstream MTU.
-pub const MIN_SLIPSTREAM_MTU: u16 = 512;
-/// Highest accepted Slipstream MTU.
-pub const MAX_SLIPSTREAM_MTU: u16 = 1400;
-
-fn default_slipstream_congestion() -> String {
-    String::from(DEFAULT_SLIPSTREAM_CONGESTION)
-}
-
-fn default_slipstream_keep_alive() -> u64 {
-    DEFAULT_SLIPSTREAM_KEEP_ALIVE_MS
-}
-
-fn default_slipstream_disable_gso() -> bool {
-    true
-}
 
 /// Default concurrent streams for a mux session.
 pub const DEFAULT_MUX_CONCURRENCY: u16 = 8;
@@ -1545,16 +1450,6 @@ impl std::fmt::Debug for Profile {
             .field("custom_payload", &self.custom_payload)
             .field("mux_enabled", &self.mux_enabled)
             .field("mux_concurrency", &self.mux_concurrency)
-            .field("slipstream_domain", &self.slipstream_domain)
-            .field("slipstream_resolvers", &self.slipstream_resolvers)
-            .field("slipstream_congestion", &self.slipstream_congestion)
-            .field("slipstream_keep_alive_ms", &self.slipstream_keep_alive_ms)
-            .field("slipstream_authoritative", &self.slipstream_authoritative)
-            .field("slipstream_cert_pin", &self.slipstream_cert_pin)
-            .field("slipstream_socks_username", &self.slipstream_socks_username)
-            .field("slipstream_socks_password", &Redacted)
-            .field("slipstream_disable_gso", &self.slipstream_disable_gso)
-            .field("mtu", &self.mtu)
             .finish()
     }
 }
@@ -1600,18 +1495,7 @@ impl Profile {
             custom_payload: String::new(),
             mux_enabled: false,
             mux_concurrency: DEFAULT_MUX_CONCURRENCY,
-            slipstream_domain: String::new(),
-            slipstream_resolvers: Vec::new(),
-            slipstream_congestion: default_slipstream_congestion(),
-            slipstream_keep_alive_ms: DEFAULT_SLIPSTREAM_KEEP_ALIVE_MS,
-            slipstream_authoritative: false,
-            slipstream_cert_pin: String::new(),
-            slipstream_socks_username: String::new(),
-            slipstream_socks_password: String::new(),
-            slipstream_disable_gso: true,
-            mtu: None,
         };
-        profile.normalize_slipstream();
         profile
     }
 
@@ -1620,19 +1504,6 @@ impl Profile {
     /// Older `profiles.json` files stored an SSH password in `credential` and
     /// the login name in `username`. Keeping the fallback here means editing a
     /// saved profile shows the real values without rewriting the file on load.
-    /// Slipstream is DNS-over-QUIC: the transport is always `quic`, the outer
-    /// security layer is owned by the QUIC handshake (`none` in the model), and
-    /// the certificate check defaults to insecure because the tunnel is
-    /// self-signed. Legacy rows saved as `tcp`/`tls` converge here.
-    pub fn normalize_slipstream(&mut self) {
-        if !self.protocol.is_slipstream() {
-            return;
-        }
-        self.transport = Transport::Quic;
-        self.security = Security::None;
-        self.allow_insecure = true;
-    }
-
     pub fn migrate_legacy_ssh_auth(&mut self) {
         if self.protocol != Protocol::Ssh {
             return;

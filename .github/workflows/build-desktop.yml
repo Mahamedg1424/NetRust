@@ -1,11 +1,8 @@
 name: Build desktop releases
 
-# Desktop builds are native-only: the Linux job links a baseline x86-64
-# OpenSSL 3 built from source (Ubuntu's system libcrypto is compiled for
-# x86-64-v3 and crashes on pre-Haswell CPUs) while BoringSSL stays statically
-# linked, and the Windows job builds with the MSVC toolchain. Local
-# `.cargo/config.toml` points at host-specific OpenSSL prefixes, so every job
-# removes that file before building.
+# Desktop builds are native-only: the Linux job builds with the system
+# toolchain and the Windows job builds with MSVC. Host-specific local Cargo
+# config is removed before building.
 on:
   workflow_dispatch:
   push:
@@ -64,94 +61,13 @@ jobs:
         with:
           shared-key: desktop-linux
 
-      - name: Cache portable OpenSSL 3
-        id: openssl-cache
-        uses: actions/cache@v4
-        with:
-          path: target/portable-openssl
-          key: portable-openssl-3.5.5-linux-x86_64-baseline-v1
-
-      - name: Build portable OpenSSL 3 (baseline x86-64)
-        # Ubuntu's system libcrypto is built for x86-64-v3 and contains BMI2
-        # (shlx) instructions, which SIGILL on pre-Haswell CPUs such as the
-        # Intel Ivy Bridge. Build OpenSSL from source with a baseline ISA and
-        # use it for both openssl-sys and picoquic/picotls instead of copying
-        # Ubuntu's shared objects into the release artifact.
-        if: steps.openssl-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          prefix="$GITHUB_WORKSPACE/target/portable-openssl"
-          tarball="$RUNNER_TEMP/openssl-3.5.5.tar.gz"
-          src="$RUNNER_TEMP/openssl-3.5.5"
-          rm -rf "$prefix" "$src" "$tarball"
-          if ! curl -fsSL --retry 3 --retry-delay 2 -o "$tarball" \
-            https://github.com/openssl/openssl/releases/download/openssl-3.5.5/openssl-3.5.5.tar.gz; then
-            curl -fsSL --retry 3 --retry-delay 2 -o "$tarball" \
-              https://www.openssl.org/source/openssl-3.5.5.tar.gz
-          fi
-          tar -xzf "$tarball" -C "$RUNNER_TEMP"
-          cd "$src"
-          ./Configure linux-x86_64 no-tests no-docs \
-            --prefix="$prefix" \
-            --libdir=lib \
-            --openssldir="$prefix/ssl" \
-            -march=x86-64 -mtune=generic
-          make -j"$(nproc)" build_sw
-          make install_sw
-          if [ ! -f "$prefix/lib/libssl.so.3" ] || [ ! -f "$prefix/lib/libcrypto.so.3" ]; then
-            echo "portable OpenSSL 3 shared libraries were not installed" >&2
-            exit 1
-          fi
-
-      - name: Clean native picoquic build artifacts
-        # The picoquic/picotls build directory and the slipstream-ffi build
-        # script output are not covered by the picoquic source hash, so force
-        # a reconfigure/rebuild against the portable OpenSSL prefix and the
-        # portable ISA flags. Both directories are restored by rust-cache.
-        run: |
-          rm -rf vendor/slipstream-rust/.picoquic-build vendor/slipstream-rust/.picoquic-build-win64
-          rm -rf target/release/build/slipstream-ffi*
-
-      - name: Prepare portable OpenSSL
-        # openssl-sys and slipstream-ffi/picoquic must link the same portable
-        # prefix. Its lib directory contains only shared libraries, so
-        # boring-sys' `-l static=ssl` still falls through to BoringSSL's own
-        # libssl.a instead of matching a system static archive.
-        run: |
-          set -euo pipefail
-          prefix="$GITHUB_WORKSPACE/target/portable-openssl"
-          libssl="$prefix/lib/libssl.so.3"
-          libcrypto="$prefix/lib/libcrypto.so.3"
-          if [ ! -f "$libssl" ] || [ ! -f "$libcrypto" ]; then
-            echo "portable OpenSSL 3 shared libraries are missing" >&2
-            exit 1
-          fi
-          # A shared-only build must not leave static archives where rustc's
-          # `-l static=ssl` could find them before BoringSSL's own archive.
-          rm -f "$prefix/lib/libssl.a" "$prefix/lib/libcrypto.a"
-          {
-            echo "OPENSSL_ROOT_DIR=$prefix"
-            echo "OPENSSL_DIR=$prefix"
-            echo "OPENSSL_INCLUDE_DIR=$prefix/include"
-            echo "OPENSSL_LIB_DIR=$prefix/lib"
-            echo "OPENSSL_NO_VENDOR=1"
-            echo "OPENSSL_NO_PKG_CONFIG=1"
-          } >> "$GITHUB_ENV"
-
       - name: Build netrust desktop (release)
-        # The portable prefix's lib directory must precede every crate's native
-        # search path: openssl-sys' dynamic -lssl finds the portable OpenSSL 3
-        # .so, while boring-sys' static -lssl cannot match a .so and still
-        # resolves BoringSSL's own libssl.a. `$ORIGIN` lets the bundled
-        # libssl.so.3/libcrypto.so.3 next to the binary satisfy the runtime
-        # dependency.
         env:
           # Baseline x86-64 only: the release must run on pre-AVX2 CPUs such as
-          # Intel Ivy Bridge. picoquic/picotls also build without the AVX2
-          # fusion engine (see vendor/slipstream-rust/scripts/build_picoquic.sh).
+          # Intel Ivy Bridge.
           CFLAGS: "-march=x86-64 -mtune=generic"
           CXXFLAGS: "-march=x86-64 -mtune=generic"
-          RUSTFLAGS: "-L native=${{ github.workspace }}/target/portable-openssl/lib -C link-arg=-L${{ github.workspace }}/target/portable-openssl/lib -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-Wl,-rpath-link,${{ github.workspace }}/target/portable-openssl/lib -C target-cpu=x86-64"
+          RUSTFLAGS: "-C target-cpu=x86-64"
         run: cargo build --release -p netrust-desktop --locked
 
       - name: Stage release
@@ -160,14 +76,6 @@ jobs:
           mkdir -p staging
           cp target/release/netrust staging/
           cp SPEC.md staging/
-          prefix="$GITHUB_WORKSPACE/target/portable-openssl"
-          for lib in libssl.so.3 libcrypto.so.3; do
-            if [ ! -f "$prefix/lib/$lib" ]; then
-              echo "portable OpenSSL library $lib is missing" >&2
-              exit 1
-            fi
-            cp -L "$prefix/lib/$lib" staging/
-          done
           if ldd staging/netrust | grep -q "not found"; then
             ldd staging/netrust
             echo "the release binary has unresolved shared libraries" >&2
@@ -189,7 +97,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Disable Windows Defender real-time scanning
-        # MSVC, vcpkg, and cargo otherwise compete with antivirus I/O scanning
+        # MSVC and cargo otherwise compete with antivirus I/O scanning
         # on the shared runner; the setting is best-effort because some images
         # already disable it or deny the change to a non-admin context.
         continue-on-error: true
@@ -242,12 +150,10 @@ jobs:
           Split-Path -Parent $windresPath | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Locate pkg-config
-        # picotls runs `FIND_PACKAGE(PkgConfig REQUIRED)` even though it does
-        # not query any module. MSYS2's mingw-w64-x86_64-pkgconf provides a
-        # native `pkgconf.exe`; CMake's FindPkgConfig locates it through PATH
-        # (`find_program(... NAMES pkgconf)`), so add its directory to PATH so
-        # the executable and its runtime DLLs resolve. Export the absolute
-        # path as well for tooling that reads PKG_CONFIG_EXECUTABLE directly.
+        # Some native build scripts look up pkg-config. MSYS2's
+        # mingw-w64-x86_64-pkgconf provides a native `pkgconf.exe`; add its
+        # directory to PATH so the executable and its runtime DLLs resolve,
+        # and export the absolute path for PKG_CONFIG_EXECUTABLE consumers.
         shell: pwsh
         run: |
           $msys2Root = "${{ steps.msys2.outputs.msys2-location }}"
@@ -268,61 +174,6 @@ jobs:
           $pkgconfigPath = $pkgconfig.FullName
           "PKG_CONFIG_EXECUTABLE=$pkgconfigPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Split-Path -Parent $pkgconfigPath | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-
-      - name: Resolve vcpkg root
-        # The Windows runner exports VCPKG_INSTALLATION_ROOT, but fall back to
-        # the documented C:\vcpkg location. Later steps and the cache path read
-        # the resolved value from GITHUB_ENV instead of guessing.
-        shell: pwsh
-        run: |
-          $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
-          "VCPKG_ROOT=$vcpkg" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Cache vcpkg OpenSSL
-        # openssl:x64-windows is the slowest non-Rust dependency in this job.
-        # The key covers every workflow file so a toolchain or step change
-        # invalidates the cached MSVC import libraries and DLLs.
-        id: vcpkg-openssl
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.VCPKG_ROOT }}\installed
-          key: ${{ runner.os }}-vcpkg-openssl-${{ hashFiles('.github/workflows/*.yml') }}
-
-      - name: Install OpenSSL (vcpkg, dynamic)
-        # picoquic and openssl-sys need one shared OpenSSL for the MSVC build.
-        # MSVC keeps the two libraries distinct (openssl-sys links imported
-        # `libssl.lib`/`libcrypto.lib`, boring-sys the static `ssl.lib`/
-        # `crypto.lib`), so OPENSSL_STATIC=0 cannot shadow BoringSSL's names.
-        # A restored installation tree is complete, so skip vcpkg entirely on
-        # an exact cache hit; the export step below still runs in milliseconds.
-        if: steps.vcpkg-openssl.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: |
-          & "$env:VCPKG_ROOT\vcpkg.exe" install openssl:x64-windows --clean-after-build
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg failed to install OpenSSL" }
-
-      - name: Export OpenSSL environment
-        shell: pwsh
-        run: |
-          $root = Join-Path $env:VCPKG_ROOT "installed\x64-windows"
-          $include = Join-Path $root "include"
-          $lib = Join-Path $root "lib"
-          $pkgconfig = Join-Path $lib "pkgconfig"
-          New-Item -ItemType Directory -Force -Path $pkgconfig | Out-Null
-          @(
-            "OPENSSL_ROOT_DIR=$root"
-            "OPENSSL_DIR=$root"
-            "OPENSSL_INCLUDE_DIR=$include"
-            "OPENSSL_LIB_DIR=$lib"
-            "OPENSSL_STATIC=0"
-            "OPENSSL_NO_VENDOR=1"
-            # picotls requires a pkg-config executable; keep its module search
-            # path on the MSVC vcpkg prefix so nothing resolves to MSYS2/MinGW
-            # libraries. PKG_CONFIG_LIBDIR disables pkgconf's compiled-in
-            # MinGW defaults as well.
-            "PKG_CONFIG_PATH=$pkgconfig"
-            "PKG_CONFIG_LIBDIR=$pkgconfig"
-          ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Configure libclang for bindgen
         shell: pwsh
@@ -345,41 +196,13 @@ jobs:
         with:
           shared-key: desktop-windows
 
-      - name: Clean native picoquic build artifacts
-        # Force a reconfigure so cached native flags cannot leak into the
-        # portable release build. The slipstream-ffi build script directory
-        # carries the previous CMake output and is restored by rust-cache.
-        shell: pwsh
-        run: |
-          foreach ($dir in "vendor/slipstream-rust/.picoquic-build", "vendor/slipstream-rust/.picoquic-build-win64") {
-            if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
-          }
-          Get-ChildItem -Path "target/release/build" -Directory -Filter "slipstream-ffi*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
-
       - name: Initialize MSVC environment
         # bindgen/libclang and cl.exe need the MSVC + Windows SDK include and
-        # library directories; without this INCLUDE only contained the
-        # picoquic directory and libclang could not find the UCRT headers
-        # (stdlib.h). Run this before the INCLUDE augmentation below.
+        # library directories; without this libclang cannot find the UCRT
+        # headers (stdlib.h).
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-
-      - name: Expose picoquic compatibility headers to MSVC
-        # picotls.h includes "wincompat.h" by quoted name from its own include
-        # directory. build_picoquic.sh adds the picoquic include directory to
-        # CMAKE_C_FLAGS/CXX_FLAGS for the CMake subprojects; INCLUDE also
-        # covers direct cl.exe invocations in picotls-core/picotls-openssl.
-        # This prepends to the SDK INCLUDE initialized by msvc-dev-cmd; it must
-        # never replace it, or bindgen loses stdlib.h and friends.
-        shell: pwsh
-        run: |
-          $picoquicInclude = Join-Path $env:GITHUB_WORKSPACE "vendor\slipstream-rust\vendor\picoquic\picoquic"
-          if (-not (Test-Path (Join-Path $picoquicInclude "wincompat.h"))) {
-            throw "wincompat.h was not found in $picoquicInclude"
-          }
-          $include = if ($env:INCLUDE) { "$picoquicInclude;$env:INCLUDE" } else { $picoquicInclude }
-          "INCLUDE=$include" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Build netrust desktop (release)
         env:
@@ -396,8 +219,6 @@ jobs:
           Copy-Item SPEC.md staging/
           # Windows TUN resolves wintun.dll next to netrust.exe.
           Copy-Item release_builds/wintun.dll staging/
-          $opensslBin = Join-Path $env:OPENSSL_ROOT_DIR "bin"
-          Copy-Item (Join-Path $opensslBin "*.dll") staging/ -ErrorAction SilentlyContinue
           Get-ChildItem staging
 
       - name: Upload Windows artifact

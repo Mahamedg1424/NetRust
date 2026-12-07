@@ -40,8 +40,8 @@ uniffi::setup_scaffolding!();
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 /// How long the latency probe may take end to end.
 ///
-/// Slipstream can spend 12 s on the DNS-framed QUIC handshake, 10 s on the
-/// upstream SOCKS5 exchange, and 6 s on the warm-up plus timed request.
+/// The probe budget covers a 3.5 s handshake and a 2.5 s warm-up plus timed
+/// request; keep a generous end-to-end bound for slow mobile networks.
 const PING_TIMEOUT: Duration = Duration::from_secs(30);
 /// Cadence at which the event pump drains the engine channel.
 const EVENT_POLL: Duration = Duration::from_millis(80);
@@ -718,41 +718,6 @@ impl NetRustEngine {
     /// for Android latency checks.
     pub fn test_profile_ping(&self, profile_json: String) -> Result<u32, FfiError> {
         let profile = parse_profile(&profile_json)?;
-        if profile.protocol.is_slipstream() {
-            self.host.on_log(
-                String::from("info"),
-                String::from("SLIPSTREAM"),
-                format!(
-                    "Probing {} through the DNS-framed QUIC tunnel; the QUIC handshake is not counted in the latency.",
-                    profile.protocol.label()
-                ),
-            );
-            self.host.on_log(
-                String::from("info"),
-                String::from("SLIPSTREAM"),
-                if netrust_core::core::socket_protect::protection_enabled() {
-                    String::from(
-                        "Slipstream probe: a host socket protector is installed; the UDP socket is protected before its first QUIC packet.",
-                    )
-                } else {
-                    String::from(
-                        "Slipstream probe: no host socket protector is installed; the UDP socket uses the physical network.",
-                    )
-                },
-            );
-        }
-        // Slipstream probes build a temporary connector; forward its transport
-        // diagnostics to the same engine log the VPN start path uses.
-        let probe_log: Option<LogSink> = profile.protocol.is_slipstream().then(|| {
-            let host = Arc::clone(&self.host);
-            Arc::new(move |level, message| {
-                host.on_log(
-                    log_level_label(level).to_owned(),
-                    String::from("SLIPSTREAM"),
-                    message,
-                );
-            }) as LogSink
-        });
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .max_blocking_threads(16)
@@ -763,22 +728,13 @@ impl NetRustEngine {
                 message: format!("failed to create the probe runtime: {error}"),
             })?;
         runtime.block_on(async {
-            let result = match tokio::time::timeout(
+            match tokio::time::timeout(
                 PING_TIMEOUT,
-                probe_profile_latency_with_log(&profile, None, probe_log.clone()),
+                probe_profile_latency_with_log(&profile, None, None),
             )
             .await
             {
-                Ok(Ok(milliseconds)) => {
-                    if profile.protocol.is_slipstream() {
-                        self.host.on_log(
-                            String::from("info"),
-                            String::from("SLIPSTREAM"),
-                            format!("Slipstream probe completed in {milliseconds} ms."),
-                        );
-                    }
-                    Ok(milliseconds)
-                }
+                Ok(Ok(milliseconds)) => Ok(milliseconds),
                 Ok(Err(message)) => Err(FfiError::Probe { message }),
                 Err(_) => Err(FfiError::Timeout {
                     message: format!(
@@ -786,17 +742,7 @@ impl NetRustEngine {
                         PING_TIMEOUT.as_secs()
                     ),
                 }),
-            };
-            if let Err(error) = &result
-                && profile.protocol.is_slipstream()
-            {
-                self.host.on_log(
-                    String::from("error"),
-                    String::from("SLIPSTREAM"),
-                    format!("Latency probe failed: {error}"),
-                );
             }
-            result
         })
     }
 
@@ -842,20 +788,6 @@ impl NetRustEngine {
         } else {
             free_loopback_port()?
         };
-        let slipstream_label = profile
-            .protocol
-            .is_slipstream()
-            .then_some(profile.protocol.label());
-        if let Some(label) = slipstream_label {
-            self.host.on_log(
-                String::from("info"),
-                String::from("SLIPSTREAM"),
-                format!(
-                    "Starting {label} over DNS-framed QUIC (domain {}); upstream UDP is protected through VpnService.protect.",
-                    profile.slipstream_domain.trim()
-                ),
-            );
-        }
         let mut engine = EngineHandle::spawn_with_traffic(Arc::clone(&self.traffic));
         let network = NetworkOptions {
             local_port,
@@ -870,31 +802,13 @@ impl NetRustEngine {
         let routing_plan = Arc::new(CompiledRoutingPolicy::compile(&routing));
         if !engine.connect(profile, ConnectionMode::Proxy, network, routing_plan, None) {
             engine.shutdown();
-            if slipstream_label.is_some() {
-                self.host.on_log(
-                    String::from("error"),
-                    String::from("SLIPSTREAM"),
-                    String::from(
-                        "The engine rejected the Slipstream profile before dialing; check the tunnel domain and resolver list.",
-                    ),
-                );
-            }
             return Err(FfiError::Engine {
                 message: String::from("the engine rejected the profile before dialing"),
             });
         }
         let mut engine = match await_connected(engine, &self.host, &self.stop_requested) {
             Ok(engine) => engine,
-            Err(error) => {
-                if slipstream_label.is_some() {
-                    self.host.on_log(
-                        String::from("error"),
-                        String::from("SLIPSTREAM"),
-                        format!("Slipstream startup failed: {error}"),
-                    );
-                }
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         };
         if self.stop_requested.load(Ordering::Acquire) {
             engine.shutdown();
@@ -1418,7 +1332,6 @@ mod tests {
             "vless://%ZZ@host:443",
             "ss://@@@",
             "vmess://not-base64",
-            "slipstream://host:53",
             "trojan://host:0",
             "http://[::1",
             "{\"port\":",
@@ -1568,40 +1481,6 @@ mod tests {
             )
             .expect_err("a username without a password must be rejected");
         assert!(matches!(error, FfiError::InvalidArgument { .. }));
-    }
-
-    #[test]
-    fn start_vpn_accepts_slipstream_profile_json_before_the_platform_boundary() {
-        if cfg!(target_os = "android") {
-            return;
-        }
-        let engine = engine();
-        let mut profile = Profile::new(
-            41,
-            Protocol::Slipstream,
-            "Slipstream JSON",
-            "198.51.100.7",
-            53,
-        );
-        profile.slipstream_domain = String::from("tunnel.example.com");
-        profile.slipstream_resolvers = vec![String::from("1.1.1.1:53")];
-        let json = serde_json::to_string(&profile).expect("Slipstream profile JSON");
-        let error = engine
-            .start_vpn_with_mtu(
-                json,
-                String::new(),
-                7,
-                String::from("1.1.1.1"),
-                String::from("1.0.0.1"),
-                1500,
-                false,
-                false,
-            )
-            .expect_err("host builds cannot attach a VpnService descriptor");
-        assert!(
-            matches!(&error, FfiError::Unsupported { .. }),
-            "the Slipstream profile must reach the platform boundary: {error:?}"
-        );
     }
 
     #[test]

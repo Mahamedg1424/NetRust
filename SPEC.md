@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; seven UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; Slipstream (DNS-framed QUIC + TLS) and Slipstream + SSH chaining are wired into the engine and covered by loopback tests; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, Android QUIC MTU/ECN hardening, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, the DNS QNAME-budget QUIC MTU, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; seven UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
 | Spec version | 0.21 |
-| Application version | 0.32.2 |
+| Application version | 0.33.0 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -137,7 +137,7 @@ the shared vocabulary between them; it contains data, not behavior that performs
 - That thread builds a Tokio **multi-thread** runtime with two worker threads, `enable_all()`,
   `max_blocking_threads(16)`, and `thread_stack_size(1024 * 1024)`, and runs the engine
   supervisor. Do not put `#[tokio::main]` on the GUI entry point. The same bounded shape is used
-  by the hotspot, bulk-probe, Slipstream, FFI probe, and desktop TUN-worker runtimes so no
+  by the hotspot, bulk-probe, FFI probe, and desktop TUN-worker runtimes so no
   default 8-16 worker pool with 512 blocking slots and 2 MiB stacks is ever reserved.
 - All application async tasks (outbound handshakes, proxy listener, per-connection relays, timers)
   are spawned on that runtime.
@@ -253,7 +253,7 @@ models ---> std, serde, serde_json
   engine exit. TUN mode installs a route guard whose drop path removes only routes it created:
   LAN bypasses for `10.0.0.0/8`, `172.16.0.0/12`, and `192.168.0.0/16`, the two IPv4 split
   defaults, the two IPv6 `/1` blackholes (Windows and Linux), and every temporary `/32`
-  bypass installed for the tunnel server and the Slipstream resolvers. A sudo worker is
+  bypass installed for the tunnel server. A sudo worker is
   stopped with `STOP\n` on stdin; after closing the lifecycle pipe,
   abnormal teardown waits up to 1,500 ms for the worker task to exit and run EOF cleanup before
   falling back to `kill_on_drop` and a Linux process-group kill.
@@ -287,7 +287,6 @@ netrust/                       Cargo workspace, resolver = "2"
 |-- Cargo.lock
 |-- SPEC.md
 |-- crates/
-|   |-- quinn-proto/           vendored, MTU-patched QUIC protocol implementation
 |   |-- netrust-core/          engine library; no GUI or desktop-shell dependency
 |   |   |-- Cargo.toml
 |   |   `-- src/
@@ -303,7 +302,6 @@ netrust/                       Cargo workspace, resolver = "2"
 |   |           |-- lan.rs           non-loopback IPv4 discovery for LAN/hotspot sharing
 |   |           |-- proxy_server.rs  local mixed SOCKS5/HTTP ingress and relays
 |   |           |-- ssh_tunnel.rs    async SSH session and direct-tcpip channels
-|   |           |-- slipstream.rs    DNS-framed QUIC tunnel
 |   |           |-- xray_engine.rs   OutboundConnector, VLESS/VMess/SOCKS5/HTTP engine
 |   |           |-- system_proxy.rs  desktop system-proxy integration
 |   |           |-- tun_mode.rs      TUN adapter, route lifecycle, sudo worker, Android fd attach
@@ -348,7 +346,7 @@ netrust/                       Cargo workspace, resolver = "2"
 |       |   |-- ShizukuHotspotManager.kt  privileged test-network TUN for hotspot sharing
 |       |   `-- ui/                     theme, engine holder, stores, three screens
 |       `-- res/                        strings, palette, adaptive icon
-`-- vendor/                    patched path dependencies (ipstack, slipstream-rust)
+`-- vendor/                    patched path dependencies (ipstack)
 ```
 
 Tests live beside the code in `#[cfg(test)]` modules for unit tests. Cross-module and process
@@ -361,7 +359,7 @@ tree for prototypes; the layout above is canonical.
 - `install_socket_protector(Arc<dyn SocketProtector>)` lets a host call
   `VpnService.protect(fd)` on engine-created TCP/UDP sockets before they connect. Dials are
   guarded in the direct connector, proxy-control dials, meow transport dialer, host checker,
-  the fallback DNS client, and the Slipstream QUIC socket; a rejected descriptor fails closed
+  the fallback DNS client; a rejected descriptor fails closed
   instead of looping back into the TUN. The SSH outbound is the one exception: `russh-extra`
   opens its own TCP stream and exposes no connector hook (see the bridge section below).
 - `tun_mode::start_with_fd(fd, options, logs)` (compiled only for `target_os = "android"`)
@@ -397,12 +395,6 @@ adds no dependency to the core or desktop crates. Exported surface:
   `DownloadProgress` callback. `UpdateCheck` carries the installed and latest
   versions, mandatory flag, changelog, HTTPS artifact URL, and expected SHA-256;
   a failed manifest, download, or checksum maps to the `Update` variant.
-  Slipstream and Slipstream + SSH profiles use the same temporary connector as a VPN start
-  and get DNS-over-QUIC budgets (12 s handshake, 6 s request) instead of the 3.5 s TCP
-  budget. The connector opens a protected, ephemeral UDP socket, runs the QUIC handshake and
-  the always-on RFC 1928 SOCKS5 `CONNECT`, then is shut down before the call returns. Probe
-  start and failure are written to the Android log as `SLIPSTREAM` entries with the protocol
-  label and sanitized error text; endpoints, tokens, and credentials are never logged.
 - Flat error enum `FfiError` (`InvalidProfile`, `InvalidRouting`, `InvalidArgument`,
   `AlreadyRunning`, `Cancelled`, `Engine`, `Tun`, `Timeout`, `Unsupported`, `Probe`,
   `Update`). Messages
@@ -517,18 +509,15 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 - Compose UI: five tabs (Home, Profiles, Routing, Logs, Settings). Profiles supports single or
   Base64 subscription import, batch parsing, and a field/raw-JSON edit dialog. Create profile
   and Edit profile share one protocol-aware form: the same dynamic field schema renders
-  protocol-specific inputs for VLESS, VMess, Trojan, Shadowsocks, SSH, SOCKS5, HTTP, Slipstream,
-  and Slipstream + SSH (including XHTTP mode/extra when the transport is XHTTP), and switching
+  protocol-specific inputs for VLESS, VMess, Trojan, Shadowsocks, SSH, SOCKS5, and HTTP
+  (including XHTTP mode/extra when the transport is XHTTP), and switching
   between Fields and Raw JSON round-trips the same profile JSON without dropping hidden fields.
   The edit dialog keys its form, raw draft, and tab state strictly by `profile.id`; background
   list refreshes (latency badges, profile reloads) and recompositions never recreate or
   rehydrate the active form. Rehydration runs once when the dialog opens and only again when
   the user explicitly switches Raw JSON back to Fields. Protocol recognition folds case and
-  non-alphanumerics, so `Slipstream`, `slipstream`, `SlipstreamSsh`, `Slipstream+SSH`, and
-  `slipstream_ssh` all open the dedicated form instead of falling back to VLESS. The
-  Slipstream fields include the tunnel domain, SNI/QUIC server name, resolver list, congestion
-  control, keep-alive, authoritative mode, MTU, GSO, certificate/SPKI pin, upstream SOCKS5
-  credentials, and the outer auth token; Save writes the exact serde field names Rust expects.
+  non-alphanumerics, so hand-edited and older spellings open the matching form instead of
+  falling back to VLESS.
   Routing exposes each rule's pattern and add/edit/delete controls. Logs filters engine events
   by level and can copy or clear them. Settings persists the primary/secondary DNS pair,
   MTU (1280–1500), per-app bypass, log level, auto-reconnect, LAN sharing
@@ -537,7 +526,7 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `v` + `BuildConfig.VERSION_NAME`, the `@net_rust` Telegram link (opened through
   an `ACTION_VIEW` intent), and the APK actions. Directly below **Check for Updates**, a
   successful check paints a green banner (`#163828` background, `#4ADE80` border/text)
-  reading `You are on the latest version (v0.32.2)`, or an amber banner (`#3A2E12`,
+  reading `You are on the latest version (v0.33.0)`, or an amber banner (`#3A2E12`,
   `#FACC15`) reading `Update available: v<new_version> — Please update to the latest
   release` with the changelog and **Update Now**; a failed check paints a red/amber error card
   with the reason. The card never renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
@@ -564,14 +553,14 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `onDispose`. Home shows a `LAN Sharing: <ip>:<port>` copy badge while the tunnel is
   connected with LAN sharing enabled. Home has the glowing circular power control,
   large live upload/download speed cards with tabular
-  digits and a `Total: …` subtitle, active profile selector, and a ping test that works for
-  Slipstream and Slipstream + SSH through the same protected temporary connector. While the
+  digits and a `Total: …` subtitle, active profile selector, and a ping test that uses the
+  protected temporary connector. While the
   tunnel is connected and the Shizuku bridge is active, Home adds a green
   `Hotspot Bridge: Active (No Proxy)` badge and a note that turning Wi-Fi off before
   enabling Hotspot can pause Wireless Debugging unless Shizuku was started over USB ADB.
   Profiles imports
-  from the clipboard (`vless://`, `ss://`, `trojan://`, `slipstream://`,
-  `slipstream+ssh://`, and the other core parser schemes), lists latency badges, and
+  from the clipboard (`vless://`, `ss://`, `trojan://`, and the other core parser schemes),
+  lists latency badges, and
   supports select/delete. The selected and
   last-connected profile IDs are stored under `netrust_prefs`, so a cold start or Quick
   Settings tile launch restores the last working profile, then falls back to the legacy
@@ -612,8 +601,8 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.32.2` (Android `versionCode = 3202`,
-`versionName = "0.32.2"`, with `buildConfig = true`) and expose only the project name
+Both applications report version `0.33.0` (Android `versionCode = 3300`,
+`versionName = "0.33.0"`, with `buildConfig = true`) and expose only the project name
 `NetRust`, that version, and the official Telegram channel
 `https://t.me/net_rust`. No repository URL is rendered in the desktop or
 Android UI, update dialog, error text, or user-visible log. The channel
@@ -679,17 +668,12 @@ required even if names evolve.
 | `id` | Stable numeric ID, unique within the store. Never reused after deletion. |
 | `name` | User-visible display name; may come from the URI fragment. |
 | `country_code` | Optional ISO 3166-1 alpha-2 exit country resolved by the Bulk Server Tester and written when working servers are imported into a group. `#[serde(default)]`, so existing `profiles.json` files load with `None`; the Profiles row paints the matching vector flag beside the title. |
-| `protocol` | VMess, VLESS, SSH, SOCKS5, HTTP, Trojan, Shadowsocks, Slipstream, or Slipstream + SSH. |
+| `protocol` | VMess, VLESS, SSH, SOCKS5, HTTP, Trojan, or Shadowsocks. |
 | `server`, `port` | Remote endpoint; port 1-65535. |
-| `credential` | Legacy VLESS/VMess id, SSH/Trojan/Shadowsocks password, proxy password, Slipstream auth token, or the optional outer auth token for Slipstream + SSH; persisted with the profile. |
+| `credential` | Legacy VLESS/VMess id, SSH/Trojan/Shadowsocks password, or proxy password; persisted with the profile. |
 | `username` | Proxy username for SOCKS5/HTTP, Shadowsocks method (for example `aes-256-gcm`), or the legacy SSH login name. |
 | `mux_enabled`, `mux_concurrency` | Per-profile multiplexing switch and stream limit (`1..=128`, default `8`); both are `#[serde(default)]` so older `profiles.json` files still load. The pool reuses idle carriers for 60 s and caps a carrier at `mux_concurrency` concurrent streams. |
 | `reality_public_key`, `reality_short_id`, `reality_spider_x` | REALITY X25519 server public key (base64/base64url), short ID (0-16 hex digits, zero-padded to 8 bytes), and optional `spiderX` fallback prefix; all `#[serde(default)]` for older profile files. Import and connector build both reject a missing/invalid key or an oversized or non-hex short ID, and require a non-empty SNI for `security = reality`. |
-| `transport` for Slipstream | `quic` (serialized `"quic"`, badge `QUIC`). Slipstream and Slipstream + SSH always normalize to `transport = quic`, `security = none`, and `allow_insecure = true` (the QUIC handshake owns TLS internally); legacy `profiles.json` rows saved as `Transport::Tcp` / `Security::Tls` migrate on load, and the editor shows the transport locked (`quic`, or `quic + ssh`) with `none` security, a dedicated SNI/QUIC server-name field, and no separate ALPN/fingerprint/REALITY controls. |
-| `slipstream_socks_username`, `slipstream_socks_password` | Optional upstream SOCKS5 credentials for the Slipstream tunnel. The RFC 1928 greeting and `CONNECT` handshake always run inside the opened QUIC stream before it is handed to the proxy/TUN layer; a non-empty username selects RFC 1929 username/password auth, otherwise the client offers no-auth. |
-| `slipstream_disable_gso` | Disable UDP segmentation offload (`-gso`, default `true`), applied through `TransportConfig::enable_segmentation_offload(!disable_gso)`. |
-| `slipstream_domain`, `slipstream_resolvers`, `slipstream_congestion`, `slipstream_keep_alive_ms`, `slipstream_authoritative`, `slipstream_cert_pin` | Slipstream (DNS-over-QUIC) settings: authoritative tunnel domain, resolver `ip:port` list (empty means dial `address:port` directly), `bbr`/`cubic`, keep-alive in ms (`10..=10000`), direct-UDP authoritative mode, and an optional certificate/SPKI pin. All are `#[serde(default)]`, so existing `profiles.json` files keep loading. |
-| `mtu` | Optional Slipstream QUIC MTU (`512..=1400`), `#[serde(default)]` so older files load with `None`. `None` selects the 1200-byte runtime default; the transport caps the effective value at the largest datagram one DNS QNAME can carry for the tunnel domain, because each QUIC datagram must fit a single query. Invalid values are rejected by `SlipstreamConfig::from_profile` and the editor. |
 | `ssh_username`, `ssh_password` | SSH login name and password. Empty `ssh_username` falls back to `username` on old files. |
 | `ssh_private_key_path`, `ssh_key_passphrase` | OpenSSH/PEM key and optional passphrase; used instead of the password when the path is set. |
 | `transport` | TCP, WebSocket, gRPC, HTTP/2, or XHTTP as supported by the engine. XHTTP stores `mode` (`auto`, `packet-up`, `stream-one`, `stream-up`) in `xhttp_mode` and the URL-decoded `extra=` JSON in `xhttp_extra`; both are `#[serde(default)]` so existing `profiles.json` files load unchanged. |
@@ -710,7 +694,10 @@ SSH-specific columns existed migrate `username` and `credential` into `ssh_usern
 mode `0600` with a `0700` directory on Unix, and current-user ACLs where Windows allows. OS
 keychain storage may replace the plaintext file as future hardening, but it is not required for
 the current schema. Never write a raw password, UUID, private key, or Reality key to logs or
-error strings, and never include one in an engine event.
+error strings, and never include one in an engine event. Rows saved with the removed
+`Slipstream` or `SlipstreamSsh` protocol are skipped during load: the store filters those entries
+out of `profiles.json` with a warning and still loads every other profile, so an upgrade never
+fails the whole file.
 
 ### 4.2 SSH tunnel profile
 
@@ -939,14 +926,12 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
   **Connection** holds the address/port grid, protocol selector, and protocol-aware
   authentication: UUID plus Flow for VLESS, the ID for VMess, password for Trojan, AEAD cipher
   dropdown plus password for Shadowsocks, username plus password for SOCKS5/HTTP, and the
-  auth-type/password/private-key/passphrase block for SSH and Slipstream + SSH (including the
-  optional outer Slipstream auth token). **Transport** shows host/path for WS, H2, and XHTTP,
+  auth-type/password/private-key/passphrase block for SSH. **Transport** shows host/path for WS,
+  H2, and XHTTP,
   authority/mode for gRPC, XHTTP mode and optional `extra` JSON, and the custom CONNECT payload.
   **Security** holds the security selector, SNI, ALPN, fingerprint, allow-insecure, and the
-  REALITY public key, short id, and spiderX. **Advanced** holds Mux (`1..=128` concurrency) and,
-  for Slipstream profiles, tunnel domain, resolver list, authoritative mode, congestion control,
-  keep-alive, MTU, certificate pin, GSO, and upstream SOCKS5 credentials. Only the active tab is
-  built per frame; the body is the single scroll area, so the modal has no nested scrolling and
+  REALITY public key, short id, and spiderX. **Advanced** holds Mux (`1..=128` concurrency).
+  Only the active tab is built per frame; the body is the single scroll area, so the modal has no nested scrolling and
   fits a 1000x640 desktop.
 - Clipboard import accepts one URI at a time; **Bulk Import** accepts one URI per line with an
   optional target group and reports per-line errors.
@@ -1118,17 +1103,17 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
-  7. **About & Updates:** the project name `NetRust`, `Version v0.32.2` from
+  7. **About & Updates:** the project name `NetRust`, `Version v0.33.0` from
      `env!("CARGO_PKG_VERSION")`, the Telegram link `https://t.me/net_rust`, update status, release
      notes, download progress, and `Check for Updates` / `Update Now` /
      `Restart & Install` actions. A successful check paints a green
-     `You are on the latest version (v0.32.2)` banner; a newer release paints an amber
+     `You are on the latest version (v0.33.0)` banner; a newer release paints an amber
      `Update available: v<version> — Please update to the latest release` banner with the
      changelog and `Update Now`; a failed check paints a red error card with the reason.
      No GitHub or repository URL is rendered anywhere in this card.
 - The sidebar lists seven pages in this order: Home, Profiles, Routing, Tools, Logs, Settings,
   Info. **Info** sits directly below Settings with the info glyph and renders the project name
-  `NetRust`, `v0.32.2` from `env!("CARGO_PKG_VERSION")`, the
+  `NetRust`, `v0.33.0` from `env!("CARGO_PKG_VERSION")`, the
   `https://t.me/net_rust` Telegram link, and the same green/yellow/red update banners and
   `Check for Updates` / `Update Now` / `Restart & Install` controls as the Settings card.
   No GitHub or repository URL appears on this page or anywhere in the UI.
@@ -1195,7 +1180,6 @@ a round-trippable profile.
 | `trojan://` | URL with password user info and query parameters | `tcp` requires TLS and the adapter always performs that handshake; `xhttp` honors explicit `security` and accepts `mode`/`path`/`host`/`extra`. SNI, ALPN, and insecure override only when explicit. |
 | `ss://` | `ss://base64(method:password)@host:port#name`, `ss://method:password@host:port#name`, or legacy `ss://base64(method:password@host:port)#name` | AEAD methods only (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`, `xchacha20-ietf-poly1305`, `2022-blake3-*`); the method is stored in `username`, the password in `credential`, and SIP003 `plugin=` parameters are rejected. |
 | `mux query` | `mux=1&mux_concurrency=8` on any query-bearing scheme, or `mux`/`mux_concurrency` in the VMess JSON | Round-trips through `export_uri`; omitted while mux is disabled. |
-| `slipstream://` | `slipstream://[user@]host:port?domain=...&resolvers=...&cc=bbr|cubic|dcubic&mtu=1300&sni=...&alpn=...&insecure=1&keepalive=400&socks_user=...&socks_pass=...&gso=0#name` | Optional `user` is the auth token (`credential`). Query keys: `domain`, `resolvers` (comma separated), `cc` (`bbr`/`cubic`), `mtu` (`512..=1400`, exported when set), `sni`, `alpn`, `insecure`, `keepalive` (ms), `auth`/`token`, `pin`, `authoritative`. | `slipstream+ssh://` | `slipstream+ssh://sshuser[:password]@host:53?domain=...&...` | The QUIC+TLS outer tunnel carries an inner SSH session; the inner SSH port is fixed at `22` until the transport lands and can carry a configurable endpoint.
 | `ssh://` | `ssh://user:password@host:port` or `ssh://user@host:port` | Imports an SSH outbound profile. The password is persisted with the profile; a private key path and optional passphrase are entered in the profile editor. |
 
 Unsupported schemes fail with `UnsupportedScheme`. Unknown query keys may be ignored with a
@@ -1211,8 +1195,8 @@ security is unsafe.
 - Percent-decode exactly once using the `url` crate; never hand-roll URL parsing.
 - Split pasted text by lines first, never by whitespace. A line that contains several links is
   split only where another recognized scheme starts (`vless://`, `vmess://`, `trojan://`,
-  `ss://`, `ssr://`, `socks://`, `socks5://`, `http://`, `https://`, and both
-  `slipstream://` forms). A fragment remark such as `#e& By RA3D` is therefore never cut
+  `ss://`, `ssr://`, `socks://`, `socks5://`, `http://`, and `https://`). A fragment remark
+  such as `#e& By RA3D` is therefore never cut
   apart, and prose before the first link is ignored.
 - Split the fragment off before `Url::parse`. Remarks are free-form text and may carry raw
   `&`, spaces, or emoji, which URL parsing would reject or absorb into the query. The remark
@@ -1534,10 +1518,8 @@ A password is never passed in argv or written to a log.
   the connector to that IPv4 address. The original hostname is retained for TLS SNI and the
   WebSocket Host header so certificate and virtual-host checks still use the configured name.
 - Detect the physical IPv4 default gateway, its interface index, and its local source address.
-  Install a `/32 via <gateway> dev <interface>` host route for the pinned server and for every
-  unique IPv4 address in the active Slipstream profile's `slipstream_resolvers` list (port and
-  duplicate entries are ignored) before the split defaults, unless an exact route already
-  exists. Then, only while `bypass_lan` is enabled, install LAN bypass routes for `10.0.0.0/8`,
+  Install a `/32 via <gateway> dev <interface>` host route for the pinned server before the
+  split defaults, unless an exact route already exists. Then, only while `bypass_lan` is enabled, install LAN bypass routes for `10.0.0.0/8`,
   `172.16.0.0/12`, and `192.168.0.0/16` via that gateway so local services remain reachable,
   then `0.0.0.0/1` and `128.0.0.0/1` through the TUN device. With `bypass_lan` disabled the
   tunnel is a full tunnel for private ranges too, and the skipped bypasses are logged. The `/32` TUN address avoids a wider connected route shadowing the LAN
@@ -1564,8 +1546,7 @@ A password is never passed in argv or written to a log.
   route table; the unicast option plus source bind close the remaining gap that produced
   `timed out after 25s` / `os error 10060` loops when the LAN gateway dropped those packets.
   Every `connect_tcp` / `connect_address` dial and every outbound UDP association recovers
-  the stored source address if a caller did not thread it through explicitly. The same pin
-  and source bind apply to the Slipstream DNS-framed QUIC socket and its resolvers. The pin
+  the stored source address if a caller did not thread it through explicitly. The pin
   is cleared when a route is prepared and when it stops or fails, so Proxy Mode never
   inherits a TUN interface and a failed start cannot leave a stale pin. Limit
   simultaneous VLESS/VMess TCP+TLS+WebSocket handshakes to 16 with a Tokio semaphore so a
@@ -1729,9 +1710,8 @@ through the active VPN without root:
   CONNECT through `127.0.0.1:<local_socks_port>` and times the second `generate_204` exchange; it
   never builds a second connector or repeats the upstream handshake. Disconnected profiles build
   a probe-only connector whose handshake is excluded from the reported value.
-- **Probe instances are short-lived.** Slipstream measures as soon as its upstream client accepts
-  a stream, and the probe connector's `shutdown()` stops the QUIC daemon (and the SSH bridge for
-  Slipstream + SSH) immediately after the single measurement, within a one-second cap.
+- **Probe instances are short-lived.** The probe connector's `shutdown()` closes its upstream
+  session immediately after the single measurement, within a one-second cap.
 - **Probes are bounded and cancellable.** `Test All` and `Ping Group` run at most four probes
   concurrently through a semaphore; leaving the Home/Profiles page, switching the selected
   profile, or pressing Cancel sends `CancelProfileProbes`, which drops the in-flight connections
@@ -1761,275 +1741,6 @@ through the active VPN without root:
   a crashed process cannot lock the user out. Dropping the guard wakes and joins the server
   thread and removes the socket.
 
-### 7.9 `slipstream.rs` - DNS-framed QUIC tunnel
-
-- Slipstream tunnels QUIC datagrams inside DNS queries. Payloads use **RFC 4648 Base32**
-  (no padding, `A-Z2-7`), matching upstream `slipstream`, split into `63`-character DNS labels;
-  `max_datagram_for_domain` computes the largest datagram that still fits a 253-byte QNAME for
-  the configured tunnel domain (typically ~110-145 bytes). A QUIC datagram is split into
-  `128`-byte chunks; every chunk is prefixed with `[chunk_id u16][seq u8][total u8]`,
-  base64url-encoded, split into `63`-character DNS labels, and appended to the authoritative
-  `slipstream_domain` as a `TXT` question. Responses carry the reverse direction as `TXT`
-  character-strings that are concatenated and base64url-decoded before the chunk header is
-  parsed and the datagram reassembled (out-of-order chunks are accepted; incomplete datagrams
-  expire after 5 s, and a datagram larger than 4 KiB is rejected).
-- **Wire format (matches `anonvector/SlipNet` + `slipstream-rust`):** one raw QUIC datagram per
-  DNS `TXT` query with `RD=1`, `QDCOUNT=1`, and `ARCOUNT=1`: an EDNS0 `OPT` record (root name,
-  type 41, advertised UDP payload `1232`, TTL 0, empty rdata) is always appended, which is what
-  lets a recursive resolver such as `8.8.8.8` relay TXT tunnels instead of answering `SERVFAIL`.
-  Datagram bytes are Base32 (`A-Z2-7`, no padding) split into **57-character** labels (upstream
-  `dotify`) followed by the tunnel domain. Responses are decoded back into raw datagrams. The MTU
-  is computed with upstream's exact formula `((240 - domain_len) / 1.6)` (≈141 bytes for
-  `t.example.com`, ≈136 for `ms.khartoshtop.qzz.io`). A profile `mtu` (`512..=1400`, `None` means the
-  1200-byte client default) is passed to `slipstream-client`, which caps it at this computed framing
-  budget: a larger MTU would make the DNS encoder reject every packet. A tunnel domain that leaves
-  fewer than 129 bytes per query (picoquic's enforced Initial floor) is rejected with a clear
-  configuration error instead of starting a tunnel that cannot pass its handshake. The vendored `quinn-proto` (below) removes the 1200-byte
-  Initial floor for sessions that explicitly configure a small `initial_mtu`/`min_mtu`, so the
-  handshake fits the same single-query budget.
-- **ALPN / polling / streams:** ALPN is exactly `picoquic_sample`. While a tunnel is being
-  established the DNS poll loop runs at 20-40 ms (upstream's fast poll) so the resolver relays the
-  server's Initial+Handshake before its ~2 s SERVFAIL window; it relaxes to
-  `slipstream_keep_alive_ms` afterwards. QUIC streams carry **raw bytes** — there is no custom
-  destination header, because the upstream server dials its own configured target (typically the
-  SOCKS5 endpoint). RFC 1929 SOCKS5 auth (`socks_user`/`socks_pass`) therefore runs end-to-end
-  inside the stream, exactly as SlipNet's `khartosh:king` flow does.
-- **Vendored `quinn-proto`:** `crates/quinn-proto` is the exact `0.11.19` release with local
-  changes: `TransportConfig::initial_mtu`/`min_mtu` accept values down to 120 bytes (the default
-  stays 1200), transport-parameter validation accepts a 120-byte advertised
-  `max_udp_payload_size`, and the endpoint accepts short Initial datagrams. It is wired through
-  `[patch.crates-io]`, so the whole QUIC stack stays pure Rust inside the workspace with no
-  external binary; ordinary QUIC sessions keep the standard 1200-byte minimum.
-- `DnsQuicSocket` implements `quinn::AsyncUdpSocket` on top of a `tokio::net::UdpSocket`. It
-  sends outbound QUIC datagrams one per query, round-robin across `slipstream_resolvers` (or
-  straight to `address:port` in `slipstream_authoritative` mode), decodes and reassembles inbound
-  responses, and reports the real peer address to quinn. In TUN mode the UDP socket binds the
-  physical IPv4 address from `NetworkOptions`, falling back to the shared Windows pin state,
-  so Slipstream packets cannot loop back into the TUN device or be sourced from Wintun. On
-  Android (and any host without a TUN bind) the wildcard family mirrors the
-  first DNS target: IPv4 resolvers such as `1.1.1.1:53` get `0.0.0.0:0`, and only an IPv6
-  first target gets `[::]:0`. Targets of the other family are filtered out of the round-robin
-  list, because many Android kernels treat a wildcard IPv6 socket as IPv6-only and blackhole
-  IPv4 resolver traffic.
-- `SlipstreamConnector` is the native `QUIC + TLS` outbound. On Windows and other non-Linux
-  targets, TLS comes from `rustls` (ring provider) with the profile SNI, the ALPN list
-  (defaulting to the single upstream value `picoquic_sample`), an accept-any verifier for
-  `allow_insecure`, and a
-  SHA-256 leaf-certificate pin when `slipstream_cert_pin` is set (hex or base64; SPKI pins need
-  an X.509 parser and are not supported yet). On non-desktop targets the socket binds an
-  ephemeral local port, calls `SocketProtector::protect_fd` through `VpnService.protect`
-  before the first QUIC packet, and always runs the RFC 1928 SOCKS5 greeting plus `CONNECT`
-  (no-auth or RFC 1929) inside the stream under a 10-second deadline, matching the desktop
-  daemon path. A rejected protect call, bind failure, or QUIC handshake failure is returned
-  with the socket, protect, or handshake phase in the message. QUIC is configured with the profile's keep-alive
-  interval, a 30 s idle timeout, a BBR, Cubic, or `dcubic` congestion controller (dcubic maps to
-  quinn's Cubic controller, the closest available implementation), and UDP segmentation offload
-  disabled by default (`slipstream_disable_gso`), controlled through
-  `TransportConfig::enable_segmentation_offload`. Android always forces
-  `enable_segmentation_offload(false)` regardless of the profile flag: carrier kernels commonly
-  drop `sendmsg` batches carrying `UDP_SEGMENT`, and this custom `AsyncUdpSocket` maps one
-  `Transmit` to one DNS query, so a GSO batch could never be decoded. Every platform,
-  including Android, uses the same QNAME-budget MTU from `max_datagram_for_domain` for
-  `initial_mtu` and `min_mtu` (for example 136 bytes for a long tunnel domain) and sets
-  `mtu_discovery_config(None)`, so QUIC Initial and Handshake packets fit one Base32 query and
-  the handshake never depends on a Path-MTU probe that the carrier silently drops. Android
-  previously forced the 1200-byte IPv6 minimum, which made quinn emit packets larger than the
-  QNAME budget; the encoder dropped every one locally and the handshake never left the device.
-  `DnsQuicSocket` discards quinn's ECN hint and the driver sends every DNS-encoded datagram
-  with a plain `send_to`; Android rejects `sendmsg` control headers such as
-  `IP_TOS`/`IPV6_TCLASS`.
-  The socket is protected with `VpnService.protect` immediately after `bind`, before the
-  first QUIC packet, on both the VPN-start and latency-probe paths (the FFI installs one
-  process-wide protector at engine construction). The handler logs the exact descriptor and
-  boolean result of that protect call, the first DNS-encoded QUIC send result (including the
-  resolver target), the first inbound UDP reply's byte count plus its DNS header RCODE and
-  answer count (logged once per socket through an `AtomicBool`), and the first send/receive
-  error.
-  Bind address and target count, QNAME-budget drops, and handshake timeout/failure are written
-  to the engine log as `SLIPSTREAM` entries; endpoints, tokens, and credentials are never
-  logged. The
-  connection is pooled per profile; each
-  proxied TCP target opens one bidirectional stream and runs the RFC 1928/1929 SOCKS5 handshake
-  inside it when the profile carries a `socks_user`, matching the upstream server's expectation
-  that the tunnelled stream reaches a SOCKS5 endpoint. The endpoint and UDP driver are created
-  lazily on the first connect, so building a connector never needs a Tokio runtime.
-- Coverage: DNS framing round trips, multi-chunk fragmentation/reassembly of a 1250-byte packet,
-  a real UDP loopback through `DnsQuicSocket`, and an end-to-end loopback test that completes a
-  rustls/QUIC handshake against a self-signed test server and echoes payload through a
-  bidirectional stream. Connector validation tests cover a missing domain, invalid resolvers,
-  invalid pins, and unknown congestion control.
-- `Slipstream + SSH` (`Protocol::SlipstreamSsh`) reuses the audited SSH route unchanged.
-  The first connection opens one bidirectional QUIC stream through the pooled Slipstream
-  connection to the server-side SSH endpoint (`127.0.0.1:22`), exposes that stream on a loopback
-  TCP listener, and constructs a plain `SshRoute` (same auth, key handling, and strict
-  `known_hosts` verification as `Protocol::Ssh`) pointed at the listener. Every proxied target
-  then opens a `direct-tcpip` channel over the pooled SSH session, so the path is
-  `DNS -> QUIC + TLS -> SSH -> target`. The loopback hop is kernel-local and only exists once per
-  session; it is how the existing, already-hardened SSH machinery is reused instead of
-  reimplementing `russh` authentication in the QUIC module.
-- Bridge lifecycle: the listener accepts repeatedly and opens a fresh QUIC stream per accepted
-  SSH connection, so the shared SSH route can reconnect after the QUIC connection or SSH session
-  drops. A dead session (`SshRoute::has_live_session`) rebuilds the bridge, and a failed
-  `SshRoute` construction aborts the just-spawned listener instead of leaving it behind. Dropping
-  the connector shuts the bridge down and aborts its task.
-- `slipstream+ssh://` exports the optional outer auth token as `auth=` when `credential` is set,
-  and imports it back, so the outer tunnel token survives a round trip.
-- Coverage: connector-build tests reject a missing SSH username or credential pair. An in-process
-  `russh` server integration test for the full `DNS -> QUIC + TLS -> SSH -> target` path is not
-  implemented yet; the SSH layer itself is exercised by the existing SSH tunnel code.
-
-### 7.10 Slipstream interoperability status (0.27)
-
-- **Linux and Windows run the upstream engine.** `vendor/slipstream-rust` vendors upstream
-  `slipstream-client`, `slipstream-core`, and `slipstream-ffi` for both desktop targets. `Cargo.toml`
-  imports the client crate as `slipstream_upstream` and enables
-  `slipstream-ffi/picoquic-minimal-build`, so both binaries carry the same picoquic + picotls QUIC
-  stack as SlipNet; `slipstream-core` supplies the `HostPort`/`AddressFamily`/`ResolverSpec` types
-  used to map the profile's resolvers. The Windows build compiles the same crates for
-  `x86_64-pc-windows-gnu` against a MinGW-built shared OpenSSL.
-- **Daemon shape (worker pool).** Upstream exposes only `run_client(&ClientConfig<'_>)`, which binds
-  its own TCP listener and opens one QUIC stream per accepted connection. `SlipstreamConnector`
-  therefore starts one independent daemon per unique resolver (at most six), each on its own
-  dedicated `netrust-slipstream-<port>` thread with a current-thread Tokio runtime and its own
-  ephemeral `127.0.0.1` port obtained by binding and dropping a `TcpListener`. Every worker's
-  `ClientConfig::resolvers` contains exactly its assigned resolver, so each resolver gets a
-  separate picoquic connection and congestion window instead of sharing one across all resolvers
-  (which reordered packets across paths and capped aggregate throughput). `connect()` picks the
-  least-loaded healthy worker (an `AtomicUsize` counts open loopback streams), chooses round-robin
-  order among equal workers, runs the RFC 1928/1929 SOCKS5 greeting, optional username/password
-  auth, and `CONNECT` (profile `socks_user`/`socks_pass`) over the chosen worker's stream, and hands
-  the stream to the proxy or TUN layer. A worker in a 2 s dial-failure cooldown, and an unhealthy
-  worker between daemon restarts, are tried only after every healthy sibling, so a normal dial
-  never starts on a failing port. A failed dial fails over immediately to the next worker, and
-  only a rejected SOCKS5 handshake is reported without failover. The server dials the target it was
-  configured with, so no destination header is added, and no child process is started. The local
-  client never parses SOCKS5: it relays raw bytes, and only the server-side target can accept or
-  reject the RFC 1929 credentials.
-- **Shutdown and rollback.** `UpstreamTunnelPool::Drop` sets every worker's `AtomicBool` that the
-  daemon polls through `ClientConfig::shutdown`, so dropping the connector stops every worker
-  instead of leaving loopback listeners behind. Upstream only honored that flag on Android, so the
-  vendored client now reads it on every platform. Startup waits at most 2 s per worker for its
-  listener; a worker that never binds is shut down and skipped, and only a pool with no live worker
-  reports one sanitized `ConnectError` (stopping the connector also stops the skipped threads).
-- **Engine logs.** The engine thread installs a `tracing` subscriber scoped to itself
-  (`tracing::subscriber::with_default`, a `tracing_subscriber` registry with a small layer) that
-  forwards `slipstream*` and `picoquic*` INFO/WARN/ERROR events to the profile's `LogSink`, prefixed
-  with the target, so resolver selection, connection state, and every per-stream reset reason appear
-  in the Logs page. Events from other crates and DEBUG chatter are filtered out. picoquic's C logger
-  is not wired to `tracing`, so its internal packet traces stay unavailable.
-- **Resolver pacing and path recovery.** Each resolver path owns an AIMD window for poll queries
-  in flight: it starts at 8, grows by one after a full window of clean responses, halves on a 2 s
-  query timeout, and never leaves 2..=32. Response-triggered follow-up polls are capped by that
-  window, so an active download keeps draining without bursting a recursive resolver into
-  rate-limiting; when the path is idle the poll cadence falls back to the configured keep-alive.
-  A path refresh must miss four consecutive times before the resolver state is marked unavailable.
-  The reset schedules a re-probe after 250 ms and halves the DNS window; failed re-probes back off
-  from 250 ms to 1 s and pause for 60 s after three attempts. This keeps a transient `0x433` idle
-  timeout or a path promotion from discarding every live stream.
-- **Resilience.** Each worker's `run_client` run owns its listener, so its engine thread wraps the
-  run in `catch_unwind`, reports every `Err` or panic through the profile's UI log sink, clears its
-  health flag, and starts a new run on the same port after a 1 s pause until shutdown is requested;
-  the other workers keep serving traffic in the meantime. Per-datagram failures inside
-  the vendored client (`picoquic_incoming_packet_ex` or `picoquic_prepare_(next_)packet_ex`
-  returning negative on a closing connection or a dead path) are logged and dropped instead of
-  ending the daemon. Startup waits for the listener by reading the kernel socket table rather than
-  by connecting: `/proc/net/tcp` on Linux and `GetExtendedTcpTable`
-  (`TCP_TABLE_OWNER_PID_LISTENER`) through the IP Helper API on Windows. Every accepted connection
-  becomes a QUIC stream, so a probe that connects and immediately closes resets a fresh stream and
-  must not be used.
-- **Loopback stream buffering.** The dial side and the upstream daemon's accepted socket both set
-  `TCP_NODELAY` and 256 KiB `SO_RCVBUF`/`SO_SNDBUF` through `socket2`; the engine relay and the
-  SSH bridge copy with 16 KiB buffers, matching the mixed listener's per-stream budget. A
-  download burst therefore queues in the kernel instead of making the daemon's writer fail with
-  `tcp write error ... queued=...` and resetting the stream.
-- **Stream failures never restart the daemon.** `connect()` keeps one tunnel and never replaces it,
-  because dropping the handle stops that daemon's listener and every concurrent stream. A refused
-  loopback dial is retried across the healthy pool (two passes with multiple workers, three passes
-  for a single worker, 250 ms apart) while the daemon rebinds, and a SOCKS5 auth rejection is
-  reported immediately. The dial and the SOCKS5 exchange have their own 3 s / 15 s deadlines: the client accepts new streams only while its
-  QUIC connection is ready, so a request made during a reconnect waits in the listener backlog and
-  must fail visibly instead of hanging. A stream reset therefore surfaces as one failed request with
-  the engine's own reason in the log, never as `ECONNREFUSED` for the connections that follow.
-- **TUN loop prevention.** `ClientConfig::physical_bind_ipv4` carries the TUN physical address into
-  upstream's patched `bind_udp_socket()`, which binds that address instead of the wildcard, so
-  DNS-framed QUIC packets never re-enter the virtual interface.
-- **Socket family and resolver addresses.** The default UDP socket is `[::]:0` with
-  `IPV6_V6ONLY=0`, where an IPv4 resolver is addressed as `::ffff:a.b.c.d`. `physical_bind_ipv4`
-  wires the socket to `AF_INET` instead, and a `sockaddr_in6` sent there fails at once with
-  `EAFNOSUPPORT (os error 97)` — the error that ended the daemon on the first poll when TUN mode
-  met an IPv4 resolver. The vendored client now derives a `SocketFamily` from the bind address:
-  IPv4 peers are mapped for the dual-stack socket, kept unmapped for the pinned socket (in resolver
-  state, poll sends, and the main send loop), and endpoints are compared in canonical form so a
-  response still matches its resolver. A genuinely IPv6 resolver while the socket is pinned to an
-  IPv4 address is rejected with a clear error instead of failing on the first poll.
-- **Resolver probe.** With more than one resolver the client measures reachability with a TXT query
-  for the bare tunnel domain. The probe previously encoded an empty payload through
-  `build_qname`, which produced a leading empty label, so every query failed with
-  `probe: failed to encode query ... empty label`; it now encodes `<domain>.` directly and correctly
-  reports the first resolver to answer.
-- **Windows runs the same engine; other targets keep the pure-Rust path.** The picoquic stack is
-  cross-compiled for `x86_64-pc-windows-gnu`, so `SlipstreamConnector` on Windows uses the same
-  `run_client` daemon, `tracing` log forwarding, SOCKS5 bridge, and non-aggressive restart loop as
-  Linux. The MinGW build links `ws2_32`, `iphlpapi`, `bcrypt`, and `crypt32`, compiles picotls'
-  `wintimeofday` shim, and force-includes
-  `vendor/slipstream-rust/scripts/mingw-include/wincompat.h` instead of the MSVC-oriented vendored
-  header (which strips `__attribute__` and breaks MinGW's inline definitions). Targets other than
-  Linux and Windows still use the in-process `quinn`/`rustls` stack with the vendored
-  `crates/quinn-proto` that allows a sub-1200-byte Initial. All transports share the DNS framing,
-  the `picoquic_sample` ALPN, the keep-alive and congestion settings, and the SOCKS5 handshake
-  described in 7.9.
-- **OpenSSL linkage (Linux and Windows).** picoquic needs OpenSSL, but the Linux host provides
-  OpenSSL 4.0.3, which `openssl-sys` rejects (it accepts 1.0.2 through 3.x), and a *static*
-  libcrypto would export the same symbols as the BoringSSL that `boring-sys` links into the binary.
-  The workspace therefore builds OpenSSL 3.6.3 as shared libraries under
-  `target/openssl3/install` for Linux and cross-compiles the same version for
-  `x86_64-w64-mingw32` under `target/openssl3-win64/install`, producing `libssl-3-x64.dll`,
-  `libcrypto-3-x64.dll`, and their `.dll.a` import libraries. Each prefix has a `link/` directory
-  containing only the shared libraries (symlinks on Linux, import libraries on Windows), and rustc
-  is pointed at that directory so `-lssl`/`-lcrypto` never bind to OpenSSL's static
-  `libssl.a`/`libcrypto.a` instead of BoringSSL or the import libraries. `.cargo/config.toml` keeps
-  the native `OPENSSL_*` variables for the host build and adds the
-  `X86_64_PC_WINDOWS_GNU_OPENSSL_*` names that `openssl-sys` checks before the plain ones for the
-  MinGW target, with `OPENSSL_STATIC=0` selecting the import libraries. The Windows distribution
-  zip ships `libssl-3-x64.dll` and `libcrypto-3-x64.dll` next to `netrust.exe`.
-- **Why `link/` is not `install/lib64`.** `target/openssl3/link` holds only symlinks to
-  `libssl.so`/`libcrypto.so`, and `target/openssl3-win64/link` holds only the `.dll.a` import
-  libraries. rustc resolves a crate's `-l static=ssl` from command-line `-L` paths before that
-  crate's own build-script paths, so pointing the rustflag at an install prefix made `boring-sys`
-  bundle OpenSSL's static `libssl.a`/`libcrypto.a` into its rlib, and every BoringSSL-only symbol
-  (`SSL_get0_ech_retry_configs`, `sk_push`, `SSL_set_custom_verify`, ...) disappeared at link time.
-  The shared-only directories satisfy picoquic on both targets without exposing the archives to
-  rustc's native-library search.
-- **Build prerequisites.** `target/` is git-ignored, so a clean checkout must rebuild OpenSSL 3.6.3
-  before a release build: `target/openssl3/install` plus `target/openssl3/link` for Linux, and for
-  the Windows cross build a MinGW build configured with
-  `./Configure mingw64 --cross-compile-prefix=x86_64-w64-mingw32- shared no-tests no-docs
-  --prefix=<repo>/target/openssl3-win64/install`, producing `libssl-3-x64.dll`,
-  `libcrypto-3-x64.dll`, and their import libraries (only those import libraries are copied into
-  `target/openssl3-win64/link`). The vendored picoquic/picotls C sources are compiled once into
-  `vendor/slipstream-rust/.picoquic-build` (Linux) and `.picoquic-build-win64` (MinGW) by
-  `scripts/build_picoquic.sh`.
-- **Verified (2026-12-03, Fedora, rustc 1.100.0):** `cargo fmt --all -- --check`,
-  `cargo clippy --all-targets --all-features -- -D warnings`, `cargo test --all-features`
-  (183 passed, 2 ignored), `cargo build --release`, and
-  `cargo build --release --target x86_64-pc-windows-gnu` pass.
-  `ldd target/release/netrust` reports
-  `libcrypto.so.3 => <repo>/target/openssl3/install/lib64/libcrypto.so.3`; `readelf -d` shows
-  `NEEDED libcrypto.so.3` and `RUNPATH $ORIGIN:<repo>/target/openssl3/install/lib64`.
-  `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/netrust.exe` imports
-  `libcrypto-3-x64.dll` and `libstdc++-6.dll` (which in turn imports `libgcc_s_seh-1.dll` and
-  `libwinpthread-1.dll`). All four DLLs plus `wintun.dll`, `netrust.exe`, and `SPEC.md` are in
-  `dist/netrust-0.32.2-windows-x86_64.zip`; `libssl-3-x64.dll` is bundled as well. The Windows
-  auto-build path was exercised from an empty `vendor/slipstream-rust/.picoquic-build-win64`, so
-  `slipstream-ffi` builds picoquic through the MinGW toolchain on demand.
-- **Still unvalidated:** no slipstream server was reachable from this host, so the engines are
-  covered by config-mapping unit tests plus the DNS framing/reassembly and quinn loopback tests; a
-  live end-to-end tunnel run remains a manual check. The Windows executable was cross-built and
-  inspected here but not run on a Windows host.
-- **Known limitation:** the picoquic engine cannot enforce `slipstream_cert_pin` or `allow_insecure`,
-  because upstream's `ClientConfig` exposes neither. The pin is still parsed and validated when the
-  connector is built, so a malformed pin fails on every platform.
-
 ### 7.8 Resource state machines
 
 Each managed resource uses the same states: `Stopped`, `Starting`, `Running`, `Stopping`, and
@@ -2040,7 +1751,7 @@ run a real outbound handshake probe -> spawn proxy ingress -> publish `Connected
 the reverse. If any step fails, already-started resources are torn down and one sanitized `Failed`
 event reports the first actionable error.
 
-### 7.11 `bulk_tester.rs` - bulk link analysis and GeoIP
+### 7.9 `bulk_tester.rs` - bulk link analysis and GeoIP
 
 - Parsing reuses `parser::parse_uri`; blank lines and `#` comments are skipped, invalid lines are
   reported by line number, and deduplication (optional, default on) keeps the first entry for the
@@ -2080,7 +1791,7 @@ event reports the first actionable error.
   round-trip, VMess `ps` round-trip, full-field preservation across rename, and group import
   changing only id/group.
 
-### 7.12 `updater.rs` - release manifest and verified downloads
+### 7.10 `updater.rs` - release manifest and verified downloads
 
 The updater is a blocking module, not a Tokio engine task. The desktop runs it
 on a named worker thread and Android calls it from `Dispatchers.IO`; no HTTP
@@ -2204,7 +1915,7 @@ a budget blocks release unless the spec is amended with evidence.
   LLVM/libclang (the `libclang.dll` must be discoverable).
 - Windows cross builds (`x86_64-pc-windows-gnu`) additionally need the MinGW-w64 toolchain — GCC
   and binutils including `x86_64-w64-mingw32-windres` (override with the `WINDRES` environment
-  variable) — plus the shared OpenSSL 3 prefix described in 7.10. `build.rs` runs windres to embed
+  variable). `build.rs` runs windres to embed
   `IDI_ICON1`; a Windows target without a resource compiler (for example MSVC) gets a build
   warning and an icon-less executable unless `WINDRES` is set.
 - If libclang is in a nonstandard prefix, set `LIBCLANG_PATH`; if its standard C headers are
@@ -2231,8 +1942,8 @@ cargo test -p netrust-ffi
 
 The binary is `target/debug/netrust` or `target/release/netrust` (`netrust.exe` under the target
 triple directory on Windows). Windows release packaging copies
-`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.32.2-windows-x86_64/`
-next to `wintun.dll`, the MinGW/OpenSSL runtime DLLs, and `SPEC.md`, then zips that directory.
+`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.33.0-windows-x86_64/`
+next to `wintun.dll` and `SPEC.md`, then zips that directory.
 
 ### 11.3 CI gates
 
@@ -2247,29 +1958,13 @@ Release CI additionally checks dependency advisories and licenses.
 
 `.github/workflows/build-desktop.yml` builds the native desktop release on pushes to `main`
 (touching `crates/**`, `vendor/**`, the workspace manifests, or `release_builds/wintun.dll`) and on
-manual dispatch. Both jobs remove the checkout's host-specific `.cargo/config.toml` before building.
-`build-linux` installs `libdbus-1-dev` (the D-Bus backend of the Linux `ksni` tray), CMake,
-libclang, and the X11/Wayland headers. It then builds OpenSSL 3.5.5 from source with
-`linux-x86_64 -march=x86-64 -mtune=generic` into the cached prefix `target/portable-openssl`;
-Ubuntu's system `libcrypto.so.3` is compiled for x86-64-v3 and executes BMI2 instructions that
-SIGILL on pre-Haswell CPUs, so it is neither linked nor bundled. `OPENSSL_ROOT_DIR`,
-`OPENSSL_DIR`, `OPENSSL_INCLUDE_DIR`, and `OPENSSL_LIB_DIR` point at that prefix, and its
-`lib` directory contains only shared libraries, so `openssl-sys` and picoquic link the portable
-OpenSSL while `boring-sys`' static lookup still resolves its own `libssl.a`/`libcrypto.a`. The
-CI artifact `netrust-desktop-linux-x86_64` (unversioned, not a release asset) contains `netrust`, `SPEC.md`, and the portable
-`libssl.so.3`/`libcrypto.so.3` that the `$ORIGIN` runpath loads. `build-windows` builds with the
-MSVC toolchain, installs dynamic OpenSSL from vcpkg (its `libssl.lib`/`libcrypto.lib` names do not
-collide with BoringSSL's static `ssl.lib`/`crypto.lib`), provides MinGW `windres` so the icon and
-the `requireAdministrator` manifest are embedded, and locates MSYS2 at the path reported by
-`msys2/setup-msys2` (it may be under `$RUNNER_TEMP` rather than `C:\msys64`) so `windres` and
-`pkgconf.exe` are found. It uploads the CI artifact `netrust-desktop-windows-x86_64` with `netrust.exe`,
-`wintun.dll` (resolved next to the executable by the TUN backend), the OpenSSL runtime DLLs, and
-`SPEC.md`. Both desktop jobs pin the portable x86-64 baseline
-(`-C target-cpu=x86-64`, and `-march=x86-64 -mtune=generic` for the C/C++ dependencies), disable
-picotls' AVX2 `fusion` engine (`PTLS_WITH_FUSION=OFF`/`WITH_FUSION=OFF`), and delete stale
-`.picoquic-build` directories and `target/release/build/slipstream-ffi*` so artifacts compiled
-with earlier native flags cannot be reused. The release therefore runs on pre-AVX2 CPUs such as
-Intel Ivy Bridge.
+manual dispatch. `build-linux` installs `libdbus-1-dev` (the D-Bus backend of the Linux `ksni`
+tray), CMake, libclang, and the X11/Wayland headers. `build-windows` builds with the MSVC
+toolchain, provides MinGW `windres` so the icon and the `requireAdministrator` manifest are
+embedded, and locates MSYS2 at the path reported by `msys2/setup-msys2` (it may be under
+`$RUNNER_TEMP` rather than `C:\msys64`) so `windres` and `pkgconf.exe` are found. Both desktop
+jobs pin the baseline x86-64 target (`-C target-cpu=x86-64`, and `-march=x86-64 -mtune=generic`
+for C/C++ dependencies), so the release runs on pre-AVX2 CPUs such as Intel Ivy Bridge.
 No `unsafe` is allowed without a `// SAFETY:` comment and a safe abstraction at the module
 boundary. Prefer `#[expect]` over `#[allow]` for any intentional lint suppression.
 
@@ -2280,13 +1975,11 @@ The release workflow runs on a `v*` tag push and on manual dispatch with a
 every build job. It builds:
 
 - `netrust-<version>-desktop-linux-x86_64.zip` on `ubuntu-latest` with the
-  same portable OpenSSL 3, libdbus, X11/Wayland, CMake, and libclang setup as
-  the desktop CI, bundling `netrust`, `SPEC.md`, and
-  `libssl.so.3`/`libcrypto.so.3`.
+  same libdbus, X11/Wayland, CMake, and libclang setup as the desktop CI,
+  bundling `netrust` and `SPEC.md`.
 - `netrust-<version>-desktop-windows-x86_64.zip` on `windows-latest` with the
-  same MSVC/vcpkg OpenSSL, MinGW `windres`, libclang, and picoquic setup as the
-  desktop CI, bundling `netrust.exe`, `wintun.dll`, OpenSSL DLLs, and
-  `SPEC.md`.
+  same MSVC, MinGW `windres`, and libclang setup as the desktop CI, bundling
+  `netrust.exe`, `wintun.dll`, and `SPEC.md`.
 - `netrust-<version>-android-arm64.apk` on Ubuntu with JDK 17, NDK 27.2,
   cargo-ndk, and `./gradlew assembleRelease`. The release build type uses
   `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`,
@@ -2347,11 +2040,11 @@ The current dependency set is deliberate:
   `tray-icon` and Windows builds never compile `ksni`. `raw-window-handle` 0.6 is a
   Windows-only direct dependency used to read eframe's main-window `HWND`; it already arrives
   through `eframe`/`winit`, so no new package enters `Cargo.lock`.
-- `quinn` (`runtime-tokio`, `rustls-ring`), `rustls` (0.23 with the `ring` provider only),
-  `rustls-native-certs`, and `sha2` for the Slipstream fallback that targets outside Linux and
-  Windows run in-process. rustls deliberately reuses the ring backend `russh` already uses, so the
-  binary keeps a single cryptographic provider; `rustls-native-certs` loads the system roots and
-  `sha2` implements the SHA-256 certificate pin.
+- `rustls` (0.23 with the `ring` provider only), `rustls-native-certs`, and `webpki-roots` back
+  the updater's HTTPS manifest and artifact downloads. rustls deliberately reuses the ring
+  backend `russh` already uses, so the binary keeps a single cryptographic provider;
+  `rustls-native-certs` loads the system roots and `webpki-roots` supplies the Android fallback.
+  `sha2` provides SHA-224/SHA-256 hashing for the native engine and update verification.
 - The workspace split keeps the GUI stack out of the engine: `eframe`, `egui-phosphor`, `image`
   (runtime and build), `qrcode`, `ksni`, and `tray-icon` are dependencies of `netrust-desktop`
   only, and `netrust-core` has no desktop-shell or GUI dependency. A mobile embedder builds
@@ -2359,35 +2052,9 @@ The current dependency set is deliberate:
 - `uniffi` 0.33 (proc-macro, no UDL) and `thiserror` are dependencies of `netrust-ffi` only.
   They generate the Kotlin API and JNI glue for Android without entering the core or desktop
   builds; host tests exercise the exported controller without a device.
-- `crates/quinn-proto` is the only vendored Rust crate, wired through `[patch.crates-io]`: the
-  released `0.11` floors `initial_mtu`/`min_mtu` and the advertised `max_udp_payload_size` at 1200
-  bytes, which cannot fit one DNS `TXT` QNAME. The patch only lowers that floor for sessions that
-  explicitly ask for it.
-- `vendor/slipstream-rust` (`slipstream-client` imported as `slipstream_upstream`, plus
-  `slipstream-core` and `slipstream-ffi` with `picoquic-minimal-build`) is a dependency of both
-  engine targets. It compiles the vendored `picoquic`/picotls C sources through CMake and `cc`,
-  caching Linux builds in `vendor/slipstream-rust/.picoquic-build` and MinGW builds in
-  `vendor/slipstream-rust/.picoquic-build-win64` so the ELF and PE archives never mix. The Windows
-  build needs the `x86_64-w64-mingw32` cross toolchain and the shared OpenSSL under
-  `target/openssl3-win64/install`; `vendor/slipstream-rust/scripts/build_picoquic.sh` supplies its
-  CMake toolchain file, case-insensitive SDK header shims, pkg-config stub, and MinGW-safe
-  `wincompat.h`.
-- `tracing` and `tracing-subscriber` are direct dependencies of the two engine targets, used solely
-  to forward the engine's own events into the profile log sink (a `registry` + `LevelFilter` + one
-  small layer). Both already arrive through `slipstream-client`, so no new crate enters the graph.
-- Linux and Windows additionally link a locally built **shared OpenSSL 3.6.3** for picoquic only
-  (see 7.10): `target/openssl3/install` on Linux and `target/openssl3-win64/install` for
-  `x86_64-w64-mingw32`, each with a `link/` directory that exposes only shared libraries. It is not
-  a second TLS backend for netrust traffic: BoringSSL (through `meow-transport`) and rustls/ring
-  keep every application TLS connection, and libcrypto serves the tunnel's QUIC handshake. The host
-  ships OpenSSL 4.0, which `openssl-sys` rejects, and a static libcrypto would clash with BoringSSL's
-  symbols, so `.cargo/config.toml` pins the prefixes and the Windows zip bundles
-  `libssl-3-x64.dll`/`libcrypto-3-x64.dll`.
-
 Do not add a second GUI toolkit, async runtime, logging framework, HTTP stack, or webview without
-a spec update. BoringSSL is a transitive build dependency of `meow-transport`, and on Linux the
-picoquic engine adds the shared OpenSSL 3.6.3 builds described in 7.10; changing either TLS backend
-or enabling additional transports requires a spec update.
+a spec update. BoringSSL is a transitive build dependency of `meow-transport`; changing that TLS
+backend or enabling additional transports requires a spec update.
 
 ## 12. Testing Strategy
 
@@ -2424,10 +2091,6 @@ or enabling additional transports requires a spec update.
   carries RCODE 2, and coalesced frames are decoded in order.
 - Mux: profile defaults (`false`/`8`), URI query round trips, and connector builds with the mux
   option applied.
-- Slipstream: DNS query/response framing round trips (encode → decode returns the original QUIC
-  datagram, oversized payloads split across labels, malformed responses rejected), `slipstream://`
-  and `slipstream+ssh://` URI round trips, profile-field defaults from legacy JSON, editor
-  validation for the domain/resolvers/SSH credentials, and a headless editor render at 1024x700.
 - Single instance: the first claim wins, the second claim is detected as a secondary, and the
   primary receives the `SHOW_WINDOW` wake-up.
 - First run: a missing `profiles.json` starts with an empty list and the empty-state actions are
@@ -2551,9 +2214,7 @@ The first usable release is complete when:
 2. **TUN privilege model:** the Linux sudo-worker path is implemented. Should Windows gain a
    service/helper equivalent, or remain an explicitly elevated app?
 3. **Protocol breadth:** Trojan, Shadowsocks (AEAD only), gRPC, and HTTP/2 are implemented
-   (0.4). Slipstream's model, DNS framing codec, URI layer, and editor landed in 0.22; the
-   QUIC/rustls transport and SSH-over-QUIC chaining remain open (the framing is documented in
-   Section 7.9). SIP003 Shadowsocks plugins, Hysteria2, and Snell are candidates for later.
+   (0.4). SIP003 Shadowsocks plugins, Hysteria2, and Snell are candidates for later.
 4. **Configuration (resolved in 0.3):** The loopback port is the `local_socks_port` setting
    (1024-65535, default 10808). LAN/hotspot sharing uses the separately validated `lan_port`.
    Should the first-run flow prompt for either explicitly?

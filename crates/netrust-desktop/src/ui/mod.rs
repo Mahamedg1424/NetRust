@@ -75,8 +75,6 @@ pub const GREEN: Color32 = Color32::from_rgb(16, 185, 129);
 pub const AMBER: Color32 = Color32::from_rgb(251, 191, 36);
 pub const RED: Color32 = Color32::from_rgb(248, 113, 113);
 pub const PURPLE: Color32 = Color32::from_rgb(167, 139, 250);
-/// Rust-orange brand accent (#EA580C).
-pub const ORANGE: Color32 = Color32::from_rgb(234, 88, 12);
 /// Terminal surface.
 pub const TERMINAL: Color32 = Color32::from_rgb(10, 14, 20);
 
@@ -1644,8 +1642,6 @@ pub fn protocol_color(protocol: Protocol) -> Color32 {
         Protocol::Shadowsocks => GREEN,
         Protocol::Ssh => AMBER,
         Protocol::Socks5 | Protocol::Http => CYAN,
-        Protocol::Slipstream => ORANGE,
-        Protocol::SlipstreamSsh => AMBER,
     }
 }
 

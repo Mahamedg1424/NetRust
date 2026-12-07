@@ -71,8 +71,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 private val PROFILE_SCHEMES = listOf(
-    "vless://", "vmess://", "trojan://", "ss://", "socks5://", "slipstream+ssh://",
-    "slipstream://",
+    "vless://", "vmess://", "trojan://", "ss://", "socks5://",
 )
 
 /** Profiles tab: batch import, select, ping, edit, and delete. */
@@ -496,7 +495,6 @@ private enum class EditorProtocol(
     val json: String,
     val defaultPort: Int,
     val credentialLabel: String,
-    val slipstream: Boolean = false,
     val ssh: Boolean = false,
 ) {
     Vless("VLESS", "Vless", 443, "UUID / ID"),
@@ -506,8 +504,6 @@ private enum class EditorProtocol(
     Ssh("SSH", "Ssh", 22, "Password", ssh = true),
     Socks5("SOCKS5", "Socks5", 1080, "Password"),
     Http("HTTP", "Http", 8080, "Password"),
-    Slipstream("Slipstream", "Slipstream", 53, "Auth token", slipstream = true),
-    SlipstreamSsh("Slipstream + SSH", "SlipstreamSsh", 53, "SSH password", slipstream = true, ssh = true),
 }
 
 private val EDITOR_PROTOCOLS = EditorProtocol.entries.toList()
@@ -515,20 +511,15 @@ private val EDITOR_PROTOCOLS = EditorProtocol.entries.toList()
 /**
  * Recognize every protocol spelling a saved profile may carry.
  *
- * Rust serializes `Protocol` as `Slipstream` / `SlipstreamSsh`, while imports,
- * hand-edited raw JSON, and older builds may use `slipstream`, `Slipstream+SSH`,
- * or `slipstream_ssh`. Folding non-alphanumerics keeps every spelling on the
- * dedicated form instead of silently falling back to VLESS.
+ * Rust serializes `Protocol` as `Vless` / `Vmess` / ...; folding
+ * non-alphanumerics keeps hand-edited and older spellings on the right form
+ * instead of silently falling back to VLESS.
  */
 private fun parseEditorProtocol(raw: String): EditorProtocol {
     val key = raw.trim().lowercase().filter(Char::isLetterOrDigit)
     return EDITOR_PROTOCOLS.firstOrNull {
         it.json.lowercase().filter(Char::isLetterOrDigit) == key
-    } ?: when (key) {
-        "slipstream", "slipstreamquic", "quicslipstream" -> EditorProtocol.Slipstream
-        "slipstreamssh", "slipstreamandssh" -> EditorProtocol.SlipstreamSsh
-        else -> EditorProtocol.Vless
-    }
+    } ?: EditorProtocol.Vless
 }
 
 private val SHADOWSOCKS_METHODS = listOf(
@@ -550,7 +541,6 @@ private val TRANSPORT_OPTIONS = listOf(
     TransportOption("HTTP/2", "Http2"),
     TransportOption("XHTTP", "Xhttp"),
 )
-private val QUIC_TRANSPORT = TransportOption("QUIC", "quic")
 
 private data class SecurityOption(val label: String, val json: String)
 
@@ -617,100 +607,6 @@ private fun ToggleRow(
     }
 }
 
-private fun validateTunnelDomain(value: String): String? {
-    val domain = value.trim().trimEnd('.')
-    if (domain.isEmpty()) return "Tunnel domain is required."
-    if (domain.length > 253) return "Tunnel domain is too long."
-    if (domain.split('.').any { label ->
-            label.isEmpty() || label.length > 63 ||
-                !label.all { it.code < 128 && (it.isLetterOrDigit() || it == '-' || it == '_') }
-        }
-    ) {
-        return "Tunnel domain must contain DNS labels made of letters, digits, - or _."
-    }
-    return null
-}
-
-private fun isIpv4Literal(host: String): Boolean {
-    val parts = host.split('.')
-    if (parts.size != 4) return false
-    return parts.all { part ->
-        part.isNotEmpty() && part.length <= 3 && part.all(Char::isDigit) &&
-            (part.toIntOrNull() ?: -1) in 0..255
-    }
-}
-
-private fun isIpv6Literal(host: String): Boolean {
-    if (host.isEmpty()) return false
-    if (host.any { it != ':' && it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' }) {
-        return false
-    }
-    if (host.contains(":::")) return false
-    val doubleColon = host.indexOf("::")
-    if (doubleColon >= 0 && doubleColon != host.lastIndexOf("::")) return false
-    val groups = host.split(':')
-    if (groups.any { it.length > 4 }) return false
-    return if (doubleColon >= 0) {
-        groups.count { it.isNotEmpty() } <= 7
-    } else {
-        groups.size == 8 && groups.none { it.isEmpty() }
-    }
-}
-
-private fun resolverDraft(value: String): List<String> =
-    value.split(Regex("[,\\s;]+")).filter { it.isNotBlank() }
-
-private fun parseResolverDraft(value: String): Pair<List<String>, String?> {
-    val resolvers = resolverDraft(value)
-    for (resolver in resolvers) {
-        if (resolver.contains("://") || resolver.contains('/')) {
-            return emptyList<String>() to "DNS resolvers must be ip:port entries, not URLs."
-        }
-        if (!resolver.matches(Regex("[0-9A-Fa-f:.\\[\\]]+"))) {
-            return emptyList<String>() to "Invalid DNS resolver $resolver; expected ip:port."
-        }
-        val host: String
-        val portText: String?
-        if (resolver.startsWith("[")) {
-            val close = resolver.indexOf(']')
-            if (close <= 1 || resolver.indexOf('[', 1) >= 0) {
-                return emptyList<String>() to "Invalid DNS resolver $resolver; expected ip:port."
-            }
-            host = resolver.substring(1, close)
-            val rest = resolver.substring(close + 1)
-            if (rest.isEmpty()) {
-                return emptyList<String>() to "Bracketed IPv6 resolvers need a port, e.g. [::1]:53."
-            }
-            if (!rest.startsWith(":")) {
-                return emptyList<String>() to "Invalid DNS resolver $resolver; expected ip:port."
-            }
-            portText = rest.drop(1)
-        } else {
-            if (resolver.contains(']')) {
-                return emptyList<String>() to "Invalid DNS resolver $resolver; expected ip:port."
-            }
-            if (resolver.count { it == ':' } == 1) {
-                host = resolver.substringBeforeLast(':')
-                portText = resolver.substringAfterLast(':')
-            } else {
-                host = resolver
-                portText = null
-            }
-        }
-        if (!isIpv4Literal(host) && !isIpv6Literal(host)) {
-            return emptyList<String>() to "Invalid DNS resolver $resolver; expected an IP address."
-        }
-        if (portText != null) {
-            val port = portText.toIntOrNull()
-            if (port == null || port !in 1..65535) {
-                return emptyList<String>() to
-                    "Invalid DNS resolver $resolver; expected a port in 1..65535."
-            }
-        }
-    }
-    return resolvers to null
-}
-
 private val XHTTP_MODE_OPTIONS = listOf("auto", "packet-up", "stream-one", "stream-up")
 
 private fun normalizeXhttpMode(raw: String): String =
@@ -761,17 +657,6 @@ private class ProfileFormState(
     var xhttpMode by mutableStateOf("auto")
     var xhttpExtra by mutableStateOf("")
     var allowInsecure by mutableStateOf(false)
-    var slipDomain by mutableStateOf("")
-    var slipResolvers by mutableStateOf("")
-    var slipCongestion by mutableStateOf("bbr")
-    var slipKeepAlive by mutableStateOf("50")
-    var slipMtuAuto by mutableStateOf(true)
-    var slipMtu by mutableStateOf("1200")
-    var slipDisableGso by mutableStateOf(true)
-    var slipAuthoritative by mutableStateOf(false)
-    var slipCertPin by mutableStateOf("")
-    var slipSocksUsername by mutableStateOf("")
-    var slipSocksPassword by mutableStateOf("")
     var ssMethod by mutableStateOf(SHADOWSOCKS_METHODS[1])
     var error by mutableStateOf<String?>(null)
 
@@ -807,12 +692,7 @@ private class ProfileFormState(
         val knownTransport = TRANSPORT_OPTIONS.firstOrNull {
             it.json.equals(rawTransport, ignoreCase = true)
         }
-        transport = when {
-            rawTransport.equals(QUIC_TRANSPORT.json, ignoreCase = true) && protocol.slipstream ->
-                QUIC_TRANSPORT
-            knownTransport != null -> knownTransport
-            else -> TRANSPORT_OPTIONS[0]
-        }
+        transport = knownTransport ?: TRANSPORT_OPTIONS[0]
 
         val rawSecurity = root.stringValue("security")
         val knownSecurity = SECURITY_OPTIONS.firstOrNull {
@@ -837,53 +717,27 @@ private class ProfileFormState(
         xhttpExtra = root.stringValue("xhttp_extra")
         allowInsecure = root.optBoolean("allow_insecure", false)
 
-        slipDomain = root.stringValue("slipstream_domain")
-        slipResolvers = root.stringArray("slipstream_resolvers").joinToString(", ")
-        slipCongestion = root.stringValue("slipstream_congestion").lowercase().ifBlank { "bbr" }
-        slipKeepAlive = root.optLong("slipstream_keep_alive_ms", 50L).toString()
-        slipMtuAuto = !root.has("mtu") || root.isNull("mtu")
-        slipMtu = if (slipMtuAuto) "1200" else root.optInt("mtu", 1200).toString()
-        slipDisableGso = root.optBoolean("slipstream_disable_gso", true)
-        slipAuthoritative = root.optBoolean("slipstream_authoritative", false)
-        slipCertPin = root.stringValue("slipstream_cert_pin")
-        slipSocksUsername = root.stringValue("slipstream_socks_username")
-        slipSocksPassword = root.stringValue("slipstream_socks_password")
-
         if (protocol == EditorProtocol.Shadowsocks) {
             val method = root.stringValue("username")
             ssMethod = SHADOWSOCKS_METHODS.firstOrNull {
                 it.equals(method, ignoreCase = true)
             } ?: method.ifBlank { SHADOWSOCKS_METHODS[1] }
         }
-        if (protocol.slipstream) {
-            transport = QUIC_TRANSPORT
-            security = SECURITY_OPTIONS[0]
-            allowInsecure = true
-        }
         error = null
     }
 
     fun selectProtocol(next: EditorProtocol) {
         if (next == protocol) return
-        val previous = protocol
         if (port.isBlank() || port == protocol.defaultPort.toString()) {
             port = next.defaultPort.toString()
         }
-        if (next.slipstream) {
-            transport = QUIC_TRANSPORT
-            security = SECURITY_OPTIONS[0]
-            allowInsecure = true
-        } else {
-            if (previous.slipstream) allowInsecure = false
-            if (transport.json == QUIC_TRANSPORT.json) transport = TRANSPORT_OPTIONS[0]
-            if (next == EditorProtocol.Trojan &&
-                transport.json != "Tcp" && transport.json != "Xhttp"
-            ) {
-                transport = TRANSPORT_OPTIONS[0]
-            }
-            if (next == EditorProtocol.Trojan) security = SECURITY_OPTIONS[1]
-            if (next == EditorProtocol.Shadowsocks) security = SECURITY_OPTIONS[0]
+        if (next == EditorProtocol.Trojan &&
+            transport.json != "Tcp" && transport.json != "Xhttp"
+        ) {
+            transport = TRANSPORT_OPTIONS[0]
         }
+        if (next == EditorProtocol.Trojan) security = SECURITY_OPTIONS[1]
+        if (next == EditorProtocol.Shadowsocks) security = SECURITY_OPTIONS[0]
         protocol = next
         error = null
     }
@@ -896,7 +750,6 @@ private class ProfileFormState(
         }
 
     fun effectiveTransport(): String = when {
-        protocol.slipstream -> QUIC_TRANSPORT.json
         protocol.ssh || protocol == EditorProtocol.Shadowsocks -> "Tcp"
         protocol == EditorProtocol.Socks5 || protocol == EditorProtocol.Http -> "Tcp"
         protocol == EditorProtocol.Trojan ->
@@ -905,7 +758,7 @@ private class ProfileFormState(
     }
 
     fun effectiveSecurity(): String = when {
-        protocol.slipstream || protocol.ssh || protocol == EditorProtocol.Shadowsocks ||
+        protocol.ssh || protocol == EditorProtocol.Shadowsocks ||
             protocol == EditorProtocol.Socks5 || protocol == EditorProtocol.Http -> "None"
         protocol == EditorProtocol.Trojan ->
             if (transport.json == "Xhttp") security.json else "Tls"
@@ -913,13 +766,13 @@ private class ProfileFormState(
     }
 
     fun showsTransportSecurity(): Boolean =
-        !protocol.slipstream && !protocol.ssh &&
+        !protocol.ssh &&
             protocol != EditorProtocol.Shadowsocks &&
             protocol != EditorProtocol.Socks5 &&
             protocol != EditorProtocol.Http
 
     fun showsTlsFields(): Boolean =
-        !protocol.slipstream && !protocol.ssh &&
+        !protocol.ssh &&
             protocol != EditorProtocol.Shadowsocks &&
             protocol != EditorProtocol.Socks5 &&
             protocol != EditorProtocol.Http
@@ -949,26 +802,6 @@ private class ProfileFormState(
             if (sshUsername.trim().isEmpty()) return "SSH username is required."
             if (sshPassword.isEmpty() && sshKeyPath.trim().isEmpty()) {
                 return "SSH password or private key path is required."
-            }
-        }
-        if (protocol.slipstream) {
-            validateTunnelDomain(slipDomain)?.let { return it }
-            parseResolverDraft(slipResolvers).second?.let { return it }
-            val keepAlive = slipKeepAlive.toLongOrNull() ?: 0L
-            if (keepAlive !in 10L..10_000L) {
-                return "Keep-alive must be between 10 and 10000 ms."
-            }
-            if (!slipMtuAuto) {
-                val mtu = slipMtu.toIntOrNull()
-                if (mtu == null || mtu !in 512..1400) {
-                    return "MTU must be between 512 and 1400, or enable Auto."
-                }
-            }
-            if (slipSocksUsername.trim().isEmpty() && slipSocksPassword.isNotEmpty()) {
-                return "SOCKS5 password needs a username."
-            }
-            if (slipCongestion !in listOf("bbr", "cubic", "dcubic")) {
-                return "Congestion control must be BBR, Cubic, or DCubic."
             }
         }
         if (effectiveTransport() == "Xhttp") {
@@ -1023,7 +856,6 @@ private class ProfileFormState(
         root.put(
             "allow_insecure",
             when {
-                protocol.slipstream -> true
                 showsTlsFields() -> allowInsecure
                 else -> root.optBoolean("allow_insecure", false)
             },
@@ -1063,31 +895,6 @@ private class ProfileFormState(
             root.put("xhttp_mode", normalizeXhttpMode(xhttpMode))
             root.put("xhttp_extra", xhttpExtra.trim())
         }
-        if (protocol.slipstream) {
-            // The QUIC handshake uses this name when it is set; blank means
-            // the tunnel domain. Keep it beside the other Slipstream fields.
-            root.put("sni", sni.trim())
-            val resolverList = resolverDraft(slipResolvers)
-            val keepAlive = slipKeepAlive.toLongOrNull() ?: 50L
-            val mtu = if (slipMtuAuto) {
-                JSONObject.NULL
-            } else {
-                slipMtu.toIntOrNull() ?: 1200
-            }
-            root.put("slipstream_domain", slipDomain.trim().trimEnd('.'))
-            root.put(
-                "slipstream_resolvers",
-                JSONArray().apply { resolverList.forEach { put(it) } },
-            )
-            root.put("slipstream_congestion", slipCongestion)
-            root.put("slipstream_keep_alive_ms", keepAlive)
-            root.put("slipstream_authoritative", slipAuthoritative)
-            root.put("slipstream_cert_pin", slipCertPin.trim())
-            root.put("slipstream_socks_username", slipSocksUsername.trim())
-            root.put("slipstream_socks_password", slipSocksPassword)
-            root.put("slipstream_disable_gso", slipDisableGso)
-            root.put("mtu", mtu)
-        }
     }
 
     private fun newProfileJson(): JSONObject = JSONObject()
@@ -1122,16 +929,6 @@ private class ProfileFormState(
         .put("custom_payload", "")
         .put("mux_enabled", false)
         .put("mux_concurrency", 8)
-        .put("slipstream_domain", "")
-        .put("slipstream_resolvers", JSONArray())
-        .put("slipstream_congestion", "bbr")
-        .put("slipstream_keep_alive_ms", 50L)
-        .put("slipstream_authoritative", false)
-        .put("slipstream_cert_pin", "")
-        .put("slipstream_socks_username", "")
-        .put("slipstream_socks_password", "")
-        .put("slipstream_disable_gso", true)
-        .put("mtu", JSONObject.NULL)
 }
 
 @Composable
@@ -1269,15 +1066,6 @@ private fun ProfileFormFields(
             )
         }
         form.protocol.ssh -> {
-            if (form.protocol == EditorProtocol.SlipstreamSsh) {
-                SecretField(
-                    label = "Outer auth token (optional)",
-                    value = form.credential,
-                    show = showSecrets,
-                    onToggle = { showSecrets = !showSecrets },
-                    onValueChange = { form.credential = it },
-                )
-            }
             Text("SSH", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = NetRustMuted)
             OutlinedTextField(
                 value = form.sshUsername,
@@ -1319,116 +1107,6 @@ private fun ProfileFormFields(
                 onValueChange = { form.credential = it },
             )
         }
-    }
-
-    if (form.protocol.slipstream) {
-        Text(
-            "SLIPSTREAM",
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Bold,
-            color = NetRustMuted,
-        )
-        Text(
-            "QUIC transport and TLS are fixed; the QUIC handshake owns the tunnel.",
-            fontSize = 11.sp,
-            color = NetRustMuted,
-        )
-        OutlinedTextField(
-            value = form.slipDomain,
-            onValueChange = { form.slipDomain = it },
-            label = { Text("Tunnel domain") },
-            placeholder = { Text("t.example.com") },
-            singleLine = true,
-            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = form.sni,
-            onValueChange = { form.sni = it },
-            label = { Text("SNI / QUIC server name (optional)") },
-            placeholder = { Text("tunnel.example.com") },
-            singleLine = true,
-            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = form.slipResolvers,
-            onValueChange = { form.slipResolvers = it },
-            label = { Text("DNS resolvers") },
-            placeholder = { Text("1.1.1.1:53, 8.8.8.8:53") },
-            minLines = 2,
-            textStyle = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        ChoicePicker(
-            label = "Congestion",
-            selected = form.slipCongestion.uppercase(),
-            options = listOf("BBR", "Cubic", "DCubic"),
-        ) { form.slipCongestion = it.lowercase() }
-        OutlinedTextField(
-            value = form.slipKeepAlive,
-            onValueChange = { form.slipKeepAlive = it.filter(Char::isDigit).take(5) },
-            label = { Text("Keep-alive (ms)") },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        ToggleRow(
-            title = "MTU",
-            detail = if (form.slipMtuAuto) {
-                "Auto (1200, capped by the tunnel domain)"
-            } else {
-                "Manual 512–1400"
-            },
-            checked = form.slipMtuAuto,
-            onCheckedChange = { form.slipMtuAuto = it },
-        )
-        if (!form.slipMtuAuto) {
-            OutlinedTextField(
-                value = form.slipMtu,
-                onValueChange = { form.slipMtu = it.filter(Char::isDigit).take(4) },
-                label = { Text("MTU value") },
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
-        ToggleRow(
-            title = "Disable UDP GSO",
-            detail = "Useful when the resolver or device mishandles GSO",
-            checked = form.slipDisableGso,
-            onCheckedChange = { form.slipDisableGso = it },
-        )
-        ToggleRow(
-            title = "Authoritative tunnel",
-            detail = "Send DNS-framed packets straight to the server",
-            checked = form.slipAuthoritative,
-            onCheckedChange = { form.slipAuthoritative = it },
-        )
-        OutlinedTextField(
-            value = form.slipCertPin,
-            onValueChange = { form.slipCertPin = it },
-            label = { Text("Certificate / SPKI pin (optional)") },
-            placeholder = { Text("sha256:<hex or base64 digest>") },
-            singleLine = true,
-            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = form.slipSocksUsername,
-            onValueChange = { form.slipSocksUsername = it },
-            label = { Text("SOCKS5 username (optional)") },
-            singleLine = true,
-            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        SecretField(
-            label = "SOCKS5 password",
-            value = form.slipSocksPassword,
-            show = showSecrets,
-            onToggle = { showSecrets = !showSecrets },
-            onValueChange = { form.slipSocksPassword = it },
-        )
     }
 
     if (form.showsTransportSecurity()) {
@@ -1900,7 +1578,6 @@ private fun profileSubtitle(profile: SavedProfile): String = runCatching {
         "Grpc" -> "gRPC"
         "Http2" -> "HTTP/2"
         "Xhttp" -> "XHTTP"
-        "quic" -> "QUIC"
         else -> ""
     }
     val address = json.optString("address")

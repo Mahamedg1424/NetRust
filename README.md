@@ -2,7 +2,7 @@
 
 **Cross-platform Rust proxy and VPN client: one protocol engine, a native egui desktop app for Windows and Linux, and a Kotlin / Jetpack Compose Android app.**
 
-![Version](https://img.shields.io/badge/version-v0.32.2-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-v0.33.0-2ea44f?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android-3b82f6?style=flat-square)
 ![Core](https://img.shields.io/badge/core-Rust-EA580C?style=flat-square)
 ![Android UI](https://img.shields.io/badge/Android%20UI-Kotlin%20%2F%20Jetpack%20Compose-7F52FF?style=flat-square)
@@ -26,7 +26,6 @@ The client can run in three modes:
 | **XHTTP / SplitHTTP** | Xray-compatible transport selected with `type=xhttp` or `type=splithttp`. |
 | **SSH** | Password and private-key authentication with per-connection `direct-tcpip` forwarding. |
 | **SOCKS5** and **HTTP** | Upstream proxy profiles and the local mixed listener, including HTTP CONNECT and plain-HTTP absolute-form requests. |
-| **Slipstream** | QUIC over DNS, plus **Slipstream + SSH** chaining. Android uses the same DNS QNAME-budget MTU as desktop. |
 | **Subscriptions and sharing** | VLESS / VMess / Trojan / Shadowsocks / SSH / SOCKS5 / HTTP URI import, batch paste, Android Base64 subscription decoding, and QR export. |
 
 ## Key Features
@@ -61,7 +60,6 @@ The client can run in three modes:
 - **Jetpack Compose** interface with Material 3 styling, a foreground VPN service, and a Quick Settings tile.
 - **`VpnService` L3 TUN** with per-socket `protect(fd)` callbacks into the Rust engine, so proxy traffic cannot loop back into the tunnel.
 - **Binder-first Shizuku / Nightzuku integration** for the Android 11+ hidden test-network hotspot bridge; standard VPN use needs no root or Shizuku.
-- **QNAME-budgeted Slipstream** QUIC-over-DNS with segmentation offload disabled on Android and the DNS QNAME MTU enforced before QUIC starts.
 - **Base64 subscription import**, routing editor, live logs, and in-app APK updates.
 
 ### Built-in updater
@@ -75,13 +73,11 @@ The client can run in three modes:
 
 | Path | Package or role | Responsibility |
 |---|---|---|
-| `crates/netrust-core` | `netrust-core` | Engine library: URI parser, models, storage, protocol clients, mixed proxy, TUN bridge, DNS, routing, traffic counters, update manifest, Slipstream support. |
+| `crates/netrust-core` | `netrust-core` | Engine library: URI parser, models, storage, protocol clients, mixed proxy, TUN bridge, DNS, routing, traffic counters, and update manifest. |
 | `crates/netrust-desktop` | `netrust-desktop` | The `netrust` binary: eframe / egui UI, tray integration, system proxy, desktop updater, Windows icon and UAC manifest. |
 | `crates/netrust-ffi` | `netrust-ffi` | UniFFI bridge exposing `NetRustEngine` and the `AndroidVpnHost` callback interface. A thin adapter over `netrust-core` with no Android types in Rust. |
 | `android/` | `com.netrust.app` | Kotlin / Compose UI, `VpnService`, Quick Settings tile, Shizuku / Nightzuku hotspot bridge, Gradle build. |
-| `crates/quinn-proto` | Patched dependency | QUIC fork with an MTU floor that allows the sub-1200 initial and minimum MTU required by DNS-framed Slipstream. |
 | `vendor/meow-transport` | Patched dependency | Transport stack used by the VLESS / VMess / Trojan clients. |
-| `vendor/slipstream-rust` | Patched dependency | Slipstream QUIC-over-DNS client and picoquic build. |
 | `vendor/ipstack` | Patched dependency | TUN userspace stack with the upstream Wintun packaging issue worked around. |
 | `release_builds/` | Build assets | `wintun.dll` for Windows TUN, plus local release artifacts. |
 | `.github/workflows/` | CI | Desktop builds, Android debug APK, tagged releases, and `latest.json` generation. |
@@ -97,14 +93,14 @@ The workspace is Rust 2024, pinned to Rust 1.95 or newer, with three members. Ve
 | **Linux** | x86-64, X11 or Wayland desktop libraries. TUN mode uses a sudo worker unless the process already runs as root. | `netrust-<version>-desktop-linux-x86_64.zip` from GitHub Releases. |
 | **Android** | Android 8.0+ (API 26), arm64-v8a or x86_64. Android 11+ for the Shizuku hotspot bridge. | `netrust-<version>-android-arm64.apk` from GitHub Releases. |
 
-Current release: **NetRust 0.32.2**, Android `versionCode = 3202`, spec version **0.21**.
+Current release: **NetRust 0.33.0**, Android `versionCode = 3300`, spec version **0.21**.
 
 ## Installation and First Run
 
 ### Windows desktop
 
 1. Download `netrust-<version>-desktop-windows-x86_64.zip` from the latest GitHub Release and replace `<version>` with the release version.
-2. Extract the whole archive. Keep `netrust.exe`, `wintun.dll`, and the bundled OpenSSL DLLs in the same folder.
+2. Extract the whole archive. Keep `netrust.exe` and `wintun.dll` in the same folder.
 3. Run `netrust.exe`. Windows shows the UAC prompt because the embedded manifest requests Administrator for TUN route changes.
 4. Open **Profiles**, paste one or more share URIs, then connect from **Home**.
 
@@ -118,7 +114,7 @@ Current release: **NetRust 0.32.2**, Android `versionCode = 3202`, spec version 
 
 ### Linux desktop
 
-Download `netrust-<version>-desktop-linux-x86_64.zip` from the latest GitHub Release and replace `<version>` with the release version. The archive contains `netrust`, `SPEC.md`, and the portable OpenSSL 3 shared libraries. Extract the whole archive, keep `libssl.so.3` and `libcrypto.so.3` next to the binary, then run `./netrust`. Alternatively, build from source as described below. TUN mode starts a sudo worker; the local proxy mode does not.
+Download `netrust-<version>-desktop-linux-x86_64.zip` from the latest GitHub Release and replace `<version>` with the release version. The archive contains `netrust` and `SPEC.md`. Extract the archive and run `./netrust`. Alternatively, build from source as described below. TUN mode starts a sudo worker; the local proxy mode does not.
 
 ### Updates
 
@@ -133,7 +129,6 @@ Download `netrust-<version>-desktop-linux-x86_64.zip` from the latest GitHub Rel
 - Rust stable **1.95+** with `rustfmt` and `clippy`.
 - CMake and a C/C++ toolchain.
 - libclang for `bindgen`. Set `LIBCLANG_PATH` when it is outside the default search path.
-- OpenSSL 3 development files, or the platform-specific setup below.
 
 Repository quality gates:
 
@@ -146,7 +141,7 @@ cargo build --release -p netrust-desktop --locked
 
 Most tests are inline `#[cfg(test)]` modules, so a filtered run works with `cargo test <filter>`.
 
-### Windows (MSVC + vcpkg + NASM)
+### Windows (MSVC + NASM)
 
 Run the build from an **x64 Native Tools Command Prompt for VS 2022** (or after running `vcvars64.bat`) so `cl.exe`, `link.exe`, and the Windows SDK are on `PATH`.
 
@@ -157,19 +152,8 @@ Install:
 - NASM, on `PATH`.
 - CMake.
 - MSYS2 with `mingw-w64-x86_64-binutils` for `windres` and `mingw-w64-x86_64-pkgconf` for `pkgconf`.
-- vcpkg with `openssl:x64-windows`.
 
 ```powershell
-vcpkg install openssl:x64-windows
-
-$env:OPENSSL_ROOT_DIR = "C:\vcpkg\installed\x64-windows"
-$env:OPENSSL_DIR = $env:OPENSSL_ROOT_DIR
-$env:OPENSSL_INCLUDE_DIR = "$env:OPENSSL_ROOT_DIR\include"
-$env:OPENSSL_LIB_DIR = "$env:OPENSSL_ROOT_DIR\lib"
-$env:OPENSSL_STATIC = "0"
-$env:OPENSSL_NO_VENDOR = "1"
-$env:PKG_CONFIG_PATH = "$env:OPENSSL_ROOT_DIR\lib\pkgconfig"
-$env:PKG_CONFIG_LIBDIR = $env:PKG_CONFIG_PATH
 $env:LIBCLANG_PATH = "C:\Program Files\LLVM\bin"
 $env:WINDRES = "C:\msys64\mingw64\bin\windres.exe"
 $env:RC = $env:WINDRES
@@ -183,8 +167,7 @@ The binary is `target\release\netrust.exe`. Windows TUN resolves `wintun.dll` ne
 New-Item -ItemType Directory -Force staging | Out-Null
 Copy-Item target\release\netrust.exe staging\
 Copy-Item release_builds\wintun.dll staging\
-Copy-Item "$env:OPENSSL_ROOT_DIR\bin\*.dll" staging\
-$version = "0.32.2"
+$version = "0.33.0"
 Compress-Archive -Path staging\* -DestinationPath "netrust-$version-desktop-windows-x86_64.zip" -Force
 ```
 
@@ -192,19 +175,19 @@ The release workflow builds with `RUSTFLAGS="-C target-cpu=x86-64"` so the binar
 
 ### Linux
 
-Install the native desktop dependencies and OpenSSL 3 development files:
+Install the native desktop dependencies:
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
-  pkg-config libdbus-1-dev cmake clang libclang-dev libssl-dev \
+  pkg-config libdbus-1-dev cmake clang libclang-dev \
   libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
   libxinerama-dev libxkbcommon-dev libwayland-dev
 
 cargo build --release -p netrust-desktop --locked
 ```
 
-For a redistributable binary, the CI workflow builds OpenSSL 3.5.5 from source with a baseline x86-64 ISA, then bundles `libssl.so.3` and `libcrypto.so.3` next to `netrust`. The binary uses an `$ORIGIN` runtime search path, so the libraries must stay in the same directory.
+For a redistributable binary, the CI workflow builds with `-march=x86-64 -mtune=generic` so the result runs on pre-AVX2 CPUs.
 
 ### Android (cargo-ndk + Gradle)
 
@@ -251,8 +234,8 @@ Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `AND
 
 | Component | Value |
 |---|---|
-| NetRust application and workspace | 0.32.2 |
-| Android `versionCode` / `versionName` | 3202 / `0.32.2` |
+| NetRust application and workspace | 0.33.0 |
+| Android `versionCode` / `versionName` | 3300 / `0.33.0` |
 | Spec version | 0.21 |
 | Rust edition / minimum toolchain | 2024 / 1.95 |
 | Android min / target SDK | 26 / 35 |

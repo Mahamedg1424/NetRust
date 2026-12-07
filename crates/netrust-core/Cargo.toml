@@ -30,19 +30,13 @@ meow-transport = { version = "0.30", default-features = false, features = [
     "xhttp",
 ] }
 percent-encoding = "2.3"
-# Native QUIC + TLS for the Slipstream tunnel. The `ring` crypto provider is
-# shared with `russh`, so the engine keeps a single TLS/QUIC crypto backend.
-quinn = { version = "0.11", default-features = false, features = [
-    "runtime-tokio",
-    "rustls-ring",
-] }
 rustls = { version = "0.23", default-features = false, features = [
     "ring",
     "std",
 ] }
 rustls-native-certs = "0.8"
 # Android has no `/etc/ssl/certs`; the native loader returns zero roots there.
-# The Mozilla bundle keeps the Slipstream QUIC fallback verifiable on mobile.
+# The Mozilla bundle keeps outbound TLS verifiable on mobile.
 webpki-roots = "1"
 russh-extra = { version = "0.1", default-features = false, features = [
     "client",
@@ -71,25 +65,6 @@ windows-sys = { version = "0.61", features = [
     "Win32_Networking_WinInet",
     "Win32_Networking_WinSock",
     "Win32_System_Registry",
-] }
-
-# Real upstream Slipstream engine (picoquic + picotls) for the DNS tunnel, on
-# both supported desktop platforms. Windows links the same engine against a
-# MinGW-built shared OpenSSL; the quinn fallback remains for other targets
-# such as Android.
-[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
-slipstream_upstream = { package = "slipstream-client", path = "../../vendor/slipstream-rust/crates/slipstream-client" }
-slipstream-core = { path = "../../vendor/slipstream-rust/crates/slipstream-core" }
-slipstream-ffi = { path = "../../vendor/slipstream-rust/crates/slipstream-ffi", features = [
-    "picoquic-minimal-build",
-] }
-# Forward the engine's own tracing events (DNS resolver selection, QUIC
-# connection state, per-stream resets) into the profile's UI log sink. Both
-# crates already reach the engine targets through `slipstream-client`.
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", default-features = false, features = [
-    "registry",
-    "std",
 ] }
 
 [dev-dependencies]

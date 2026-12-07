@@ -2,7 +2,7 @@
 //!
 //! This crate owns every non-UI concern: profile models and persistence, URI
 //! parsers, the mixed SOCKS5/HTTP ingress used on loopback or LAN, outbound protocols (VLESS, VMess,
-//! Trojan, Shadowsocks, SOCKS5, HTTP, SSH, Slipstream), the routing policy
+//! Trojan, Shadowsocks, SOCKS5, HTTP, SSH), the routing policy
 //! engine, TUN forwarding, and the platform hooks needed by a mobile host.
 //!
 //! It deliberately has no GUI or desktop-shell dependency: `netrust-desktop`

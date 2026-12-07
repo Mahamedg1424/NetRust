@@ -8,7 +8,7 @@ on:
       version:
         description: Version without the leading v
         required: true
-        default: '0.32.2'
+        default: '0.33.0'
 
 permissions:
   contents: write
@@ -50,7 +50,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Disable Windows Defender real-time scanning
-        # MSVC, vcpkg, and cargo otherwise compete with antivirus I/O scanning
+        # MSVC and cargo otherwise compete with antivirus I/O scanning
         # on the shared runner; the setting is best-effort because some images
         # already disable it or deny the change to a non-admin context.
         continue-on-error: true
@@ -92,52 +92,6 @@ jobs:
           "PKG_CONFIG_EXECUTABLE=$($pkgconfig.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Split-Path -Parent $pkgconfig.FullName | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
-      - name: Resolve vcpkg root
-        # The Windows runner exports VCPKG_INSTALLATION_ROOT, but fall back to
-        # the documented C:\vcpkg location. Later steps and the cache path read
-        # the resolved value from GITHUB_ENV instead of guessing.
-        shell: pwsh
-        run: |
-          $vcpkg = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
-          "VCPKG_ROOT=$vcpkg" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Cache vcpkg OpenSSL
-        # openssl:x64-windows is the slowest non-Rust dependency in this job.
-        # The key covers every workflow file so a toolchain or step change
-        # invalidates the cached MSVC import libraries and DLLs.
-        id: vcpkg-openssl
-        uses: actions/cache@v4
-        with:
-          path: ${{ env.VCPKG_ROOT }}\installed
-          key: ${{ runner.os }}-vcpkg-openssl-${{ hashFiles('.github/workflows/*.yml') }}
-
-      - name: Install OpenSSL (vcpkg, dynamic)
-        # A restored installation tree is complete, so skip vcpkg entirely on
-        # an exact cache hit; the export step below still runs in milliseconds.
-        if: steps.vcpkg-openssl.outputs.cache-hit != 'true'
-        shell: pwsh
-        run: |
-          & "$env:VCPKG_ROOT\vcpkg.exe" install openssl:x64-windows --clean-after-build
-          if ($LASTEXITCODE -ne 0) { throw "vcpkg failed to install OpenSSL" }
-
-      - name: Export OpenSSL environment
-        shell: pwsh
-        run: |
-          $root = Join-Path $env:VCPKG_ROOT "installed\x64-windows"
-          $lib = Join-Path $root "lib"
-          $pkgconfig = Join-Path $lib "pkgconfig"
-          New-Item -ItemType Directory -Force -Path $pkgconfig | Out-Null
-          @(
-            "OPENSSL_ROOT_DIR=$root"
-            "OPENSSL_DIR=$root"
-            "OPENSSL_INCLUDE_DIR=$(Join-Path $root 'include')"
-            "OPENSSL_LIB_DIR=$lib"
-            "OPENSSL_STATIC=0"
-            "OPENSSL_NO_VENDOR=1"
-            "PKG_CONFIG_PATH=$pkgconfig"
-            "PKG_CONFIG_LIBDIR=$pkgconfig"
-          ) | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
       - name: Configure libclang for bindgen
         shell: pwsh
         run: |
@@ -153,26 +107,10 @@ jobs:
         with:
           shared-key: release-windows
 
-      - name: Clean native picoquic build artifacts
-        shell: pwsh
-        run: |
-          foreach ($dir in "vendor/slipstream-rust/.picoquic-build", "vendor/slipstream-rust/.picoquic-build-win64") {
-            if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
-          }
-          Get-ChildItem -Path "target/release/build" -Directory -Filter "slipstream-ffi*" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
-
       - name: Initialize MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-
-      - name: Expose picoquic compatibility headers to MSVC
-        shell: pwsh
-        run: |
-          $picoquicInclude = Join-Path $env:GITHUB_WORKSPACE "vendor\slipstream-rust\vendor\picoquic\picoquic"
-          if (-not (Test-Path (Join-Path $picoquicInclude "wincompat.h"))) { throw "wincompat.h was not found" }
-          $include = if ($env:INCLUDE) { "$picoquicInclude;$env:INCLUDE" } else { $picoquicInclude }
-          "INCLUDE=$include" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Build netrust desktop
         env:
@@ -186,8 +124,6 @@ jobs:
           Copy-Item target/release/netrust.exe staging/
           Copy-Item SPEC.md staging/
           Copy-Item release_builds/wintun.dll staging/
-          $opensslBin = Join-Path $env:OPENSSL_ROOT_DIR "bin"
-          Copy-Item (Join-Path $opensslBin "*.dll") staging/ -ErrorAction SilentlyContinue
           $archive = "netrust-$env:VERSION-desktop-windows-x86_64.zip"
           Compress-Archive -Path staging/* -DestinationPath $archive -Force
           Get-Item $archive
@@ -324,73 +260,11 @@ jobs:
         with:
           shared-key: release-linux
 
-      - name: Cache portable OpenSSL 3
-        id: openssl-cache
-        uses: actions/cache@v4
-        with:
-          path: target/portable-openssl
-          key: portable-openssl-3.5.5-linux-x86_64-baseline-v1
-
-      - name: Build portable OpenSSL 3 (baseline x86-64)
-        # Ubuntu's system libcrypto is built for x86-64-v3 (BMI2/shlx) and
-        # SIGILLs on pre-Haswell CPUs. Build OpenSSL from source with the
-        # portable baseline and bundle the resulting shared libraries.
-        if: steps.openssl-cache.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          prefix="$GITHUB_WORKSPACE/target/portable-openssl"
-          tarball="$RUNNER_TEMP/openssl-3.5.5.tar.gz"
-          src="$RUNNER_TEMP/openssl-3.5.5"
-          rm -rf "$prefix" "$src" "$tarball"
-          if ! curl -fsSL --retry 3 --retry-delay 2 -o "$tarball" \
-            https://github.com/openssl/openssl/releases/download/openssl-3.5.5/openssl-3.5.5.tar.gz; then
-            curl -fsSL --retry 3 --retry-delay 2 -o "$tarball" \
-              https://www.openssl.org/source/openssl-3.5.5.tar.gz
-          fi
-          tar -xzf "$tarball" -C "$RUNNER_TEMP"
-          cd "$src"
-          ./Configure linux-x86_64 no-tests no-docs \
-            --prefix="$prefix" \
-            --libdir=lib \
-            --openssldir="$prefix/ssl" \
-            -march=x86-64 -mtune=generic
-          make -j"$(nproc)" build_sw
-          make install_sw
-          if [ ! -f "$prefix/lib/libssl.so.3" ] || [ ! -f "$prefix/lib/libcrypto.so.3" ]; then
-            echo "portable OpenSSL 3 shared libraries were not installed" >&2
-            exit 1
-          fi
-
-      - name: Clean native picoquic build artifacts
-        run: |
-          rm -rf vendor/slipstream-rust/.picoquic-build vendor/slipstream-rust/.picoquic-build-win64
-          rm -rf target/release/build/slipstream-ffi*
-
-      - name: Prepare portable OpenSSL
-        run: |
-          set -euo pipefail
-          prefix="$GITHUB_WORKSPACE/target/portable-openssl"
-          libssl="$prefix/lib/libssl.so.3"
-          libcrypto="$prefix/lib/libcrypto.so.3"
-          if [ ! -f "$libssl" ] || [ ! -f "$libcrypto" ]; then
-            echo "portable OpenSSL 3 shared libraries are missing" >&2
-            exit 1
-          fi
-          rm -f "$prefix/lib/libssl.a" "$prefix/lib/libcrypto.a"
-          {
-            echo "OPENSSL_ROOT_DIR=$prefix"
-            echo "OPENSSL_DIR=$prefix"
-            echo "OPENSSL_INCLUDE_DIR=$prefix/include"
-            echo "OPENSSL_LIB_DIR=$prefix/lib"
-            echo "OPENSSL_NO_VENDOR=1"
-            echo "OPENSSL_NO_PKG_CONFIG=1"
-          } >> "$GITHUB_ENV"
-
       - name: Build netrust desktop (release)
         env:
           CFLAGS: "-march=x86-64 -mtune=generic"
           CXXFLAGS: "-march=x86-64 -mtune=generic"
-          RUSTFLAGS: "-L native=${{ github.workspace }}/target/portable-openssl/lib -C link-arg=-L${{ github.workspace }}/target/portable-openssl/lib -C link-arg=-Wl,-rpath,$ORIGIN -C link-arg=-Wl,-rpath-link,${{ github.workspace }}/target/portable-openssl/lib -C target-cpu=x86-64"
+          RUSTFLAGS: "-C target-cpu=x86-64"
         run: cargo build --release -p netrust-desktop --locked
 
       - name: Stage and zip release
@@ -399,14 +273,6 @@ jobs:
           mkdir -p staging
           cp target/release/netrust staging/
           cp SPEC.md staging/
-          prefix="$GITHUB_WORKSPACE/target/portable-openssl"
-          for lib in libssl.so.3 libcrypto.so.3; do
-            if [ ! -f "$prefix/lib/$lib" ]; then
-              echo "portable OpenSSL library $lib is missing" >&2
-              exit 1
-            fi
-            cp -L "$prefix/lib/$lib" staging/
-          done
           if ldd staging/netrust | grep -q "not found"; then
             ldd staging/netrust
             echo "the release binary has unresolved shared libraries" >&2

@@ -387,7 +387,15 @@ fn load_profiles_from(path: &Path) -> Result<Option<Vec<Profile>>, String> {
 
     let bytes =
         fs::read(path).map_err(|error| format!("Could not read {}: {error}", path.display()))?;
-    let loaded: LoadedProfiles = serde_json::from_slice(&bytes)
+    let mut document: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Invalid profiles.json: {error}"))?;
+    let skipped = strip_legacy_slipstream_profiles(&mut document);
+    if skipped > 0 {
+        eprintln!(
+            "netrust: ignored {skipped} legacy Slipstream profile(s) in profiles.json; the protocol has been removed."
+        );
+    }
+    let loaded: LoadedProfiles = serde_json::from_value(document)
         .map_err(|error| format!("Invalid profiles.json: {error}"))?;
     let (schema_version, mut profiles) = match loaded {
         LoadedProfiles::Document(document) => (document.schema_version, document.profiles),
@@ -395,9 +403,6 @@ fn load_profiles_from(path: &Path) -> Result<Option<Vec<Profile>>, String> {
     };
     for profile in &mut profiles {
         profile.migrate_legacy_ssh_auth();
-        // Slipstream rows saved before the QUIC transport existed carry
-        // `Tcp`/`Tls`; converge them on load.
-        profile.normalize_slipstream();
     }
     if schema_version > SCHEMA_VERSION {
         return Err(format!(
@@ -406,6 +411,40 @@ fn load_profiles_from(path: &Path) -> Result<Option<Vec<Profile>>, String> {
     }
     validate_profiles(&profiles)?;
     Ok(Some(profiles))
+}
+
+/// Drop entries whose `protocol` is one of the removed Slipstream variants
+/// before serde deserializes the profile enum, so a single legacy row cannot
+/// fail the whole profiles file. Returns how many entries were skipped.
+fn strip_legacy_slipstream_profiles(document: &mut serde_json::Value) -> usize {
+    let profiles = match document {
+        serde_json::Value::Array(profiles) => profiles,
+        serde_json::Value::Object(object) => {
+            match object
+                .get_mut("profiles")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                Some(profiles) => profiles,
+                None => return 0,
+            }
+        }
+        _ => return 0,
+    };
+    let before = profiles.len();
+    profiles.retain(|profile| !is_legacy_slipstream_protocol(profile));
+    before - profiles.len()
+}
+
+fn is_legacy_slipstream_protocol(profile: &serde_json::Value) -> bool {
+    let Some(protocol) = profile.get("protocol").and_then(serde_json::Value::as_str) else {
+        return false;
+    };
+    let normalized: String = protocol
+        .chars()
+        .filter(|character| !character.is_whitespace() && !matches!(character, '_' | '-' | '+'))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    normalized == "slipstream" || normalized == "slipstreamssh"
 }
 
 fn validate_profiles(profiles: &[Profile]) -> Result<(), String> {
@@ -571,44 +610,71 @@ mod tests {
     }
 
     #[test]
-    fn legacy_slipstream_rows_migrate_to_quic_and_no_security() {
+    fn legacy_slipstream_rows_are_skipped_without_failing_the_load() {
         let path = temp_path().with_file_name(PROFILES_FILE);
         let parent = path.parent().expect("parent should exist");
         fs::create_dir_all(parent).expect("test directory should be created");
-        // A Slipstream row written before the QUIC transport existed.
+
+        let mut keep = Profile::new(
+            2,
+            crate::models::Protocol::Vless,
+            "Keep",
+            "keep.example.com",
+            443,
+        );
+        keep.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        let kept = serde_json::to_value(&keep).expect("profile serializes");
+        let document = serde_json::json!({
+            "schema_version": 2,
+            "profiles": [
+                {
+                    "id": 1,
+                    "name": "Legacy Slipstream",
+                    "protocol": "Slipstream",
+                    "address": "t.example.com",
+                    "port": 53
+                },
+                {
+                    "id": 3,
+                    "name": "Legacy Slipstream + SSH",
+                    "protocol": "Slipstream + SSH",
+                    "address": "t.example.com",
+                    "port": 53
+                },
+                kept.clone()
+            ]
+        });
         fs::write(
             &path,
-            br#"{"schema_version": 2, "profiles": [
-                {"id": 1, "name": "Legacy Slipstream", "protocol": "Slipstream",
-                 "address": "t.example.com", "port": 443, "credential": "token",
-                 "username": "", "ssh_username": "", "ssh_password": "",
-                 "ssh_private_key_path": "", "ssh_key_passphrase": "",
-                 "transport": "Tcp", "security": "Tls", "allow_insecure": false,
-                 "sni": "", "fingerprint": "", "reality_public_key": "",
-                 "reality_short_id": "", "path": "", "host": "", "flow": "",
-                 "alpn": "", "custom_payload": "",
-                 "slipstream_domain": "tunnel.example.com"}
-            ]}"#,
+            serde_json::to_vec(&document).expect("document serializes"),
         )
         .expect("fixture should be written");
 
         let profiles = load_profiles_from(&path)
-            .expect("legacy profiles load")
+            .expect("legacy rows are skipped instead of failing the load")
             .expect("profiles exist");
         assert_eq!(profiles.len(), 1);
-        let profile = &profiles[0];
-        assert_eq!(profile.transport, crate::models::Transport::Quic);
-        assert_eq!(profile.security, crate::models::Security::None);
-        assert!(
-            profile.allow_insecure,
-            "QUIC defaults to insecure for the self-signed tunnel"
-        );
-        assert_eq!(profile.slipstream_domain, "tunnel.example.com");
-        assert!(
-            profile.group.is_none(),
-            "profiles.json rows written before groups existed stay ungrouped"
-        );
-        assert_eq!(profile.group_name(), crate::models::DEFAULT_PROFILE_GROUP);
+        assert_eq!(profiles[0].id, 2);
+        assert_eq!(profiles[0].name, "Keep");
+
+        // Bare arrays (schema-less files) are filtered the same way.
+        let bare = serde_json::json!([
+            {
+                "id": 9,
+                "name": "Old Slipstream SSH",
+                "protocol": "slipstream_ssh",
+                "address": "t.example.com",
+                "port": 53
+            },
+            kept
+        ]);
+        fs::write(&path, serde_json::to_vec(&bare).expect("array serializes"))
+            .expect("fixture should be written");
+        let profiles = load_profiles_from(&path)
+            .expect("bare array loads")
+            .expect("profiles exist");
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].id, 2);
         let _ = fs::remove_dir_all(parent);
     }
 

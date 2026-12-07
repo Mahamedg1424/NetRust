@@ -703,21 +703,14 @@ fn identity_zone(ui: &mut Ui, profile: &ProfileRow, active: bool, selected: bool
             .truncate(),
         )
         .on_hover_text(profile.summary.as_str());
-        // Slipstream rows show only SLIPSTREAM + QUIC (+ SSH); the QUIC
-        // handshake owns TLS internally, so no TLS/TCP badge is shown.
         chip(ui, profile.transport.display(), CYAN);
-        if profile.protocol == Protocol::SlipstreamSsh {
-            chip(ui, "SSH", AMBER);
-        }
-        if !profile.protocol.is_slipstream() {
-            chip(
-                ui,
-                profile.security.display(),
-                security_color(profile.security),
-            );
-            if profile.allow_insecure {
-                chip(ui, "INSECURE", AMBER);
-            }
+        chip(
+            ui,
+            profile.security.display(),
+            security_color(profile.security),
+        );
+        if profile.allow_insecure {
+            chip(ui, "INSECURE", AMBER);
         }
     });
 }
@@ -978,14 +971,6 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
     let Some(mut editor) = state.editor.take() else {
         return;
     };
-    // egui temp data outlives the modal, so the resolver draft is keyed by
-    // this editor session and removed when the modal closes. Otherwise a
-    // cancelled edit would reappear the next time the same profile is opened.
-    let resolvers_draft_id = Id::unique((
-        "slipstream_resolvers_draft",
-        editor.profile.id,
-        editor.is_new,
-    ));
     let tab_id = Id::unique(("profile_editor_tab", editor.profile.id, editor.is_new));
     // The form's scroll area remembers its offset by id, so a later visit
     // could otherwise open scrolled to the previous session's position. The
@@ -1090,16 +1075,8 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                 });
             });
 
-            let advanced_label = if editor.profile.protocol.is_slipstream() {
-                "Slipstream"
-            } else {
-                "Advanced"
-            };
-            let advanced_hint = if editor.profile.protocol.is_slipstream() {
-                "Tunnel domain and tuning"
-            } else {
-                "Mux and tuning"
-            };
+            let advanced_label = "Advanced";
+            let advanced_hint = "Mux and tuning";
             // Four equal cells fill the modal width, so the bar has no dead
             // space to the right of the last tab.
             let tab_gap = 8.0;
@@ -1168,7 +1145,7 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                     0 => editor_connection_tab(ui, &mut editor, gap),
                     1 => editor_transport_tab(ui, &mut editor, gap),
                     2 => editor_security_tab(ui, &mut editor, gap),
-                    _ => editor_advanced_tab(ui, &mut editor, resolvers_draft_id, gap),
+                    _ => editor_advanced_tab(ui, &mut editor),
                 }
             });
         });
@@ -1195,7 +1172,6 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                 state.save_profile(profile, editor.is_new);
                 super::persist_profiles(state);
                 ctx.data_mut(|data| {
-                    data.remove_temp::<String>(resolvers_draft_id);
                     data.remove_temp::<bool>(first_frame_id);
                     data.remove_temp::<u8>(tab_id);
                 });
@@ -1207,7 +1183,6 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
         }
     } else if cancel {
         ctx.data_mut(|data| {
-            data.remove_temp::<String>(resolvers_draft_id);
             data.remove_temp::<bool>(first_frame_id);
             data.remove_temp::<u8>(tab_id);
         });
@@ -1391,7 +1366,6 @@ fn editor_connection_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
         },
     );
     normalize_protocol_change(&mut editor.profile, previous);
-    editor.profile.normalize_slipstream();
     ui.add_space(6.0);
 
     editor_section(ui, WRENCH, "AUTHENTICATION");
@@ -1465,17 +1439,7 @@ fn editor_connection_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
                 "Leave both fields empty when the proxy needs no authentication.",
             );
         }
-        Protocol::Ssh | Protocol::SlipstreamSsh => {
-            if protocol == Protocol::SlipstreamSsh {
-                secret_field(
-                    ui,
-                    "OUTER AUTH TOKEN (OPTIONAL)",
-                    &mut editor.profile.credential,
-                    "Slipstream auth token",
-                    &mut editor.show_secret,
-                );
-                ui.add_space(4.0);
-            }
+        Protocol::Ssh => {
             editor_ssh_auth(ui, editor, gap);
         }
         _ => {
@@ -1504,9 +1468,9 @@ fn editor_connection_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
                     },
                 );
             } else {
-                // Trojan, VMess, and Slipstream carry only a credential.
-                // VMess uses AEAD with a fixed cipher and the model has no
-                // alterId column, so the hint names that explicitly.
+                // Trojan and VMess carry only a credential. VMess uses AEAD
+                // with a fixed cipher and the model has no alterId column, so
+                // the hint names that explicitly.
                 secret_field(
                     ui,
                     label,
@@ -1522,10 +1486,6 @@ fn editor_connection_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
                     Protocol::Trojan => editor_hint(
                         ui,
                         "TLS is required for Trojan over TCP; set SNI in Security.",
-                    ),
-                    Protocol::Slipstream => editor_hint(
-                        ui,
-                        "Configure the tunnel domain and resolvers in the Slipstream tab.",
                     ),
                     _ => {}
                 }
@@ -1600,19 +1560,14 @@ fn editor_transport_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
         Protocol::Trojan => &[Transport::Tcp, Transport::Xhttp],
         _ => &Transport::ALL,
     };
-    let slipstream = protocol.is_slipstream();
     let transport_before = editor.profile.transport;
     two_columns(
         ui,
         gap,
         |ui| {
             field_label(ui, "NETWORK");
-            let locked = transports.len() == 1 || slipstream;
-            let caption = if slipstream {
-                Transport::slipstream_caption(protocol == Protocol::SlipstreamSsh)
-            } else {
-                editor.profile.transport.label()
-            };
+            let locked = transports.len() == 1;
+            let caption = editor.profile.transport.label();
             ui.add_enabled_ui(!locked, |ui| {
                 egui::ComboBox::from_id_salt("profile_transport")
                     .selected_text(caption)
@@ -1636,7 +1591,6 @@ fn editor_transport_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
                 Transport::Grpc => "HTTP/2 gRPC; authority and mode below.",
                 Transport::Http2 => "HTTP/2 with host and path routing.",
                 Transport::Xhttp => "Xray XHTTP; stream mode and extra JSON below.",
-                Transport::Quic => "Slipstream owns the QUIC handshake.",
             };
             editor_hint(ui, note);
         },
@@ -1732,12 +1686,10 @@ fn editor_transport_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
         ui.add_space(8.0);
     }
 
-    if !slipstream
-        && !matches!(
-            protocol,
-            Protocol::Socks5 | Protocol::Http | Protocol::Shadowsocks
-        )
-    {
+    if !matches!(
+        protocol,
+        Protocol::Socks5 | Protocol::Http | Protocol::Shadowsocks
+    ) {
         editor_section(ui, WRENCH, "HTTP PAYLOAD");
         field_label(ui, "CUSTOM CONNECT PAYLOAD");
         multiline_input(
@@ -1757,8 +1709,7 @@ fn editor_security_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
     editor_section(ui, CHECK, "TLS / SECURITY");
     let fixed_security = (editor.profile.protocol == Protocol::Trojan
         && editor.profile.transport == Transport::Tcp)
-        || editor.profile.protocol == Protocol::Shadowsocks
-        || editor.profile.protocol.is_slipstream();
+        || editor.profile.protocol == Protocol::Shadowsocks;
     two_columns(
         ui,
         gap,
@@ -1847,7 +1798,7 @@ fn editor_security_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
     }
 }
 
-fn editor_advanced_tab(ui: &mut Ui, editor: &mut ProfileEditor, resolvers_draft_id: Id, gap: f32) {
+fn editor_advanced_tab(ui: &mut Ui, editor: &mut ProfileEditor) {
     editor_section(ui, ARROW_CLOCKWISE, "MULTIPLEXING (MUX)");
     ui.checkbox(
         &mut editor.profile.mux_enabled,
@@ -1867,167 +1818,17 @@ fn editor_advanced_tab(ui: &mut Ui, editor: &mut ProfileEditor, resolvers_draft_
         ui,
         "gRPC and HTTP/2 already multiplex, so mux is skipped there; SSH, SOCKS5, and HTTP use single streams.",
     );
-
-    if !editor.profile.protocol.is_slipstream() {
-        return;
-    }
-
-    ui.add_space(10.0);
-    editor_section(ui, GLOBE, "SLIPSTREAM (DNS-OVER-QUIC)");
-    two_columns(
-        ui,
-        gap,
-        |ui| {
-            field_label(ui, "TUNNEL DOMAIN");
-            text_input(
-                ui,
-                &mut editor.profile.slipstream_domain,
-                "tunnel.example.com",
-            );
-        },
-        |ui| {
-            field_label(ui, "CONGESTION CONTROL");
-            let cubic = editor
-                .profile
-                .slipstream_congestion
-                .eq_ignore_ascii_case("cubic");
-            let dcubic = editor
-                .profile
-                .slipstream_congestion
-                .eq_ignore_ascii_case("dcubic");
-            ui.horizontal(|ui| {
-                if editor_choice(ui, "BBR", !cubic && !dcubic).clicked() {
-                    editor.profile.slipstream_congestion =
-                        String::from(crate::models::DEFAULT_SLIPSTREAM_CONGESTION);
-                }
-                if editor_choice(ui, "Cubic", cubic).clicked() {
-                    editor.profile.slipstream_congestion = String::from("cubic");
-                }
-                if editor_choice(ui, "DCubic", dcubic).clicked() {
-                    editor.profile.slipstream_congestion = String::from("dcubic");
-                }
-            });
-        },
-    );
-    ui.add_space(8.0);
-    field_label(ui, "DNS RESOLVERS (COMMA SEPARATED)");
-    // Keyed per editor session: a shared id would show the previous profile's
-    // resolvers here and then write them into this one.
-    let mut resolvers = ui
-        .data_mut(|data| data.get_temp::<String>(resolvers_draft_id))
-        .unwrap_or_else(|| editor.profile.slipstream_resolvers.join(", "));
-    text_input(ui, &mut resolvers, "8.8.8.8:53, 1.1.1.1:53");
-    editor.profile.slipstream_resolvers = resolvers
-        .split([',', ';', '\n'])
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .collect();
-    ui.data_mut(|data| data.insert_temp(resolvers_draft_id, resolvers));
-    ui.add_space(8.0);
-
-    two_columns(
-        ui,
-        gap,
-        |ui| {
-            field_label(ui, "KEEP-ALIVE (MS)");
-            ui.add(
-                egui::DragValue::new(&mut editor.profile.slipstream_keep_alive_ms)
-                    .range(
-                        crate::models::MIN_SLIPSTREAM_KEEP_ALIVE_MS
-                            ..=crate::models::MAX_SLIPSTREAM_KEEP_ALIVE_MS,
-                    )
-                    .speed(10.0),
-            );
-        },
-        |ui| {
-            field_label(ui, "MTU");
-            let mut mtu = editor
-                .profile
-                .mtu
-                .unwrap_or(crate::models::DEFAULT_SLIPSTREAM_MTU);
-            if ui
-                .add(
-                    egui::DragValue::new(&mut mtu)
-                        .range(
-                            crate::models::MIN_SLIPSTREAM_MTU..=crate::models::MAX_SLIPSTREAM_MTU,
-                        )
-                        .speed(10.0),
-                )
-                .changed()
-            {
-                editor.profile.mtu = Some(mtu);
-            }
-            let mut automatic = editor.profile.mtu.is_none();
-            if ui.checkbox(&mut automatic, "Auto").changed() {
-                editor.profile.mtu = if automatic { None } else { Some(mtu) };
-            }
-        },
-    );
-    ui.add_space(6.0);
-    ui.checkbox(
-        &mut editor.profile.slipstream_authoritative,
-        "Authoritative (send DNS directly, skip resolvers)",
-    );
-    ui.add_space(6.0);
-
-    two_columns(
-        ui,
-        gap,
-        |ui| {
-            field_label(ui, "CERTIFICATE / SPKI PIN (OPTIONAL)");
-            text_input(
-                ui,
-                &mut editor.profile.slipstream_cert_pin,
-                "sha256:<hex or base64 digest>",
-            );
-        },
-        |ui| {
-            field_label(ui, "UPSTREAM SOCKS5 USERNAME (OPTIONAL)");
-            text_input(
-                ui,
-                &mut editor.profile.slipstream_socks_username,
-                "socks-user",
-            );
-        },
-    );
-    ui.add_space(8.0);
-    secret_field(
-        ui,
-        "UPSTREAM SOCKS5 PASSWORD (OPTIONAL)",
-        &mut editor.profile.slipstream_socks_password,
-        "SOCKS5 password",
-        &mut editor.show_secret,
-    );
-    ui.add_space(6.0);
-    ui.checkbox(
-        &mut editor.profile.slipstream_disable_gso,
-        "Disable UDP GSO (-gso)",
-    );
-    editor_hint(
-        ui,
-        "Leave Auto MTU on unless the network drops large DNS-over-QUIC packets.",
-    );
 }
 /// Keep dependent fields consistent when the editor switches protocols.
 ///
-/// The port follows the new protocol's default, and leaving Slipstream must
-/// unlock the QUIC transport: `Transport::ALL` does not offer `quic`, so a
-/// VLESS profile left on `quic` would fail on save with a confusing error.
-/// The forced `allow_insecure` default of a Slipstream profile is also reset,
-/// so switching to a TLS profile starts from certificate verification on.
+/// The port follows the new protocol's default, and the transport selector
+/// is kept in sync when the new protocol only supports a subset.
 fn normalize_protocol_change(profile: &mut Profile, previous: Protocol) {
     if previous == profile.protocol {
         return;
     }
     if profile.port == previous.default_port() || profile.port == 0 {
         profile.port = profile.protocol.default_port();
-    }
-    if previous.is_slipstream() && !profile.protocol.is_slipstream() {
-        if profile.transport == Transport::Quic {
-            profile.transport = Transport::Tcp;
-        }
-        profile.allow_insecure = false;
     }
     // Keep the transport selector and the saved model in sync when the new
     // protocol only supports a subset of transports.
@@ -2045,7 +1846,6 @@ fn normalize_protocol_change(profile: &mut Profile, previous: Protocol) {
     if profile.protocol == Protocol::Trojan && profile.transport == Transport::Tcp {
         profile.security = Security::Tls;
     }
-    profile.normalize_slipstream();
 }
 
 fn validate_editor(editor: &mut ProfileEditor) -> Result<Profile, String> {
@@ -2124,50 +1924,11 @@ fn validate_editor(editor: &mut ProfileEditor) -> Result<Profile, String> {
         // selected security so plain HTTP/1.1 and REALITY remain available.
         profile.security = Security::Tls;
     }
-    if profile.protocol.is_slipstream() {
-        profile.slipstream_domain = profile.slipstream_domain.trim().to_owned();
-        crate::core::slipstream::validate_domain(&profile.slipstream_domain)
-            .map_err(|error| error.to_string())?;
-        for resolver in &profile.slipstream_resolvers {
-            crate::core::slipstream::parse_resolver(resolver)?;
-        }
-        let congestion = profile.slipstream_congestion.trim().to_ascii_lowercase();
-        if !matches!(congestion.as_str(), "bbr" | "cubic" | "dcubic") {
-            return Err(String::from(
-                "Slipstream congestion control must be bbr, cubic, or dcubic",
-            ));
-        }
-        // A password without a username cannot be used by RFC 1929.
-        if profile.slipstream_socks_username.trim().is_empty()
-            && !profile.slipstream_socks_password.is_empty()
-        {
-            return Err(String::from(
-                "Slipstream upstream SOCKS5 needs a username when a password is set",
-            ));
-        }
-        profile.slipstream_congestion = congestion;
-        profile.slipstream_keep_alive_ms = profile.slipstream_keep_alive_ms.clamp(
-            crate::models::MIN_SLIPSTREAM_KEEP_ALIVE_MS,
-            crate::models::MAX_SLIPSTREAM_KEEP_ALIVE_MS,
-        );
-        if let Some(mtu) = profile.mtu
-            && !(crate::models::MIN_SLIPSTREAM_MTU..=crate::models::MAX_SLIPSTREAM_MTU)
-                .contains(&mtu)
-        {
-            return Err(format!(
-                "Slipstream MTU must be between {} and {}",
-                crate::models::MIN_SLIPSTREAM_MTU,
-                crate::models::MAX_SLIPSTREAM_MTU
-            ));
-        }
-        // Slipstream owns its QUIC/TLS handshake; the model stays quic + none.
-        profile.normalize_slipstream();
-    }
     if matches!(profile.protocol, Protocol::Vless | Protocol::Vmess) {
         profile.credential = normalize_connection_id(profile.protocol, &profile.credential)?;
     } else if profile.protocol == Protocol::Trojan && profile.credential.trim().is_empty() {
         return Err(String::from("A password is required for this protocol"));
-    } else if matches!(profile.protocol, Protocol::Ssh | Protocol::SlipstreamSsh) {
+    } else if profile.protocol == Protocol::Ssh {
         profile.ssh_username = profile.ssh_username.trim().to_owned();
         profile.ssh_private_key_path = profile.ssh_private_key_path.trim().to_owned();
         if profile.ssh_username.is_empty() {
@@ -2176,14 +1937,12 @@ fn validate_editor(editor: &mut ProfileEditor) -> Result<Profile, String> {
         if profile.ssh_password.is_empty() && profile.ssh_private_key_path.is_empty() {
             return Err(String::from("SSH password or private key path is required"));
         }
-        if profile.protocol == Protocol::Ssh {
-            // Keep the pre-SSH-field JSON columns in sync for older builds and
-            // for profiles that are exported straight from the model.
-            profile.username = profile.ssh_username.clone();
-            profile.credential = profile.ssh_password.clone();
-        }
+        // Keep the pre-SSH-field JSON columns in sync for older builds and
+        // for profiles that are exported straight from the model.
+        profile.username = profile.ssh_username.clone();
+        profile.credential = profile.ssh_password.clone();
     }
-    if !matches!(profile.protocol, Protocol::Ssh | Protocol::SlipstreamSsh) {
+    if profile.protocol != Protocol::Ssh {
         // Do not persist SSH-only secrets on a profile that no longer uses
         // them after a protocol change in the editor.
         profile.ssh_username.clear();
@@ -2521,7 +2280,7 @@ pub fn show_import_modal(ctx: &egui::Context, state: &mut AppState) {
             multiline_input(
                 ui,
                 &mut state.import.text,
-                "vless://...\nss://...\ntrojan://...\nslipstream://...\n# comments and blank lines are ignored",
+                "vless://...\nss://...\ntrojan://...\n# comments and blank lines are ignored",
                 10,
             );
 
@@ -2738,42 +2497,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn switching_away_from_slipstream_unlocks_the_quic_transport() {
-        let mut profile = Profile::new(4, Protocol::Slipstream, "S", "198.51.100.7", 53);
-        profile.slipstream_domain = String::from("tunnel.example.com");
-        profile.credential = String::from("auth-token");
-        profile.normalize_slipstream();
-        assert_eq!(profile.transport, Transport::Quic);
-
-        profile.protocol = Protocol::Vless;
-        normalize_protocol_change(&mut profile, Protocol::Slipstream);
-        assert_eq!(
-            profile.transport,
-            Transport::Tcp,
-            "a quic profile must not stay locked to an unavailable transport"
-        );
-        assert!(
-            !profile.allow_insecure,
-            "the Slipstream insecure default must not leak into a TLS profile"
-        );
-        // The default port follows the new protocol.
-        assert_eq!(profile.port, Protocol::Vless.default_port());
-    }
-
-    #[test]
-    fn switching_to_slipstream_normalizes_the_model() {
-        let mut profile = Profile::new(5, Protocol::Vless, "V", "198.51.100.8", 443);
-        profile.security = Security::Tls;
-        profile.transport = Transport::Ws;
-        profile.protocol = Protocol::Slipstream;
-        profile.slipstream_domain = String::from("tunnel.example.com");
-        normalize_protocol_change(&mut profile, Protocol::Vless);
-        assert_eq!(profile.transport, Transport::Quic);
-        assert_eq!(profile.security, Security::None);
-        assert!(profile.allow_insecure);
-    }
-
-    #[test]
     fn editing_away_from_ssh_clears_ssh_secrets() {
         let mut ssh = Profile::new(9, Protocol::Ssh, "Bastion", "bastion.example.com", 22);
         ssh.ssh_username = String::from("deploy");
@@ -2818,15 +2541,6 @@ mod tests {
                 profile.username = String::from("user");
                 profile.credential = String::from("pass");
             }
-            Protocol::Slipstream => {
-                profile.slipstream_domain = String::from("tunnel.example.com");
-                profile.credential = String::from("auth-token");
-            }
-            Protocol::SlipstreamSsh => {
-                profile.slipstream_domain = String::from("tunnel.example.com");
-                profile.ssh_username = String::from("deploy");
-                profile.ssh_password = String::from("secret");
-            }
         }
         profile
     }
@@ -2846,11 +2560,6 @@ mod tests {
                 protocol.label()
             );
             assert_eq!(saved.mux_concurrency, crate::models::MAX_MUX_CONCURRENCY);
-            if protocol.is_slipstream() {
-                assert_eq!(saved.transport, Transport::Quic);
-                assert_eq!(saved.security, Security::None);
-                assert!(saved.allow_insecure);
-            }
         }
 
         // Shadowsocks with a missing method is rejected with a clear message.
@@ -2858,44 +2567,6 @@ mod tests {
         editor.profile.username.clear();
         let error = validate_editor(&mut editor).expect_err("missing method");
         assert!(error.contains("AEAD"), "{error}");
-    }
-
-    #[test]
-    fn editor_validates_slipstream_fields() {
-        let mut editor = ProfileEditor::existing(sample_profile(Protocol::Slipstream));
-        editor.profile.slipstream_domain.clear();
-        let error = validate_editor(&mut editor).expect_err("domain is required");
-        assert!(error.contains("tunnel domain"), "{error}");
-
-        let mut editor = ProfileEditor::existing(sample_profile(Protocol::Slipstream));
-        editor.profile.slipstream_resolvers = vec![String::from("not-a-resolver")];
-        let error = validate_editor(&mut editor).expect_err("resolver must be ip:port");
-        assert!(error.contains("resolver"), "{error}");
-
-        let mut editor = ProfileEditor::existing(sample_profile(Protocol::Slipstream));
-        editor.profile.slipstream_congestion = String::from("reno");
-        let error = validate_editor(&mut editor).expect_err("unknown congestion control");
-        assert!(error.contains("bbr"), "{error}");
-
-        let mut editor = ProfileEditor::existing(sample_profile(Protocol::Slipstream));
-        editor.profile.slipstream_keep_alive_ms = 5_000_000;
-        let saved = validate_editor(&mut editor).expect("clamped keep-alive saves");
-        assert_eq!(
-            saved.slipstream_keep_alive_ms,
-            crate::models::MAX_SLIPSTREAM_KEEP_ALIVE_MS
-        );
-        assert_eq!(saved.transport, Transport::Quic);
-        assert_eq!(saved.security, Security::None);
-        assert!(
-            saved.allow_insecure,
-            "QUIC defaults to insecure for the tunnel"
-        );
-
-        // Slipstream + SSH needs the inner SSH credentials.
-        let mut editor = ProfileEditor::existing(sample_profile(Protocol::SlipstreamSsh));
-        editor.profile.ssh_username.clear();
-        let error = validate_editor(&mut editor).expect_err("ssh username is required");
-        assert!(error.contains("SSH username"), "{error}");
     }
 
     #[test]
@@ -3180,17 +2851,6 @@ mod tests {
         http.username = String::from("user");
         http.credential = String::from("pass");
         profiles.push(http);
-
-        let mut slip = Profile::new(38, Protocol::Slipstream, "SL", "t.example.com", 53);
-        slip.slipstream_domain = String::from("tunnel.example.com");
-        slip.credential = String::from("token");
-        profiles.push(slip);
-
-        let mut slip_ssh = Profile::new(39, Protocol::SlipstreamSsh, "SL+SSH", "t.example.com", 53);
-        slip_ssh.slipstream_domain = String::from("tunnel.example.com");
-        slip_ssh.ssh_username = String::from("deploy");
-        slip_ssh.ssh_password = String::from("secret");
-        profiles.push(slip_ssh);
 
         for profile in &profiles {
             let uri = crate::parser::export_uri(profile).unwrap_or_else(|error| {

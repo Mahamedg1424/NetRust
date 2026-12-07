@@ -1,19 +1,14 @@
 [workspace]
 resolver = "2"
 members = ["crates/netrust-core", "crates/netrust-desktop", "crates/netrust-ffi"]
-# Vendored patches and the MTU-patched QUIC fork are path dependencies, not
-# workspace members: they are built only through the root `[patch]` table.
+# Vendored patches are path dependencies, not workspace members: they are
+# built only through the root `[patch]` table.
 exclude = [
-    "crates/quinn-proto",
     "vendor/meow-transport",
-    "vendor/slipstream-rust/crates/slipstream-core",
-    "vendor/slipstream-rust/crates/slipstream-ffi",
-    "vendor/slipstream-rust/crates/slipstream-client",
-    "vendor/slipstream-rust/crates/slipstream-dns",
 ]
 
 [workspace.package]
-version = "0.32.2"
+version = "0.33.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
@@ -43,11 +38,6 @@ meow-transport = { path = "vendor/meow-transport" }
 # ipstack 1.0.1's build script looks for a `wintun` crate that is not in
 # tun2proxy's graph. The vendored copy only drops that example-only copy step.
 ipstack = { path = "vendor/ipstack" }
-# quinn-proto floors QUIC Initial datagrams at 1200 bytes, which cannot fit a
-# 253-byte DNS QNAME. The vendored copy lets a session that explicitly asks for
-# a small `initial_mtu`/`min_mtu` (Slipstream's DNS tunnel) go down to 120 bytes;
-# the default stays 1200 for ordinary QUIC.
-quinn-proto = { path = "crates/quinn-proto" }
 
 [profile.dev]
 debug = 0

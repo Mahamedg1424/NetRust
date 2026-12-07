@@ -111,7 +111,7 @@ impl SshRoute {
     }
 
     /// Same route with an explicit known-hosts file. Tests use a temporary
-    /// fixture; the Slipstream + SSH chain uses the user's real file.
+    /// fixture; production uses the user's real file.
     pub(crate) fn with_known_hosts(
         profile: &Profile,
         traffic: Arc<TrafficCounters>,
@@ -151,16 +151,6 @@ impl SshRoute {
             ),
         );
         Ok(route)
-    }
-
-    /// Whether the pooled session is still usable. Used by the Slipstream + SSH
-    /// chain to rebuild its loopback bridge after a dropped session.
-    pub(crate) async fn has_live_session(&self) -> bool {
-        self.session
-            .lock()
-            .await
-            .as_ref()
-            .is_some_and(|session| session.is_connected())
     }
 
     async fn session(&self) -> Result<Session, ConnectError> {

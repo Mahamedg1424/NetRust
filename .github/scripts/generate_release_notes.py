@@ -57,7 +57,7 @@ TOPICS = (
         "استقرار أنفاق TUN",
     ),
     (
-        r"\bnetwork\b|\bdns\b|\btls\b|\bquic\b|\bmtu\b|slipstream|websocket|"
+        r"\bnetwork\b|\bdns\b|\btls\b|\bquic\b|\bmtu\b|websocket|"
         r"\bws\b|\bhttp\b|\bproxy\b|\brelay\b|throughput|\btcp\b|\bipv4\b|"
         r"\bipv6\b|\bcdn\b|\bpacket\b|\blatency\b|\bping\b|\bprotocol\b",
         "موثوقية الشبكات والبروتوكولات",
