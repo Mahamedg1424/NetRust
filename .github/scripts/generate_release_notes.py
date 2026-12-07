@@ -13,7 +13,6 @@ from pathlib import Path
 VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 NOISE_RE = re.compile(
     r"^(?:"
-    r"release\s+v?\d|"
     r"bump\s+version|"
     r"update\s+cargo\.lock\b|"
     r"update\s+(?:release|ci|workflow|cargo|dependencies|imports?|build)\b|"
@@ -30,9 +29,10 @@ FIX_RE = re.compile(
     re.IGNORECASE,
 )
 FEATURE_RE = re.compile(
-    r"\b(?:add(?:s|ed|ing)?|support(?:s|ed)?|implement|introduce|new|unify|"
-    r"rebuild|redesign|rewrite|virtualiz|optimi[sz]e|performance|throughput|"
-    r"speed|improve|enable|platform|desktop|workflow|ci)\b",
+    r"\b(?:add(?:s|ed|ing)?|support(?:s|ed)?|implement\w*|introduc\w*|new|unify|"
+    r"rebuild|rebuilt|redesign\w*|rewrite|rewritten|virtualiz\w*|"
+    r"optimi[sz]\w*|performance|throughput|speed|improve\w*|enabl\w*|"
+    r"platform|desktop|workflow|ci)\b",
     re.IGNORECASE,
 )
 CONVENTIONAL_PREFIX_RE = re.compile(
@@ -40,6 +40,14 @@ CONVENTIONAL_PREFIX_RE = re.compile(
     re.IGNORECASE,
 )
 TRAILING_VERSION_RE = re.compile(r"\s*\((?:v?\d+\.\d+\.\d+)\)\s*$")
+RELEASE_SUMMARY_RE = re.compile(
+    r"^release\s+v?\d+\.\d+\.\d+\s*:\s*(.+)$",
+    re.IGNORECASE,
+)
+BARE_RELEASE_RE = re.compile(
+    r"^release\s+v?\d+\.\d+\.\d+\s*:?\s*$",
+    re.IGNORECASE,
+)
 
 # Ordered from most specific to most general. The Arabic label is a noun
 # phrase so it reads naturally after "إضافات وتحسينات في" or "إصلاحات في".
@@ -169,13 +177,23 @@ def commit_subjects(previous: str | None) -> list[str]:
 
 
 def is_noise(subject: str) -> bool:
-    return not subject or bool(NOISE_RE.match(subject.strip()))
+    text = subject.strip()
+    return not text or bool(BARE_RELEASE_RE.match(text)) or bool(NOISE_RE.match(text))
 
 
 def clean_subject(subject: str) -> str:
-    text = CONVENTIONAL_PREFIX_RE.sub("", subject.strip())
+    text = subject.strip()
+    release = RELEASE_SUMMARY_RE.match(text)
+    if release:
+        # "Release v0.32.0: rebuild desktop UI..." carries the real release
+        # summary after the version. Keep that description; only a bare
+        # "Release v0.32.0" is version noise and is filtered by is_noise().
+        text = release.group(1).strip()
+    text = CONVENTIONAL_PREFIX_RE.sub("", text)
     text = TRAILING_VERSION_RE.sub("", text)
     text = " ".join(text.split())
+    if text and text[0].islower():
+        text = text[0].upper() + text[1:]
     if len(text) > 140:
         cut = text[:137].rsplit(" ", 1)[0]
         text = f"{cut}…"
@@ -211,7 +229,7 @@ def render(version: str | None, previous: str | None, subjects: list[str]) -> st
         if is_noise(subject):
             continue
         english = clean_subject(subject)
-        if not english or english in seen:
+        if not english or is_noise(english) or english in seen:
             continue
         seen.add(english)
         section = classify(english)

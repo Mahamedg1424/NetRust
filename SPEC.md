@@ -2306,9 +2306,12 @@ The script lists `v*` tags with `git tag --sort=-v:refname`, compares the
 current version with the next older tag, reads non-merge commit subjects in
 `previous..HEAD`, skips release/version/lockfile noise, and writes two
 bilingual sections (`What's New / ما الجديد` and
-`What's Fixed / الإصلاحات`) plus the Telegram footer. The release step uses
-`body_path: release_notes.md`. The fallback signing key is a CI convenience,
-not a store key; production tags should set all four signing secrets.
+`What's Fixed / الإصلاحات`) plus the Telegram footer. A
+`gh release view`/`gh release delete-asset` step removes every asset left
+by an earlier run of the same tag before the release action uploads the four
+authoritative files. The release step uses `body_path: release_notes.md`.
+The fallback signing key is a CI convenience, not a store key; production
+tags should set all four signing secrets.
 
 ### 11.5 Dependency policy
 

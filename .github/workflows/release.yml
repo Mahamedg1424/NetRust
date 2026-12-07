@@ -496,6 +496,26 @@ jobs:
       - name: Generate bilingual release notes
         run: python3 .github/scripts/generate_release_notes.py --output release_notes.md
 
+      - name: Prune stale release assets
+        # Tag re-runs can leave assets from an earlier attempt. Remove every
+        # existing asset for this tag before the release action uploads the
+        # four authoritative files.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v${VERSION}"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag does not exist yet; nothing to prune."
+            exit 0
+          fi
+          gh release view "$tag" --json assets --jq '.assets[].name' |
+            while IFS= read -r asset; do
+              if [ -n "$asset" ]; then
+                echo "Deleting stale asset: $asset"
+                gh release delete-asset "$tag" "$asset" --yes
+              fi
+            done
+
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:

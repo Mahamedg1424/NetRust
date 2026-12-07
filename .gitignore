@@ -6,3 +6,5 @@ android/app/build/
 android/.gradle/
 android/local.properties
 dist/
+__pycache__/
+*.py[cod]
