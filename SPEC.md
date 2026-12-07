@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; seven UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; Slipstream (DNS-framed QUIC + TLS) and Slipstream + SSH chaining are wired into the engine and covered by loopback tests; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; version `0.31.0` adds a desktop Info page, serialized Android VPN restarts with listener address reuse, Android QUIC MTU/ECN hardening, green/yellow update banners on both platforms, and Windows TUN upstream interface pinning plus WebSocket path normalization and rate-limited outbound errors. |
-| Spec version | 0.18 |
-| Application version | 0.31.0 |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; seven UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; Slipstream (DNS-framed QUIC + TLS) and Slipstream + SSH chaining are wired into the engine and covered by loopback tests; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; version `0.31.1` adds a desktop Info page, serialized Android VPN restarts with listener address reuse, Android QUIC MTU/ECN hardening, green/yellow update banners on both platforms, and Windows TUN upstream interface pinning plus WebSocket path normalization and rate-limited outbound errors; the patch release restores the DNS QNAME-budget QUIC MTU on Android Slipstream and logs the first resolver RCODE once per socket. |
+| Spec version | 0.19 |
+| Application version | 0.31.1 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -528,7 +528,7 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `v` + `BuildConfig.VERSION_NAME`, the `@net_rust` Telegram link (opened through
   an `ACTION_VIEW` intent), and the APK actions. Directly below **Check for Updates**, a
   successful check paints a green banner (`#163828` background, `#4ADE80` border/text)
-  reading `You are on the latest version (v0.31.0)`, or an amber banner (`#3A2E12`,
+  reading `You are on the latest version (v0.31.1)`, or an amber banner (`#3A2E12`,
   `#FACC15`) reading `Update available: v<new_version> — Please update to the latest
   release` with the changelog and **Update Now**; a failed check paints a red/amber error card
   with the reason. The card never renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
@@ -603,8 +603,8 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.31.0` (Android `versionCode = 3100`,
-`versionName = "0.31.0"`, with `buildConfig = true`) and expose only the project name
+Both applications report version `0.31.1` (Android `versionCode = 3101`,
+`versionName = "0.31.1"`, with `buildConfig = true`) and expose only the project name
 `NetRust`, that version, and the official Telegram channel
 `https://t.me/net_rust`. No repository URL is rendered in the desktop or
 Android UI, update dialog, error text, or user-visible log. The channel
@@ -1097,17 +1097,17 @@ after disconnect.
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
-  7. **About & Updates:** the project name `NetRust`, `Version v0.31.0` from
+  7. **About & Updates:** the project name `NetRust`, `Version v0.31.1` from
      `env!("CARGO_PKG_VERSION")`, the Telegram link `https://t.me/net_rust`, update status, release
      notes, download progress, and `Check for Updates` / `Update Now` /
      `Restart & Install` actions. A successful check paints a green
-     `You are on the latest version (v0.31.0)` banner; a newer release paints an amber
+     `You are on the latest version (v0.31.1)` banner; a newer release paints an amber
      `Update available: v<version> — Please update to the latest release` banner with the
      changelog and `Update Now`; a failed check paints a red error card with the reason.
      No GitHub or repository URL is rendered anywhere in this card.
 - The sidebar lists seven pages in this order: Home, Profiles, Routing, Tools, Logs, Settings,
   Info. **Info** sits directly below Settings with the info glyph and renders the project name
-  `NetRust`, `v0.31.0` from `env!("CARGO_PKG_VERSION")`, the
+  `NetRust`, `v0.31.1` from `env!("CARGO_PKG_VERSION")`, the
   `https://t.me/net_rust` Telegram link, and the same green/yellow/red update banners and
   `Check for Updates` / `Update Now` / `Restart & Install` controls as the Settings card.
   No GitHub or repository URL appears on this page or anywhere in the UI.
@@ -1784,16 +1784,23 @@ through the active VPN without root:
   `TransportConfig::enable_segmentation_offload`. Android always forces
   `enable_segmentation_offload(false)` regardless of the profile flag: carrier kernels commonly
   drop `sendmsg` batches carrying `UDP_SEGMENT`, and this custom `AsyncUdpSocket` maps one
-  `Transmit` to one DNS query, so a GSO batch could never be decoded. Android also pins
-  `initial_mtu(1200)` and `min_mtu(1200)` and sets `mtu_discovery_config(None)`, so the
-  handshake never depends on a Path-MTU probe that the carrier silently drops. `DnsQuicSocket`
-  discards quinn's ECN hint and the driver sends every DNS-encoded datagram with a plain
-  `send_to`; Android rejects `sendmsg` control headers such as `IP_TOS`/`IPV6_TCLASS`.
+  `Transmit` to one DNS query, so a GSO batch could never be decoded. Every platform,
+  including Android, uses the same QNAME-budget MTU from `max_datagram_for_domain` for
+  `initial_mtu` and `min_mtu` (for example 136 bytes for a long tunnel domain) and sets
+  `mtu_discovery_config(None)`, so QUIC Initial and Handshake packets fit one Base32 query and
+  the handshake never depends on a Path-MTU probe that the carrier silently drops. Android
+  previously forced the 1200-byte IPv6 minimum, which made quinn emit packets larger than the
+  QNAME budget; the encoder dropped every one locally and the handshake never left the device.
+  `DnsQuicSocket` discards quinn's ECN hint and the driver sends every DNS-encoded datagram
+  with a plain `send_to`; Android rejects `sendmsg` control headers such as
+  `IP_TOS`/`IPV6_TCLASS`.
   The socket is protected with `VpnService.protect` immediately after `bind`, before the
   first QUIC packet, on both the VPN-start and latency-probe paths (the FFI installs one
   process-wide protector at engine construction). The handler logs the exact descriptor and
   boolean result of that protect call, the first DNS-encoded QUIC send result (including the
-  resolver target), the first inbound UDP reply's byte count, and the first send/receive error.
+  resolver target), the first inbound UDP reply's byte count plus its DNS header RCODE and
+  answer count (logged once per socket through an `AtomicBool`), and the first send/receive
+  error.
   Bind address and target count, QNAME-budget drops, and handshake timeout/failure are written
   to the engine log as `SLIPSTREAM` entries; endpoints, tokens, and credentials are never
   logged. The
@@ -1968,7 +1975,7 @@ through the active VPN without root:
   `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/netrust.exe` imports
   `libcrypto-3-x64.dll` and `libstdc++-6.dll` (which in turn imports `libgcc_s_seh-1.dll` and
   `libwinpthread-1.dll`). All four DLLs plus `wintun.dll`, `netrust.exe`, and `SPEC.md` are in
-  `dist/netrust-0.31.0-windows-x86_64.zip`; `libssl-3-x64.dll` is bundled as well. The Windows
+  `dist/netrust-0.31.1-windows-x86_64.zip`; `libssl-3-x64.dll` is bundled as well. The Windows
   auto-build path was exercised from an empty `vendor/slipstream-rust/.picoquic-build-win64`, so
   `slipstream-ffi` builds picoquic through the MinGW toolchain on demand.
 - **Still unvalidated:** no slipstream server was reachable from this host, so the engines are
@@ -2179,7 +2186,7 @@ cargo test -p netrust-ffi
 
 The binary is `target/debug/netrust` or `target/release/netrust` (`netrust.exe` under the target
 triple directory on Windows). Windows release packaging copies
-`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.31.0-windows-x86_64/`
+`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.31.1-windows-x86_64/`
 next to `wintun.dll`, the MinGW/OpenSSL runtime DLLs, and `SPEC.md`, then zips that directory.
 
 ### 11.3 CI gates

@@ -296,6 +296,35 @@ fn read_name(packet: &[u8], offset: usize) -> Result<usize, SlipstreamError> {
     }
 }
 
+/// Describe a DNS response header for the one-shot first-reply diagnostic.
+///
+/// Returns the basic header RCODE name and the answer count (ANCOUNT). A short
+/// packet cannot be a DNS response, so it reports UNKNOWN and zero.
+fn describe_dns_reply(packet: &[u8]) -> (String, u16) {
+    if packet.len() < 12 {
+        return (String::from("UNKNOWN"), 0);
+    }
+    let rcode = packet[3] & 0x0f;
+    let name = match rcode {
+        0 => "NOERROR",
+        1 => "FORMERR",
+        2 => "SERVFAIL",
+        3 => "NXDOMAIN",
+        4 => "NOTIMP",
+        5 => "REFUSED",
+        6 => "YXDOMAIN",
+        7 => "YXRRSET",
+        8 => "NXRRSET",
+        9 => "NOTAUTH",
+        10 => "NOTZONE",
+        16 => "BADVERS",
+        23 => "BADCOOKIE",
+        _ => return (format!("RCODE{rcode}"), 0),
+    };
+    let answers = u16::from_be_bytes([packet[6], packet[7]]);
+    (String::from(name), answers)
+}
+
 /// Decode the QUIC datagram carried by a DNS response.
 ///
 /// Iterates the answer section, concatenates every `TXT` character-string (and
@@ -615,6 +644,26 @@ mod tests {
 
         let response = encode_response(0x1234, payload);
         assert_eq!(answer_payload(&response), payload);
+    }
+
+    #[test]
+    fn dns_reply_header_reports_rcode_and_answer_count() {
+        let mut packet = vec![0u8; 12];
+        packet[0] = 0x12;
+        packet[1] = 0x34;
+        packet[2] = 0x81;
+        packet[3] = 0x82; // response bit + SERVFAIL
+        assert_eq!(describe_dns_reply(&packet), (String::from("SERVFAIL"), 0));
+        packet[3] = 0x80; // NOERROR
+        packet[6] = 0x00;
+        packet[7] = 0x02;
+        assert_eq!(describe_dns_reply(&packet), (String::from("NOERROR"), 2));
+        packet[3] = 0x83; // NXDOMAIN
+        assert_eq!(describe_dns_reply(&packet), (String::from("NXDOMAIN"), 2));
+        assert_eq!(
+            describe_dns_reply(&packet[..7]),
+            (String::from("UNKNOWN"), 0)
+        );
     }
 
     #[test]
@@ -1851,7 +1900,7 @@ use std::io;
 use std::pin::Pin;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -2180,6 +2229,7 @@ impl DnsQuicSocket {
             recv_failures: 0,
             encode_failures: 0,
             decode_failures: 0,
+            first_reply_logged: AtomicBool::new(false),
         };
         tokio::spawn(driver.run());
         Ok(Arc::new(Self {
@@ -2281,6 +2331,9 @@ struct DnsDriver {
     recv_failures: u64,
     encode_failures: u64,
     decode_failures: u64,
+    /// Set on the first received UDP packet so its diagnostic is logged once
+    /// per socket, not once per packet.
+    first_reply_logged: AtomicBool,
 }
 
 impl DnsDriver {
@@ -2391,12 +2444,16 @@ impl DnsDriver {
                         }
                     };
                     *self.remote.lock().expect("slipstream remote lock") = from;
-                    if self.received_packets == 0 {
+                    if !self.first_reply_logged.swap(true, Ordering::Relaxed) {
+                        // Include the DNS header verdict: a resolver that
+                        // answers SERVFAIL/REFUSED (or a domain the resolver
+                        // rejects) otherwise looks like a silent QUIC stall.
+                        let (rcode, answers) = describe_dns_reply(&buffer[..len]);
                         slipstream_log(
                             &self.log,
                             LogLevel::Info,
                             format!(
-                                "Slipstream: first UDP reply from {from} carried {len} bytes."
+                                "Slipstream: first UDP reply from {from} carried {len} bytes (DNS RCODE {rcode}, {answers} answer(s))."
                             ),
                         );
                     }
@@ -2676,12 +2733,12 @@ fn transport_config(config: &SlipstreamConfig) -> Result<quinn::TransportConfig,
     // the usual 1200-byte Initial floor, so every QUIC datagram (including the
     // Initial) fits one Base32 DNS QNAME. The domain's QNAME budget is a hard
     // ceiling; a larger requested MTU would be rejected by the encoder.
-    // Android carrier stacks and the VpnService path reject oversized UDP
-    // datagrams and PMTU probes. Keep every QUIC packet at the IPv6 minimum
-    // and disable discovery so the handshake never waits on a lost probe.
-    #[cfg(target_os = "android")]
-    let mtu = 1200;
-    #[cfg(not(target_os = "android"))]
+    //
+    // Apply the same budget on Android. Forcing the IPv6 minimum (1200) there
+    // made quinn emit Initial/Handshake packets larger than the QNAME budget,
+    // so the encoder dropped every one locally and the handshake never left
+    // the device. Path-MTU discovery stays disabled so the handshake never
+    // waits on a probe the carrier silently drops.
     let mtu = effective_mtu(config);
     transport.initial_mtu(mtu);
     transport.min_mtu(mtu);
