@@ -27,6 +27,9 @@ private const val MAX_LOG_LINES = 500
 /** Group shown for profiles that are not assigned to a named group. */
 const val DEFAULT_PROFILE_GROUP = "Default"
 
+/** Group used when a Free Nodes row is saved or connected. */
+const val FREE_NODES_GROUP = "Free Nodes"
+
 /** Connection snapshot shared by the service, the tile, and Compose. */
 data class VpnSnapshot(
     val state: String = "disconnected",
@@ -607,6 +610,27 @@ object ProfileStore {
     fun select(context: Context, id: Long) {
         SelectionStore.select(context, id)
         prefs(context).edit().putLong(KEY_SELECTED, id).apply()
+    }
+
+    /** Save a Free Nodes row once, reusing an existing identity in that group. */
+    @Synchronized
+    fun saveFreeNode(context: Context, profileJson: String): SavedProfile {
+        val wanted = JSONObject(profileJson)
+        val existing = all(context).firstOrNull { profile ->
+            profile.group.equals(FREE_NODES_GROUP, ignoreCase = true) &&
+                runCatching {
+                    val current = JSONObject(profile.json)
+                    current.optString("protocol") == wanted.optString("protocol") &&
+                        current.optString("address") == wanted.optString("address") &&
+                        current.optInt("port") == wanted.optInt("port") &&
+                        current.optString("credential") == wanted.optString("credential")
+                }.getOrDefault(false)
+        }
+        if (existing != null) {
+            select(context, existing.id)
+            return existing
+        }
+        return add(context, profileWithGroup(profileJson, FREE_NODES_GROUP))
     }
 
     /** Record the profile that actually connected, for the next cold start. */

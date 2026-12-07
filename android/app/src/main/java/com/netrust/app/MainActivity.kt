@@ -76,6 +76,7 @@ class MainActivity : ComponentActivity() {
                 NetRustApp(
                     snapshot = snapshot,
                     onToggle = { toggleVpn(snapshot) },
+                    onConnectFreeNode = { connectSelectedProfile() },
                 )
             }
         }
@@ -97,6 +98,22 @@ class MainActivity : ComponentActivity() {
         // A second tap while the first request (or the consent dialog) is still
         // open is ignored, so a consent return can never launch ACTION_START
         // twice.
+        if (!consentInFlight.compareAndSet(false, true)) return
+        lifecycleScope.launch {
+            val hasProfile = withContext(Dispatchers.IO) {
+                ProfileStore.selected(applicationContext) != null
+            }
+            if (!hasProfile) {
+                consentInFlight.set(false)
+                toast(getString(R.string.no_profile_selected))
+            } else {
+                requestVpnConsent()
+            }
+        }
+    }
+
+    /** Start the profile the Free Nodes tab just saved and selected. */
+    private fun connectSelectedProfile() {
         if (!consentInFlight.compareAndSet(false, true)) return
         lifecycleScope.launch {
             val hasProfile = withContext(Dispatchers.IO) {

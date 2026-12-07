@@ -11,6 +11,8 @@
 //! [`SocketProtector`] plus an externally created TUN descriptor.
 
 pub mod core;
+pub mod free_nodes;
+mod http;
 pub mod models;
 pub mod parser;
 pub mod storage;

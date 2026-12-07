@@ -36,6 +36,7 @@ use crate::models::{AppState, ConnectionStatus, LogLevel, Page, Protocol, ToastK
 
 pub mod dashboard;
 pub mod flags;
+pub mod free_nodes;
 pub mod icon;
 pub mod info;
 pub mod logs;
@@ -137,6 +138,8 @@ pub struct NetrustApp {
     last_page: Page,
     /// Bulk server tester input, results, and background workers.
     bulk_tools: tools::BulkToolsUi,
+    /// Free Nodes directory cache, filters, and background workers.
+    free_nodes: free_nodes::FreeNodesUi,
     /// Cached log filter output and wrapped-row geometry.
     log_view: logs::LogViewCache,
     /// Background update check, download progress, and verified installer.
@@ -294,6 +297,7 @@ impl NetrustApp {
             restore_nudge_frames: 0,
             last_page: initial_page,
             bulk_tools: tools::BulkToolsUi::default(),
+            free_nodes: free_nodes::FreeNodesUi::default(),
             log_view: logs::LogViewCache::default(),
             update: crate::updater::UpdateUi::default(),
             pending_install: None,
@@ -983,6 +987,9 @@ impl eframe::App for NetrustApp {
                         match self.state.page {
                             Page::Home => dashboard::show(ui, &mut self.state),
                             Page::Profiles => profiles::show(ui, &mut self.state),
+                            Page::FreeNodes => {
+                                free_nodes::show(ui, &mut self.state, &mut self.free_nodes)
+                            }
                             Page::Routing => routing::show(ui, &mut self.state),
                             Page::Tools => tools::show(ui, &mut self.state, &mut self.bulk_tools),
                             Page::Logs => logs::show(ui, &mut self.state, &mut self.log_view),
@@ -992,6 +999,7 @@ impl eframe::App for NetrustApp {
                     });
             });
 
+        free_nodes::show_sources_modal(&ctx, &mut self.state, &mut self.free_nodes);
         profiles::show_editor_modal(&ctx, &mut self.state);
         profiles::show_import_modal(&ctx, &mut self.state);
         profiles::show_qr_modal(&ctx, &mut self.state);
@@ -1374,6 +1382,7 @@ fn nav_icon(page: Page) -> &'static str {
     match page {
         Page::Home => HOUSE,
         Page::Profiles => GLOBE,
+        Page::FreeNodes => CHART_LINE,
         Page::Routing => SIGNPOST,
         Page::Tools => WRENCH,
         Page::Logs => TERMINAL_WINDOW,

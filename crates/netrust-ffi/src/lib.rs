@@ -139,6 +139,12 @@ pub enum FfiError {
         /// Human-readable detail; never contains a signed download URL.
         message: String,
     },
+    /// The free-node directory or its source list could not be loaded.
+    #[error("free nodes error: {message}")]
+    FreeNodes {
+        /// Human-readable detail; never contains subscription keys.
+        message: String,
+    },
 }
 
 /// One available release reported to the Android host.
@@ -160,6 +166,52 @@ pub struct UpdateCheck {
     pub sha256: String,
 }
 
+/// One free node returned to the Android directory.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FreeNodeInfo {
+    /// Opaque node identifier used by `ping_free_nodes`.
+    pub id: String,
+    /// Normalized profile JSON (contains credentials; never log it).
+    pub profile_json: String,
+    /// ISO 3166-1 alpha-2 exit country.
+    pub country_code: String,
+    /// English country name.
+    pub country_name: String,
+    /// Feed that supplied the node.
+    pub source_name: String,
+    /// Last measured latency, when the host has measured it.
+    pub latency_ms: Option<u32>,
+}
+
+/// One free-node latency result.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FreeNodePingInfo {
+    /// Node id that was measured.
+    pub id: String,
+    /// TCP connect latency, or `None` on timeout.
+    pub latency_ms: Option<u32>,
+}
+
+/// One user-managed fallback subscription source.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FreeNodeSourceInfo {
+    /// Display name.
+    pub name: String,
+    /// HTTPS subscription URL.
+    pub url: String,
+    /// Disabled sources are kept but skipped during a fetch.
+    pub enabled: bool,
+}
+
+/// One entry in the country selector.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FreeNodeCountryInfo {
+    /// ISO 3166-1 alpha-2 code, or `UN` for the global bucket.
+    pub code: String,
+    /// English country name.
+    pub name: String,
+}
+
 /// Progress callback used by the Android APK download.
 #[uniffi::export(callback_interface)]
 pub trait DownloadProgress: Send + Sync {
@@ -171,6 +223,18 @@ pub trait DownloadProgress: Send + Sync {
 #[uniffi::export]
 pub fn telegram_channel_url() -> String {
     String::from(netrust_core::updater::TELEGRAM_CHANNEL_URL)
+}
+
+/// Countries offered by the Free Nodes selector, global bucket last.
+#[uniffi::export]
+pub fn free_node_countries() -> Vec<FreeNodeCountryInfo> {
+    netrust_core::free_nodes::free_node_countries()
+        .into_iter()
+        .map(|country| FreeNodeCountryInfo {
+            code: country.code,
+            name: country.name,
+        })
+        .collect()
 }
 
 /// Fetch the release manifest and compare it with the installed version.
@@ -744,6 +808,78 @@ impl NetRustEngine {
                 }),
             }
         })
+    }
+
+    /// Fetch the global Free Nodes feed or one country feed.
+    ///
+    /// Runs a blocking HTTPS request; call from a background coroutine.
+    pub fn fetch_free_nodes(
+        &self,
+        country_code: Option<String>,
+    ) -> Result<Vec<FreeNodeInfo>, FfiError> {
+        let nodes = netrust_core::free_nodes::fetch_free_nodes(country_code)
+            .map_err(|message| FfiError::FreeNodes { message })?;
+        nodes
+            .into_iter()
+            .map(|node| {
+                let profile_json =
+                    serde_json::to_string(&node.profile).map_err(|error| FfiError::FreeNodes {
+                        message: format!("could not encode a free node profile: {error}"),
+                    })?;
+                Ok(FreeNodeInfo {
+                    id: node.id,
+                    profile_json,
+                    country_code: node.country_code,
+                    country_name: node.country_name,
+                    source_name: node.source_name,
+                    latency_ms: node.latency_ms,
+                })
+            })
+            .collect()
+    }
+
+    /// Measure TCP latency for fetched free nodes from this device.
+    ///
+    /// Runs blocking socket work; call from a background coroutine.
+    pub fn ping_free_nodes(&self, node_ids: Vec<String>) -> Vec<FreeNodePingInfo> {
+        netrust_core::free_nodes::ping_free_nodes(node_ids)
+            .into_iter()
+            .map(|ping| FreeNodePingInfo {
+                id: ping.id,
+                latency_ms: ping.latency_ms,
+            })
+            .collect()
+    }
+
+    /// Load the persisted fallback subscription sources.
+    pub fn get_free_node_sources(&self) -> Result<Vec<FreeNodeSourceInfo>, FfiError> {
+        netrust_core::free_nodes::get_free_node_sources()
+            .map(|sources| {
+                sources
+                    .into_iter()
+                    .map(|source| FreeNodeSourceInfo {
+                        name: source.name,
+                        url: source.url,
+                        enabled: source.enabled,
+                    })
+                    .collect()
+            })
+            .map_err(|message| FfiError::FreeNodes { message })
+    }
+
+    /// Persist the fallback subscription sources.
+    pub fn save_free_node_sources(&self, sources: Vec<FreeNodeSourceInfo>) -> Result<(), FfiError> {
+        netrust_core::free_nodes::save_free_node_sources(
+            sources
+                .into_iter()
+                .map(|source| netrust_core::free_nodes::FreeNodeSource {
+                    name: source.name,
+                    url: source.url,
+                    enabled: source.enabled,
+                })
+                .collect(),
+        )
+        .map_err(|message| FfiError::FreeNodes { message })
     }
 
     /// Routing rules that force Google/Gemini via IPv4 while everything else

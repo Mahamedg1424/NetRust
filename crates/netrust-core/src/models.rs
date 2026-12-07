@@ -57,6 +57,7 @@ pub enum Page {
     #[default]
     Home,
     Profiles,
+    FreeNodes,
     Routing,
     Tools,
     Logs,
@@ -65,9 +66,10 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Home,
         Self::Profiles,
+        Self::FreeNodes,
         Self::Routing,
         Self::Tools,
         Self::Logs,
@@ -79,6 +81,7 @@ impl Page {
         match self {
             Self::Home => "Home",
             Self::Profiles => "Profiles",
+            Self::FreeNodes => "Free Nodes",
             Self::Routing => "Routing",
             Self::Tools => "Tools",
             Self::Logs => "Logs",
@@ -4958,12 +4961,14 @@ mod tests {
                 .position(|candidate| *candidate == page)
                 .expect("every page is listed in the rail")
         };
-        assert_eq!(position(Page::Routing), position(Page::Profiles) + 1);
+        assert_eq!(position(Page::FreeNodes), position(Page::Profiles) + 1);
+        assert_eq!(position(Page::Routing), position(Page::FreeNodes) + 1);
         assert_eq!(position(Page::Tools), position(Page::Routing) + 1);
         assert_eq!(position(Page::Info), position(Page::Settings) + 1);
+        assert_eq!(Page::FreeNodes.label(), "Free Nodes");
         assert_eq!(Page::Routing.label(), "Routing");
         assert_eq!(Page::Info.label(), "Info");
-        assert_eq!(Page::ALL.len(), 7);
+        assert_eq!(Page::ALL.len(), 8);
     }
 
     #[test]

@@ -1,0 +1,787 @@
+//! Free Nodes directory: multi-country subscription resolution and local
+//! latency benchmarking.
+//!
+//! The primary source is V2Nodes, whose homepage exposes a short-lived
+//! subscription key. The global feed and per-country feeds both require that
+//! key, so the key is resolved lazily and cached for ten minutes. When
+//! V2Nodes is unreachable or returns no usable rows, enabled fallback feeds
+//! are parsed instead. Fetches and pings are blocking and belong on a worker
+//! thread; the desktop page and the Android host already call them that way.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::models::{Profile, Protocol};
+use crate::{http, parser, storage};
+
+/// Profile group used when a free node is saved or connected.
+pub const FREE_NODES_GROUP: &str = "Free Nodes";
+
+const V2NODES_HOME: &str = "https://www.v2nodes.com/";
+const V2NODES_FEED_BASE: &str = "https://www.v2nodes.com/subscriptions/country";
+const V2NODES_KEY_TTL: Duration = Duration::from_secs(600);
+const MAX_FEED_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SOURCES: usize = 64;
+const MAX_SOURCE_NAME: usize = 80;
+const MAX_SOURCE_URL: usize = 2048;
+const PING_TIMEOUT: Duration = Duration::from_secs(3);
+const PING_WORKERS: usize = 25;
+const NODE_CACHE_LIMIT: usize = 20_000;
+
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const BROWSER_ACCEPT: &str =
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
+const BROWSER_LANGUAGE: &str = "en-US,en;q=0.9";
+
+/// One downloadable free node ready for the desktop or Android directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreeNode {
+    /// Stable opaque identifier derived from the protocol, endpoint, and
+    /// credential. Never contains the credential itself.
+    pub id: String,
+    /// Parsed profile. Its `id` is zero until the host saves it.
+    pub profile: Profile,
+    /// ISO 3166-1 alpha-2 exit country, or `UN` for an unknown/global row.
+    pub country_code: String,
+    /// Display name for the exit country.
+    pub country_name: String,
+    /// Feed that supplied the node (`V2Nodes`, or a fallback source name).
+    pub source_name: String,
+    /// Last locally measured TCP latency in milliseconds.
+    pub latency_ms: Option<u32>,
+}
+
+/// One user-managed fallback subscription source.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreeNodeSource {
+    /// Display name shown in the Sources modal.
+    pub name: String,
+    /// HTTPS subscription URL.
+    pub url: String,
+    /// Disabled sources are kept but skipped during a fetch.
+    pub enabled: bool,
+}
+
+/// One country entry offered by the country selector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreeNodeCountry {
+    /// ISO 3166-1 alpha-2 code, or `UN` for the global bucket.
+    pub code: String,
+    /// English country name.
+    pub name: String,
+}
+
+/// Latency result for one node id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreeNodePing {
+    /// Node id that was measured.
+    pub id: String,
+    /// Measured TCP connect time; `None` when the node is unknown or timed out.
+    pub latency_ms: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SourcesDocument {
+    schema_version: u32,
+    sources: Vec<FreeNodeSource>,
+}
+
+/// Country table used by the selector and by remark/flag inference.
+const COUNTRIES: &[(&str, &str)] = &[
+    ("AE", "United Arab Emirates"),
+    ("AR", "Argentina"),
+    ("AT", "Austria"),
+    ("AU", "Australia"),
+    ("AZ", "Azerbaijan"),
+    ("BD", "Bangladesh"),
+    ("BE", "Belgium"),
+    ("BG", "Bulgaria"),
+    ("BR", "Brazil"),
+    ("CA", "Canada"),
+    ("CH", "Switzerland"),
+    ("CL", "Chile"),
+    ("CY", "Cyprus"),
+    ("CZ", "Czechia"),
+    ("DE", "Germany"),
+    ("DK", "Denmark"),
+    ("EE", "Estonia"),
+    ("EG", "Egypt"),
+    ("ES", "Spain"),
+    ("FI", "Finland"),
+    ("FR", "France"),
+    ("GB", "United Kingdom"),
+    ("GE", "Georgia"),
+    ("GR", "Greece"),
+    ("HK", "Hong Kong"),
+    ("HR", "Croatia"),
+    ("HU", "Hungary"),
+    ("ID", "Indonesia"),
+    ("IE", "Ireland"),
+    ("IL", "Israel"),
+    ("IN", "India"),
+    ("IS", "Iceland"),
+    ("IT", "Italy"),
+    ("JP", "Japan"),
+    ("KE", "Kenya"),
+    ("KR", "South Korea"),
+    ("KZ", "Kazakhstan"),
+    ("LT", "Lithuania"),
+    ("LU", "Luxembourg"),
+    ("LV", "Latvia"),
+    ("MD", "Moldova"),
+    ("MT", "Malta"),
+    ("MX", "Mexico"),
+    ("MY", "Malaysia"),
+    ("NG", "Nigeria"),
+    ("NL", "Netherlands"),
+    ("NO", "Norway"),
+    ("NZ", "New Zealand"),
+    ("PH", "Philippines"),
+    ("PK", "Pakistan"),
+    ("PL", "Poland"),
+    ("PT", "Portugal"),
+    ("RO", "Romania"),
+    ("RS", "Serbia"),
+    ("RU", "Russia"),
+    ("SA", "Saudi Arabia"),
+    ("SE", "Sweden"),
+    ("SG", "Singapore"),
+    ("SI", "Slovenia"),
+    ("SK", "Slovakia"),
+    ("TH", "Thailand"),
+    ("TR", "Turkey"),
+    ("TW", "Taiwan"),
+    ("UA", "Ukraine"),
+    ("US", "United States"),
+    ("UZ", "Uzbekistan"),
+    ("VN", "Vietnam"),
+    ("ZA", "South Africa"),
+];
+
+/// Extra remark spellings that do not match the ISO code or country name.
+const ALIASES: &[(&str, &str)] = &[
+    ("AMERICA", "US"),
+    ("BRITAIN", "GB"),
+    ("DUBAI", "AE"),
+    ("EMIRATES", "AE"),
+    ("ENGLAND", "GB"),
+    ("HOLLAND", "NL"),
+    ("SOUTH KOREA", "KR"),
+    ("TURKIYE", "TR"),
+    ("UAE", "AE"),
+    ("UK", "GB"),
+    ("USA", "US"),
+];
+
+static V2NODES_KEY: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+static NODE_CACHE: OnceLock<Mutex<HashMap<String, FreeNode>>> = OnceLock::new();
+
+/// Return every country offered by the selector, with the global bucket last.
+pub fn free_node_countries() -> Vec<FreeNodeCountry> {
+    let mut countries: Vec<FreeNodeCountry> = COUNTRIES
+        .iter()
+        .map(|(code, name)| FreeNodeCountry {
+            code: (*code).to_owned(),
+            name: (*name).to_owned(),
+        })
+        .collect();
+    countries.push(FreeNodeCountry {
+        code: String::from("UN"),
+        name: String::from("Global"),
+    });
+    countries
+}
+
+/// English display name for an ISO code, or `Global` when unknown.
+pub fn free_node_country_name(code: &str) -> String {
+    let code = code.trim().to_ascii_uppercase();
+    COUNTRIES
+        .iter()
+        .find(|(candidate, _)| *candidate == code.as_str())
+        .map(|(_, name)| (*name).to_owned())
+        .unwrap_or_else(|| String::from("Global"))
+}
+
+/// Built-in fallback feeds used when V2Nodes is unreachable.
+pub fn default_free_node_sources() -> Vec<FreeNodeSource> {
+    vec![
+        FreeNodeSource {
+            name: String::from("V2ray Configs"),
+            url: String::from(
+                "https://raw.githubusercontent.com/barry-far/V2ray-Configs/main/All_Configs_Sub.txt",
+            ),
+            enabled: true,
+        },
+        FreeNodeSource {
+            name: String::from("Epodonios Configs"),
+            url: String::from(
+                "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/All_Configs_Sub.txt",
+            ),
+            enabled: true,
+        },
+        FreeNodeSource {
+            name: String::from("mfuu V2ray"),
+            url: String::from("https://raw.githubusercontent.com/mfuu/v2ray/master/v2ray.txt"),
+            enabled: true,
+        },
+    ]
+}
+
+/// Path of the persisted fallback-source list.
+pub fn free_node_sources_path() -> Result<PathBuf, String> {
+    Ok(storage::config_dir()?.join("free_node_sources.json"))
+}
+
+/// Load the persisted fallback sources, or the built-in defaults on first run.
+pub fn get_free_node_sources() -> Result<Vec<FreeNodeSource>, String> {
+    let path = free_node_sources_path()?;
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(default_free_node_sources());
+        }
+        Err(error) => return Err(format!("Could not inspect {}: {error}", path.display())),
+    };
+    if metadata.len() > 512 * 1024 {
+        return Err(String::from(
+            "free_node_sources.json is larger than 512 KiB",
+        ));
+    }
+    let bytes = std::fs::read(&path)
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    let document: SourcesDocument = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Invalid free_node_sources.json: {error}"))?;
+    if document.schema_version > 1 {
+        return Err(format!(
+            "free_node_sources.json schema {} is newer than supported schema 1",
+            document.schema_version
+        ));
+    }
+    normalize_sources(document.sources)
+}
+
+/// Persist the fallback source list atomically.
+pub fn save_free_node_sources(sources: Vec<FreeNodeSource>) -> Result<(), String> {
+    let sources = normalize_sources(sources)?;
+    let document = SourcesDocument {
+        schema_version: 1,
+        sources,
+    };
+    storage::write_private_json(&free_node_sources_path()?, &document)
+}
+
+/// Fetch the global feed or one country feed, deduplicated and sorted.
+///
+/// A country-specific request first asks V2Nodes for that country. If that
+/// feed fails or contains no usable rows, the enabled fallback feeds are
+/// parsed and filtered to the same country using remark/flag inference.
+pub fn fetch_free_nodes(country_code: Option<String>) -> Result<Vec<FreeNode>, String> {
+    let requested = country_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .map(|code| code.to_ascii_uppercase())
+        .filter(|code| code != "ALL" && code != "UN");
+    let country = requested
+        .as_deref()
+        .map(|code| (code.to_owned(), free_node_country_name(code)));
+    let forced = country
+        .as_ref()
+        .map(|(code, name)| (code.as_str(), name.as_str()));
+
+    let mut collected = Vec::new();
+    let mut errors = Vec::new();
+    let mut primary_ok = false;
+
+    match v2nodes_key() {
+        Ok(key) => {
+            let slug = requested
+                .as_deref()
+                .map(|code| code.to_ascii_lowercase())
+                .unwrap_or_else(|| String::from("all"));
+            let url = format!("{V2NODES_FEED_BASE}/{slug}/?key={key}");
+            let user_agent = format!("NetRust/{}", env!("CARGO_PKG_VERSION"));
+            match http::get_text(
+                &url,
+                &user_agent,
+                "text/plain,text/html,*/*",
+                None,
+                MAX_FEED_BYTES,
+            ) {
+                Ok(payload) => {
+                    let before = collected.len();
+                    parse_payload(&payload, "V2Nodes", forced, &mut collected);
+                    primary_ok = collected.len() > before;
+                    if !primary_ok {
+                        errors.push(String::from("V2Nodes feed contained no usable nodes"));
+                    }
+                }
+                Err(error) => errors.push(format!("V2Nodes feed: {error}")),
+            }
+        }
+        Err(error) => errors.push(error),
+    }
+
+    if !primary_ok {
+        let sources = get_free_node_sources().unwrap_or_else(|_| default_free_node_sources());
+        for source in sources.into_iter().filter(|source| source.enabled) {
+            match http::get_text(
+                &source.url,
+                &format!("NetRust/{}", env!("CARGO_PKG_VERSION")),
+                "text/plain,*/*",
+                None,
+                MAX_FEED_BYTES,
+            ) {
+                Ok(payload) => {
+                    let mut parsed = Vec::new();
+                    parse_payload(&payload, &source.name, forced, &mut parsed);
+                    if let Some((code, _)) = forced {
+                        parsed.retain(|node| node.country_code == code);
+                    }
+                    if parsed.is_empty() {
+                        errors.push(format!("{} returned no usable nodes", source.name));
+                    }
+                    collected.extend(parsed);
+                }
+                Err(error) => errors.push(format!("{}: {error}", source.name)),
+            }
+        }
+    }
+
+    let nodes = deduplicate(collected);
+    if nodes.is_empty() {
+        return Err(if errors.is_empty() {
+            String::from("no free nodes are available")
+        } else {
+            format!("no free nodes could be loaded: {}", errors.join("; "))
+        });
+    }
+    cache_nodes(&nodes);
+    Ok(nodes)
+}
+
+/// Measure TCP connect latency for the requested nodes from this host.
+///
+/// Work is bounded to 25 worker threads and a three-second timeout per node.
+/// Unknown ids are returned with `None` instead of failing the batch.
+pub fn ping_free_nodes(node_ids: Vec<String>) -> Vec<FreeNodePing> {
+    if node_ids.is_empty() {
+        return Vec::new();
+    }
+    let endpoints: Vec<(String, String, u16)> = {
+        let cache = node_cache()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        node_ids
+            .iter()
+            .filter_map(|id| {
+                cache
+                    .get(id)
+                    .map(|node| (id.clone(), node.profile.address.clone(), node.profile.port))
+            })
+            .collect()
+    };
+    let queue = Arc::new(Mutex::new(endpoints));
+    let results = Arc::new(Mutex::new(HashMap::new()));
+    let workers = PING_WORKERS.min({
+        let queue = queue.lock().unwrap_or_else(|error| error.into_inner());
+        queue.len()
+    });
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let queue = Arc::clone(&queue);
+        let results = Arc::clone(&results);
+        handles.push(std::thread::spawn(move || {
+            loop {
+                let next = {
+                    let mut queue = queue.lock().unwrap_or_else(|error| error.into_inner());
+                    queue.pop()
+                };
+                let Some((id, address, port)) = next else {
+                    break;
+                };
+                let latency = measure_tcp(&address, port);
+                results
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(id, latency);
+            }
+        }));
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+    let results = results.lock().unwrap_or_else(|error| error.into_inner());
+    node_ids
+        .into_iter()
+        .map(|id| FreeNodePing {
+            latency_ms: results.get(&id).copied().flatten(),
+            id,
+        })
+        .collect()
+}
+
+fn node_cache() -> &'static Mutex<HashMap<String, FreeNode>> {
+    NODE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_nodes(nodes: &[FreeNode]) {
+    let mut cache = node_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cache.len().saturating_add(nodes.len()) > NODE_CACHE_LIMIT {
+        cache.clear();
+    }
+    for node in nodes {
+        cache.insert(node.id.clone(), node.clone());
+    }
+}
+
+fn measure_tcp(address: &str, port: u16) -> Option<u32> {
+    let host = if address.contains(':') && !address.starts_with('[') {
+        format!("[{address}]")
+    } else {
+        address.to_owned()
+    };
+    let endpoint = format!("{host}:{port}");
+    let started = Instant::now();
+    let addresses = endpoint.to_socket_addrs().ok()?;
+    for address in addresses {
+        if TcpStream::connect_timeout(&address, PING_TIMEOUT).is_ok() {
+            return Some(started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32);
+        }
+    }
+    None
+}
+
+fn v2nodes_key() -> Result<String, String> {
+    let cache = V2NODES_KEY.get_or_init(|| Mutex::new(None));
+    if let Ok(cache) = cache.lock()
+        && let Some((key, fetched_at)) = cache.as_ref()
+        && fetched_at.elapsed() < V2NODES_KEY_TTL
+    {
+        return Ok(key.clone());
+    }
+    let html = http::get_text(
+        V2NODES_HOME,
+        BROWSER_USER_AGENT,
+        BROWSER_ACCEPT,
+        Some(BROWSER_LANGUAGE),
+        4 * 1024 * 1024,
+    )
+    .map_err(|error| format!("V2Nodes homepage: {error}"))?;
+    let key = extract_v2nodes_key(&html)
+        .ok_or_else(|| String::from("V2Nodes homepage did not expose a subscription key"))?;
+    if let Ok(mut cache) = cache.lock() {
+        *cache = Some((key.clone(), Instant::now()));
+    }
+    Ok(key)
+}
+
+/// Extract the first dynamic subscription key from the homepage HTML.
+fn extract_v2nodes_key(html: &str) -> Option<String> {
+    let needle = "v2nodes.com/subscriptions/country/";
+    let mut rest = html;
+    while let Some(index) = rest.find(needle) {
+        let tail = &rest[index..];
+        if let Some(key_start) = tail.find("key=") {
+            let value = &tail[key_start + 4..];
+            let key: String = value
+                .chars()
+                .take_while(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+                })
+                .collect();
+            if key.len() >= 8 {
+                return Some(key);
+            }
+        }
+        rest = &rest[index + needle.len()..];
+    }
+    None
+}
+
+fn normalize_sources(sources: Vec<FreeNodeSource>) -> Result<Vec<FreeNodeSource>, String> {
+    if sources.len() > MAX_SOURCES {
+        return Err(format!(
+            "at most {MAX_SOURCES} free-node sources are supported"
+        ));
+    }
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::with_capacity(sources.len());
+    for source in sources {
+        let name = source.name.trim();
+        let url = source.url.trim();
+        if url.is_empty() {
+            continue;
+        }
+        if name.len() > MAX_SOURCE_NAME {
+            return Err(String::from("a free-node source name is too long"));
+        }
+        if url.len() > MAX_SOURCE_URL {
+            return Err(String::from("a free-node source URL is too long"));
+        }
+        if !url.starts_with("https://") {
+            return Err(String::from("free-node source URLs must use HTTPS"));
+        }
+        if !seen.insert(url.to_owned()) {
+            continue;
+        }
+        normalized.push(FreeNodeSource {
+            name: if name.is_empty() {
+                String::from("Custom source")
+            } else {
+                name.to_owned()
+            },
+            url: url.to_owned(),
+            enabled: source.enabled,
+        });
+    }
+    Ok(normalized)
+}
+
+fn parse_payload(
+    payload: &str,
+    source_name: &str,
+    forced_country: Option<(&str, &str)>,
+    out: &mut Vec<FreeNode>,
+) {
+    let decoded = decode_payload(payload);
+    for line in decoded.lines() {
+        let line = line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if !(lower.starts_with("vless://")
+            || lower.starts_with("vmess://")
+            || lower.starts_with("trojan://")
+            || lower.starts_with("ss://"))
+        {
+            continue;
+        }
+        let Ok(profile) = parser::parse_uri(line) else {
+            continue;
+        };
+        if !matches!(
+            profile.protocol,
+            Protocol::Vless | Protocol::Vmess | Protocol::Trojan | Protocol::Shadowsocks
+        ) {
+            continue;
+        }
+        let (country_code, country_name) = match forced_country {
+            Some((code, name)) => (code.to_owned(), name.to_owned()),
+            None => {
+                let (code, name) = infer_country(&profile.name);
+                (code.to_owned(), name.to_owned())
+            }
+        };
+        out.push(FreeNode {
+            id: node_id(&profile),
+            profile,
+            country_code,
+            country_name,
+            source_name: source_name.to_owned(),
+            latency_ms: None,
+        });
+    }
+}
+
+fn decode_payload(payload: &str) -> String {
+    let trimmed = payload.trim();
+    if trimmed.contains("://") {
+        return trimmed.to_owned();
+    }
+    let compact: String = trimmed
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    if compact.len() < 16 {
+        return trimmed.to_owned();
+    }
+    for engine in [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD] {
+        let Ok(bytes) = engine.decode(&compact) else {
+            continue;
+        };
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        if text.contains("://") {
+            return text;
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn deduplicate(nodes: Vec<FreeNode>) -> Vec<FreeNode> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        if seen.insert(identity_key(&node.profile)) {
+            out.push(node);
+        }
+    }
+    out.sort_by(|left, right| {
+        left.country_name
+            .cmp(&right.country_name)
+            .then_with(|| {
+                protocol_key(left.profile.protocol).cmp(protocol_key(right.profile.protocol))
+            })
+            .then_with(|| left.profile.name.cmp(&right.profile.name))
+    });
+    out
+}
+
+fn identity_key(profile: &Profile) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(protocol_key(profile.protocol).as_bytes());
+    hasher.update([0]);
+    hasher.update(profile.address.as_bytes());
+    hasher.update([0]);
+    hasher.update(profile.port.to_string().as_bytes());
+    hasher.update([0]);
+    hasher.update(profile.credential.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+fn node_id(profile: &Profile) -> String {
+    identity_key(profile)[..16].to_owned()
+}
+
+fn protocol_key(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::Vless => "vless",
+        Protocol::Vmess => "vmess",
+        Protocol::Trojan => "trojan",
+        Protocol::Shadowsocks => "ss",
+        Protocol::Ssh => "ssh",
+        Protocol::Socks5 => "socks5",
+        Protocol::Http => "http",
+    }
+}
+
+/// Infer an exit country from a remark's flag emoji, country name, or code.
+fn infer_country(name: &str) -> (&'static str, &'static str) {
+    if let Some(code) = flag_country_code(name)
+        && let Some(&(code, country)) = COUNTRIES
+            .iter()
+            .find(|(candidate, _)| *candidate == code.as_str())
+    {
+        return (code, country);
+    }
+    let upper = name.to_uppercase();
+    for &(code, country) in COUNTRIES {
+        if upper.contains(country.to_uppercase().as_str()) {
+            return (code, country);
+        }
+    }
+    for &(alias, code) in ALIASES {
+        if upper.contains(alias)
+            && let Some(&(code, country)) =
+                COUNTRIES.iter().find(|(candidate, _)| *candidate == code)
+        {
+            return (code, country);
+        }
+    }
+    for token in upper.split(|character: char| !character.is_ascii_alphanumeric()) {
+        if token.len() == 2
+            && let Some(&(code, country)) =
+                COUNTRIES.iter().find(|(candidate, _)| *candidate == token)
+        {
+            return (code, country);
+        }
+    }
+    ("UN", "Global")
+}
+
+fn flag_country_code(text: &str) -> Option<String> {
+    let mut indicators = Vec::new();
+    for character in text.chars() {
+        let value = character as u32;
+        if (0x1F1E6..=0x1F1FF).contains(&value) {
+            indicators.push(value - 0x1F1E6);
+            if indicators.len() == 2 {
+                let first = char::from_u32(0x41 + indicators[0])?;
+                let second = char::from_u32(0x41 + indicators[1])?;
+                return Some(format!("{first}{second}"));
+            }
+        } else if !indicators.is_empty() {
+            indicators.clear();
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_the_dynamic_v2nodes_key_from_a_subscription_url() {
+        let html = r#"<a href="https://www.v2nodes.com/subscriptions/country/fr/?key=AbC123xyz789">FR</a>"#;
+        assert_eq!(extract_v2nodes_key(html).as_deref(), Some("AbC123xyz789"));
+        assert!(extract_v2nodes_key("<html>no key here</html>").is_none());
+    }
+
+    #[test]
+    fn decodes_plain_and_base64_feeds_and_filters_unsupported_rows() {
+        let plain = "vless://id@example.com:443?security=tls#Paris\nss://YWVzLTI1Ni1nY206cGFzcw==@1.2.3.4:8388#NL\nssh://user@host:22\nbroken\n";
+        let mut nodes = Vec::new();
+        parse_payload(plain, "plain", None, &mut nodes);
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes.iter().all(|node| matches!(
+            node.profile.protocol,
+            Protocol::Vless | Protocol::Shadowsocks
+        )));
+
+        let encoded = STANDARD.encode(plain);
+        let mut decoded = Vec::new();
+        parse_payload(&encoded, "base64", None, &mut decoded);
+        assert_eq!(decoded.len(), 2);
+    }
+
+    #[test]
+    fn infers_country_from_flags_names_and_codes() {
+        assert_eq!(infer_country("🇫🇷 Paris"), ("FR", "France"));
+        assert_eq!(infer_country("Amsterdam NL"), ("NL", "Netherlands"));
+        assert_eq!(
+            infer_country("United Kingdom London"),
+            ("GB", "United Kingdom")
+        );
+        assert_eq!(infer_country("random node"), ("UN", "Global"));
+    }
+
+    #[test]
+    fn deduplicates_nodes_by_protocol_endpoint_and_credential() {
+        let mut first = Vec::new();
+        parse_payload(
+            "vless://id@example.com:443#Alpha\nvless://id@example.com:443#Beta",
+            "feed",
+            None,
+            &mut first,
+        );
+        let unique = deduplicate(first);
+        assert_eq!(unique.len(), 1);
+        assert_eq!(unique[0].id.len(), 16);
+    }
+
+    #[test]
+    fn default_sources_are_enabled_and_https() {
+        let sources = default_free_node_sources();
+        assert!(sources.len() >= 2);
+        assert!(sources.iter().all(|source| source.enabled));
+        assert!(
+            sources
+                .iter()
+                .all(|source| source.url.starts_with("https://"))
+        );
+    }
+}

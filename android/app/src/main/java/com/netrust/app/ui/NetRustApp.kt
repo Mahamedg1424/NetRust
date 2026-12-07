@@ -8,6 +8,7 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.List
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -34,14 +35,15 @@ private data class Tab(val label: String, val icon: androidx.compose.ui.graphics
 private val tabs = listOf(
     Tab("Home", Icons.Default.Home),
     Tab("Profiles", Icons.Default.List),
+    Tab("Free Nodes", Icons.Default.Star),
     Tab("Routing", Icons.Default.Build),
     Tab("Logs", Icons.Default.Info),
     Tab("Settings", Icons.Default.Settings),
 )
 
-/** App shell: five tabs over the dark NetRust theme. */
+/** App shell: six tabs over the dark NetRust theme. */
 @Composable
-fun NetRustApp(snapshot: VpnSnapshot, onToggle: () -> Unit) {
+fun NetRustApp(snapshot: VpnSnapshot, onToggle: () -> Unit, onConnectFreeNode: () -> Unit) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val context = LocalContext.current
 
@@ -82,8 +84,9 @@ fun NetRustApp(snapshot: VpnSnapshot, onToggle: () -> Unit) {
                 when (selectedTab) {
                     0 -> HomeScreen(snapshot = snapshot, onToggle = onToggle)
                     1 -> ProfilesScreen()
-                    2 -> RoutingScreen()
-                    3 -> LogsScreen()
+                    2 -> FreeNodesScreen(active = snapshot.active, onConnect = onConnectFreeNode)
+                    3 -> RoutingScreen()
+                    4 -> LogsScreen()
                     else -> SettingsScreen()
                 }
             }

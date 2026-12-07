@@ -514,6 +514,50 @@ fn save_profiles_to(path: &Path, profiles: &[Profile]) -> Result<(), String> {
     result
 }
 
+/// Write one JSON document atomically with user-only permissions.
+///
+/// Feature stores (for example `free_node_sources.json`) share the same
+/// temporary-file, sync, and rename discipline as profiles and settings while
+/// keeping their own schema.
+pub(crate) fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
+    restrict_directory(parent);
+
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|error| format!("Could not encode {}: {error}", path.display()))?;
+    let tmp = temporary_path(path);
+    let result = (|| {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&tmp)
+            .map_err(|error| format!("Could not create {}: {error}", tmp.display()))?;
+        file.write_all(&bytes)
+            .map_err(|error| format!("Could not write {}: {error}", tmp.display()))?;
+        file.sync_all()
+            .map_err(|error| format!("Could not sync {}: {error}", tmp.display()))?;
+        drop(file);
+
+        replace_file(&tmp, path)?;
+        sync_directory(parent);
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 fn replace_file(tmp: &Path, target: &Path) -> Result<(), String> {
     match fs::rename(tmp, target) {
         Ok(()) => Ok(()),

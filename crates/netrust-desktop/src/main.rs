@@ -25,6 +25,7 @@ mod updater;
 // UI's `crate::models` / `crate::core` paths unchanged after the workspace
 // split.
 pub use netrust_core::core;
+pub use netrust_core::free_nodes;
 pub use netrust_core::models;
 pub use netrust_core::parser;
 pub use netrust_core::storage;
