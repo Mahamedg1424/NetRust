@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 data class UpdateUiState(
     val checking: Boolean = false,
+    val checked: Boolean = false,
     val available: Boolean = false,
     val latestVersion: String = "",
     val changelog: String = "",
@@ -70,6 +71,7 @@ object UpdateManager {
         _state.update {
             it.copy(
                 checking = true,
+                checked = false,
                 error = null,
                 available = false,
                 progress = null,
@@ -83,6 +85,7 @@ object UpdateManager {
             _state.update {
                 it.copy(
                     checking = false,
+                    checked = true,
                     available = result.updateAvailable,
                     latestVersion = result.latestVersion,
                     changelog = result.changelog,
@@ -106,6 +109,7 @@ object UpdateManager {
             _state.update {
                 it.copy(
                     checking = false,
+                    checked = false,
                     available = false,
                     error = if (automatic) null else message,
                     dialogVisible = false,

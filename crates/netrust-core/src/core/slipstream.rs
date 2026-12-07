@@ -2095,10 +2095,21 @@ impl DnsQuicSocket {
         // protect it before it starts sending on a mobile VPN host. Without
         // this, every resolver packet loops back into tun0 and the QUIC
         // handshake fails with no useful diagnostic.
-        if let Err(error) = crate::core::socket_protect::guard_socket(&std_socket) {
-            let message = format!("VpnService.protect rejected the Slipstream UDP socket: {error}");
-            slipstream_log(&log, LogLevel::Error, message.clone());
-            return Err(io::Error::new(error.kind(), message));
+        #[cfg(unix)]
+        {
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&std_socket);
+            let protected = crate::core::socket_protect::protect_socket(&std_socket);
+            slipstream_log(
+                &log,
+                LogLevel::Info,
+                format!("Slipstream: protect_socket({fd}) returned {protected}."),
+            );
+            if !protected {
+                let message =
+                    format!("VpnService.protect rejected the Slipstream UDP socket (fd {fd})");
+                slipstream_log(&log, LogLevel::Error, message.clone());
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, message));
+            }
         }
         slipstream_log(
             &log,
@@ -2150,6 +2161,8 @@ impl DnsQuicSocket {
             log,
             sent_packets: 0,
             received_packets: 0,
+            send_failures: 0,
+            recv_failures: 0,
             encode_failures: 0,
             decode_failures: 0,
         };
@@ -2181,6 +2194,9 @@ impl AsyncUdpSocket for DnsQuicSocket {
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
+        // Android rejects sendmsg control headers such as IP_TOS/IPV6_TCLASS.
+        // Quinn's ECN hint is intentionally dropped: the driver sends each
+        // datagram with a plain send_to on the protected UDP socket.
         let chunk_id = self.next_chunk.fetch_add(1, Ordering::Relaxed);
         self.outbound
             .send(OutboundDatagram {
@@ -2246,6 +2262,8 @@ struct DnsDriver {
     log: Option<LogSink>,
     sent_packets: u64,
     received_packets: u64,
+    send_failures: u64,
+    recv_failures: u64,
     encode_failures: u64,
     decode_failures: u64,
 }
@@ -2304,20 +2322,33 @@ impl DnsDriver {
                             }
                             let target = self.targets[self.next_target % self.targets.len()];
                             self.next_target = self.next_target.wrapping_add(1);
-                            if self.socket.send_to(&query, target).await.is_err() {
-                                continue;
-                            }
-                            self.sent_packets = self.sent_packets.saturating_add(1);
-                            if self.sent_packets == 1 {
-                                slipstream_log(
-                                    &self.log,
-                                    LogLevel::Info,
-                                    format!(
-                                        "Slipstream: first QUIC datagram sent through DNS ({} bytes framed as a {} byte query).",
-                                        datagram.len(),
-                                        query.len(),
-                                    ),
-                                );
+                            match self.socket.send_to(&query, target).await {
+                                Ok(_) => {
+                                    self.sent_packets = self.sent_packets.saturating_add(1);
+                                    if self.sent_packets == 1 {
+                                        slipstream_log(
+                                            &self.log,
+                                            LogLevel::Info,
+                                            format!(
+                                                "Slipstream: first QUIC datagram sent through DNS ({} bytes framed as a {} byte query to {target}).",
+                                                datagram.len(),
+                                                query.len(),
+                                            ),
+                                        );
+                                    }
+                                }
+                                Err(error) => {
+                                    self.send_failures = self.send_failures.saturating_add(1);
+                                    if self.send_failures == 1 {
+                                        slipstream_log(
+                                            &self.log,
+                                            LogLevel::Warn,
+                                            format!(
+                                                "Slipstream: first DNS-encoded QUIC send to {target} failed: {error}"
+                                            ),
+                                        );
+                                    }
+                                }
                             }
                         }
                         SocketRole::Server => {
@@ -2330,8 +2361,30 @@ impl DnsDriver {
                     }
                 }
                 received = self.socket.recv_from(&mut buffer) => {
-                    let Ok((len, from)) = received else { break };
+                    let (len, from) = match received {
+                        Ok(reply) => reply,
+                        Err(error) => {
+                            self.recv_failures = self.recv_failures.saturating_add(1);
+                            if self.recv_failures == 1 {
+                                slipstream_log(
+                                    &self.log,
+                                    LogLevel::Warn,
+                                    format!("Slipstream: first UDP reply receive failed: {error}"),
+                                );
+                            }
+                            continue;
+                        }
+                    };
                     *self.remote.lock().expect("slipstream remote lock") = from;
+                    if self.received_packets == 0 {
+                        slipstream_log(
+                            &self.log,
+                            LogLevel::Info,
+                            format!(
+                                "Slipstream: first UDP reply from {from} carried {len} bytes."
+                            ),
+                        );
+                    }
                     let payload = match self.role {
                         SocketRole::Client => decode_response(&buffer[..len]),
                         SocketRole::Server => {
@@ -2608,6 +2661,12 @@ fn transport_config(config: &SlipstreamConfig) -> Result<quinn::TransportConfig,
     // the usual 1200-byte Initial floor, so every QUIC datagram (including the
     // Initial) fits one Base32 DNS QNAME. The domain's QNAME budget is a hard
     // ceiling; a larger requested MTU would be rejected by the encoder.
+    // Android carrier stacks and the VpnService path reject oversized UDP
+    // datagrams and PMTU probes. Keep every QUIC packet at the IPv6 minimum
+    // and disable discovery so the handshake never waits on a lost probe.
+    #[cfg(target_os = "android")]
+    let mtu = 1200;
+    #[cfg(not(target_os = "android"))]
     let mtu = effective_mtu(config);
     transport.initial_mtu(mtu);
     transport.min_mtu(mtu);

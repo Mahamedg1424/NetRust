@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; six UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; Slipstream (DNS-framed QUIC + TLS) and Slipstream + SSH chaining are wired into the engine and covered by loopback tests; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; version `0.30.1` adds a shared About/Telegram card and SHA-256-verified Windows/Android auto-updates published by the tagged release workflow. |
-| Spec version | 0.16 |
-| Application version | 0.30.1 |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; seven UI pages with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; Slipstream (DNS-framed QUIC + TLS) and Slipstream + SSH chaining are wired into the engine and covered by loopback tests; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; version `0.31.0` adds a desktop Info page, serialized Android VPN restarts with listener address reuse, Android QUIC MTU/ECN hardening, and green/yellow update banners on both platforms. |
+| Spec version | 0.17 |
+| Application version | 0.31.0 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -324,6 +324,7 @@ netrust/                       Cargo workspace, resolver = "2"
 |               |-- routing.rs ordered routing rules, default strategy, presets
 |               |-- tools.rs   host checker, bulk link tester, SSH tunnel, TUN controls
 |               |-- settings.rs network, DNS, sudo, and app-behavior settings
+|               |-- info.rs    build identity, Telegram link, and update banners
 |               |-- tray.rs    system tray (ksni on Linux, tray-icon on Windows)
 |               `-- logs.rs    filterable, virtualized log viewer
 |-- android/                   native Android shell (Gradle Kotlin DSL)
@@ -482,7 +483,12 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   It also handles `ACTION_SYNC_LAN`: when the persisted LAN share switch, port, or
   credentials differ from the live session it stops the old engine and rebuilds the session so
   the mixed listener rebinds between `127.0.0.1` and `0.0.0.0:<lan_port>` without a manual
-  disconnect. `MainActivity` requests VPN consent, notification permission, and the
+  disconnect. Every start, stop, restart, LAN rebind, and reconnect transition is serialized
+  through one `vpnMutex`; a restart always awaits `engine.stopVpn()`,
+  `tunInterface?.close()`, and a 250 ms socket-release settle before calling
+  `Builder.establish()` and `engine.startVpnWithLan(...)`. A 15 s startup watchdog moves
+  the UI to `Disconnected` and logs the exact bind/proxy error instead of leaving it stuck on
+  `Connecting`. `MainActivity` requests VPN consent, notification permission, and the
   start/stop intents. The service applies `SettingsStore` (DNS pair, MTU, bypass apps,
   auto-reconnect, and the LAN fields, read at connect time) on start.
   It also owns the optional Shizuku hotspot bridge: `shizukuHotspot` is persisted in
@@ -520,8 +526,12 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   (`allowLan`, `lanPort` clamped to `1024..=65535`, `lanUsername`, `lanPassword`), and
   the Shizuku hotspot switch, plus an About & Updates card showing `NetRust`,
   `v` + `BuildConfig.VERSION_NAME`, the `@net_rust` Telegram link (opened through
-  an `ACTION_VIEW` intent), update status, and the APK actions. The card never
-  renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
+  an `ACTION_VIEW` intent), and the APK actions. Directly below **Check for Updates**, a
+  successful check paints a green banner (`#163828` background, `#4ADE80` border/text)
+  reading `You are on the latest version (v0.31.0)`, or an amber banner (`#3A2E12`,
+  `#FACC15`) reading `Update available: v<new_version> — Please update to the latest
+  release` with the changelog and **Update Now**; a failed check paints a red/amber error card
+  with the reason. The card never renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
   (not only through Save), so leaving Settings and returning rehydrates the persisted switch
   instead of the default OFF. While a tunnel is live, changes are debounced and sent as
   `ACTION_SYNC_LAN`, which rebuilds the session so the listener moves between
@@ -593,8 +603,8 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.30.1` (Android `versionCode = 3001`,
-`versionName = "0.30.1"`, with `buildConfig = true`) and expose only the project name
+Both applications report version `0.31.0` (Android `versionCode = 3100`,
+`versionName = "0.31.0"`, with `buildConfig = true`) and expose only the project name
 `NetRust`, that version, and the official Telegram channel
 `https://t.me/net_rust`. No repository URL is rendered in the desktop or
 Android UI, update dialog, error text, or user-visible log. The channel
@@ -787,7 +797,7 @@ before a window exists. No image file is read from disk at runtime.
 
 Navigation is a fixed 200 px left rail: the `NetRust` brand and `PRIVATE NETWORK` subtitle at the
 top (the brand mark is the embedded icon, uploaded once as an egui texture rather than drawn
-procedurally), six vertical entries (`Dashboard`, `Profiles`, `Routing`, `Tools`, `Logs`, `Settings`) with an accent
+procedurally), seven vertical entries (`Dashboard`, `Profiles`, `Routing`, `Tools`, `Logs`, `Settings`, `Info`) with an accent
 bar and tinted surface for the active page, and a compact two-row status card pinned to the
 bottom. Row one is the status dot plus the connection state (`Connected` / `Connecting` /
 `Disconnected`); row two is the active listener (`127.0.0.1:<local_socks_port>`, or
@@ -809,8 +819,13 @@ stuck on screen when the user clicks `X`. On Linux the close request therefore c
 and sends `ViewportCommand::Minimized(true)`; on Windows it sends
 `ViewportCommand::Visible(false)` to remove the window from the taskbar. Every restore path —
 the tray icon, **Show Window** in the tray menu, and the single-instance `SHOW_WINDOW` signal —
-sends `Visible(true)`, `Minimized(false)`, and `Focus` so the window is raised again in both
-behaviours.
+clears `hidden_in_tray` first, then sends `Visible(true)`, `Minimized(false)`, and `Focus`,
+and calls `request_repaint()` so the waking frame renders immediately instead of taking the
+hidden-in-tray early return. On Windows the handler also resolves the main window `HWND` from
+eframe's first frame and calls Win32 `ShowWindow(hwnd, SW_RESTORE)` plus
+`SetForegroundWindow(hwnd)` synchronously from the tray action. The raw Win32 calls wake the
+native window loop before the queued viewport commands are processed, which removes the
+multi-second delay a double-click on the tray icon used to show.
 
 Restoring a minimized window is best-effort on Wayland, where some compositors ignore
 `Minimized(false)`. The Linux path therefore re-sends that command sequence for a few frames after
@@ -825,13 +840,15 @@ handled. That wakes `eframe` even when the compositor throttled rendering for a 
 so `SHOW_WINDOW` is applied within one frame instead of waiting for the next incidental repaint.
 
 While `hidden_in_tray` is set the app builds no widgets, runs no animation, and schedules no
-foreground repaint. On the hide transition it releases every cached egui image
-(`forget_all_images`), drops the cached brand texture handle, shrinks the log ring, search
-boxes, traffic chart, and bulk-tester buffers with `shrink_to_fit()`, and calls
-`trim_process_working_set()` immediately. A single timer then re-trims the process working set
-every 30 s; tray actions and the single-instance signal still wake the UI because they call
-`request_repaint()` from their own threads. Restoring the window clears the flag, resumes the
-normal repaint cadence, and lazily reloads the brand texture and page images on the next frame.
+foreground repaint. On the hide transition it keeps the egui GPU image cache and the cached
+brand texture resident, so restoring never re-decodes the embedded icon or re-uploads a
+texture; `forget_all_images` and the former `drop_brand_texture` call are deliberately gone.
+It shrinks the log ring, search boxes, traffic chart, and bulk-tester buffers with
+`shrink_to_fit()`, and calls `trim_process_working_set()` immediately. A single timer then
+re-trims the process working set every 30 s; tray actions and the single-instance signal still
+wake the UI because they call `request_repaint()` from their own threads. Restoring the window
+clears the flag, resumes the normal repaint cadence, and paints with the already-resident
+textures.
 
 `crates/netrust-desktop/src/memory.rs` implements `trim_process_working_set()` with direct
 `extern "system"` bindings and no new dependency. On Windows it calls
@@ -1040,7 +1057,18 @@ after disconnect.
      `1024..=65535`, default `10808`), the `Bypass LAN ranges` switch (`bypass_lan`), the
      `Block IPv6 leaks in TUN mode` switch (`block_ipv6_in_tun`), and the
      `Block QUIC (UDP 443) over TCP tunnels` switch (`block_quic_udp`, default on).
-  2. **LAN & Hotspot Sharing:** the `Allow LAN / Hotspot connections (0.0.0.0)` switch
+  2. **DNS Configuration:** the TUN primary and secondary upstream resolvers (`primary_dns` /
+     `secondary_dns`, validated IPv4 or IPv6, defaults `1.1.1.1` / `1.0.0.1`) with Cloudflare
+     (`1.1.1.1` / `1.0.0.1`), Google (`8.8.8.8` / `8.8.4.4`), Quad9 (`9.9.9.9` /
+     `149.112.112.112`), AdGuard (`94.140.14.14` / `94.140.15.15`), and Gcore
+     (`95.85.95.85` / `2.56.220.2`) preset pairs. The primary and secondary fields are 164 px
+     wide so every IPv4 preset, including `95.85.95.85` and `149.112.112.112`, stays fully
+     visible. The OS
+     resolver is pointed at the intercepted `198.18.0.1`; intercepted queries are forwarded to
+     the primary over DNS-over-TCP through the tunnel, and retried against the secondary when the
+     primary connection or exchange fails. This card renders above LAN sharing: the resolvers
+     apply to every TUN session, while LAN sharing only changes who may reach the listener.
+  3. **LAN & Hotspot Sharing:** the `Allow LAN / Hotspot connections (0.0.0.0)` switch
      (`allow_lan`), the `lan_port` input (`1024..=65535`, default `10808`), optional
      username/password fields applied as SOCKS5 RFC 1929 and HTTP Basic auth to non-loopback
      clients, and the detected non-loopback IPv4 addresses with a `Copy` button and a
@@ -1051,16 +1079,6 @@ after disconnect.
      (`192.168.43.*`, `192.168.137.*`) and private ranges first. The setup note reads: *On
      another device connected to the same Wi-Fi network or hotspot, set Manual Proxy (HTTP or
      SOCKS5) to the IP and Port above. No Administrator rights required.*
-  3. **DNS Configuration:** the TUN primary and secondary upstream resolvers (`primary_dns` /
-     `secondary_dns`, validated IPv4 or IPv6, defaults `1.1.1.1` / `1.0.0.1`) with Cloudflare
-     (`1.1.1.1` / `1.0.0.1`), Google (`8.8.8.8` / `8.8.4.4`), Quad9 (`9.9.9.9` /
-     `149.112.112.112`), AdGuard (`94.140.14.14` / `94.140.15.15`), and Gcore
-     (`95.85.95.85` / `2.56.220.2`) preset pairs. The primary and secondary fields are 164 px
-     wide so every IPv4 preset, including `95.85.95.85` and `149.112.112.112`, stays fully
-     visible. The OS
-     resolver is pointed at the intercepted `198.18.0.1`; intercepted queries are forwarded to
-     the primary over DNS-over-TCP through the tunnel, and retried against the secondary when the
-     primary connection or exchange fails.
   4. **TUN Privileges (platform-specific):** on Linux, a save-password toggle, a masked password
      field, Save, Clear Saved Password, a `Saved` / `Not saved` badge, and the stdin-only security
      guidance; Save is disabled until the field holds a usable password and Clear is disabled
@@ -1079,11 +1097,20 @@ after disconnect.
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
-  7. **About & Updates:** the project name `NetRust`, `Version v0.30.1` from
-     `env!("CARGO_PKG_VERSION")`, the Telegram link `@net_rust`, update status, release
+  7. **About & Updates:** the project name `NetRust`, `Version v0.31.0` from
+     `env!("CARGO_PKG_VERSION")`, the Telegram link `https://t.me/net_rust`, update status, release
      notes, download progress, and `Check for Updates` / `Update Now` /
-     `Restart & Install` actions. No GitHub or repository URL is rendered anywhere in
-     this card.
+     `Restart & Install` actions. A successful check paints a green
+     `You are on the latest version (v0.31.0)` banner; a newer release paints an amber
+     `Update available: v<version> — Please update to the latest release` banner with the
+     changelog and `Update Now`; a failed check paints a red error card with the reason.
+     No GitHub or repository URL is rendered anywhere in this card.
+- The sidebar lists seven pages in this order: Home, Profiles, Routing, Tools, Logs, Settings,
+  Info. **Info** sits directly below Settings with the info glyph and renders the project name
+  `NetRust`, `v0.31.0` from `env!("CARGO_PKG_VERSION")`, the
+  `https://t.me/net_rust` Telegram link, and the same green/yellow/red update banners and
+  `Check for Updates` / `Update Now` / `Restart & Install` controls as the Settings card.
+  No GitHub or repository URL appears on this page or anywhere in the UI.
 - The sudo password is persisted only in `settings.json` and never logged. It is a Linux-only
   secret: the Windows build never writes one, and its startup log never mentions sudo.
 - Turning the toggle off or clearing the saved password removes the secret from memory and disk.
@@ -1114,7 +1141,9 @@ of trapping the UI.
 - Menu actions: **Show Window**, **Connect** / **Disconnect**, **Switch Mode (Proxy / TUN)**,
   and **Quit**. Quit stops an active route, restores the desktop proxy, and exits with status 0.
 - Activating the icon (left click) shows and focuses the window, exactly like the single-instance
-  `SHOW_WINDOW` signal.
+  `SHOW_WINDOW` signal. Windows additionally calls `ShowWindow(hwnd, SW_RESTORE)` and
+  `SetForegroundWindow(hwnd)` from the tray action, using the `HWND` captured from eframe's
+  first frame, so the native window loop wakes before egui drains its viewport commands.
 
 ### 5.8 Interaction rules
 
@@ -1200,6 +1229,12 @@ It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hot
 - Auto-detect SOCKS5 and HTTP CONNECT on one port, default `127.0.0.1:10808`; with LAN sharing
   on, the same port is bound on every interface (default `0.0.0.0:10808`). Both binds are
   ordinary unprivileged TCP sockets: no raw sockets, `iptables`, root, or Administrator.
+- The listener is created with `socket2` and `set_reuse_address(true)` runs **before**
+  `bind()`, on both the loopback and `0.0.0.0` binds. A rapid Android LAN-sharing restart can
+  leave the old listener in `TIME_WAIT` on the same port; without `SO_REUSEADDR` the
+  replacement fails with `EADDRINUSE` and the UI never leaves `Connecting`. Bind, listen,
+  and registration errors keep the exact `cannot bind <addr>:<port>: <error>` text so the
+  failure is visible in Android Logs.
 - SOCKS5: CONNECT and UDP ASSOCIATE with no-auth by default; BIND returns a clear
   unsupported-command error. When `allow_lan` and both LAN credentials are set, a
   non-loopback client must complete RFC 1929 username/password auth; loopback clients keep
@@ -1375,7 +1410,7 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
   priority over droppable logs and traffic samples when the queue is under pressure.
 - Start order: validate profile -> build connector -> bind `127.0.0.1:<local_socks_port>` or
   `0.0.0.0:<lan_port>` when LAN sharing is enabled
-  (default `10808`) -> run a real handshake probe to the profile's own `address:port` endpoint
+  (default `10808`, with `SO_REUSEADDR` set before `bind`) -> run a real handshake probe to the profile's own `address:port` endpoint
   -> spawn the ingress listener -> publish `Connected`. The probe reuses the configured endpoint so no unrelated third-party host
   is contacted; a failed or timed-out probe is logged as a warning with the listener still
   starting, because the probe is advisory and real failures surface on the first proxied
@@ -1490,6 +1525,10 @@ A password is never passed in argv or written to a log.
   installed (the server `/32` bypass pins it to the physical gateway).
 - tun2proxy forwards non-DNS UDP (QUIC/HTTP3, WebRTC, games) through a SOCKS5 UDP ASSOCIATE per
   flow, with a 120 s idle timeout. The local relay counts only payload bytes in both directions.
+- tun2proxy always dials `socks5://127.0.0.1:<socks_port>`, even when the mixed listener is
+  bound to `0.0.0.0:<lan_port>` with `lanUsername`/`lanPassword` enabled. Loopback clients
+  are exempt from LAN authentication, so the bridge never needs the LAN credentials and can
+  never be blocked by them.
 - Intercept DNS instead of faking it. tun2proxy runs with `ArgDns::OverTcp`, so every UDP
   port-53 packet that reaches the TUN becomes one DNS-over-TCP stream to `198.18.0.1:53` - the
   virtual address that stays outside the `/32` TUN address and outside the on-link subnet, so the
@@ -1728,12 +1767,19 @@ through the active VPN without root:
   `TransportConfig::enable_segmentation_offload`. Android always forces
   `enable_segmentation_offload(false)` regardless of the profile flag: carrier kernels commonly
   drop `sendmsg` batches carrying `UDP_SEGMENT`, and this custom `AsyncUdpSocket` maps one
-  `Transmit` to one DNS query, so a GSO batch could never be decoded. The socket is protected
-  with `VpnService.protect` immediately after `bind`, before the first QUIC packet, on both
-  the VPN-start and latency-probe paths (the FFI installs one process-wide protector at engine
-  construction). Handshake-phase diagnostics - bind address and target count, protect status,
-  first DNS query/reply, QNAME-budget drops, and handshake timeout/failure - are written to the
-  engine log as `SLIPSTREAM` entries; endpoints, tokens, and credentials are never logged. The
+  `Transmit` to one DNS query, so a GSO batch could never be decoded. Android also pins
+  `initial_mtu(1200)` and `min_mtu(1200)` and sets `mtu_discovery_config(None)`, so the
+  handshake never depends on a Path-MTU probe that the carrier silently drops. `DnsQuicSocket`
+  discards quinn's ECN hint and the driver sends every DNS-encoded datagram with a plain
+  `send_to`; Android rejects `sendmsg` control headers such as `IP_TOS`/`IPV6_TCLASS`.
+  The socket is protected with `VpnService.protect` immediately after `bind`, before the
+  first QUIC packet, on both the VPN-start and latency-probe paths (the FFI installs one
+  process-wide protector at engine construction). The handler logs the exact descriptor and
+  boolean result of that protect call, the first DNS-encoded QUIC send result (including the
+  resolver target), the first inbound UDP reply's byte count, and the first send/receive error.
+  Bind address and target count, QNAME-budget drops, and handshake timeout/failure are written
+  to the engine log as `SLIPSTREAM` entries; endpoints, tokens, and credentials are never
+  logged. The
   connection is pooled per profile; each
   proxied TCP target opens one bidirectional stream and runs the RFC 1928/1929 SOCKS5 handshake
   inside it when the profile carries a `socks_user`, matching the upstream server's expectation
@@ -1905,7 +1951,7 @@ through the active VPN without root:
   `x86_64-w64-mingw32-objdump -p target/x86_64-pc-windows-gnu/release/netrust.exe` imports
   `libcrypto-3-x64.dll` and `libstdc++-6.dll` (which in turn imports `libgcc_s_seh-1.dll` and
   `libwinpthread-1.dll`). All four DLLs plus `wintun.dll`, `netrust.exe`, and `SPEC.md` are in
-  `dist/netrust-0.30.1-windows-x86_64.zip`; `libssl-3-x64.dll` is bundled as well. The Windows
+  `dist/netrust-0.31.0-windows-x86_64.zip`; `libssl-3-x64.dll` is bundled as well. The Windows
   auto-build path was exercised from an empty `vendor/slipstream-rust/.picoquic-build-win64`, so
   `slipstream-ffi` builds picoquic through the MinGW toolchain on demand.
 - **Still unvalidated:** no slipstream server was reachable from this host, so the engines are
@@ -2113,7 +2159,7 @@ cargo test -p netrust-ffi
 
 The binary is `target/debug/netrust` or `target/release/netrust` (`netrust.exe` under the target
 triple directory on Windows). Windows release packaging copies
-`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.30.1-windows-x86_64/`
+`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.31.0-windows-x86_64/`
 next to `wintun.dll`, the MinGW/OpenSSL runtime DLLs, and `SPEC.md`, then zips that directory.
 
 ### 11.3 CI gates
@@ -2210,7 +2256,9 @@ The current dependency set is deliberate:
   format is decoded by netrust.
 - `ksni` on Linux for a StatusNotifierItem tray over D-Bus, and `tray-icon` on Windows for the
   Win32 notification area. Both are platform-target dependencies; Linux builds never compile
-  `tray-icon` and Windows builds never compile `ksni`.
+  `tray-icon` and Windows builds never compile `ksni`. `raw-window-handle` 0.6 is a
+  Windows-only direct dependency used to read eframe's main-window `HWND`; it already arrives
+  through `eframe`/`winit`, so no new package enters `Cargo.lock`.
 - `quinn` (`runtime-tokio`, `rustls-ring`), `rustls` (0.23 with the `ring` provider only),
   `rustls-native-certs`, and `sha2` for the Slipstream fallback that targets outside Linux and
   Windows run in-process. rustls deliberately reuses the ring backend `russh` already uses, so the

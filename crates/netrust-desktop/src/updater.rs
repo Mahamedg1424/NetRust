@@ -18,8 +18,8 @@ use eframe::egui::{
 
 use crate::models::{AppState, LogLevel, ToastKind};
 use crate::ui::{
-    ACCENT_BRIGHT, AMBER, BORDER, CARD, CARD_PADDING, CARD_RADIUS, GLOBE, GREEN, MUTED, RED, TEXT,
-    chip, field_label, primary_button, secondary_button,
+    ACCENT_BRIGHT, AMBER, BORDER, CARD, CARD_PADDING, CARD_RADIUS, GLOBE, MUTED, TEXT, chip,
+    field_label, primary_button, secondary_button,
 };
 use netrust_core::updater::{self, UpdateCheck};
 
@@ -428,30 +428,68 @@ pub fn show_banner(ui: &mut Ui, update: &mut UpdateUi) {
     ui.add_space(10.0);
 }
 
-/// Update card content shared by the Settings page and the modal.
+/// Update status banner colors, shared with the Android card's palette.
+const UPDATE_GREEN_BG: Color32 = Color32::from_rgb(0x16, 0x38, 0x28);
+const UPDATE_GREEN_FG: Color32 = Color32::from_rgb(0x4A, 0xDE, 0x80);
+const UPDATE_AMBER_BG: Color32 = Color32::from_rgb(0x3A, 0x2E, 0x12);
+const UPDATE_AMBER_FG: Color32 = Color32::from_rgb(0xFA, 0xCC, 0x15);
+const UPDATE_RED_BG: Color32 = Color32::from_rgb(0x3A, 0x14, 0x14);
+const UPDATE_RED_FG: Color32 = Color32::from_rgb(0xFC, 0xA5, 0xA5);
+
+/// One colored status card with a bold title and optional body content.
+fn status_banner(
+    ui: &mut Ui,
+    background: Color32,
+    accent: Color32,
+    title: &str,
+    body: impl FnOnce(&mut Ui),
+) {
+    Frame::new()
+        .fill(background)
+        .stroke(Stroke::new(1.0, accent))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .inner_margin(Margin::symmetric(CARD_PADDING, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new(title).size(12.0).strong().color(accent));
+            body(ui);
+        });
+}
+
+/// Update card content shared by Settings, Info, and the modal.
 pub fn show_update_status(ui: &mut Ui, update: &mut UpdateUi) {
     if let Some(check) = update.available.as_ref() {
-        ui.label(
-            RichText::new(format!("Version {} is available", check.latest_version))
-                .size(13.0)
-                .strong()
-                .color(TEXT),
+        status_banner(
+            ui,
+            UPDATE_AMBER_BG,
+            UPDATE_AMBER_FG,
+            &format!(
+                "Update available: v{} — Please update to the latest release",
+                check.latest_version
+            ),
+            |ui| {
+                if !check.changelog.is_empty() {
+                    ui.label(
+                        RichText::new(check.changelog.as_str())
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                }
+                if check.mandatory {
+                    chip(ui, "REQUIRED", AMBER);
+                }
+            },
         );
-        if !check.changelog.is_empty() {
-            ui.label(
-                RichText::new(check.changelog.as_str())
-                    .size(11.0)
-                    .color(MUTED),
-            );
-        }
-        if check.mandatory {
-            chip(ui, "REQUIRED", AMBER);
-        }
     } else if update.up_to_date {
-        ui.label(
-            RichText::new("You are using the latest version.")
-                .size(11.0)
-                .color(GREEN),
+        status_banner(
+            ui,
+            UPDATE_GREEN_BG,
+            UPDATE_GREEN_FG,
+            &format!(
+                "You are on the latest version (v{})",
+                env!("CARGO_PKG_VERSION")
+            ),
+            |_| {},
         );
     } else if update.checking {
         ui.label(
@@ -488,10 +526,6 @@ pub fn show_update_status(ui: &mut Ui, update: &mut UpdateUi) {
         );
     }
 
-    if let Some(error) = update.error.as_ref() {
-        ui.label(RichText::new(error.as_str()).size(11.0).color(RED));
-    }
-
     ui.horizontal(|ui| {
         let check_label = if update.checking {
             "Checking..."
@@ -516,6 +550,22 @@ pub fn show_update_status(ui: &mut Ui, update: &mut UpdateUi) {
             update.install_requested = true;
         }
     });
+
+    if let Some(error) = update.error.as_ref() {
+        status_banner(
+            ui,
+            UPDATE_RED_BG,
+            UPDATE_RED_FG,
+            "Update check failed",
+            |ui| {
+                ui.label(
+                    RichText::new(error.as_str())
+                        .size(11.0)
+                        .color(UPDATE_RED_FG),
+                );
+            },
+        );
+    }
 }
 
 /// Centered update dialog with release notes and a single install action.
@@ -586,7 +636,7 @@ pub fn about_card(ui: &mut Ui, update: &mut UpdateUi) {
             field_label(ui, "TELEGRAM CHANNEL");
             ui.add_space(6.0);
             let _ = ui
-                .hyperlink_to("@net_rust", updater::TELEGRAM_CHANNEL_URL)
+                .hyperlink_to(updater::TELEGRAM_CHANNEL_URL, updater::TELEGRAM_CHANNEL_URL)
                 .on_hover_text("Open the official NetRust Telegram channel");
         });
         ui.add_space(10.0);

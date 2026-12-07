@@ -61,16 +61,18 @@ pub enum Page {
     Tools,
     Logs,
     Settings,
+    Info,
 }
 
 impl Page {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Home,
         Self::Profiles,
         Self::Routing,
         Self::Tools,
         Self::Logs,
         Self::Settings,
+        Self::Info,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -81,6 +83,7 @@ impl Page {
             Self::Tools => "Tools",
             Self::Logs => "Logs",
             Self::Settings => "Settings",
+            Self::Info => "Info",
         }
     }
 }
@@ -4986,8 +4989,10 @@ mod tests {
         };
         assert_eq!(position(Page::Routing), position(Page::Profiles) + 1);
         assert_eq!(position(Page::Tools), position(Page::Routing) + 1);
+        assert_eq!(position(Page::Info), position(Page::Settings) + 1);
         assert_eq!(Page::Routing.label(), "Routing");
-        assert_eq!(Page::ALL.len(), 6);
+        assert_eq!(Page::Info.label(), "Info");
+        assert_eq!(Page::ALL.len(), 7);
     }
 
     #[test]

@@ -3,6 +3,7 @@ package com.netrust.app.ui
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -47,6 +48,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -790,29 +792,6 @@ fun SettingsScreen() {
                     fontSize = 11.sp,
                     color = NetRustMuted,
                 )
-                if (updateState.available) {
-                    Text(
-                        "Version " + updateState.latestVersion + " is available",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = NetRustBlue,
-                    )
-                    if (updateState.changelog.isNotEmpty()) {
-                        Text(updateState.changelog, fontSize = 11.sp, color = NetRustMuted)
-                    }
-                }
-                updateState.progress?.let { percent ->
-                    LinearProgressIndicator(
-                        progress = { percent / 100f },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(6.dp),
-                    )
-                    Text("Downloading update: $percent%", fontSize = 11.sp, color = NetRustBlue)
-                }
-                updateState.error?.let { updateError ->
-                    Text(updateError, fontSize = 11.sp, color = NetRustOrange)
-                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = { scope.launch { UpdateManager.check(context) } },
@@ -820,22 +799,65 @@ fun SettingsScreen() {
                     ) {
                         Text(if (updateState.checking) "Checking..." else "Check for Updates")
                     }
-                    if (updateState.available && updateState.progress == null) {
-                        val ready = updateState.readyPath
-                        Button(
-                            onClick = {
-                                if (ready != null) {
-                                    UpdateManager.install(context, java.io.File(ready))
-                                } else {
-                                    scope.launch { UpdateManager.download(context) }
-                                }
-                            },
-                            colors = androidx.compose.material3.ButtonDefaults.buttonColors(
-                                containerColor = NetRustBlue,
-                            ),
-                        ) {
-                            Text(if (ready != null) "Install" else "Update Now")
+                }
+                if (updateState.checked && !updateState.available) {
+                    UpdateStatusBanner(
+                        background = Color(0xFF163828),
+                        accent = Color(0xFF4ADE80),
+                        title = "You are on the latest version (v" +
+                            BuildConfig.VERSION_NAME + ")",
+                    )
+                }
+                if (updateState.available) {
+                    UpdateStatusBanner(
+                        background = Color(0xFF3A2E12),
+                        accent = Color(0xFFFACC15),
+                        title = "Update available: v" + updateState.latestVersion +
+                            " — Please update to the latest release",
+                    ) {
+                        if (updateState.changelog.isNotEmpty()) {
+                            Text(updateState.changelog, fontSize = 11.sp, color = NetRustMuted)
                         }
+                        updateState.progress?.let { percent ->
+                            LinearProgressIndicator(
+                                progress = { percent / 100f },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp),
+                            )
+                            Text(
+                                "Downloading update: $percent%",
+                                fontSize = 11.sp,
+                                color = Color(0xFFFACC15),
+                            )
+                        }
+                        if (updateState.progress == null) {
+                            val ready = updateState.readyPath
+                            Button(
+                                onClick = {
+                                    if (ready != null) {
+                                        UpdateManager.install(context, java.io.File(ready))
+                                    } else {
+                                        scope.launch { UpdateManager.download(context) }
+                                    }
+                                },
+                                colors = androidx.compose.material3.ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xFFFACC15),
+                                    contentColor = Color(0xFF1B1608),
+                                ),
+                            ) {
+                                Text(if (ready != null) "Install" else "Update Now")
+                            }
+                        }
+                    }
+                }
+                updateState.error?.let { updateError ->
+                    UpdateStatusBanner(
+                        background = Color(0xFF3A1414),
+                        accent = Color(0xFFFCA5A5),
+                        title = "Update check failed",
+                    ) {
+                        Text(updateError, fontSize = 11.sp, color = Color(0xFFFCA5A5))
                     }
                 }
             }
@@ -853,6 +875,34 @@ fun SettingsScreen() {
                 message = "Bypass list updated; save to persist it."
             },
         )
+    }
+}
+
+@Composable
+private fun UpdateStatusBanner(
+    background: Color,
+    accent: Color,
+    title: String,
+    content: @Composable () -> Unit = {},
+) {
+    Surface(
+        color = background,
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, accent),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                title,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = accent,
+            )
+            content()
+        }
     }
 }
 

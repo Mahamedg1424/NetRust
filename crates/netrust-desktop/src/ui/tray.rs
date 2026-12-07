@@ -304,6 +304,36 @@ fn mode_entry(mode: &str, active: &str) -> String {
     }
 }
 
+/// Restore and foreground the main window through Win32.
+///
+/// Called synchronously from the tray action so the window appears even while
+/// eframe is still draining its viewport command queue. Without a resolved
+/// handle the egui viewport commands remain the only restore path.
+#[cfg(windows)]
+pub fn restore_native_window(hwnd: Option<isize>) {
+    use core::ffi::c_void;
+
+    // Win32 constants: restore the window to its normal size and raise it.
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn ShowWindow(window: *mut c_void, command: i32) -> i32;
+        fn SetForegroundWindow(window: *mut c_void) -> i32;
+    }
+
+    let Some(hwnd) = hwnd else {
+        return;
+    };
+    let window = hwnd as *mut c_void;
+    // SAFETY: the handle was captured from the live eframe window and the app
+    // calls this on the UI thread, so the window outlives the call.
+    unsafe {
+        ShowWindow(window, SW_RESTORE);
+        SetForegroundWindow(window);
+    }
+}
+
 #[cfg(windows)]
 struct WindowsTray {
     icon: tray_icon::TrayIcon,

@@ -11,7 +11,7 @@ name = "netrust"
 path = "src/main.rs"
 
 [dependencies]
-netrust-core = { path = "../netrust-core", version = "0.30.1" }
+netrust-core = { path = "../netrust-core", version = "0.31.0" }
 base64 = { workspace = true }
 serde_json = { workspace = true }
 # Matrix-only QR encoder for the profile export modal: the matrix is painted
@@ -43,6 +43,9 @@ ksni = { version = "0.2", default-features = false }
 [target.'cfg(windows)'.dependencies]
 # Native Win32 notification-area icon.
 tray-icon = "0.19"
+# Resolve the main window HWND from eframe's frame so the tray handler can
+# call ShowWindow/SetForegroundWindow synchronously.
+raw-window-handle = "0.6"
 
 [build-dependencies]
 # Build-time PNG decode and resize to generate the multi-size Windows .ico.

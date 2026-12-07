@@ -1665,9 +1665,7 @@ async fn prepare_route(
     } else {
         Ipv4Addr::LOCALHOST
     };
-    let listener = tokio::net::TcpListener::bind((bind_address, local_port))
-        .await
-        .map_err(|error| format!("cannot bind {bind_address}:{local_port}: {error}"))?;
+    let listener = bind_mixed_listener(bind_address, local_port)?;
     if network.allow_lan {
         let addresses = crate::core::lan::detect_lan_ipv4_addresses();
         let hint = addresses
@@ -1838,6 +1836,42 @@ async fn prepare_route(
         tun,
         tun_failure,
     })
+}
+
+/// Bind the mixed SOCKS5/HTTP listener with address reuse enabled.
+///
+/// A rapid Android LAN-sharing restart stops the old engine and immediately
+/// starts a replacement. The old listener can still be in TIME_WAIT on the
+/// same port, so SO_REUSEADDR must be set before bind; otherwise the
+/// replacement fails with EADDRINUSE and the UI stays on "Connecting".
+fn bind_mixed_listener(
+    bind_address: Ipv4Addr,
+    local_port: u16,
+) -> Result<tokio::net::TcpListener, String> {
+    let address = std::net::SocketAddr::from((bind_address, local_port));
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .map_err(|error| {
+        format!("cannot create the listener socket for {bind_address}:{local_port}: {error}")
+    })?;
+    socket.set_reuse_address(true).map_err(|error| {
+        format!("cannot enable address reuse on {bind_address}:{local_port}: {error}")
+    })?;
+    socket.set_nonblocking(true).map_err(|error| {
+        format!("cannot make {bind_address}:{local_port} non-blocking: {error}")
+    })?;
+    socket
+        .bind(&address.into())
+        .map_err(|error| format!("cannot bind {bind_address}:{local_port}: {error}"))?;
+    socket
+        .listen(1024)
+        .map_err(|error| format!("cannot listen on {bind_address}:{local_port}: {error}"))?;
+    let listener: std::net::TcpListener = socket.into();
+    tokio::net::TcpListener::from_std(listener)
+        .map_err(|error| format!("cannot register {bind_address}:{local_port}: {error}"))
 }
 
 fn log(events: &EventSender, level: LogLevel, target: &'static str, message: impl Into<String>) {

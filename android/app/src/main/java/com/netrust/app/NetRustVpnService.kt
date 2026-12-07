@@ -77,6 +77,12 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
          */
         private const val STOP_TIMEOUT_MS = 4_000L
 
+        /** Hard bound for one engine/TUN startup before reporting a clean failure. */
+        private const val START_TIMEOUT_MS = 15_000L
+
+        /** Let the old listener/TUN sockets leave TIME_WAIT before rebinding. */
+        private const val SOCKET_SETTLE_MS = 250L
+
         /**
          * IPv4 route complement used on Android 12 and older while LAN
          * sharing is on. Those releases cannot exclude a route from `0.0.0.0/0`,
@@ -167,6 +173,13 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
     /** Serializes engine start/stop calls so a stop cannot race a fresh start. */
     private val engineMutex = Mutex()
+
+    /**
+     * Serializes whole VPN transitions. A restart queues behind the previous
+     * stop, closes the old TUN, settles the sockets for 250 ms, and only then
+     * establishes the replacement interface and starts the engine.
+     */
+    private val vpnMutex = Mutex()
 
     /**
      * Serializes every start/stop state transition. The lock orders the
@@ -372,178 +385,216 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         connectJob?.cancel()
         fatalError = false
         connectJob = scope.launch {
-            autoReconnect = settings.autoReconnect
-            val builder = this@NetRustVpnService.Builder()
-                .setSession("NetRust")
-                .setMtu(settings.mtu)
-                .addAddress("10.0.0.2", 32)
-                .addDnsServer(settings.primaryDns)
-                .addDnsServer(settings.secondaryDns)
-                .addDisallowedApplication(packageName)
-            // Keep private LAN/hotspot destinations on the physical interface
-            // while LAN sharing is on so client devices reach the listener.
-            // Android 13 added excludeRoute; older releases advertise the
-            // public-address complement instead of a blanket 0.0.0.0/0 route.
-            if (settings.allowLan && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-                PUBLIC_IPV4_ROUTES.forEach { (host, bits) -> builder.addRoute(host, bits) }
-            } else {
-                builder.addRoute("0.0.0.0", 0)
-            }
-            // Bypass the configured apps; uninstalled entries are harmless.
-            settings.bypassPackages.forEach { pkg ->
-                runCatching { builder.addDisallowedApplication(pkg) }
-            }
-            // A has-IPv6-address route carries v6; a bare ::/0 route blackholes
-            // it so a dual-stack app cannot leak around the tunnel.
-            if (!ipv6LeakBlock) {
-                builder.addAddress("fd00::2", 64)
-            }
-            builder.addRoute("::", 0)
-            // Android 13+ can keep the whole default route and carve out the
-            // private ranges explicitly.
-            if (settings.allowLan && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                listOf("10.0.0.0" to 8, "172.16.0.0" to 12, "192.168.0.0" to 16).forEach { (host, bits) ->
-                    runCatching {
-                        builder.excludeRoute(IpPrefix(InetAddress.getByName(host), bits))
-                    }
+            vpnMutex.withLock {
+                autoReconnect = settings.autoReconnect
+                if (stopping || token != generation.get()) return@launch
+                // A restart must fully release the previous listener and TUN before
+                // Android lets the replacement bind the same port. The engine stop
+                // is signalled first so a dial that is still in flight aborts.
+                val hadPreviousSession = synchronized(lifecycleLock) {
+                    engineStarted || tunInterface != null
                 }
-            }
-
-            val descriptor = establishSingleFlight(builder, token) ?: run {
-                // A stop/replacement won the race: its path owns the UI and
-                // teardown, so do not report a spurious establish failure.
-                if (stopping || token != generation.get() || !isActive) return@launch
-                fail("Android refused to establish the VPN interface.", token)
-                return@launch
-            }
-
-            val engine = try {
-                EngineHolder.engine()
-            } catch (error: Throwable) {
-                closeTrackedTun(descriptor)
-                fail(describeThrowable(error), token)
-                return@launch
-            }
-
-            var descriptorDetached = false
-            var descriptorClosed = false
-            var startedHere = false
-            try {
-                engineMutex.withLock {
-                    // A stop or newer start may have landed while the interface
-                    // was prepared. The descriptor is still ours until detach.
-                    if (!isActive || stopping || token != generation.get()) {
-                        closeTrackedTun(descriptor)
-                        descriptorClosed = true
-                        return@launch
+                if (hadPreviousSession) {
+                    NetRustState.log(
+                        "info",
+                        "VPN",
+                        "Releasing the previous tunnel and listener before rebinding.",
+                    )
+                    if (token == generation.get()) {
+                        runCatching { EngineHolder.active()?.stopVpn() }
                     }
-                    // Release any session left behind by a replaced profile/policy.
-                    if (engineStarted) {
-                        stopEngine()
+                    engineMutex.withLock {
+                        if (token == generation.get()) stopEngine()
                     }
-                    val fd = try {
-                        descriptor.detachFd()
-                    } catch (error: Exception) {
-                        // A stop closed the descriptor between the generation
-                        // check and detach; that path owns teardown now.
-                        closeTrackedTun(descriptor)
-                        descriptorClosed = true
-                        return@launch
-                    }
-                    descriptorDetached = true
-                    // Kotlin no longer owns this descriptor: Rust wrapped the fd
-                    // immediately and closes it on every start/stop path.
-                    synchronized(lifecycleLock) {
-                        if (tunInterface === descriptor) {
-                            tunInterface = null
-                            tunGeneration = -1L
+                    closeTunInterface()
+                    delay(SOCKET_SETTLE_MS)
+                }
+                if (stopping || token != generation.get()) return@launch
+                val builder = this@NetRustVpnService.Builder()
+                    .setSession("NetRust")
+                    .setMtu(settings.mtu)
+                    .addAddress("10.0.0.2", 32)
+                    .addDnsServer(settings.primaryDns)
+                    .addDnsServer(settings.secondaryDns)
+                    .addDisallowedApplication(packageName)
+                // Keep private LAN/hotspot destinations on the physical interface
+                // while LAN sharing is on so client devices reach the listener.
+                // Android 13 added excludeRoute; older releases advertise the
+                // public-address complement instead of a blanket 0.0.0.0/0 route.
+                if (settings.allowLan && Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                    PUBLIC_IPV4_ROUTES.forEach { (host, bits) -> builder.addRoute(host, bits) }
+                } else {
+                    builder.addRoute("0.0.0.0", 0)
+                }
+                // Bypass the configured apps; uninstalled entries are harmless.
+                settings.bypassPackages.forEach { pkg ->
+                    runCatching { builder.addDisallowedApplication(pkg) }
+                }
+                // A has-IPv6-address route carries v6; a bare ::/0 route blackholes
+                // it so a dual-stack app cannot leak around the tunnel.
+                if (!ipv6LeakBlock) {
+                    builder.addAddress("fd00::2", 64)
+                }
+                builder.addRoute("::", 0)
+                // Android 13+ can keep the whole default route and carve out the
+                // private ranges explicitly.
+                if (settings.allowLan && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    listOf("10.0.0.0" to 8, "172.16.0.0" to 12, "192.168.0.0" to 16).forEach { (host, bits) ->
+                        runCatching {
+                            builder.excludeRoute(IpPrefix(InetAddress.getByName(host), bits))
                         }
-                    }
-                    try {
-                        engine.startVpnWithLan(
-                            profileJson,
-                            routingJson,
-                            fd,
-                            settings.primaryDns,
-                            settings.secondaryDns,
-                            settings.mtu.toUShort(),
-                            ipv6LeakBlock,
-                            blockQuicUdp,
-                            settings.allowLan,
-                            settings.lanPort.coerceIn(
-                                SettingsStore.MIN_LAN_PORT,
-                                SettingsStore.MAX_LAN_PORT,
-                            ).toUShort(),
-                            settings.lanUsername,
-                            settings.lanPassword,
-                        )
-                        startedHere = true
-                        engineStarted = true
-                    } catch (error: FfiException) {
-                        // A stop that landed during the dial shows up as a
-                        // cancellation; the stop path already owns the UI.
-                        if (token != generation.get()) return@launch
-                        fail(error.message ?: "The engine could not start the tunnel.", token)
-                        return@launch
-                    } catch (error: Throwable) {
-                        if (token != generation.get()) return@launch
-                        fail(describeThrowable(error), token)
-                        return@launch
                     }
                 }
 
-                // A stop or a newer start may have landed while the engine was
-                // starting; so may a stop that set `stopping` without a job
-                // cancellation being observed yet. Never publish "connected"
-                // for a session that is already being torn down.
-                if (!isActive || stopping || token != generation.get()) {
-                    // The coroutine is cancelled here, so a plain suspension
-                    // would throw before cleanup runs; NonCancellable keeps the
-                    // engine teardown reachable.
-                    withContext(NonCancellable) {
-                        engineMutex.withLock {
-                            if (startedHere && (token == generation.get() || stopping)) {
-                                stopEngine()
-                            }
-                        }
-                    }
+                val descriptor = establishSingleFlight(builder, token) ?: run {
+                    // A stop/replacement won the race: its path owns the UI and
+                    // teardown, so do not report a spurious establish failure.
+                    if (stopping || token != generation.get() || !isActive) return@launch
+                    fail("Android refused to establish the VPN interface.", token)
                     return@launch
                 }
 
-                val published = synchronized(lifecycleLock) {
-                    if (stopping || token != generation.get()) {
-                        false
-                    } else {
-                        isRunning = true
-                        reconnectAttempts = 0
-                        NetRustState.stats(0uL, 0uL, "connected")
-                        true
-                    }
-                }
-                if (!published) {
-                    withContext(NonCancellable) {
-                        engineMutex.withLock {
-                            if (startedHere && (token == generation.get() || stopping)) {
-                                stopEngine()
-                            }
-                        }
-                    }
-                    return@launch
-                }
-
-                lastNotificationAt = 0L
-                ProfileStore.markConnected(this@NetRustVpnService, lastProfileId)
-                updateNotification()
-                startMeter(token)
-                if (HotspotStore.enabled(this@NetRustVpnService)) {
-                    startHotspotBridge(token, settings)
-                }
-                NetRustTileService.requestTileRefresh(this@NetRustVpnService)
-            } finally {
-                // Before detachFd the descriptor is ours to close; afterwards the
-                // engine owns the native fd.
-                if (!descriptorDetached && !descriptorClosed) {
+                val engine = try {
+                    EngineHolder.engine()
+                } catch (error: Throwable) {
                     closeTrackedTun(descriptor)
+                    fail(describeThrowable(error), token)
+                    return@launch
+                }
+
+                var descriptorDetached = false
+                var descriptorClosed = false
+                var startedHere = false
+                try {
+                    engineMutex.withLock {
+                        // A stop or newer start may have landed while the interface
+                        // was prepared. The descriptor is still ours until detach.
+                        if (!isActive || stopping || token != generation.get()) {
+                            closeTrackedTun(descriptor)
+                            descriptorClosed = true
+                            return@launch
+                        }
+                        // Release any session left behind by a replaced profile/policy.
+                        if (engineStarted) {
+                            stopEngine()
+                        }
+                        val fd = try {
+                            descriptor.detachFd()
+                        } catch (error: Exception) {
+                            // A stop closed the descriptor between the generation
+                            // check and detach; that path owns teardown now.
+                            closeTrackedTun(descriptor)
+                            descriptorClosed = true
+                            return@launch
+                        }
+                        descriptorDetached = true
+                        // Kotlin no longer owns this descriptor: Rust wrapped the fd
+                        // immediately and closes it on every start/stop path.
+                        synchronized(lifecycleLock) {
+                            if (tunInterface === descriptor) {
+                                tunInterface = null
+                                tunGeneration = -1L
+                            }
+                        }
+                        val startupWatchdog = scope.launch {
+                            delay(START_TIMEOUT_MS)
+                            if (!engineStarted && !stopping && token == generation.get()) {
+                                fail(
+                                    "VPN startup timed out after " +
+                                        (START_TIMEOUT_MS / 1000) +
+                                        " seconds; the local proxy listener did not become ready.",
+                                    token,
+                                )
+                            }
+                        }
+                        try {
+                            engine.startVpnWithLan(
+                                profileJson,
+                                routingJson,
+                                fd,
+                                settings.primaryDns,
+                                settings.secondaryDns,
+                                settings.mtu.toUShort(),
+                                ipv6LeakBlock,
+                                blockQuicUdp,
+                                settings.allowLan,
+                                settings.lanPort.coerceIn(
+                                    SettingsStore.MIN_LAN_PORT,
+                                    SettingsStore.MAX_LAN_PORT,
+                                ).toUShort(),
+                                settings.lanUsername,
+                                settings.lanPassword,
+                            )
+                            startedHere = true
+                            engineStarted = true
+                        } catch (error: FfiException) {
+                            // A stop that landed during the dial shows up as a
+                            // cancellation; the stop path already owns the UI.
+                            if (token != generation.get()) return@launch
+                            fail(error.message ?: "The engine could not start the tunnel.", token)
+                            return@launch
+                        } catch (error: Throwable) {
+                            if (token != generation.get()) return@launch
+                            fail(describeThrowable(error), token)
+                            return@launch
+                        } finally {
+                            startupWatchdog.cancel()
+                        }
+                    }
+
+                    // A stop or a newer start may have landed while the engine was
+                    // starting; so may a stop that set `stopping` without a job
+                    // cancellation being observed yet. Never publish "connected"
+                    // for a session that is already being torn down.
+                    if (!isActive || stopping || token != generation.get()) {
+                        // The coroutine is cancelled here, so a plain suspension
+                        // would throw before cleanup runs; NonCancellable keeps the
+                        // engine teardown reachable.
+                        withContext(NonCancellable) {
+                            engineMutex.withLock {
+                                if (startedHere && (token == generation.get() || stopping)) {
+                                    stopEngine()
+                                }
+                            }
+                        }
+                        return@launch
+                    }
+
+                    val published = synchronized(lifecycleLock) {
+                        if (stopping || token != generation.get()) {
+                            false
+                        } else {
+                            isRunning = true
+                            reconnectAttempts = 0
+                            NetRustState.stats(0uL, 0uL, "connected")
+                            true
+                        }
+                    }
+                    if (!published) {
+                        withContext(NonCancellable) {
+                            engineMutex.withLock {
+                                if (startedHere && (token == generation.get() || stopping)) {
+                                    stopEngine()
+                                }
+                            }
+                        }
+                        return@launch
+                    }
+
+                    lastNotificationAt = 0L
+                    ProfileStore.markConnected(this@NetRustVpnService, lastProfileId)
+                    updateNotification()
+                    startMeter(token)
+                    if (HotspotStore.enabled(this@NetRustVpnService)) {
+                        startHotspotBridge(token, settings)
+                    }
+                    NetRustTileService.requestTileRefresh(this@NetRustVpnService)
+                } finally {
+                    // Before detachFd the descriptor is ours to close; afterwards the
+                    // engine owns the native fd.
+                    if (!descriptorDetached && !descriptorClosed) {
+                        closeTrackedTun(descriptor)
+                    }
                 }
             }
         }
@@ -735,26 +786,33 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             // non-cancellable: Android only removes the VPN key after the TUN
             // descriptor is closed, and that must finish first.
             withContext(NonCancellable) {
-                withTimeoutOrNull(STOP_TIMEOUT_MS) {
-                    // Signal Rust outside [engineMutex] first. A start that is
-                    // already dialing holds that mutex and cannot be cancelled
-                    // cooperatively, but the engine observes this request within
-                    // one event poll and tears its half-built session down.
-                    if (token == generation.get()) {
-                        runCatching { EngineHolder.active()?.stopVpn() }
-                    }
-                    engineMutex.withLock {
-                        // A newer start may already own the engine; only stop
-                        // the session this generation belongs to.
-                        if (token == generation.get()) {
-                            stopEngine()
+                // Signal Rust outside [engineMutex] first. A start that is
+                // already dialing holds that mutex and cannot be cancelled
+                // cooperatively, but the engine observes this request within
+                // one event poll and tears its half-built session down.
+                if (token == generation.get()) {
+                    runCatching { EngineHolder.active()?.stopVpn() }
+                }
+                // Queue behind any in-flight start/restart. The bounded wait
+                // keeps a wedged native dial from blocking service shutdown.
+                withTimeoutOrNull(STOP_TIMEOUT_MS + 1_000L) {
+                    vpnMutex.withLock {
+                        withTimeoutOrNull(STOP_TIMEOUT_MS) {
+                            engineMutex.withLock {
+                                // A newer start may already own the engine; only
+                                // stop the session this generation belongs to.
+                                if (token == generation.get()) {
+                                    stopEngine()
+                                }
+                            }
                         }
+                        // Close the stopped session's Kotlin descriptor even
+                        // when the engine exceeded the bound.
+                        closeTunInterface(previousGeneration)
                     }
                 }
-                // Close the stopped session's Kotlin descriptor even when the
-                // engine exceeded the bound. After detachFd the kernel fd is
-                // Rust-owned, and the Rust teardown closes it before this
-                // returns; this also covers the pre-detach establish window.
+                // After detachFd the kernel fd is Rust-owned; this also covers
+                // the pre-detach establish window.
                 closeTunInterface(previousGeneration)
                 withContext(Dispatchers.Main) {
                     val stillOwner = synchronized(lifecycleLock) {
@@ -826,23 +884,17 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         updateNotification("Reconfiguring LAN sharing…")
         NetRustTileService.requestTileRefresh(this)
         scope.launch {
-            withContext(NonCancellable) {
-                engineMutex.withLock {
-                    if (token == generation.get()) stopEngine()
-                }
-                if (token != generation.get() || stopping) return@withContext
-                // The previous descriptor was detached; close a half-published
-                // one before establishing the replacement interface.
-                closeTunInterface()
-                connect(
-                    token,
-                    profileJson,
-                    routingJson,
-                    ipv6LeakBlock,
-                    blockQuicUdp,
-                    settings,
-                )
-            }
+            if (token != generation.get() || stopping) return@launch
+            // connect() runs under vpnMutex, stops the old engine, closes the
+            // old TUN, waits for the 250 ms socket settle, then establishes.
+            connect(
+                token,
+                profileJson,
+                routingJson,
+                ipv6LeakBlock,
+                blockQuicUdp,
+                settings,
+            )
         }
     }
 
@@ -873,9 +925,14 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 if (token == generation.get()) {
                     runCatching { EngineHolder.active()?.stopVpn() }
                 }
-                engineMutex.withLock {
-                    if (token == generation.get()) {
-                        stopEngine()
+                withTimeoutOrNull(STOP_TIMEOUT_MS + 1_000L) {
+                    vpnMutex.withLock {
+                        engineMutex.withLock {
+                            if (token == generation.get()) {
+                                stopEngine()
+                            }
+                        }
+                        closeTunInterface(previousGeneration)
                     }
                 }
                 closeTunInterface(previousGeneration)
@@ -960,6 +1017,11 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         val descriptor = try {
             builder.establish()
         } catch (error: Exception) {
+            NetRustState.log(
+                "error",
+                "VPN",
+                "VpnService.Builder.establish() failed: " + describeThrowable(error),
+            )
             null
         }
         if (descriptor == null) {
