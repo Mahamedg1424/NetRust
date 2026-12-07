@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.net.IpPrefix
 import android.net.TrafficStats
 import android.net.VpnService
 import android.os.Build
@@ -39,7 +40,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.netrust_ffi.AndroidVpnHost
 import uniffi.netrust_ffi.FfiException
 import java.net.InetAddress
-import java.net.IpPrefix
 import java.util.concurrent.atomic.AtomicLong
 
 /**
