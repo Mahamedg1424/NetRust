@@ -13,6 +13,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SOCKS5_PORT: u16 = 10808;
+/// Default loopback port for the independent secondary proxy listener.
+pub const DEFAULT_SECONDARY_PROXY_PORT: u16 = 10809;
 /// Default port for the LAN/Hotspot-facing mixed listener.
 pub const DEFAULT_LAN_PORT: u16 = SOCKS5_PORT;
 /// AEAD Shadowsocks methods the native adapter is allowed to use. Stream
@@ -154,6 +156,18 @@ pub struct AppSettings {
     /// Action applied to destinations no rule matched.
     #[serde(default)]
     pub default_route_action: RouteAction,
+    /// Keep the independent secondary listener running across UI navigation.
+    #[serde(default)]
+    pub secondary_proxy_enabled: bool,
+    /// Persisted profile id selected for the secondary listener.
+    #[serde(default)]
+    pub secondary_profile_id: Option<String>,
+    /// Loopback port for the independent secondary listener (`10809`).
+    #[serde(default)]
+    pub secondary_proxy_port: u16,
+    /// Executable launched through the secondary listener.
+    #[serde(default)]
+    pub secondary_app_path: String,
 }
 
 impl Default for AppSettings {
@@ -179,6 +193,10 @@ impl Default for AppSettings {
             auto_connect_on_startup: false,
             routing_rules: Vec::new(),
             default_route_action: RouteAction::ProxyAuto,
+            secondary_proxy_enabled: false,
+            secondary_profile_id: None,
+            secondary_proxy_port: DEFAULT_SECONDARY_PROXY_PORT,
+            secondary_app_path: String::new(),
         }
     }
 }
@@ -194,6 +212,15 @@ impl AppSettings {
         if !(MIN_LOCAL_PORT..=u16::MAX).contains(&self.lan_port) {
             self.lan_port = DEFAULT_LAN_PORT;
         }
+        if !(MIN_LOCAL_PORT..=u16::MAX).contains(&self.secondary_proxy_port) {
+            self.secondary_proxy_port = DEFAULT_SECONDARY_PROXY_PORT;
+        }
+        self.secondary_profile_id = self
+            .secondary_profile_id
+            .take()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        self.secondary_app_path = self.secondary_app_path.trim().to_owned();
         self.lan_username = self
             .lan_username
             .take()
@@ -2021,6 +2048,11 @@ pub struct AppState {
     pub clipboard_import_pending: bool,
     pub clipboard_requested_at: Option<Instant>,
     pub settings: AppSettings,
+    /// Polled desktop/Android status of the independent secondary listener.
+    pub secondary_proxy_active: bool,
+    pub secondary_proxy_name: String,
+    pub secondary_proxy_port: u16,
+    pub secondary_proxy_error: Option<String>,
     pub sudo_password_draft: String,
     pub sudo_prompt: Option<SudoPrompt>,
     /// Add/edit modal for one outbound routing rule.
@@ -2120,6 +2152,10 @@ impl AppState {
             clipboard_import_pending: false,
             clipboard_requested_at: None,
             settings: AppSettings::default(),
+            secondary_proxy_active: false,
+            secondary_proxy_name: String::new(),
+            secondary_proxy_port: DEFAULT_SECONDARY_PROXY_PORT,
+            secondary_proxy_error: None,
             sudo_password_draft: String::new(),
             sudo_prompt: None,
             routing_editor: None,

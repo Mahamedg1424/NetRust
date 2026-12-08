@@ -110,11 +110,13 @@ fn fixed_card<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R 
 fn control_strip(ui: &mut Ui, state: &mut AppState) {
     let summary = selected_profile_summary(ui, state);
     // The LAN badge is one extra compact row under the routing summary.
-    let height = if state.lan_sharing_active() {
-        STRIP_HEIGHT + 24.0
-    } else {
-        STRIP_HEIGHT
-    };
+    let mut height = STRIP_HEIGHT;
+    if state.lan_sharing_active() {
+        height += 24.0;
+    }
+    if state.secondary_proxy_active {
+        height += 24.0;
+    }
     fixed_card(ui, height, |ui| {
         ui.columns(3, |columns| {
             endpoint_column(&mut columns[0], state, &summary);
@@ -500,6 +502,32 @@ fn routing_column(ui: &mut Ui, state: &mut AppState) {
             // The privilege model is platform-specific: Linux authenticates a
             // sudo worker, Windows elevates the whole process through UAC.
             status_line_with_hover(ui, "PRIVILEGE", tun_privilege_label(), tun_privilege_hint());
+        }
+    }
+
+    if state.secondary_proxy_active {
+        let endpoint = format!("127.0.0.1:{}", state.secondary_proxy_port);
+        let label = if state.secondary_proxy_name.trim().is_empty() {
+            format!("2nd Proxy: Active · :{}", state.secondary_proxy_port)
+        } else {
+            format!(
+                "2nd Proxy: {} · :{}",
+                state.secondary_proxy_name, state.secondary_proxy_port
+            )
+        };
+        ui.add_space(2.0);
+        let response = ui.add(
+            egui::Button::new(RichText::new(label).monospace().size(9.5).color(GREEN))
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0, GREEN.gamma_multiply(0.45)))
+                .corner_radius(CornerRadius::same(6)),
+        );
+        if response
+            .on_hover_text("Click to copy the secondary proxy address")
+            .clicked()
+        {
+            ui.ctx().copy_text(endpoint);
+            state.notify(ToastKind::Success, "Secondary proxy address copied");
         }
     }
 

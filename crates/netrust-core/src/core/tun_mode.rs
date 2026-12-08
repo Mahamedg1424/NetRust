@@ -22,6 +22,7 @@ use std::path::Path;
 use std::process::Command;
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -144,6 +145,17 @@ impl Ipv6Plan {
 
 /// Callback used to publish TUN lifecycle and routing steps to the Logs tab.
 pub type LogSink = Arc<dyn Fn(LogLevel, String) + Send + Sync>;
+
+static TUN_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the desktop or Android TUN bridge is currently up.
+pub(crate) fn is_active() -> bool {
+    TUN_ACTIVE.load(Ordering::Relaxed)
+}
+
+fn set_active(active: bool) {
+    TUN_ACTIVE.store(active, Ordering::Relaxed);
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PhysicalRoute {
@@ -274,6 +286,73 @@ pub fn pin_server_ip(profile: &Profile, server_ip: Ipv4Addr) -> Profile {
     }
     pinned.address = server_ip.to_string();
     pinned
+}
+
+/// A `/32` bypass route owned by the secondary proxy while TUN is active.
+///
+/// The route is only installed when a TUN session is already up. If the
+/// address already had a bypass (for example the primary server), this lease
+/// reports no ownership and leaves removal to the TUN route guard.
+pub(crate) struct SecondaryBypass {
+    server_ip: Ipv4Addr,
+    physical: PhysicalRoute,
+    owned: bool,
+}
+
+impl SecondaryBypass {
+    pub(crate) fn local_ip(&self) -> Ipv4Addr {
+        self.physical.local_ip
+    }
+
+    pub(crate) fn remove(&mut self) {
+        if !self.owned {
+            return;
+        }
+        self.owned = false;
+        if let Err(error) = platform_remove_bypass(self.server_ip, &self.physical) {
+            eprintln!(
+                "[SECONDARY] could not remove bypass route {}: {error}",
+                self.server_ip
+            );
+        }
+    }
+}
+
+/// Install the secondary server's host route through the physical gateway.
+/// Call only while [`is_active`] is true; ordinary Proxy mode needs no route.
+pub(crate) fn install_secondary_bypass(server_ip: Ipv4Addr) -> Result<SecondaryBypass, String> {
+    let physical = platform_detect_physical_route(server_ip)?;
+    #[cfg(target_os = "linux")]
+    {
+        // The GUI process usually does not hold CAP_NET_ADMIN for the `/32`
+        // route. Pin its sockets to the physical NIC as well, so the secondary
+        // transport still leaves outside netrust0 when the route add fails.
+        let _ = crate::core::outbound_iface::set_interface_name(&physical.interface);
+        let owned = match platform_add_bypass(server_ip, &physical) {
+            Ok(owned) => owned,
+            Err(error) => {
+                eprintln!(
+                    "[SECONDARY] bypass route {} unavailable; using the physical interface pin: {error}",
+                    server_ip
+                );
+                false
+            }
+        };
+        return Ok(SecondaryBypass {
+            server_ip,
+            physical,
+            owned,
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let owned = platform_add_bypass(server_ip, &physical)?;
+        Ok(SecondaryBypass {
+            server_ip,
+            physical,
+            owned,
+        })
+    }
 }
 
 fn unbracket(host: &str) -> &str {
@@ -631,6 +710,7 @@ impl SudoTunRuntime {
     }
 
     pub async fn stop(mut self) {
+        set_active(false);
         emit(
             &self.logs,
             LogLevel::Info,
@@ -711,6 +791,7 @@ fn wait_for_worker_exit(task: &Option<JoinHandle<Result<(), String>>>) -> bool {
 
 impl Drop for SudoTunRuntime {
     fn drop(&mut self) {
+        set_active(false);
         if self.pid == 0 && self.task.is_none() {
             self.stdin.take();
             return;
@@ -896,6 +977,7 @@ pub async fn start_privileged_worker(
         LogLevel::Success,
         "Privileged TUN worker reported readiness.",
     );
+    set_active(true);
     Ok(SudoTunRuntime {
         stdin: Some(stdin),
         pid,
@@ -1088,6 +1170,7 @@ impl TunRuntime {
     /// (which owns the `AsyncDevice`) to be dropped. Route cleanup runs only
     /// after the descriptor is gone and keeps its own bound.
     pub async fn stop(mut self) {
+        set_active(false);
         emit(
             &self.logs,
             LogLevel::Info,
@@ -1133,6 +1216,7 @@ impl TunRuntime {
 
 impl Drop for TunRuntime {
     fn drop(&mut self) {
+        set_active(false);
         // Restore DNS and remove the split routes while the Wintun adapter is
         // still open. Closing the device first makes netsh resolve an invalid
         // interface and produces "The filename, directory name, or volume
@@ -1883,7 +1967,14 @@ pub async fn start(
             options.dns_server
         ),
     );
-    run_bridge(device, TUN_MTU, options, Some(routes), logs, None).await
+    set_active(true);
+    match run_bridge(device, TUN_MTU, options, Some(routes), logs, None).await {
+        Ok(runtime) => Ok(runtime),
+        Err(error) => {
+            set_active(false);
+            Err(error)
+        }
+    }
 }
 
 /// Start tun2proxy over an already-created device and own the bridge task.
@@ -2062,7 +2153,14 @@ pub async fn start_with_fd(
         LogLevel::Success,
         format!("VpnService TUN descriptor is ready ({mtu} MTU)."),
     );
-    run_bridge(device, mtu, options, None, logs, Some(device_fd)).await
+    set_active(true);
+    match run_bridge(device, mtu, options, None, logs, Some(device_fd)).await {
+        Ok(runtime) => Ok(runtime),
+        Err(error) => {
+            set_active(false);
+            Err(error)
+        }
+    }
 }
 
 fn emit(logs: &LogSink, level: LogLevel, message: impl Into<String>) {

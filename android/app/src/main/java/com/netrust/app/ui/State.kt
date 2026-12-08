@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -39,9 +40,13 @@ data class VpnSnapshot(
     val uploadBytesPerSecond: Long = 0L,
     /** Smoothed download rate in bytes per second, updated by the service meter. */
     val downloadBytesPerSecond: Long = 0L,
+    /** Wall-clock start of the current tunnel, cleared on every disconnect. */
+    val connectedSinceEpochMs: Long? = null,
+    /** Monotonic start of the current tunnel for rotation-safe uptime. */
+    val connectedSinceElapsedMs: Long? = null,
 ) {
     val connected: Boolean get() = state == "connected"
-    val busy: Boolean get() = state == "connecting"
+    val busy: Boolean get() = state == "connecting" || state == "disconnecting"
     val failed: Boolean get() = state == "error"
 
     /**
@@ -51,6 +56,21 @@ data class VpnSnapshot(
      * control must not fall through to the start path in those states.
      */
     val active: Boolean get() = state != "disconnected"
+
+    /** Whole seconds since this session reached Connected, or 0 when idle. */
+    fun sessionUptimeSeconds(nowElapsedMs: Long = SystemClock.elapsedRealtime()): Long {
+        val started = connectedSinceElapsedMs ?: return 0L
+        return ((nowElapsedMs - started).coerceAtLeast(0L) / 1_000L)
+    }
+}
+
+/** Format a duration as HH:MM:SS without locale-dependent grouping. */
+fun formatSessionDuration(totalSeconds: Long): String {
+    val seconds = totalSeconds.coerceAtLeast(0L)
+    val hours = seconds / 3_600L
+    val minutes = (seconds % 3_600L) / 60L
+    val remaining = seconds % 60L
+    return String.format(Locale.US, "%02d:%02d:%02d", hours, minutes, remaining)
 }
 
 /** Live Shizuku hotspot bridge status shown on the Home screen. */
@@ -87,19 +107,30 @@ object NetRustState {
      */
     fun stats(bytesUp: ULong, bytesDown: ULong, state: String) {
         _snapshot.update { previous ->
+            val connected = state == "connected"
             VpnSnapshot(
                 state = state,
                 bytesUp = bytesUp.toLong(),
                 bytesDown = bytesDown.toLong(),
-                uploadBytesPerSecond = if (state == "connected") {
+                uploadBytesPerSecond = if (connected) {
                     previous.uploadBytesPerSecond
                 } else {
                     0L
                 },
-                downloadBytesPerSecond = if (state == "connected") {
+                downloadBytesPerSecond = if (connected) {
                     previous.downloadBytesPerSecond
                 } else {
                     0L
+                },
+                connectedSinceEpochMs = if (connected) {
+                    previous.connectedSinceEpochMs ?: System.currentTimeMillis()
+                } else {
+                    null
+                },
+                connectedSinceElapsedMs = if (connected) {
+                    previous.connectedSinceElapsedMs ?: SystemClock.elapsedRealtime()
+                } else {
+                    null
                 },
             )
         }
@@ -994,6 +1025,8 @@ data class RoutingSettings(
     val policy: RoutingPolicy = RoutingPolicy(),
     val blockIpv6: Boolean = true,
     val blockQuic: Boolean = false,
+    val secondaryProfileId: Long? = null,
+    val secondaryPort: Int = 10809,
 )
 
 object RoutingStore {
@@ -1001,13 +1034,19 @@ object RoutingStore {
     private const val KEY_POLICY = "policy"
     private const val KEY_IPV6 = "block_ipv6"
     private const val KEY_QUIC = "block_quic"
+    private const val KEY_SECONDARY_PROFILE = "secondary_profile"
+    private const val KEY_SECONDARY_PORT = "secondary_port"
 
     fun load(context: Context): RoutingSettings {
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val profile = prefs.getLong(KEY_SECONDARY_PROFILE, -1L).takeIf { it >= 0L }
         return RoutingSettings(
             policy = RoutingPolicy.fromJson(prefs.getString(KEY_POLICY, null)),
             blockIpv6 = prefs.getBoolean(KEY_IPV6, true),
             blockQuic = prefs.getBoolean(KEY_QUIC, false),
+            secondaryProfileId = profile,
+            secondaryPort = prefs.getInt(KEY_SECONDARY_PORT, 10809)
+                .coerceIn(1024, 65535),
         )
     }
 
@@ -1017,6 +1056,8 @@ object RoutingStore {
             .putString(KEY_POLICY, settings.policy.toJson())
             .putBoolean(KEY_IPV6, settings.blockIpv6)
             .putBoolean(KEY_QUIC, settings.blockQuic)
+            .putLong(KEY_SECONDARY_PROFILE, settings.secondaryProfileId ?: -1L)
+            .putInt(KEY_SECONDARY_PORT, settings.secondaryPort.coerceIn(1024, 65535))
             .apply()
     }
 

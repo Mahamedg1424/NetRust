@@ -4,11 +4,16 @@
 //! This page only edits the saved policy. A running route keeps the policy it
 //! started with, so every change here applies on the next connection.
 
+use std::path::{Path as FsPath, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
+
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, Frame, Id, Layout, Margin, RichText, ScrollArea, Stroke,
-    Ui, vec2,
+    self, Align, Color32, ComboBox, CornerRadius, Frame, Id, Layout, Margin, RichText, ScrollArea,
+    Stroke, Ui, vec2,
 };
 
+use crate::core::secondary_proxy::{self, SecondaryProxyStatus};
 use crate::models::{
     AppState, LogLevel, MAX_ROUTING_RULES, RouteAction, RoutingRule, RoutingRuleEditor,
     RuleMatchType, ToastKind,
@@ -20,6 +25,366 @@ use crate::ui::{
     persist_settings, primary_button, secondary_button, text_input,
 };
 
+/// Desktop-local state for the independent secondary proxy controls.
+pub struct SecondaryProxyUi {
+    status: SecondaryProxyStatus,
+    busy: bool,
+    error: Option<String>,
+    result_rx: Option<Receiver<Result<String, String>>>,
+    next_poll: Instant,
+    persisted_enabled: Option<bool>,
+}
+
+impl Default for SecondaryProxyUi {
+    fn default() -> Self {
+        Self {
+            status: SecondaryProxyStatus::default(),
+            busy: false,
+            error: None,
+            result_rx: None,
+            next_poll: Instant::now(),
+            persisted_enabled: None,
+        }
+    }
+}
+
+impl SecondaryProxyUi {
+    /// Poll the listener and mirror its compact status into `AppState`.
+    pub fn poll(&mut self, state: &mut AppState, ctx: &egui::Context) {
+        if let Some(rx) = self.result_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(message)) => {
+                    self.busy = false;
+                    self.error = None;
+                    state.notify(ToastKind::Success, message);
+                }
+                Ok(Err(error)) => {
+                    self.busy = false;
+                    self.error = Some(error);
+                }
+                Err(TryRecvError::Empty) => self.result_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {
+                    self.busy = false;
+                    self.error = Some(String::from(
+                        "the secondary proxy worker stopped unexpectedly",
+                    ));
+                }
+            }
+            self.next_poll = Instant::now();
+        }
+        if Instant::now() >= self.next_poll {
+            self.status = secondary_proxy::get_secondary_proxy_status();
+            self.next_poll = Instant::now() + Duration::from_millis(750);
+            state.secondary_proxy_active = self.status.active;
+            state.secondary_proxy_name = self.status.profile_name.clone();
+            state.secondary_proxy_port = self.status.port;
+            state.secondary_proxy_error = self.status.error.clone();
+            if !self.busy
+                && let Some(enabled) = self.persisted_enabled
+                && enabled != self.status.active
+            {
+                state.settings.secondary_proxy_enabled = self.status.active;
+                persist_settings(state);
+                self.persisted_enabled = Some(self.status.active);
+            } else if self.persisted_enabled.is_none() && !self.busy {
+                self.persisted_enabled = Some(self.status.active);
+            }
+        }
+        if self.busy || self.status.active {
+            ctx.request_repaint_after(Duration::from_millis(750));
+        }
+    }
+
+    fn spawn_start(&mut self, profile_id: String, port: u16) {
+        self.start_action(move || {
+            secondary_proxy::start_secondary_proxy(&profile_id, port)?;
+            Ok(format!("Secondary proxy listening on 127.0.0.1:{port}"))
+        });
+    }
+
+    fn spawn_stop(&mut self) {
+        self.start_action(|| {
+            secondary_proxy::stop_secondary_proxy();
+            Ok(String::from("Secondary proxy stopped"))
+        });
+    }
+
+    fn spawn_launch(&mut self, path: PathBuf, profile_id: String, port: u16) {
+        self.start_action(move || launch_through_secondary(path, profile_id, port));
+    }
+
+    fn start_action<F>(&mut self, action: F)
+    where
+        F: FnOnce() -> Result<String, String> + Send + 'static,
+    {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(action());
+        });
+        self.result_rx = Some(rx);
+    }
+
+    fn effective_profile_id(&self, state: &AppState) -> Option<String> {
+        state
+            .settings
+            .secondary_profile_id
+            .clone()
+            .or_else(|| state.selected_profile_id.map(|id| id.to_string()))
+            .or_else(|| state.profiles.first().map(|profile| profile.id.to_string()))
+    }
+}
+
+fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi) -> bool {
+    let mut changed = false;
+    let active = this.status.active;
+    let endpoint = format!(
+        "127.0.0.1:{}",
+        if active {
+            this.status.port
+        } else {
+            state.settings.secondary_proxy_port
+        }
+    );
+    let mut start = false;
+    let mut stop = false;
+    let mut launch = false;
+    let mut browse = false;
+    let mut restart_for_profile = false;
+    let mut restart_for_port = false;
+    card(ui, |ui| {
+        card_header(
+            ui,
+            SHIELD_CHECK,
+            "SECONDARY PROXY OUTBOUND (PARALLEL EXIT)",
+            Some((
+                if active {
+                    format!("ACTIVE · {endpoint}")
+                } else {
+                    String::from("STANDBY")
+                },
+                if active { GREEN } else { FAINT },
+            )),
+        );
+        ui.label(
+            RichText::new(
+                "An independent SOCKS5 / HTTP listener with its own exit. Apps pointed at this port can leave through a different country while TUN keeps the primary route.",
+            )
+            .size(10.5)
+            .color(MUTED),
+        );
+        ui.add_space(7.0);
+
+        ui.horizontal(|ui| {
+            let selected = this.effective_profile_id(state);
+            let label = selected
+                .as_deref()
+                .and_then(|id| {
+                    state
+                        .profiles
+                        .iter()
+                        .find(|profile| profile.id.to_string() == id)
+                })
+                .map(|profile| profile.name.clone())
+                .unwrap_or_else(|| String::from("Select a profile"));
+            let mut next = selected.clone();
+            ComboBox::from_id_salt("secondary_profile")
+                .width(260.0)
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    for profile in &state.profiles {
+                        let id = profile.id.to_string();
+                        if ui
+                            .selectable_label(
+                                next.as_deref() == Some(id.as_str()),
+                                profile.name.as_str(),
+                            )
+                            .clicked()
+                        {
+                            next = Some(id);
+                        }
+                    }
+                });
+            if next != selected && next.is_some() {
+                state.settings.secondary_profile_id = next;
+                changed = true;
+                restart_for_profile = active;
+            }
+            ui.add_space(10.0);
+            ui.label(RichText::new("PORT").size(10.0).strong().color(MUTED));
+            let mut port = state.settings.secondary_proxy_port;
+            if ui
+                .add(
+                    egui::DragValue::new(&mut port)
+                        .range(crate::models::MIN_LOCAL_PORT..=u16::MAX)
+                        .speed(1.0),
+                )
+                .changed()
+            {
+                state.settings.secondary_proxy_port = port;
+                changed = true;
+                restart_for_port = active;
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            Frame::new()
+                .fill(CARD_ALT)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("{endpoint}  ·  SOCKS5 / HTTP"))
+                            .monospace()
+                            .size(11.0)
+                            .color(if active { GREEN } else { MUTED }),
+                    );
+                });
+            if secondary_button(ui, "Copy").clicked() {
+                ui.ctx().copy_text(endpoint.clone());
+                state.notify(ToastKind::Success, "Secondary proxy address copied");
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if active {
+                    if danger_button(ui, icon_text(X, "Stop Secondary")).clicked() {
+                        stop = true;
+                    }
+                } else if primary_button(ui, icon_text(LIGHTNING, "Start Secondary")).clicked() {
+                    start = true;
+                }
+                if this.busy {
+                    ui.spinner();
+                }
+            });
+        });
+        if let Some(error) = this.error.as_ref().or(state.secondary_proxy_error.as_ref()) {
+            ui.add_space(4.0);
+            ui.label(RichText::new(error.as_str()).size(10.5).color(RED));
+        }
+
+        ui.add_space(9.0);
+        ui.separator();
+        ui.add_space(7.0);
+        field_label(ui, "LAUNCH APP VIA SECONDARY PROXY");
+        ui.horizontal(|ui| {
+            let response = ui.add_sized(
+                vec2((ui.available_width() - 190.0).max(180.0), 32.0),
+                egui::TextEdit::singleline(&mut state.settings.secondary_app_path)
+                    .hint_text("Path to a Chromium/Electron or other app executable")
+                    .margin(Margin::symmetric(8, 6)),
+            );
+            changed |= response.changed();
+            if secondary_button(ui, "Browse...").clicked() {
+                browse = true;
+            }
+            if primary_button(ui, icon_text(LIGHTNING, "Launch App")).clicked() {
+                launch = true;
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Sets ALL_PROXY, HTTP(S)_PROXY, and NO_PROXY. Chromium/Electron apps also get a SOCKS5 proxy-server flag and remote DNS host-resolver rules.",
+            )
+            .size(9.5)
+            .color(FAINT),
+        );
+    });
+
+    if browse {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Select an app to launch through the secondary proxy")
+            .pick_file()
+        {
+            state.settings.secondary_app_path = path.to_string_lossy().into_owned();
+            changed = true;
+        }
+    }
+    let profile_id = this.effective_profile_id(state);
+    if restart_for_profile || restart_for_port {
+        if let Some(profile_id) = profile_id {
+            let port = state.settings.secondary_proxy_port;
+            state.settings.secondary_profile_id = Some(profile_id.clone());
+            this.spawn_start(profile_id, port);
+        }
+    } else if start {
+        if let Some(profile_id) = profile_id {
+            let port = state.settings.secondary_proxy_port;
+            state.settings.secondary_profile_id = Some(profile_id.clone());
+            this.spawn_start(profile_id, port);
+        } else {
+            this.error = Some(String::from("Create or import a profile first"));
+        }
+    } else if stop {
+        this.spawn_stop();
+    } else if launch {
+        let path = state.settings.secondary_app_path.trim().to_owned();
+        if path.is_empty() {
+            this.error = Some(String::from("Choose an executable to launch"));
+        } else if let Some(profile_id) = profile_id {
+            let port = state.settings.secondary_proxy_port;
+            state.settings.secondary_profile_id = Some(profile_id.clone());
+            this.spawn_launch(PathBuf::from(path), profile_id, port);
+        } else {
+            this.error = Some(String::from("Create or import a profile first"));
+        }
+    }
+    changed
+}
+
+fn launch_through_secondary(
+    path: PathBuf,
+    profile_id: String,
+    port: u16,
+) -> Result<String, String> {
+    if !path.is_file() {
+        return Err(String::from("the selected app path does not exist"));
+    }
+    let status = secondary_proxy::get_secondary_proxy_status();
+    if !status.active || status.profile_id.as_deref() != Some(profile_id.as_str()) {
+        secondary_proxy::start_secondary_proxy(&profile_id, port)?;
+    }
+    let status = secondary_proxy::get_secondary_proxy_status();
+    let port = if status.active { status.port } else { port };
+    let proxy = format!("127.0.0.1:{port}");
+    let mut command = std::process::Command::new(&path);
+    command
+        .env("ALL_PROXY", format!("socks5h://{proxy}"))
+        .env("HTTP_PROXY", format!("http://{proxy}"))
+        .env("HTTPS_PROXY", format!("http://{proxy}"))
+        .env("NO_PROXY", "127.0.0.1,localhost");
+    if is_chromium_like(&path) {
+        command
+            .arg(format!("--proxy-server=socks5://{proxy}"))
+            .arg("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1");
+    }
+    command
+        .spawn()
+        .map_err(|error| format!("could not launch {}: {error}", path.display()))?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    Ok(format!("Launched {name} through the secondary proxy"))
+}
+
+fn is_chromium_like(path: &FsPath) -> bool {
+    let name = path
+        .file_stem()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    [
+        "capy", "chrome", "chromium", "msedge", "brave", "electron", "code", "cursor", "discord",
+        "slack", "notion",
+    ]
+    .iter()
+    .any(|candidate| name == *candidate)
+}
+
 /// One interaction collected while the rule list is borrowed immutably.
 enum RowAction {
     Toggle(u64, bool),
@@ -29,7 +394,7 @@ enum RowAction {
     Delete(u64),
 }
 
-pub fn show(ui: &mut Ui, state: &mut AppState) {
+pub fn show(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
     page_heading_with_icon(
         ui,
         SIGNPOST,
@@ -38,7 +403,9 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
     );
     ui.add_space(12.0);
 
-    let mut changed = default_card(ui, state);
+    let mut changed = secondary_card(ui, state, secondary);
+    ui.add_space(12.0);
+    changed |= default_card(ui, state);
     ui.add_space(12.0);
     changed |= preset_card(ui, state);
     ui.add_space(12.0);

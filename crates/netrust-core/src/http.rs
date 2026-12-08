@@ -14,8 +14,6 @@ use rustls::StreamOwned;
 use url::Url;
 
 const MAX_REDIRECTS: u8 = 6;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const IO_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
@@ -25,32 +23,6 @@ struct Timeouts {
 }
 
 static TLS_CONFIG: OnceLock<Option<Arc<rustls::ClientConfig>>> = OnceLock::new();
-
-/// Fetch one HTTPS URL and return its body as lossily decoded UTF-8.
-///
-/// Redirects are followed, `Transfer-Encoding: chunked` is decoded, and the
-/// body is rejected when it exceeds `max_bytes`. Only HTTPS URLs are accepted
-/// so a custom feed cannot downgrade the request to plaintext.
-pub(crate) fn get_text(
-    url: &str,
-    user_agent: &str,
-    accept: &str,
-    accept_language: Option<&str>,
-    max_bytes: usize,
-) -> Result<String, String> {
-    get_text_inner(
-        url,
-        user_agent,
-        accept,
-        accept_language,
-        max_bytes,
-        Timeouts {
-            connect: CONNECT_TIMEOUT,
-            io: IO_TIMEOUT,
-        },
-        0,
-    )
-}
 
 /// Fetch one HTTPS URL with a caller-provided connect and socket timeout.
 pub(crate) fn get_text_with_timeout(

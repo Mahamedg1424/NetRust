@@ -4,10 +4,11 @@
 //! The primary source is V2Nodes, whose homepage exposes a short-lived
 //! subscription key. The global feed and per-country feeds both require that
 //! key, so the key is resolved lazily and cached for ten minutes. The built-in
-//! OpenKeys source is crawled from its public HTML directory, and enabled
-//! fallback feeds are parsed as raw subscriptions. Fetches and pings are
-//! blocking and belong on a worker thread; the desktop page and the Android
-//! host already call them that way.
+//! OpenKeys source is crawled from its public HTML directory. The persisted
+//! fallback-feed list is retained for source-editor compatibility, but the
+//! `v2nodes`/`openkeys`/`all` selector fetches only the two built-ins so its
+//! hard deadlines stay predictable. Fetches and pings are blocking and belong
+//! on a worker thread; the desktop page and the Android host call them that way.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -33,10 +34,15 @@ const OPENKEYS_HOME: &str = "https://openkeys.net/";
 const OPENKEYS_PAGE_BASE: &str = "https://openkeys.net/protocols";
 const OPENKEYS_DETAIL_BASE: &str = "https://openkeys.net/key";
 const OPENKEYS_PROTOCOLS: &[&str] = &["vless", "trojan", "outline"];
-const OPENKEYS_MAX_PAGES: u32 = 5;
-const OPENKEYS_TIMEOUT: Duration = Duration::from_secs(8);
+const OPENKEYS_MAX_PAGES: u32 = 3;
+const OPENKEYS_MAX_DETAILS: usize = 45;
+const OPENKEYS_TIMEOUT: Duration = Duration::from_secs(6);
+const OPENKEYS_DEADLINE: Duration = Duration::from_secs(12);
 const OPENKEYS_DETAIL_WORKERS: usize = 15;
 const OPENKEYS_MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
+const V2NODES_DEADLINE: Duration = Duration::from_secs(10);
+const V2NODES_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
+const ALL_SOURCE_DEADLINE: Duration = Duration::from_secs(12);
 const SOURCES_SCHEMA_VERSION: u32 = 2;
 const MAX_FEED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SOURCES: usize = 64;
@@ -75,6 +81,50 @@ pub struct FreeNode {
     pub source_name: String,
     /// Last locally measured TCP latency in milliseconds.
     pub latency_ms: Option<u32>,
+}
+
+/// Which built-in Free Nodes source(s) a fetch should read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FreeNodeSourceFilter {
+    /// V2Nodes only, the fast default shown on startup.
+    #[default]
+    V2Nodes,
+    /// The OpenKeys HTML directory only.
+    OpenKeys,
+    /// Both built-in sources, merged.
+    All,
+}
+
+impl FreeNodeSourceFilter {
+    /// Stable value used by the UniFFI boundary and UI caches.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::V2Nodes => "v2nodes",
+            Self::OpenKeys => "openkeys",
+            Self::All => "all",
+        }
+    }
+
+    /// Human label shown by the source selector.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::V2Nodes => "V2Nodes",
+            Self::OpenKeys => "OpenKeys",
+            Self::All => "All Sources",
+        }
+    }
+
+    /// Parse the UniFFI/UI value. Empty defaults to V2Nodes.
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "v2nodes" => Ok(Self::V2Nodes),
+            "openkeys" => Ok(Self::OpenKeys),
+            "all" => Ok(Self::All),
+            _ => Err(String::from(
+                "unknown free-node source filter; use v2nodes, openkeys, or all",
+            )),
+        }
+    }
 }
 
 /// One user-managed fallback subscription source.
@@ -307,6 +357,8 @@ struct V2NodesHome {
 
 static V2NODES_HOME_CACHE: OnceLock<Mutex<Option<V2NodesHome>>> = OnceLock::new();
 static NODE_CACHE: OnceLock<Mutex<HashMap<String, FreeNode>>> = OnceLock::new();
+static V2NODES_SOURCE_CACHE: OnceLock<Mutex<HashMap<String, Vec<FreeNode>>>> = OnceLock::new();
+static OPENKEYS_SOURCE_CACHE: OnceLock<Mutex<HashMap<String, Vec<FreeNode>>>> = OnceLock::new();
 
 /// Countries currently listed by the V2Nodes homepage, unioned with countries
 /// that already supplied at least one cached node. The global bucket is added
@@ -363,7 +415,7 @@ fn static_country_name(code: &str) -> Option<&'static str> {
         .map(|(_, name)| *name)
 }
 
-/// Built-in fallback feeds used when V2Nodes is unreachable.
+/// Persisted fallback feed list retained for schema compatibility.
 pub fn default_free_node_sources() -> Vec<FreeNodeSource> {
     vec![
         FreeNodeSource {
@@ -478,13 +530,18 @@ pub fn save_free_node_sources(sources: Vec<FreeNodeSource>) -> Result<(), String
     storage::write_private_json(&free_node_sources_path()?, &document)
 }
 
-/// Fetch the global feed or one country feed, deduplicated and sorted.
+/// Fetch one source (or both built-ins) for the global or one country feed.
 ///
-/// A global request fans out across the V2Nodes global feed, the top country
-/// feeds, and every enabled fallback feed in parallel. A country request asks
-/// V2Nodes for that country and merges matching rows from the process cache,
-/// so each country shows every node discovered by earlier global fetches.
-pub fn fetch_free_nodes(country_code: Option<String>) -> Result<Vec<FreeNode>, String> {
+/// The default filter is [`FreeNodeSourceFilter::V2Nodes`]. V2Nodes has a
+/// strict 10s deadline and OpenKeys a strict 12s deadline; All waits only for
+/// those bounded workers, merges whatever succeeded, and never lets a slow
+/// source block the other. Source caches make a selector change instant until
+/// the host calls [`clear_free_node_cache`] for Refresh.
+pub fn fetch_free_nodes(
+    country_code: Option<String>,
+    source_filter: &str,
+) -> Result<Vec<FreeNode>, String> {
+    let filter = FreeNodeSourceFilter::parse(source_filter)?;
     let requested = country_code
         .as_deref()
         .map(str::trim)
@@ -494,84 +551,86 @@ pub fn fetch_free_nodes(country_code: Option<String>) -> Result<Vec<FreeNode>, S
     let country = requested
         .as_deref()
         .map(|code| (code.to_owned(), free_node_country_name(code)));
+    let cache_key = requested.as_deref().unwrap_or("ALL");
+    let openkeys_enabled = openkeys_source_enabled();
+
+    if let Some(nodes) = cached_filtered_nodes(filter, cache_key, openkeys_enabled) {
+        return Ok(nodes);
+    }
 
     let mut collected = Vec::new();
     let mut errors = Vec::new();
-    let mut jobs = Vec::new();
-    let user_agent = format!("NetRust/{}", env!("CARGO_PKG_VERSION"));
-
-    match v2nodes_home() {
-        Ok((key, active_countries)) => {
-            if let Some((code, name)) = &country {
-                jobs.push(FeedJob {
-                    source_name: String::from("V2Nodes"),
-                    url: v2nodes_feed_url(&code.to_ascii_lowercase(), &key),
-                    forced: Some((code.clone(), name.clone())),
-                });
+    match filter {
+        FreeNodeSourceFilter::V2Nodes => {
+            let (mut nodes, mut source_errors) =
+                fetch_v2nodes_until(country.as_ref(), Instant::now() + V2NODES_DEADLINE);
+            collected.append(&mut nodes);
+            errors.append(&mut source_errors);
+        }
+        FreeNodeSourceFilter::OpenKeys => {
+            if openkeys_enabled {
+                let (mut nodes, mut source_errors) =
+                    fetch_openkeys_until(country.as_ref(), Instant::now() + OPENKEYS_DEADLINE);
+                collected.append(&mut nodes);
+                errors.append(&mut source_errors);
             } else {
-                jobs.push(FeedJob {
-                    source_name: String::from("V2Nodes"),
-                    url: v2nodes_feed_url("all", &key),
-                    forced: None,
+                errors.push(String::from("OpenKeys is disabled in Free Node Sources"));
+            }
+        }
+        FreeNodeSourceFilter::All => {
+            let started = Instant::now();
+            let v2_deadline = started + V2NODES_DEADLINE;
+            let openkeys_deadline = started + OPENKEYS_DEADLINE;
+            let all_deadline = started + ALL_SOURCE_DEADLINE;
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut expected = 0usize;
+
+            if let Some(nodes) = cached_source_nodes(FreeNodeSourceFilter::V2Nodes, cache_key) {
+                collected.extend(nodes);
+            } else {
+                let tx = tx.clone();
+                let country = country.clone();
+                expected += 1;
+                std::thread::spawn(move || {
+                    let (nodes, errors) = fetch_v2nodes_until(country.as_ref(), v2_deadline);
+                    let _ = tx.send((FreeNodeSourceFilter::V2Nodes, nodes, errors));
                 });
-                for active in active_countries {
-                    jobs.push(FeedJob {
-                        source_name: String::from("V2Nodes"),
-                        url: v2nodes_feed_url(&active.code.to_ascii_lowercase(), &key),
-                        forced: Some((active.code, active.name)),
+            }
+
+            if openkeys_enabled {
+                if let Some(nodes) = cached_source_nodes(FreeNodeSourceFilter::OpenKeys, cache_key)
+                {
+                    collected.extend(nodes);
+                } else {
+                    let tx = tx.clone();
+                    let country = country.clone();
+                    expected += 1;
+                    std::thread::spawn(move || {
+                        let (nodes, errors) =
+                            fetch_openkeys_until(country.as_ref(), openkeys_deadline);
+                        let _ = tx.send((FreeNodeSourceFilter::OpenKeys, nodes, errors));
                     });
                 }
             }
-        }
-        Err(error) => errors.push(error),
-    }
 
-    let fallbacks: Vec<FreeNodeSource> = get_free_node_sources()
-        .unwrap_or_else(|_| default_free_node_sources())
-        .into_iter()
-        .filter(|source| source.enabled)
-        .collect();
-    let openkeys_enabled = fallbacks.iter().any(is_openkeys_source);
-    if country.is_none() {
-        for source in fallbacks
-            .iter()
-            .filter(|source| !is_openkeys_source(source))
-        {
-            jobs.push(FeedJob {
-                source_name: source.name.clone(),
-                url: source.url.clone(),
-                forced: None,
-            });
-        }
-    }
-
-    collect_jobs(jobs, &user_agent, &mut collected, &mut errors);
-
-    if country.is_none() && openkeys_enabled {
-        match crawl_openkeys() {
-            Ok(mut nodes) => collected.append(&mut nodes),
-            Err(error) => errors.push(format!("{OPENKEYS_NAME}: {error}")),
-        }
-    }
-
-    if let Some((code, _)) = &country {
-        let mut cached = cached_country_nodes(code);
-        cached.extend(collected);
-        collected = cached;
-        if collected.is_empty() {
-            let fallback_jobs: Vec<FeedJob> = fallbacks
-                .iter()
-                .filter(|source| !is_openkeys_source(source))
-                .map(|source| FeedJob {
-                    source_name: source.name.clone(),
-                    url: source.url.clone(),
-                    forced: None,
-                })
-                .collect();
-            let mut fallback_nodes = Vec::new();
-            collect_jobs(fallback_jobs, &user_agent, &mut fallback_nodes, &mut errors);
-            fallback_nodes.retain(|node| node.country_code == *code);
-            collected = fallback_nodes;
+            drop(tx);
+            for _ in 0..expected {
+                let remaining = all_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(remaining) {
+                    Ok((source, mut nodes, mut source_errors)) => {
+                        let label = source.label();
+                        if nodes.is_empty() {
+                            source_errors.push(format!("{label} returned no usable nodes in time"));
+                        }
+                        collected.append(&mut nodes);
+                        errors.append(&mut source_errors);
+                    }
+                    Err(_) => break,
+                }
+            }
         }
     }
 
@@ -588,6 +647,156 @@ pub fn fetch_free_nodes(country_code: Option<String>) -> Result<Vec<FreeNode>, S
     Ok(nodes)
 }
 
+/// Drop every source cache so the next fetch performs a real Refresh.
+pub fn clear_free_node_cache() {
+    for cache in [
+        source_cache(FreeNodeSourceFilter::V2Nodes),
+        source_cache(FreeNodeSourceFilter::OpenKeys),
+    ] {
+        cache
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+    }
+    node_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+    V2NODES_HOME_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+}
+
+fn openkeys_source_enabled() -> bool {
+    get_free_node_sources()
+        .unwrap_or_else(|_| default_free_node_sources())
+        .into_iter()
+        .filter(|source| source.enabled)
+        .any(|source| is_openkeys_source(&source))
+}
+
+fn source_cache(filter: FreeNodeSourceFilter) -> &'static Mutex<HashMap<String, Vec<FreeNode>>> {
+    match filter {
+        FreeNodeSourceFilter::OpenKeys => {
+            OPENKEYS_SOURCE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+        }
+        _ => V2NODES_SOURCE_CACHE.get_or_init(|| Mutex::new(HashMap::new())),
+    }
+}
+
+fn cache_source_nodes(filter: FreeNodeSourceFilter, key: &str, nodes: &[FreeNode]) {
+    if nodes.is_empty() {
+        return;
+    }
+    let mut cache = source_cache(filter)
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if cache.len() >= 128 {
+        cache.clear();
+    }
+    cache.insert(key.to_owned(), nodes.to_vec());
+}
+
+fn cached_source_nodes(filter: FreeNodeSourceFilter, key: &str) -> Option<Vec<FreeNode>> {
+    source_cache(filter)
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(key)
+        .cloned()
+}
+
+fn cached_filtered_nodes(
+    filter: FreeNodeSourceFilter,
+    key: &str,
+    openkeys_enabled: bool,
+) -> Option<Vec<FreeNode>> {
+    let v2nodes = cached_source_nodes(FreeNodeSourceFilter::V2Nodes, key);
+    let openkeys = if openkeys_enabled {
+        cached_source_nodes(FreeNodeSourceFilter::OpenKeys, key)
+    } else {
+        None
+    };
+    let mut nodes = match filter {
+        FreeNodeSourceFilter::V2Nodes => v2nodes?,
+        FreeNodeSourceFilter::OpenKeys => openkeys?,
+        FreeNodeSourceFilter::All => match (v2nodes, openkeys) {
+            (Some(mut v2nodes), Some(openkeys)) => {
+                v2nodes.extend(openkeys);
+                v2nodes
+            }
+            _ => return None,
+        },
+    };
+    nodes = deduplicate(nodes);
+    nodes.sort_by_key(|node| protocol_priority(node.profile.protocol));
+    Some(nodes)
+}
+
+fn fetch_v2nodes_until(
+    country: Option<&(String, String)>,
+    deadline: Instant,
+) -> (Vec<FreeNode>, Vec<String>) {
+    let mut errors = Vec::new();
+    let (key, _active_countries) = match v2nodes_home_until(deadline) {
+        Ok(home) => home,
+        Err(error) => {
+            errors.push(error);
+            return (Vec::new(), errors);
+        }
+    };
+    let user_agent = format!("NetRust/{}", env!("CARGO_PKG_VERSION"));
+    let mut jobs = Vec::new();
+    if let Some((code, name)) = country {
+        jobs.push(FeedJob {
+            source_name: String::from("V2Nodes"),
+            url: v2nodes_feed_url(&code.to_ascii_lowercase(), &key),
+            forced: Some((code.clone(), name.clone())),
+        });
+    } else {
+        // Startup stays fast: the global feed contains the primary pool. The
+        // live country list is still discovered from the homepage and each
+        // selected country is fetched on demand.
+        jobs.push(FeedJob {
+            source_name: String::from("V2Nodes"),
+            url: v2nodes_feed_url("all", &key),
+            forced: None,
+        });
+    }
+    let mut nodes = Vec::new();
+    collect_jobs_until(
+        jobs,
+        &user_agent,
+        V2NODES_REQUEST_TIMEOUT,
+        deadline,
+        &mut nodes,
+        &mut errors,
+    );
+    if let Some((code, _)) = country {
+        nodes.extend(cached_country_nodes(code, FreeNodeSourceFilter::V2Nodes));
+    }
+    let cache_key = country.map(|(code, _)| code.as_str()).unwrap_or("ALL");
+    cache_source_nodes(FreeNodeSourceFilter::V2Nodes, cache_key, &nodes);
+    (nodes, errors)
+}
+
+fn fetch_openkeys_until(
+    country: Option<&(String, String)>,
+    deadline: Instant,
+) -> (Vec<FreeNode>, Vec<String>) {
+    let (mut nodes, mut errors) = crawl_openkeys_until(deadline);
+    if let Some((code, _)) = country {
+        nodes.retain(|node| node.country_code == *code);
+    }
+    let cache_key = country.map(|(code, _)| code.as_str()).unwrap_or("ALL");
+    if nodes.is_empty() && errors.is_empty() {
+        errors.push(String::from("OpenKeys returned no online keys in time"));
+    }
+    cache_source_nodes(FreeNodeSourceFilter::OpenKeys, cache_key, &nodes);
+    (nodes, errors)
+}
+
 fn v2nodes_feed_url(slug: &str, key: &str) -> String {
     format!("{V2NODES_FEED_BASE}/{slug}/?key={key}")
 }
@@ -598,67 +807,220 @@ struct OpenKeysLink {
     title: String,
 }
 
+type OpenKeysPageResult = Result<(Vec<OpenKeysLink>, bool), String>;
+
 fn openkeys_list_url(protocol: &str, page: u32) -> String {
     format!("{OPENKEYS_PAGE_BASE}/{protocol}/?protocol={protocol}&page={page}")
 }
 
-fn openkeys_get(url: &str) -> Result<String, String> {
+fn openkeys_get_until(url: &str, deadline: Instant) -> Result<String, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(String::from("the OpenKeys deadline expired"));
+    }
     http::get_text_with_timeout(
         url,
         BROWSER_USER_AGENT,
         BROWSER_ACCEPT,
         Some(BROWSER_LANGUAGE),
         OPENKEYS_MAX_PAGE_BYTES,
-        OPENKEYS_TIMEOUT,
+        remaining.min(OPENKEYS_TIMEOUT),
     )
 }
 
-/// Crawl the enabled OpenKeys HTML directory. Listing pages are read in order
-/// so a missing next-page link or an empty page stops that protocol early;
-/// detail pages are then fetched by a bounded worker pool.
-fn crawl_openkeys() -> Result<Vec<FreeNode>, String> {
-    let mut links: Vec<OpenKeysLink> = Vec::new();
-    let mut seen = HashSet::new();
-    let mut errors = Vec::new();
-    for protocol in OPENKEYS_PROTOCOLS {
+/// Crawl OpenKeys within one hard deadline.
+///
+/// The nine listing pages are fetched in parallel, then up to 45 online key
+/// details are interleaved per protocol and fetched by 15 workers. A worker
+/// that outlives the deadline is detached; it can never extend the caller's
+/// wait or publish into the returned result.
+fn crawl_openkeys_until(deadline: Instant) -> (Vec<FreeNode>, Vec<String>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut expected = 0usize;
+    for (protocol_index, protocol) in OPENKEYS_PROTOCOLS.iter().enumerate() {
         for page in 1..=OPENKEYS_MAX_PAGES {
             let url = openkeys_list_url(protocol, page);
-            let html = match openkeys_get(&url) {
-                Ok(html) => html,
-                Err(error) => {
-                    errors.push(format!("{protocol} page {page}: {error}"));
-                    break;
-                }
+            let tx = tx.clone();
+            expected += 1;
+            std::thread::spawn(move || {
+                let result = openkeys_get_until(&url, deadline);
+                let _ = tx.send((protocol_index, page, result));
+            });
+        }
+    }
+    drop(tx);
+
+    let mut pages: Vec<Vec<(u32, OpenKeysPageResult)>> =
+        (0..OPENKEYS_PROTOCOLS.len()).map(|_| Vec::new()).collect();
+    let mut errors = Vec::new();
+    for _ in 0..expected {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok((protocol, page, result)) => {
+                let result = match result {
+                    Ok(html) => Ok(extract_openkeys_cards(&html, page)),
+                    Err(error) => {
+                        errors.push(format!(
+                            "{} page {page}: {error}",
+                            OPENKEYS_PROTOCOLS[protocol]
+                        ));
+                        Err(error)
+                    }
+                };
+                pages[protocol].push((page, result));
+            }
+            Err(_) => break,
+        }
+    }
+
+    let mut groups: Vec<Vec<OpenKeysLink>> = Vec::new();
+    for protocol_pages in &mut pages {
+        protocol_pages.sort_by_key(|(page, _)| *page);
+        let mut links = Vec::new();
+        for (page, result) in protocol_pages.iter() {
+            let Ok((page_links, has_next)) = result else {
+                break;
             };
-            let (mut page_links, has_next) = extract_openkeys_cards(&html, page);
             if page_links.is_empty() {
                 break;
             }
-            page_links.retain(|link| seen.insert(link.id.clone()));
-            links.extend(page_links);
-            if !has_next {
+            links.extend(page_links.iter().cloned());
+            if !*has_next || *page >= OPENKEYS_MAX_PAGES {
                 break;
             }
         }
-    }
-    if links.is_empty() {
-        return Err(if errors.is_empty() {
-            String::from("no online keys were listed")
-        } else {
-            format!("no online keys were listed: {}", errors.join("; "))
-        });
+        groups.push(links);
     }
 
-    let (nodes, detail_errors) = fetch_openkeys_details(links);
-    if nodes.is_empty() {
-        let mut message = String::from("no key details could be parsed");
-        if let Some(error) = detail_errors.into_iter().next() {
-            message.push_str(": ");
-            message.push_str(&error);
+    let mut seen = HashSet::new();
+    let mut selected = Vec::new();
+    let mut index = 0usize;
+    while selected.len() < OPENKEYS_MAX_DETAILS {
+        let mut added = false;
+        for group in &groups {
+            let Some(link) = group.get(index) else {
+                continue;
+            };
+            added = true;
+            if seen.insert(link.id.clone()) {
+                selected.push(link.clone());
+                if selected.len() >= OPENKEYS_MAX_DETAILS {
+                    break;
+                }
+            }
         }
-        return Err(message);
+        if !added {
+            break;
+        }
+        index += 1;
     }
-    Ok(nodes)
+    if selected.is_empty() {
+        return (Vec::new(), errors);
+    }
+    let (nodes, mut detail_errors) = fetch_openkeys_details_until(selected, deadline);
+    errors.append(&mut detail_errors);
+    (nodes, errors)
+}
+
+fn fetch_openkeys_details_until(
+    links: Vec<OpenKeysLink>,
+    deadline: Instant,
+) -> (Vec<FreeNode>, Vec<String>) {
+    enum DetailResult {
+        Node(Box<FreeNode>),
+        Error(String),
+    }
+
+    let count = links.len();
+    let queue = Arc::new(Mutex::new(links));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let workers = OPENKEYS_DETAIL_WORKERS.min(count);
+    for _ in 0..workers {
+        let queue = Arc::clone(&queue);
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            loop {
+                let link = {
+                    let mut queue = queue.lock().unwrap_or_else(|error| error.into_inner());
+                    queue.pop()
+                };
+                let Some(link) = link else {
+                    break;
+                };
+                if Instant::now() >= deadline {
+                    break;
+                }
+                let url = format!("{OPENKEYS_DETAIL_BASE}/{}/", link.id);
+                let html = match openkeys_get_until(&url, deadline) {
+                    Ok(html) => html,
+                    Err(error) => {
+                        let _ = tx.send(DetailResult::Error(format!(
+                            "{} detail: {error}",
+                            link.title
+                        )));
+                        continue;
+                    }
+                };
+                let Some(uri) = extract_openkeys_config(&html) else {
+                    let _ = tx.send(DetailResult::Error(format!(
+                        "{} detail: no supported URI",
+                        link.title
+                    )));
+                    continue;
+                };
+                let Ok(profile) = parser::parse_uri(&uri) else {
+                    let _ = tx.send(DetailResult::Error(format!(
+                        "{} detail: invalid URI",
+                        link.title
+                    )));
+                    continue;
+                };
+                if !matches!(
+                    profile.protocol,
+                    Protocol::Vless | Protocol::Vmess | Protocol::Trojan | Protocol::Shadowsocks
+                ) {
+                    let _ = tx.send(DetailResult::Error(format!(
+                        "{} detail: unsupported protocol",
+                        link.title
+                    )));
+                    continue;
+                }
+                let (country_code, country_name) = infer_country(&link.title);
+                let mut profile = profile;
+                profile.name = clean_remark(&link.title);
+                if profile.name.trim().is_empty() {
+                    profile.name = profile.address.clone();
+                }
+                let _ = tx.send(DetailResult::Node(Box::new(FreeNode {
+                    id: node_id(&profile),
+                    profile,
+                    country_code: country_code.to_owned(),
+                    country_name: country_name.to_owned(),
+                    source_name: String::from(OPENKEYS_NAME),
+                    latency_ms: None,
+                })));
+            }
+        });
+    }
+    drop(tx);
+
+    let mut nodes = Vec::with_capacity(count);
+    let mut errors = Vec::new();
+    for _ in 0..count {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(DetailResult::Node(node)) => nodes.push(*node),
+            Ok(DetailResult::Error(error)) => errors.push(error),
+            Err(_) => break,
+        }
+    }
+    (nodes, errors)
 }
 
 fn extract_openkeys_cards(html: &str, page: u32) -> (Vec<OpenKeysLink>, bool) {
@@ -720,93 +1082,6 @@ fn openkeys_card_title(card: &str) -> Option<String> {
     } else {
         Some(title.to_owned())
     }
-}
-
-fn fetch_openkeys_details(links: Vec<OpenKeysLink>) -> (Vec<FreeNode>, Vec<String>) {
-    let count = links.len();
-    let queue = Arc::new(Mutex::new(links));
-    let output = Arc::new(Mutex::new(Vec::with_capacity(count)));
-    let errors = Arc::new(Mutex::new(Vec::new()));
-    let workers = OPENKEYS_DETAIL_WORKERS.min(count);
-    let mut handles = Vec::with_capacity(workers);
-    for _ in 0..workers {
-        let queue = Arc::clone(&queue);
-        let output = Arc::clone(&output);
-        let errors = Arc::clone(&errors);
-        handles.push(std::thread::spawn(move || {
-            loop {
-                let link = {
-                    let mut queue = queue.lock().unwrap_or_else(|error| error.into_inner());
-                    queue.pop()
-                };
-                let Some(link) = link else {
-                    break;
-                };
-                let url = format!("{OPENKEYS_DETAIL_BASE}/{}/", link.id);
-                let html = match openkeys_get(&url) {
-                    Ok(html) => html,
-                    Err(error) => {
-                        errors
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .push(format!("{} detail: {error}", link.title));
-                        continue;
-                    }
-                };
-                let Some(uri) = extract_openkeys_config(&html) else {
-                    errors
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .push(format!("{} detail: no supported URI", link.title));
-                    continue;
-                };
-                let Ok(profile) = parser::parse_uri(&uri) else {
-                    errors
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .push(format!("{} detail: invalid URI", link.title));
-                    continue;
-                };
-                if !matches!(
-                    profile.protocol,
-                    Protocol::Vless | Protocol::Vmess | Protocol::Trojan | Protocol::Shadowsocks
-                ) {
-                    continue;
-                }
-                let (country_code, country_name) = infer_country(&link.title);
-                let mut profile = profile;
-                profile.name = clean_remark(&link.title);
-                if profile.name.trim().is_empty() {
-                    profile.name = profile.address.clone();
-                }
-                output
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .push(FreeNode {
-                        id: node_id(&profile),
-                        profile,
-                        country_code: country_code.to_owned(),
-                        country_name: country_name.to_owned(),
-                        source_name: String::from(OPENKEYS_NAME),
-                        latency_ms: None,
-                    });
-            }
-        }));
-    }
-    for handle in handles {
-        let _ = handle.join();
-    }
-    let nodes = output
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .drain(..)
-        .collect();
-    let errors = errors
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .drain(..)
-        .collect();
-    (nodes, errors)
 }
 
 /// Read the read-only textarea (or the fallback "Open" link) on a key page.
@@ -892,9 +1167,11 @@ fn decode_html_entities(text: &str) -> String {
     output
 }
 
-fn collect_jobs(
+fn collect_jobs_until(
     jobs: Vec<FeedJob>,
     user_agent: &str,
+    request_timeout: Duration,
+    deadline: Instant,
     collected: &mut Vec<FreeNode>,
     errors: &mut Vec<String>,
 ) {
@@ -903,14 +1180,13 @@ fn collect_jobs(
     }
     let count = jobs.len();
     let queue = Arc::new(Mutex::new(jobs.into_iter()));
-    let output = Arc::new(Mutex::new(Vec::with_capacity(count)));
+    let (tx, rx) = std::sync::mpsc::channel();
     let workers = FETCH_WORKERS.min(count);
-    let mut handles = Vec::with_capacity(workers);
     for _ in 0..workers {
         let queue = Arc::clone(&queue);
-        let output = Arc::clone(&output);
+        let tx = tx.clone();
         let user_agent = user_agent.to_owned();
-        handles.push(std::thread::spawn(move || {
+        std::thread::spawn(move || {
             loop {
                 let job = {
                     let mut queue = queue.lock().unwrap_or_else(|error| error.into_inner());
@@ -919,32 +1195,40 @@ fn collect_jobs(
                 let Some(job) = job else {
                     break;
                 };
-                let payload = http::get_text(
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let timeout = request_timeout.min(remaining);
+                let payload = http::get_text_with_timeout(
                     &job.url,
                     &user_agent,
                     "text/plain,text/html,*/*",
                     None,
                     MAX_FEED_BYTES,
+                    timeout,
                 );
-                output
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .push(FeedPayload {
-                        source_name: job.source_name,
-                        forced: job.forced,
-                        payload,
-                    });
+                let _ = tx.send(FeedPayload {
+                    source_name: job.source_name,
+                    forced: job.forced,
+                    payload,
+                });
             }
-        }));
+        });
     }
-    for handle in handles {
-        let _ = handle.join();
+    drop(tx);
+
+    let mut results = Vec::with_capacity(count);
+    for _ in 0..count {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(result) => results.push(result),
+            Err(_) => break,
+        }
     }
-    let results = output
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .drain(..)
-        .collect::<Vec<_>>();
     for result in results {
         match result.payload {
             Ok(payload) => {
@@ -967,13 +1251,18 @@ fn collect_jobs(
     }
 }
 
-fn cached_country_nodes(code: &str) -> Vec<FreeNode> {
+fn cached_country_nodes(code: &str, filter: FreeNodeSourceFilter) -> Vec<FreeNode> {
     let cache = node_cache()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     cache
         .values()
         .filter(|node| node.country_code == code)
+        .filter(|node| match filter {
+            FreeNodeSourceFilter::V2Nodes => node.source_name == "V2Nodes",
+            FreeNodeSourceFilter::OpenKeys => node.source_name == OPENKEYS_NAME,
+            FreeNodeSourceFilter::All => true,
+        })
         .cloned()
         .collect()
 }
@@ -1061,7 +1350,7 @@ fn cache_nodes(nodes: &[FreeNode]) {
     }
 }
 
-fn v2nodes_home() -> Result<(String, Vec<FreeNodeCountry>), String> {
+fn v2nodes_home_until(deadline: Instant) -> Result<(String, Vec<FreeNodeCountry>), String> {
     let cache = V2NODES_HOME_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(cache) = cache.lock()
         && let Some(home) = cache.as_ref()
@@ -1070,12 +1359,17 @@ fn v2nodes_home() -> Result<(String, Vec<FreeNodeCountry>), String> {
     {
         return Ok((key.clone(), home.countries.clone()));
     }
-    let html = http::get_text(
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(String::from("the V2Nodes deadline expired"));
+    }
+    let html = http::get_text_with_timeout(
         V2NODES_HOME,
         BROWSER_USER_AGENT,
         BROWSER_ACCEPT,
         Some(BROWSER_LANGUAGE),
         4 * 1024 * 1024,
+        remaining.min(V2NODES_REQUEST_TIMEOUT),
     )
     .map_err(|error| format!("V2Nodes homepage: {error}"))?;
     let countries = extract_active_countries(&html);
@@ -1522,6 +1816,27 @@ mod tests {
         assert!(protocol_priority(Protocol::Vless) < protocol_priority(Protocol::Shadowsocks));
         assert!(protocol_priority(Protocol::Trojan) < protocol_priority(Protocol::Shadowsocks));
         assert!(protocol_priority(Protocol::Vmess) < protocol_priority(Protocol::Shadowsocks));
+    }
+
+    #[test]
+    fn source_filters_default_to_v2nodes_and_reject_unknown_values() {
+        assert_eq!(
+            FreeNodeSourceFilter::parse("").expect("empty default"),
+            FreeNodeSourceFilter::V2Nodes
+        );
+        assert_eq!(
+            FreeNodeSourceFilter::parse("OpenKeys").expect("case-insensitive"),
+            FreeNodeSourceFilter::OpenKeys
+        );
+        assert_eq!(
+            FreeNodeSourceFilter::parse("all").expect("all"),
+            FreeNodeSourceFilter::All
+        );
+        assert!(FreeNodeSourceFilter::parse("slow-feed").is_err());
+        assert_eq!(
+            FreeNodeSourceFilter::default(),
+            FreeNodeSourceFilter::V2Nodes
+        );
     }
 
     #[test]

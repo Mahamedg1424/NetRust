@@ -83,6 +83,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun toggleVpn(snapshot: VpnSnapshot) {
+        // Ignore duplicate taps while the one serialized teardown is running.
+        if (snapshot.state == "disconnecting") return
         // Stop whenever the tunnel may be up or still being built. This is a
         // pure state check, so the tap reacts immediately.
         if (snapshot.active || NetRustVpnService.isRunning) {

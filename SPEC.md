@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that merges V2Nodes subscriptions and OpenKeys HTML crawls and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.39.0 release adds the enabled OpenKeys multi-page crawler with source badges and toggles on both hosts and accepts non-standard VLESS ids; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
-| Spec version | 0.25 |
-| Application version | 0.39.0 |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that merges V2Nodes subscriptions and OpenKeys HTML crawls and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.40.1 release adds a full task/socket and memory lifecycle audit, Android session uptime on Home and Server Details, and a notification speed/teardown path that shares the service StateFlow; the 0.40.0-era selector and Secondary Proxy Outbound work adds the V2Nodes/OpenKeys/All Sources selector with per-source caches and hard deadlines, and the independent Secondary Proxy Outbound listener with a parallel-exit TUN bypass and app launcher; the 0.39.0 release adds the enabled OpenKeys multi-page crawler with source badges and toggles on both hosts and accepts non-standard VLESS ids; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
+| Spec version | 0.27 |
+| Application version | 0.40.1 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -478,13 +478,23 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   logs and stats to the UI state, and runs a one-second meter that polls the FFI cumulative
   `trafficSnapshot()`, falls back to `TrafficStats` UID counters minus a start baseline when
   the engine reports zero, applies a `0.65/0.35` EMA, and publishes live rates plus session
-  totals to Home and the speed notification. The notification's Disconnect action targets the
-  service directly with `FLAG_UPDATE_CURRENT or FLAG_IMMUTABLE`; `ACTION_STOP` runs one
-  serialized `stopVpnAndService()` that stops the Shizuku bridge, calls `engine.stopVpn()`,
-  closes and nulls any Kotlin-owned `tunInterface` in `try/catch`, resets `NetRustState`
-  to Disconnected with zero speeds, then calls `stopForeground(STOP_FOREGROUND_REMOVE)`,
-  cancels `NOTIFICATION_ID` explicitly, and stops the service. `onRevoke` reuses the same
-  path, and `onDestroy` closes the descriptor and cancels the notification synchronously.
+  totals to Home and the speed notification. A `connectedSinceEpochMs` plus monotonic
+  `connectedSinceElapsedMs` baseline in the shared `VpnSnapshot` drives the ticking
+  `HH:MM:SS` Session Uptime on Home, the active-profile card, and the Server Details sheet;
+  rotation and backgrounding cannot reset it. The notification reads the same `StateFlow`
+  once per second while Connected and shows `server · ↓ rate · ↑ rate · HH:MM:SS`. Its
+  Disconnect/Cancel action is an explicit `PendingIntent.getService` with request code
+  `1001` and `FLAG_UPDATE_CURRENT or FLAG_IMMUTABLE`. `ACTION_STOP` runs one at-most-once
+  `stopVpnAndService()`: it bumps the generation, sets `disconnecting`, cancels the meter
+  before `stopForeground(STOP_FOREGROUND_REMOVE)`, cancels `NOTIFICATION_ID`, closes and
+  nulls any Kotlin-owned `tunInterface` in `try/catch`, then runs the bounded native
+  `engine.stopVpn()` on `Dispatchers.IO` with `withTimeoutOrNull(3000)` while the main
+  thread is never blocked. Final teardown resets `NetRustState`, drops profile/routing JSON,
+  and calls `stopSelf()`. Speed ticks guard on `Connected && isRunning && !stopping`, so an
+  in-flight tick cannot re-post a removed notification. `onRevoke` reuses the same path.
+  `onDestroy` closes the descriptor, removes the shade entry, detaches the weak callback,
+  and starts the idempotent native stop on a short detached thread so ActivityManager never
+  waits on a wedged socket.
   It also handles `ACTION_SYNC_LAN`: when the persisted LAN share switch, port, or
   credentials differ from the live session it stops the old engine and rebuilds the session so
   the mixed listener rebinds between `127.0.0.1` and `0.0.0.0:<lan_port>` without a manual
@@ -535,7 +545,7 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `v` + `BuildConfig.VERSION_NAME`, the `@net_rust` Telegram link (opened through
   an `ACTION_VIEW` intent), and the APK actions. Directly below **Check for Updates**, a
   successful check paints a green banner (`#163828` background, `#4ADE80` border/text)
-  reading `You are on the latest version (v0.39.0)`, or an amber banner (`#3A2E12`,
+  reading `You are on the latest version (v0.40.1)`, or an amber banner (`#3A2E12`,
   `#FACC15`) reading `Update available: v<new_version> — Please update to the latest
   release` with the changelog and **Update Now**; a failed check paints a red/amber error card
   with the reason. The card never renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
@@ -591,8 +601,8 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   that `NetRustVpnService.onDestroy` clears, so Rust/JNA never pins a destroyed service. The
   in-memory engine log is capped at 500 lines, and `onDestroy` drops the persisted
   profile/routing JSON (which contain credentials), cancels its service scope, and runs the
-  bounded, idempotent engine stop on a detached scope so the TUN descriptor is released
-  without keeping the service instance alive.
+  bounded, idempotent engine stop on a detached thread so the TUN descriptor is released
+  without keeping the service instance alive or blocking the main thread.
 - `AndroidManifest.xml` declares `REQUEST_INSTALL_PACKAGES` and the
   `${applicationId}.fileprovider` provider backed by `res/xml/file_paths.xml`
   (`cache-path name="updates" path="updates/"`). `NetRustApp` runs
@@ -612,8 +622,8 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.39.0` (Android `versionCode = 3900`,
-`versionName = "0.39.0"`, with `buildConfig = true`) and expose only the project name
+Both applications report version `0.40.1` (Android `versionCode = 4001`,
+`versionName = "0.40.1"`, with `buildConfig = true`) and expose only the project name
 `NetRust`, that version, and the official Telegram channel
 `https://t.me/net_rust`. No repository URL is rendered in the desktop or
 Android UI, update dialog, error text, or user-visible log. The channel
@@ -765,15 +775,18 @@ deltas, and sanitized log lines.
 ### 4.5 Persistence
 
 Persisted JSON has a `schema_version` and is stored as three files in the platform config
-directory: `free_node_sources.json` (schema 1: the enabled fallback feed list), `profiles.json` (profiles with their credentials; schema 2 adds persisted
-credentials and schema 1 still loads with empty credentials) and `settings.json` (schema 6,
+directory: `free_node_sources.json` (schema 2: the built-in OpenKeys plus fallback feed list), `profiles.json` (profiles with their credentials; schema 2 adds persisted
+credentials and schema 1 still loads with empty credentials) and `settings.json` (schema 7,
 holding `save_sudo_password`, the optional plaintext sudo password,
 `auto_set_system_proxy`, `local_socks_port`, `allow_lan`, `lan_port`, optional
 `lan_username`/`lan_password`, `primary_dns`, `secondary_dns`,
 `selected_profile_id`, `last_connected_profile_id`, `bypass_lan`,
 `block_ipv6_in_tun`, `block_quic_udp`, `minimize_to_tray_on_close`, `connection_mode`,
-`auto_connect_on_startup`, `default_route_action`, and `routing_rules`; schemas 1-5 still
-load and every new field falls back to its default: `minimize_to_tray_on_close = true`,
+`auto_connect_on_startup`, `default_route_action`, `routing_rules`,
+`secondary_proxy_enabled`, `secondary_profile_id`, `secondary_proxy_port`, and
+`secondary_app_path`; schemas 1-6 still load and every new field falls back to its default,
+including `secondary_proxy_enabled = false`, `secondary_profile_id = None`,
+`secondary_proxy_port = 10809`, and an empty `secondary_app_path`; older defaults: `minimize_to_tray_on_close = true`,
 `connection_mode = "proxy"`, `auto_connect_on_startup = false`,
 `default_route_action = "proxy_auto"`, an empty rule list, `block_quic_udp = true`,
 `allow_lan = false`, `lan_port = 10808`, and no LAN credentials. A schema 4
@@ -782,8 +795,9 @@ load and every new field falls back to its default: `minimize_to_tray_on_close =
 so a file written before they existed loads with no rules and keeps the dual-stack behaviour.
 `normalize()` drops rules whose pattern is blank or whose CIDR cannot be parsed, so a
 hand-edited typo can never widen a match. Settings are normalized on load: `local_socks_port`
-and `lan_port` must be `1024..=65535`, and both resolvers must parse as IPv4 or IPv6
-literals, otherwise the defaults `10808`, `10808`, `1.1.1.1`, and `1.0.0.1` are used and the
+and `lan_port`/`secondary_proxy_port` must be `1024..=65535`, and both resolvers must parse as
+IPv4 or IPv6 literals, otherwise the defaults `10808`, `10808`, `10809`, `1.1.1.1`, and
+`1.0.0.1` are used and the
 corrected values are written back on the next save. The selected/last-connected IDs are only advisory; `restore_profiles`
 ignores an ID whose profile no longer exists and falls back to the last connected profile,
 then the first row. Writes are atomic: write
@@ -963,8 +977,16 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
 
 ### 5.3 Routing
 
-- Ordered outbound rules, reached between `Profiles` and `Tools`. The page holds three cards: the
-  default outbound strategy, the quick presets, and the rule list.
+- Ordered outbound rules, reached between `Profiles` and `Tools`. The page holds four cards:
+  Secondary Proxy Outbound, the default outbound strategy, the quick presets, and the rule list.
+- **Secondary Proxy Outbound (Parallel Exit)** starts an independent loopback SOCKS5/HTTP
+  listener with its own profile and port (`10809` by default). It shows an Active/Standby badge,
+  a hot-reloading profile selector, an editable port, a copyable `127.0.0.1:<port>` pill, and
+  Start/Stop. The Launch App row stores an executable path, offers a native file picker, and
+  starts the listener if needed before spawning the app with `ALL_PROXY=socks5h://...`,
+  `HTTP_PROXY`/`HTTPS_PROXY`, `NO_PROXY`, and Chromium/Electron
+  `--proxy-server`/`--host-resolver-rules` flags. Home shows a compact `2nd Proxy` pill while
+  active. It is available whether the primary is in Proxy mode, TUN mode, or disconnected.
 - **Default outbound strategy** is a five-way segmented selector (`Proxy (auto)`,
   `Proxy (IPv4 only)`, `Proxy (IPv6 only)`, `Direct`, `Block`) with a one-line explanation of the
   active choice. It applies to every destination no rule matches.
@@ -1119,17 +1141,17 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
-  7. **About & Updates:** the project name `NetRust`, `Version v0.39.0` from
+  7. **About & Updates:** the project name `NetRust`, `Version v0.40.1` from
      `env!("CARGO_PKG_VERSION")`, the Telegram link `https://t.me/net_rust`, update status, release
      notes, download progress, and `Check for Updates` / `Update Now` /
      `Restart & Install` actions. A successful check paints a green
-     `You are on the latest version (v0.39.0)` banner; a newer release paints an amber
+     `You are on the latest version (v0.40.1)` banner; a newer release paints an amber
      `Update available: v<version> — Please update to the latest release` banner with the
      changelog and `Update Now`; a failed check paints a red error card with the reason.
      No GitHub or repository URL is rendered anywhere in this card.
 - The sidebar lists eight pages in this order: Home, Profiles, Free Nodes, Routing, Tools, Logs, Settings,
   Info. **Info** sits directly below Settings with the info glyph and renders the project name
-  `NetRust`, `v0.39.0` from `env!("CARGO_PKG_VERSION")`, the
+  `NetRust`, `v0.40.1` from `env!("CARGO_PKG_VERSION")`, the
   `https://t.me/net_rust` Telegram link, and the same green/yellow/red update banners and
   `Check for Updates` / `Update Now` / `Restart & Install` controls as the Settings card.
   No GitHub or repository URL appears on this page or anywhere in the UI.
@@ -1184,22 +1206,27 @@ of trapping the UI.
 ### 5.9 Free Nodes page
 
 The Free Nodes page sits directly below Profiles in the rail. Its top bar holds a country
-selector (vector flag, English name, current node count), **Refresh**, **Ping Visible**,
-**Connect Fastest**, and **Sources**. The filter bar holds protocol pills
+selector (vector flag, English name, current node count), a **V2Nodes / OpenKeys / All Sources**
+selector (V2Nodes selected by default), **Refresh**, **Ping Visible**, **Connect Fastest**, and
+**Sources**. The filter bar holds protocol pills
 (All/VLESS/VMess/Trojan/Shadowsocks), a transport/security selector
 (All/WS/gRPC/TCP/TLS/Reality), a sort selector (Fastest Ping/Protocol/Country/Default), and a
 search field over the name, host, port, and country.
 
-The country selector is no longer a static table. `v2nodes_home()` parses the live
+The country selector is no longer a static table. `v2nodes_home_until(deadline)` parses the live
 `/country/{slug}/` pills from the homepage and caches the result with the subscription key, and
 `free_node_countries()` returns that set unioned with every country represented in the node
 cache. Inactive countries are never offered unless they already supplied a node.
 
-A global fetch is not limited to one feed: `fetch_free_nodes(None)` runs the V2Nodes `all` feed,
-every live country feed discovered on the homepage, and every enabled fallback source through
-an eight-worker pool. A country fetch asks V2Nodes for that country and merges matching
-rows already in the process cache, so a per-country view retains every node discovered by earlier
-global fetches. No artificial cap is applied to the returned directory; the cache is bounded at
+`fetch_free_nodes(country, source_filter)` accepts `v2nodes`, `openkeys`, or `all` (empty
+defaults to V2Nodes). V2Nodes runs the `all` feed on startup with a strict 10-second overall
+deadline, so first rows normally arrive in one to three seconds. OpenKeys runs with a 12-second
+deadline, three listing pages per protocol, at most 45 details, and 6-second requests. All starts
+both bounded workers concurrently and returns everything each completed within its deadline;
+the UI never waits on a slow source before showing the other one. Exact per-source caches make a
+selector change instant until **Refresh**, which clears both the UI and engine caches. A country
+fetch asks V2Nodes for that country and merges matching source-filtered rows already in the
+process cache. No artificial cap is applied to the returned directory; the cache is bounded at
 20,000 rows.
 
 Cards render the exit vector flag and country name, protocol, transport, and security badges, the
@@ -1218,8 +1245,8 @@ profile list to a worker thread for the `profiles.json` write. The saved set is 
 every existing `Free Nodes` profile, so imported or previously saved nodes never look unsaved. A
 pending write is coalesced into one follow-up write rather than racing two snapshots.
 
-Selecting a country fetches its V2Nodes feed on demand and caches the result per country;
-**Refresh** re-fetches the current country. **Ping Visible** measures every filtered row through
+Selecting a country fetches its selected source on demand and caches the result per country and
+source; **Refresh** clears the per-source caches and re-fetches the current selection. **Ping Visible** measures every filtered row through
 the background worker pool. **Connect Fastest** chooses the lowest-latency filtered row, saves it
 under the `Free Nodes` group, and starts the normal connection flow; when nothing is measured yet
 it pings first and connects the winner. **Save** and **Connect** deduplicate by
@@ -1538,6 +1565,14 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
 TUN mode keeps the loopback SOCKS5/HTTP listener active and bridges L3 traffic through
 `tun2proxy`. It is selected explicitly on Home; Proxy Mode does not create a TUN device or change
 routes.
+
+While a secondary listener is running, its server IPv4 is registered with the engine. A new TUN
+session adds that address to the `/32` bypass list alongside the primary server. If TUN is already
+active when the secondary starts (or hot switches), the secondary path resolves the server,
+detects the physical default route, adds its own `/32` via the physical gateway, binds the
+physical source, and removes the route when stopped. This is independent of the primary server
+and prevents the secondary transport from entering `netrust0` or chaining through the primary
+tunnel. On Android the engine's socket protector is used instead of desktop routes.
 
 On Linux the GUI process stays unprivileged. It owns the loopback listener and launches the same
 executable through sudo as a headless worker:
@@ -1884,15 +1919,19 @@ package installer.
   `https://www.v2nodes.com/subscriptions/country/...?key=...` key is extracted
   and cached for ten minutes. The global feed uses
   `/subscriptions/country/all/?key={key}`; a selected country uses
-  `/subscriptions/country/{iso_lower}/?key={key}`. A global fetch fans out across
-  the `all` feed and the 15 top country feeds (`de`, `us`, `nl`, `fr`, `gb`,
-  `sg`, `jp`, `ca`, `fi`, `tr`, `ae`, `se`, `ch`, `au`, `hk`) with eight
-  workers, so the pool reaches hundreds of exits while `all` alone stays small.
-  Country feeds tag every row with the selected ISO code and name.
+  `/subscriptions/country/{iso_lower}/?key={key}`. The default `v2nodes` filter
+  fetches only the `all` feed with a strict 10-second overall deadline, so startup
+  does not fan out across country feeds or wait for OpenKeys. Country feeds are
+  fetched on demand and tag every row with the selected ISO code and name.
+- **Source filters and caches.** `FreeNodeSourceFilter` parses `v2nodes`,
+  `openkeys`, and `all` (empty defaults to V2Nodes). Separate source caches store
+  exact country/`ALL` results, so switching the selector reuses memory until
+  `clear_free_node_cache()` runs from Refresh. The `all` filter starts both
+  deadline-bounded workers concurrently, merges only completed results, and
+  never returns a slow source's error when the other succeeded.
 - **Country merge.** A country request keeps the selected feed result and adds
-  every cached row with that ISO code from earlier global fetches. If the feed
-  and cache are both empty, enabled fallback feeds are fetched and filtered by
-  inference. The merged list is deduplicated and cached again.
+  matching source-filtered rows with that ISO code from earlier fetches. The
+  merged list is deduplicated and cached again.
 - **Decoding and validation.** A payload is used verbatim when it contains `://`;
   otherwise standard, unpadded, and URL-safe Base64 are tried before giving up.
   Newline-separated `vless://`, `vmess://`, `trojan://`, and `ss://` rows go
@@ -1913,26 +1952,28 @@ package installer.
   whitespace are stripped for display; an all-flag remark falls back unchanged.
 - **OpenKeys crawler.** The built-in `OpenKeys` source (`https://openkeys.net/`) is
   enabled by default and shares the same toggle list as the HTTPS feeds. A global fetch
-  reads up to five listing pages for each of `vless`, `trojan`, and `outline` at
-  `https://openkeys.net/protocols/{protocol}/?protocol={protocol}&page={page}` with an
-  eight-second connect/socket timeout and a browser user agent. Only cards rendered
-  `Online` are kept; an empty page or a missing next-page link stops that protocol early.
-  Key details come from the read-only textarea on `https://openkeys.net/key/{id}/`
-  (HTML entities are decoded, with the fallback "Open" link as a secondary source) and
-  are fetched by at most 15 concurrent workers. The card title supplies the remark and
-  country inference, and every accepted row is tagged `OpenKeys`.
-- **Fallbacks.** `default_free_node_sources()` enables two verified HTTPS raw feeds:
-  `barry-far/V2ray-Config` (`All_Configs_Sub.txt`), `mahdibland/V2RayAggregator`
-  (`Eternity.txt`), and the OpenKeys crawler. Global fetches include the raw feeds and
-  crawl OpenKeys alongside V2Nodes; a country request filters fallback rows through the
-  same inference. The former V2ray-Configs, Epodonios, and mfuu URLs return HTTP 404 and
-  are removed from defaults. A saved `free_node_sources.json` at schema 1 is migrated on
-  load: broken legacy entries are dropped, missing defaults (including OpenKeys) are
-  added, and user-added sources are kept. Saving writes schema 2, so a deliberate
-  OpenKeys removal is respected on later loads. Errors from secondary feeds are
-  discarded whenever at least one node was collected, so a V2Nodes success never paints
-  a fallback error banner. `get_free_node_sources`/`save_free_node_sources` keep the
-  standard atomic user-only writer.
+  reads up to three listing pages for each of `vless`, `trojan`, and `outline` at
+  `https://openkeys.net/protocols/{protocol}/?protocol={protocol}&page={page}`. The nine
+  list pages are fetched in parallel with a six-second per-request timeout and a strict
+  12-second overall deadline. Only cards rendered `Online` are kept; an empty page or a
+  missing next-page link stops that protocol early. Key details come from the read-only
+  textarea on `https://openkeys.net/key/{id}/` (HTML entities are decoded, with the fallback
+  "Open" link as a secondary source); up to 45 details are interleaved across protocols and
+  fetched by at most 15 concurrent workers. The card title supplies the remark and country
+  inference, and every accepted row is tagged `OpenKeys`.
+- **Source compatibility.** `default_free_node_sources()` still exposes the two verified
+  HTTPS raw feeds (`barry-far/V2ray-Config` `All_Configs_Sub.txt` and
+  `mahdibland/V2RayAggregator` `Eternity.txt`) plus the OpenKeys crawler in the Sources
+  editor so existing schema-2 files stay meaningful. The selectable network sources are the
+  two built-ins: `v2nodes` reads only V2Nodes, `openkeys` reads only OpenKeys, and `all`
+  merges those two caches. Legacy raw feed URLs are not contacted by the selector, which is
+  what keeps the 10/12-second deadlines predictable. The former V2ray-Configs, Epodonios,
+  and mfuu URLs return HTTP 404 and are removed from defaults. A saved
+  `free_node_sources.json` at schema 1 is migrated on load: broken legacy entries are
+  dropped, missing defaults (including OpenKeys) are added, and user-added sources are kept.
+  Saving writes schema 2, so a deliberate OpenKeys removal is respected on later loads.
+  `get_free_node_sources`/`save_free_node_sources` keep the standard atomic user-only
+  writer.
 - **Deduplication and ids.** Rows deduplicate by
   `(protocol, address, port, credential)`. The node id is the first 16 hex
   characters of a SHA-256 over that identity, so ids and logs never contain a
@@ -1958,6 +1999,66 @@ package installer.
   system + webpki root store already linked for updates, follows at most six
   HTTPS redirects, decodes chunked bodies, enforces header/body limits, and
   rejects non-HTTPS URLs. It adds no HTTP crate to the graph.
+
+### 7.12 `secondary_proxy.rs` - independent parallel-exit listener
+
+- **Lifecycle.** `start_secondary_proxy(profile_id_or_json, port)` accepts a persisted profile
+  id or full profile JSON (Android uses its own store), stops any previous listener, resolves
+  the server to IPv4 when possible, builds an independent connector through the same protocol
+  builders, and binds `127.0.0.1:<port>` (default `10809`, range `1024..=65535`). The listener
+  owns its own Tokio current-thread runtime, shutdown watch, traffic counters, and connector, so
+  it runs in Proxy mode, TUN mode, or while disconnected. `stop_secondary_proxy()` is idempotent.
+  `get_secondary_proxy_status()` returns `active`, `port`, `profile_id`, `profile_name`, and
+  `error` for both hosts.
+- **Remote DNS.** The listener reuses `proxy_server::serve`; SOCKS5 `ATYP=0x03` domain targets and
+  HTTP CONNECT hostnames are passed unchanged to the secondary connector. The exit server's
+  protocol resolves the name, so the local host never emits that DNS query.
+- **Parallel exit / anti-loop.** The selected profile is pinned to the resolved IPv4 with its SNI
+  and Host preserved. Upstream sockets bind the physical IPv4 and, on Windows with TUN, inherit
+  `IP_UNICAST_IF` through the engine pin. If TUN is active at start, a `/32` host route through the
+  physical default gateway is installed and removed on stop/switch; if TUN starts later, the
+  registered secondary address is included in the TUN bypass list. The connector is never routed
+  through the primary listener.
+- **Launcher.** Desktop **Launch App** auto-starts the listener when needed and spawns the chosen
+  executable with `ALL_PROXY`, `HTTP_PROXY`, `HTTPS_PROXY`, and `NO_PROXY`. Chromium/Electron
+  names additionally receive `--proxy-server="socks5://127.0.0.1:<port>"` and
+  `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`. The path is persisted in
+  `settings.json`; no profile credential enters the child process arguments.
+
+### 7.13 Lifecycle, task, and memory budget (0.40.1 audit)
+
+- **Engine ownership.** Every engine route is an `ActiveRoute` holding the proxy
+  `JoinHandle`, shutdown watch, TUN session, and DNS cache. `ActiveRoute::stop`
+  publishes shutdown, drains the proxy under `PROXY_STOP_GRACE`, then aborts it
+  under `PROXY_ABORT_GRACE`, stops the TUN bridge concurrently, clears the source
+  pin, and clears DNS entries. `EngineHandle::shutdown` closes the command
+  sender, signals the stop watch, and joins the engine thread; `Drop` repeats the
+  idempotent path.
+- **Proxy and probe bounds.** `proxy_server::serve` caps concurrent clients at
+  256, aborts the whole `JoinSet` on shutdown, and then calls
+  `connector.shutdown()`. Probe batches own a cancel watch and an abort handle;
+  a replacement profile or disconnect stops them before starting another.
+- **TUN and FFI bounds.** `tun2proxy` runs under a `CancellationToken`; the
+  sudo worker is killed as a process group if it misses the startup or teardown
+  deadline. The FFI bridges both the VpnService descriptor and the Shizuku test
+  descriptor in RAII owners, caps TUN teardown at 900 ms, rejects overlapping
+  starts with `starting`, publishes `stop_requested` before waiting, and never
+  joins a dialing startup from `stop_vpn`.
+- **Secondary listener.** `secondary_proxy` owns its current-thread runtime,
+  shutdown watch, traffic counters, TUN bypass lease, and join handle. A start
+  hot-switches only after the old listener thread and route are released; the
+  status poll reaps a finished thread and publishes one error instead of
+  resurrecting it.
+- **Fixed memory caps.** Logs are a 1,000-entry `VecDeque` on desktop and a
+  500-line ring on Android; traffic history is 60 samples; DNS is capped at
+  2,048 entries with a 4 KiB response ceiling; Free Nodes keeps 20,000 node
+  rows, 128 cached country/source lists per built-in source, 512 UI source
+  lists, and 20,000 desktop latency rows; bulk-test error details stop at 200.
+  Every hard-refresh path clears the node, source, and homepage caches.
+- **UI repaint budget.** Idle desktop frames schedule no repaint unless a
+  connected tunnel, a running operation, a toast/update deadline, a hidden
+  window trim, or a retry timer needs one. Android's meter and notification
+  share one 1-second `StateFlow` tick rather than independent timers.
 
 ## 8. Security and Privacy
 
@@ -1999,8 +2100,9 @@ netrust handles credentials and listens on the user's machine. Safe defaults are
 - **Privacy:** no telemetry, analytics, or remote logging. The app contacts only the configured
   endpoint, its own loopback listener, the update manifest/artifact while checking or
   installing an explicit update, and, when the user opens or refreshes Free Nodes,
-  `www.v2nodes.com` plus the enabled fallback feeds. The update manifest/artifact request and
-  Free Nodes fetches carry no profile credential or subscription key beyond the public V2Nodes
+  `www.v2nodes.com` and `openkeys.net` when the OpenKeys source is enabled. The update
+  manifest/artifact request and Free Nodes fetches carry no profile credential or
+  subscription key beyond the public V2Nodes
   key, and (after the explicit **Test All** action)
   `1.1.1.1/cdn-cgi/trace` through the working tunnel plus `ip-api.com` as a tunneled fallback and
   a direct entry-IP `ip-api.com` last resort for country lookup; the startup handshake probe
@@ -2093,7 +2195,7 @@ cargo test -p netrust-ffi
 
 The binary is `target/debug/netrust` or `target/release/netrust` (`netrust.exe` under the target
 triple directory on Windows). Windows release packaging copies
-`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.39.0-windows-x86_64/`
+`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.40.1-windows-x86_64/`
 next to `wintun.dll` and `SPEC.md`, then zips that directory.
 
 ### 11.3 CI gates

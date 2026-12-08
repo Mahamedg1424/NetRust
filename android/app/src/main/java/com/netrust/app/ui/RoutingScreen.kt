@@ -42,19 +42,25 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
+import uniffi.netrust_ffi.SecondaryProxyStatusInfo
 
 private val OUTBOUND_ACTIONS = listOf(
     "proxy_auto",
@@ -89,10 +95,34 @@ fun RoutingScreen() {
     var message by remember { mutableStateOf<String?>(null) }
     var defaultExpanded by remember { mutableStateOf(false) }
     var editingRule by remember { mutableStateOf<RouteRule?>(null) }
+    var profiles by remember { mutableStateOf<List<SavedProfile>>(emptyList()) }
+    var secondaryStatus by remember { mutableStateOf<SecondaryProxyStatusInfo?>(null) }
+    var secondaryBusy by remember { mutableStateOf(false) }
+    var secondaryProfileMenu by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
 
     LaunchedEffect(Unit) {
-        settings = withContext(Dispatchers.IO) { RoutingStore.load(context) }
+        settings = withContext(Dispatchers.IO) {
+            RoutingStore.load(context).let { stored ->
+                // Pick the last selected profile once, then remember it.
+                if (stored.secondaryProfileId == null) {
+                    stored.copy(secondaryProfileId = ProfileStore.all(context).firstOrNull()?.id)
+                } else {
+                    stored
+                }
+            }
+        }
+        profiles = withContext(Dispatchers.IO) { ProfileStore.all(context) }
+        secondaryStatus = withContext(Dispatchers.IO) {
+            runCatching { EngineHolder.engine().getSecondaryProxyStatus() }.getOrNull()
+        }
         loaded = true
+        while (true) {
+            delay(1500)
+            secondaryStatus = withContext(Dispatchers.IO) {
+                runCatching { EngineHolder.engine().getSecondaryProxyStatus() }.getOrNull()
+            }
+        }
     }
 
     fun persist(next: RoutingSettings) {
@@ -105,6 +135,45 @@ fun RoutingScreen() {
         scope.launch {
             writeLock.withLock {
                 withContext(Dispatchers.IO) { RoutingStore.save(context, next) }
+            }
+        }
+    }
+
+    fun startSecondary() {
+        val profile = profiles.firstOrNull { it.id == settings.secondaryProfileId }
+            ?: profiles.firstOrNull()
+        if (profile == null) {
+            message = "Import or create a profile first."
+            return
+        }
+        if (settings.secondaryProfileId != profile.id) {
+            persist(settings.copy(secondaryProfileId = profile.id))
+        }
+        val port = settings.secondaryPort
+        secondaryBusy = true
+        scope.launch(Dispatchers.IO) {
+            val result = runCatching { EngineHolder.engine().startSecondaryProxy(profile.json, port.toUShort()) }
+            val status = runCatching { EngineHolder.engine().getSecondaryProxyStatus() }.getOrNull()
+            withContext(Dispatchers.Main) {
+                secondaryBusy = false
+                secondaryStatus = status
+                message = result.fold(
+                    onSuccess = { "Secondary proxy active on 127.0.0.1:$port" },
+                    onFailure = { describeThrowable(it) },
+                )
+            }
+        }
+    }
+
+    fun stopSecondary() {
+        secondaryBusy = true
+        scope.launch(Dispatchers.IO) {
+            runCatching { EngineHolder.engine().stopSecondaryProxy() }
+            val status = runCatching { EngineHolder.engine().getSecondaryProxyStatus() }.getOrNull()
+            withContext(Dispatchers.Main) {
+                secondaryBusy = false
+                secondaryStatus = status
+                message = "Secondary proxy stopped"
             }
         }
     }
@@ -217,6 +286,122 @@ fun RoutingScreen() {
                         color = NetRustBlue,
                         modifier = Modifier.padding(12.dp),
                     )
+                }
+            }
+        }
+
+        item {
+            val active = secondaryStatus?.active == true
+            val port = secondaryStatus?.takeIf { it.active }?.port?.toInt() ?: settings.secondaryPort
+            val endpoint = "127.0.0.1:$port"
+            Surface(
+                color = NetRustSurface,
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "SECONDARY PROXY OUTBOUND",
+                                fontSize = 10.sp,
+                                letterSpacing = 1.2.sp,
+                                color = NetRustMuted,
+                            )
+                            Text(
+                                "Parallel exit (SOCKS5 / HTTP)",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Medium,
+                            )
+                        }
+                        Surface(
+                            color = (if (active) NetRustGreen else NetRustMuted).copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
+                            Text(
+                                if (active) "ACTIVE" else "STANDBY",
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (active) NetRustGreen else NetRustMuted,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Box {
+                        OutlinedButton(
+                            onClick = { secondaryProfileMenu = true },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                profiles.firstOrNull { it.id == settings.secondaryProfileId }?.name
+                                    ?: profiles.firstOrNull()?.name
+                                    ?: "Select a profile",
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = secondaryProfileMenu,
+                            onDismissRequest = { secondaryProfileMenu = false },
+                        ) {
+                            profiles.forEach { profile ->
+                                DropdownMenuItem(
+                                    text = { Text(profile.name, fontSize = 12.sp) },
+                                    onClick = {
+                                        secondaryProfileMenu = false
+                                        persist(settings.copy(secondaryProfileId = profile.id))
+                                        if (active) startSecondary()
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Surface(
+                            color = NetRustSurfaceHigh,
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
+                            Text(
+                                "$endpoint  ·  SOCKS5 / HTTP",
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                fontSize = 10.sp,
+                                color = if (active) NetRustGreen else NetRustMuted,
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
+                        TextButton(
+                            onClick = {
+                                clipboard.setText(AnnotatedString(endpoint))
+                                message = "Secondary proxy address copied."
+                            },
+                        ) {
+                            Text("Copy", fontSize = 11.sp)
+                        }
+                    }
+                    secondaryStatus?.error?.let {
+                        Text(it, color = NetRustOrange, fontSize = 10.sp)
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    if (active) {
+                        OutlinedButton(
+                            onClick = { stopSecondary() },
+                            enabled = !secondaryBusy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(if (secondaryBusy) "Stopping..." else "Stop Secondary", fontSize = 11.sp)
+                        }
+                    } else {
+                        Button(
+                            onClick = { startSecondary() },
+                            enabled = !secondaryBusy && profiles.isNotEmpty(),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(if (secondaryBusy) "Starting..." else "Start Secondary", fontSize = 11.sp)
+                        }
+                    }
                 }
             }
         }

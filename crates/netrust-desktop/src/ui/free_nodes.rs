@@ -12,8 +12,9 @@ use eframe::egui::{
 
 use crate::free_nodes::{
     FREE_NODES_GROUP, FreeNode, FreeNodeDetails, FreeNodePing, FreeNodeSource,
-    default_free_node_sources, fetch_free_nodes, free_node_countries, free_node_id,
-    get_free_node_sources, ping_free_nodes, save_free_node_sources,
+    FreeNodeSourceFilter, clear_free_node_cache, default_free_node_sources, fetch_free_nodes,
+    free_node_countries, free_node_id, get_free_node_sources, ping_free_nodes,
+    save_free_node_sources,
 };
 use crate::models::{
     AppState, ConnectionStatus, LogLevel, Protocol, Security, ToastKind, Transport,
@@ -133,6 +134,7 @@ pub struct FreeNodesUi {
     cache: HashMap<String, Vec<FreeNode>>,
     latencies: HashMap<String, u32>,
     country: String,
+    source_filter: FreeNodeSourceFilter,
     protocol: ProtocolFilter,
     transport: TransportFilter,
     sort: SortMode,
@@ -142,7 +144,7 @@ pub struct FreeNodesUi {
     error: Option<String>,
     fetch_rx: Option<Receiver<FetchResult>>,
     pending_key: String,
-    queued_country: Option<String>,
+    queued_key: Option<String>,
     ping_rx: Option<Receiver<Vec<FreeNodePing>>>,
     ping_running: bool,
     connect_after_ping: bool,
@@ -171,6 +173,7 @@ impl Default for FreeNodesUi {
             cache: HashMap::new(),
             latencies: HashMap::new(),
             country: String::from(ALL_COUNTRIES),
+            source_filter: FreeNodeSourceFilter::V2Nodes,
             protocol: ProtocolFilter::All,
             transport: TransportFilter::All,
             sort: SortMode::Default,
@@ -180,7 +183,7 @@ impl Default for FreeNodesUi {
             error: None,
             fetch_rx: None,
             pending_key: String::new(),
-            queued_country: None,
+            queued_key: None,
             ping_rx: None,
             ping_running: false,
             connect_after_ping: false,
@@ -214,7 +217,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
     this.poll(ui.ctx(), state);
     if !this.started && this.fetch_rx.is_none() && !this.loading {
         this.started = true;
-        this.start_fetch(ui.ctx(), ALL_COUNTRIES.to_owned());
+        let key = this.cache_key(ALL_COUNTRIES);
+        this.start_fetch(ui.ctx(), key);
     }
 
     if !this.saved_ids_ready {
@@ -240,6 +244,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
     let mut connect_fastest = false;
     let mut open_sources = false;
     let mut country_change = None;
+    let mut source_change = None;
 
     Frame::new()
         .fill(CARD)
@@ -277,6 +282,25 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                                 .clicked()
                             {
                                 country_change = Some(country.code);
+                            }
+                        }
+                    });
+                ui.add_space(8.0);
+                ComboBox::from_id_salt("free_nodes_source_filter")
+                    .width(130.0)
+                    .selected_text(this.source_filter.label())
+                    .show_ui(ui, |ui| {
+                        for filter in [
+                            FreeNodeSourceFilter::V2Nodes,
+                            FreeNodeSourceFilter::OpenKeys,
+                            FreeNodeSourceFilter::All,
+                        ] {
+                            if ui
+                                .selectable_label(this.source_filter == filter, filter.label())
+                                .clicked()
+                                && this.source_filter != filter
+                            {
+                                source_change = Some(filter);
                             }
                         }
                     });
@@ -354,6 +378,9 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
     if let Some(code) = country_change {
         this.select_country(ui.ctx(), code);
     }
+    if let Some(filter) = source_change {
+        this.select_source(ui.ctx(), filter);
+    }
 
     if let Some(error) = &this.error {
         ui.add_space(8.0);
@@ -421,7 +448,10 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
     }
 
     if refresh {
-        this.start_fetch(ui.ctx(), this.country.clone());
+        clear_free_node_cache();
+        this.cache.clear();
+        let key = this.cache_key(&this.country.clone());
+        this.start_fetch(ui.ctx(), key);
     }
     if ping {
         this.start_ping(ui.ctx());
@@ -454,18 +484,42 @@ impl FreeNodesUi {
         }
     }
 
+    fn cache_key(&self, country: &str) -> String {
+        format!("{}:{country}", self.source_filter.as_str())
+    }
+
     fn select_country(&mut self, ctx: &egui::Context, key: String) {
+        self.country = key;
+        let cache_key = self.cache_key(&self.country);
         if self.loading {
-            self.queued_country = Some(key);
+            self.queued_key = Some(cache_key);
             return;
         }
-        self.country = key.clone();
-        if let Some(nodes) = self.cache.get(&key) {
+        if let Some(nodes) = self.cache.get(&cache_key) {
             self.nodes = nodes.clone();
             self.error = None;
             self.apply_latencies();
         } else {
-            self.start_fetch(ctx, key);
+            self.start_fetch(ctx, cache_key);
+        }
+    }
+
+    fn select_source(&mut self, ctx: &egui::Context, filter: FreeNodeSourceFilter) {
+        if self.source_filter == filter {
+            return;
+        }
+        self.source_filter = filter;
+        let cache_key = self.cache_key(&self.country);
+        if self.loading {
+            self.queued_key = Some(cache_key);
+            return;
+        }
+        if let Some(nodes) = self.cache.get(&cache_key) {
+            self.nodes = nodes.clone();
+            self.error = None;
+            self.apply_latencies();
+        } else {
+            self.start_fetch(ctx, cache_key);
         }
     }
 
@@ -474,11 +528,12 @@ impl FreeNodesUi {
             match rx.try_recv() {
                 Ok(result) => {
                     self.loading = false;
-                    if result.key == self.pending_key || result.key == self.country {
+                    let current_key = self.cache_key(&self.country.clone());
+                    if result.key == self.pending_key || result.key == current_key {
                         match result.nodes {
                             Ok(nodes) => {
                                 self.error = None;
-                                self.cache.insert(result.key.clone(), nodes.clone());
+                                self.remember_cache(result.key.clone(), nodes.clone());
                                 self.nodes = nodes;
                                 self.apply_latencies();
                             }
@@ -490,12 +545,17 @@ impl FreeNodesUi {
                             }
                         }
                     }
-                    if let Some(next) = self.queued_country.take() {
+                    if let Some(next) = self.queued_key.take() {
                         self.start_fetch(ctx, next);
                     }
                 }
                 Err(TryRecvError::Empty) => self.fetch_rx = Some(rx),
-                Err(TryRecvError::Disconnected) => self.loading = false,
+                Err(TryRecvError::Disconnected) => {
+                    self.loading = false;
+                    if let Some(next) = self.queued_key.take() {
+                        self.start_fetch(ctx, next);
+                    }
+                }
             }
         }
 
@@ -505,7 +565,7 @@ impl FreeNodesUi {
                     self.ping_running = false;
                     for ping in results {
                         if let Some(latency) = ping.latency_ms {
-                            self.latencies.insert(ping.id, latency);
+                            self.remember_latency(ping.id, latency);
                         }
                     }
                     self.apply_latencies();
@@ -532,19 +592,22 @@ impl FreeNodesUi {
 
     fn start_fetch(&mut self, ctx: &egui::Context, key: String) {
         if self.loading {
+            self.queued_key = Some(key);
             return;
         }
+        let (filter, country) = key.split_once(':').unwrap_or(("v2nodes", ALL_COUNTRIES));
+        let filter = FreeNodeSourceFilter::parse(filter).unwrap_or_default();
+        let country = if country == ALL_COUNTRIES {
+            None
+        } else {
+            Some(country.to_owned())
+        };
         self.loading = true;
         self.error = None;
         self.pending_key = key.clone();
-        let country = if key == ALL_COUNTRIES {
-            None
-        } else {
-            Some(key.clone())
-        };
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let nodes = fetch_free_nodes(country);
+            let nodes = fetch_free_nodes(country, filter.as_str());
             let _ = tx.send(FetchResult { key, nodes });
         });
         self.fetch_rx = Some(rx);
@@ -570,6 +633,25 @@ impl FreeNodesUi {
         });
         self.ping_rx = Some(rx);
         ctx.request_repaint();
+    }
+
+    fn remember_cache(&mut self, key: String, nodes: Vec<FreeNode>) {
+        // Three source variants across every live V2Nodes country can exceed
+        // the useful working set. Drop the old buckets instead of retaining one
+        // list per country for the entire app lifetime.
+        if self.cache.len() >= 512 && !self.cache.contains_key(&key) {
+            self.cache.clear();
+        }
+        self.cache.insert(key, nodes);
+    }
+
+    fn remember_latency(&mut self, id: String, latency: u32) {
+        // Fetches rotate node ids over a long session; keep this side table in
+        // step with the core's bounded node cache instead of growing forever.
+        if self.latencies.len() >= 20_000 && !self.latencies.contains_key(&id) {
+            self.latencies.clear();
+        }
+        self.latencies.insert(id, latency);
     }
 
     fn apply_latencies(&mut self) {

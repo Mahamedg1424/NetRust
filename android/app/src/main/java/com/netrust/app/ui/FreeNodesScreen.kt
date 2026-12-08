@@ -43,6 +43,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -93,6 +94,7 @@ internal class FreeNodesController {
     var countries by mutableStateOf<List<Pair<String, String>>>(listOf("ALL" to "All Countries"))
         private set
     var country by mutableStateOf("ALL")
+    var sourceFilter by mutableStateOf("v2nodes")
     var protocol by mutableStateOf("All")
     var search by mutableStateOf("")
     var loading by mutableStateOf(false)
@@ -110,7 +112,8 @@ internal class FreeNodesController {
     private var latencies by mutableStateOf<Map<String, UInt>>(emptyMap())
     private var started = false
     private var pendingConnect = false
-    private var queuedCountry: String? = null
+    private var queuedKey: String? = null
+    private val cache = mutableMapOf<String, List<UiFreeNode>>()
 
     var savedIds by mutableStateOf<Set<String>>(emptySet())
         private set
@@ -186,49 +189,106 @@ internal class FreeNodesController {
         }
     }
 
+    private fun cacheKey(): String = "$sourceFilter:$country"
+
     fun selectCountry(scope: CoroutineScope, context: android.content.Context, code: String) {
         if (country == code) return
         country = code
+        val key = cacheKey()
         if (loading) {
-            queuedCountry = code
+            queuedKey = key
+            return
+        }
+        cache[key]?.let {
+            nodes = it
+            latencies = emptyMap()
+            error = null
             return
         }
         refresh(scope, context)
     }
 
-    fun refresh(scope: CoroutineScope, context: android.content.Context) {
+    fun selectSource(scope: CoroutineScope, context: android.content.Context, filter: String) {
+        if (sourceFilter == filter) return
+        sourceFilter = filter
+        val key = cacheKey()
+        if (loading) {
+            queuedKey = key
+            return
+        }
+        cache[key]?.let {
+            nodes = it
+            latencies = emptyMap()
+            error = null
+            return
+        }
+        refresh(scope, context)
+    }
+
+    fun refresh(
+        scope: CoroutineScope,
+        context: android.content.Context,
+        force: Boolean = false,
+    ) {
         if (loading) return
+        val key = cacheKey()
+        if (!force) {
+            cache[key]?.let {
+                nodes = it
+                latencies = emptyMap()
+                error = null
+                return
+            }
+        }
         loading = true
         error = null
-        val requested = country
+        val requestedCountry = country
+        val requestedFilter = sourceFilter
+        val requestedKey = key
         scope.launch(Dispatchers.IO) {
             val result = runCatching {
-                EngineHolder.engine().fetchFreeNodes(requested.takeIf { it != "ALL" })
+                if (force) EngineHolder.engine().clearFreeNodeCache()
+                EngineHolder.engine().fetchFreeNodes(
+                    requestedCountry.takeIf { it != "ALL" },
+                    requestedFilter,
+                )
             }
             withContext(Dispatchers.Main) {
                 result.onSuccess { fetched ->
-                    if (requested == country) {
-                        nodes = fetched.mapNotNull(::toUiNode)
+                    val mapped = fetched.mapNotNull(::toUiNode)
+                    if (cache.size >= 512 && !cache.containsKey(requestedKey)) {
+                        cache.clear()
+                    }
+                    cache[requestedKey] = mapped
+                    if (requestedKey == cacheKey()) {
+                        nodes = mapped
                         latencies = emptyMap()
                     }
                     loadCountries()
                     loading = false
-                    val queued = queuedCountry
-                    queuedCountry = null
-                    if (queued != null && queued != requested) {
+                    val queued = queuedKey
+                    queuedKey = null
+                    if (queued != null && queued != requestedKey) {
                         refresh(scope, context)
                     }
                 }.onFailure { failure ->
-                    error = describeThrowable(failure)
+                    if (requestedKey == cacheKey()) {
+                        error = describeThrowable(failure)
+                    }
                     loading = false
-                    val queued = queuedCountry
-                    queuedCountry = null
-                    if (queued != null && queued != requested) {
+                    val queued = queuedKey
+                    queuedKey = null
+                    if (queued != null && queued != requestedKey) {
                         refresh(scope, context)
                     }
                 }
             }
         }
+    }
+
+    fun hardRefresh(scope: CoroutineScope, context: android.content.Context) {
+        cache.clear()
+        refresh(scope, context, force = true)
     }
 
     fun visibleNodes(): List<UiFreeNode> {
@@ -405,6 +465,7 @@ fun FreeNodesScreen(active: Boolean, onConnect: () -> Unit) {
     val clipboard = LocalClipboardManager.current
     val snackbarHostState = remember { SnackbarHostState() }
     var countryMenu by remember { mutableStateOf(false) }
+    var sourceMenu by remember { mutableStateOf(false) }
     var sourcesDialog by remember { mutableStateOf(false) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -486,10 +547,42 @@ fun FreeNodesScreen(active: Boolean, onConnect: () -> Unit) {
                         }
                     }
                 }
+                Box {
+                    OutlinedButton(
+                        onClick = { sourceMenu = true },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            when (controller.sourceFilter) {
+                                "openkeys" -> "OpenKeys"
+                                "all" -> "All Sources"
+                                else -> "V2Nodes"
+                            },
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    DropdownMenu(expanded = sourceMenu, onDismissRequest = { sourceMenu = false }) {
+                        listOf(
+                            "v2nodes" to "V2Nodes",
+                            "openkeys" to "OpenKeys",
+                            "all" to "All Sources",
+                        ).forEach { (value, label) ->
+                            DropdownMenuItem(
+                                text = { Text(label, fontSize = 12.sp) },
+                                onClick = {
+                                    sourceMenu = false
+                                    controller.selectSource(scope, context, value)
+                                },
+                            )
+                        }
+                    }
+                }
                 OutlinedButton(
-                    onClick = { controller.refresh(scope, context) },
+                    onClick = { controller.hardRefresh(scope, context) },
                     enabled = !controller.loading,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                 ) {
                     Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
@@ -772,6 +865,7 @@ private fun FreeNodeDetailsSheet(
     onConnect: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val snapshot by NetRustState.snapshot.collectAsState()
     Column(
         Modifier
             .fillMaxWidth()
@@ -817,6 +911,18 @@ private fun FreeNodeDetailsSheet(
             )
             details != null -> {
                 Text(node.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                if (snapshot.connected) {
+                    Spacer(Modifier.height(5.dp))
+                    Text(
+                        ltr(
+                            "Active session · " +
+                                formatSessionDuration(snapshot.sessionUptimeSeconds()),
+                        ),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = NetRustGreen,
+                    )
+                }
                 Spacer(Modifier.height(8.dp))
                 DetailRow("Protocol Type", details.protocolType)
                 DetailRow("Server", details.server)

@@ -23,6 +23,7 @@ import com.netrust.app.ui.ProfileStore
 import com.netrust.app.ui.RoutingStore
 import com.netrust.app.ui.SettingsStore
 import com.netrust.app.ui.describeThrowable
+import com.netrust.app.ui.formatSessionDuration
 import com.netrust.app.ui.humanRate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -65,6 +66,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
         private const val CHANNEL_ID = "netrust-vpn"
         private const val NOTIFICATION_ID = 27
+        private const val NOTIFICATION_STOP_REQUEST = 1001
+        private const val NOTIFICATION_OPEN_REQUEST = 1002
 
         private const val MAX_RECONNECT_ATTEMPTS = 5
         private const val MAX_RECONNECT_DELAY_MS = 30_000L
@@ -75,7 +78,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
          * can never cancel the service scope before the kernel descriptor (and
          * therefore the system VPN key) is released.
          */
-        private const val STOP_TIMEOUT_MS = 4_000L
+        private const val STOP_TIMEOUT_MS = 3_000L
 
         /** Hard bound for one engine/TUN startup before reporting a clean failure. */
         private const val START_TIMEOUT_MS = 15_000L
@@ -205,6 +208,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     @Volatile
     private var stopping = true
     @Volatile
+    private var stopInProgress = false
+    @Volatile
     private var autoReconnect = true
     @Volatile
     private var fatalError = false
@@ -229,6 +234,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
     private var lastProfileJson = ""
     private var lastProfileId = -1L
+    private var lastProfileName = ""
     private var lastRoutingJson = ""
     private var lastIpv6Block = true
     private var lastBlockQuic = false
@@ -311,11 +317,17 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             )
             return Service.START_NOT_STICKY
         }
+        // Read the store once: every extra lookup below is a disk-backed
+        // SharedPreferences parse, and the notification needs the display name.
+        val allProfiles = ProfileStore.all(this)
         val profileId = extras?.getLongExtra(EXTRA_PROFILE_ID, -1L)?.takeIf { it > 0L }
-            ?.takeIf { id -> ProfileStore.all(this).any { it.id == id && it.json == profileJson } }
+            ?.takeIf { id -> allProfiles.any { it.id == id && it.json == profileJson } }
             ?: selectedProfile?.takeIf { it.json == profileJson }?.id
-            ?: ProfileStore.all(this).firstOrNull { it.json == profileJson }?.id
+            ?: allProfiles.firstOrNull { it.json == profileJson }?.id
             ?: -1L
+        val profileName = allProfiles.firstOrNull { it.id == profileId }?.name
+            ?: selectedProfile?.name
+            ?: "Active server"
         val routingJson = extras?.getStringExtra(EXTRA_ROUTING_JSON)
             ?.takeIf { it.isNotBlank() }
             ?: routing.policy.toJson()
@@ -349,8 +361,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 isRunning = false
                 stopping = false
                 reconnectAttempts = 0
+                stopInProgress = false
                 lastProfileJson = profileJson
                 lastProfileId = profileId
+                lastProfileName = profileName
                 lastRoutingJson = routingJson
                 lastIpv6Block = ipv6LeakBlock
                 lastBlockQuic = blockQuicUdp
@@ -659,7 +673,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 if (token != generation.get() || stopping) break
                 if (NetRustState.snapshot.value.state != "connected") break
                 NetRustState.traffic(tx, rx, meterUploadBps, meterDownloadBps)
-                updateNotification()
+                // The meter and Compose read the same StateFlow; publish the
+                // shade entry on the same 1 s cadence as the on-screen rates.
+                updateNotification(speedUpdate = true)
             }
         }
     }
@@ -745,21 +761,43 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     private fun stopHotspotBridge() {
         hotspotJob?.cancel()
         hotspotJob = null
-        runCatching { ShizukuHotspotManager.stop() }
+        // The Shizuku teardown calls native hotspot stop (bounded at 500 ms)
+        // and a privileged binder. Keep both off the main thread so a Cancel
+        // tap never waits on hotspot cleanup.
+        scope.launch(Dispatchers.IO) {
+            runCatching { ShizukuHotspotManager.stop() }
+        }
+    }
+
+    /** Last-resort hotspot cleanup after the service scope has been cancelled. */
+    private fun stopHotspotBridgeDetached() {
+        hotspotJob?.cancel()
+        hotspotJob = null
+        Thread(
+            {
+                runCatching { ShizukuHotspotManager.stop() }
+            },
+            "netrust-hotspot-stop",
+        ).start()
     }
 
     /**
      * The single teardown path for a user-visible disconnect.
      *
-     * Ordering is deliberate: stop the Shizuku bridge first (it points at the
-     * listener the engine is about to close), ask Rust to release its detached
-     * TUN descriptor, then close any descriptor Kotlin still tracks. Android
-     * removes `tun0` and the status-bar VPN key only after the last descriptor
-     * closes. `stopForeground`, the explicit notification cancel, and
-     * `stopSelf` run last so a late meter/callback notification cannot
-     * resurrect the shade entry.
+     * Ordering is deliberate: bump the generation and publish Disconnecting,
+     * cancel the meter, remove the shade entry, and close the Kotlin TUN
+     * descriptor immediately so blocked native reads unblock. Native teardown
+     * then runs on the service's IO scope under a hard timeout, and the final
+     * main-thread step resets the shared state and calls `stopSelf`. The
+     * generation/stopping guard prevents a late meter or callback from
+     * resurrecting the notification or the UI.
      */
+    @Synchronized
     private fun stopVpnAndService() {
+        // A notification tap, in-app tap, and onRevoke can arrive back-to-back;
+        // only the first owns the single teardown transition.
+        if (stopInProgress) return
+        stopInProgress = true
         // Publish the stop before touching the engine: every stale coroutine
         // observes the new generation, and the UI reflects the disconnect
         // immediately instead of waiting for the tunnel teardown. The lock
@@ -771,15 +809,19 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             stopping = true
             isRunning = false
             // The lock also covers establish(), so a descriptor published by a
-            // racing start is closed here before onStartCommand returns.
+            // racing start is closed here before onStartCommand returns. This
+            // unblocks any native tun2proxy read/write right away.
             closeTunInterface(previousGeneration)
-            NetRustState.reset()
+            NetRustState.stats(0uL, 0uL, "disconnecting")
             next
         }
+        // Cancel the speed/notification producer before removing the shade
+        // entry so an in-flight tick can never re-post it.
         reconnectJob?.cancel()
         connectJob?.cancel()
         stopHotspotBridge()
         stopMeter()
+        hideForegroundNotification()
         NetRustTileService.requestTileRefresh(this)
         scope.launch {
             // `stopSelf()` eventually destroys the service, so teardown must be
@@ -789,7 +831,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 // Signal Rust outside [engineMutex] first. A start that is
                 // already dialing holds that mutex and cannot be cancelled
                 // cooperatively, but the engine observes this request within
-                // one event poll and tears its half-built session down.
+                // one event poll and tears its half-built session down. The
+                // service scope is Dispatchers.IO, so this never blocks main.
                 if (token == generation.get()) {
                     runCatching { EngineHolder.active()?.stopVpn() }
                 }
@@ -820,15 +863,27 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                     }
                     if (!stillOwner) return@withContext
                     NetRustState.reset()
+                    // Do not retain profile/routing JSON (credentials) after
+                    // the session that needed it has fully stopped.
+                    lastProfileJson = ""
+                    lastProfileName = ""
+                    lastRoutingJson = ""
                     NetRustTileService.requestTileRefresh(this@NetRustVpnService)
-                    runCatching { stopForeground(Service.STOP_FOREGROUND_REMOVE) }
-                    runCatching {
-                        NotificationManagerCompat.from(this@NetRustVpnService)
-                            .cancel(NOTIFICATION_ID)
-                    }
+                    hideForegroundNotification()
                     stopSelf()
                 }
             }
+        }
+    }
+
+    /** Remove the foreground notification without waiting for native teardown. */
+    private fun hideForegroundNotification() {
+        // Both calls are binder-backed and safe off the main thread. Do them
+        // inline so a delayed post can never remove a replacement session's
+        // freshly posted notification.
+        runCatching { stopForeground(Service.STOP_FOREGROUND_REMOVE) }
+        runCatching {
+            NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID)
         }
     }
 
@@ -918,7 +973,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         stopMeter()
         NetRustState.log("error", "VPN", message)
         NetRustState.stats(0uL, 0uL, "error")
-        updateNotification(message)
+        updateNotification(message, allowWhileStopping = true)
         NetRustTileService.requestTileRefresh(this)
         scope.launch {
             withContext(NonCancellable) {
@@ -1062,7 +1117,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         connectJob?.cancel()
         // The test network outlives this Service object otherwise, leaving a
         // dead upstream on the tethering stack after the VPN key disappears.
-        stopHotspotBridge()
+        stopHotspotBridgeDetached()
         stopMeter()
         NetRustTileService.requestTileRefresh(this)
         runCatching { stopForeground(Service.STOP_FOREGROUND_REMOVE) }
@@ -1072,14 +1127,23 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         // Do not keep profile/routing JSON (which contains credentials) alive
         // with a destroyed Service instance.
         lastProfileJson = ""
+        lastProfileName = ""
         lastRoutingJson = ""
         // Clear the callback delegate eagerly; Rust/JNA must never pin a
         // destroyed service (it holds only a WeakReference already).
         EngineHolder.detach(this)
-        // Release the kernel descriptor synchronously: a detached coroutine
-        // could be killed with the process while the VPN key is still visible.
-        // `stopVpn` is idempotent and returns quickly when no session exists.
-        runCatching { EngineHolder.active()?.stopVpn() }
+        hideForegroundNotification()
+        // Never join a native teardown on the main thread. The service is
+        // already destroyed; `stopVpn` is idempotent and runs on its own short
+        // worker so a wedged socket cannot hang ActivityManager.
+        EngineHolder.active()?.let { engine ->
+            Thread(
+                {
+                    runCatching { engine.stopVpn() }
+                },
+                "netrust-service-destroy",
+            ).start()
+        }
         scope.cancel()
         // The service is already being destroyed; this only makes the intent
         // explicit if a start raced destruction and revived the instance.
@@ -1225,18 +1289,34 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     }
 
     @Synchronized
-    private fun updateNotification(overrideText: String? = null) {
+    private fun updateNotification(
+        overrideText: String? = null,
+        speedUpdate: Boolean = false,
+        allowWhileStopping: Boolean = false,
+    ) {
+        val snapshot = NetRustState.snapshot.value
+        // A late meter tick must never resurrect the shade entry after the
+        // service has removed it. Explicit error text is allowed through so the
+        // user sees why the tunnel is about to disappear.
+        if (speedUpdate && (stopping || !isRunning || snapshot.state != "connected")) return
+        if (stopping && !allowWhileStopping) return
         val now = SystemClock.elapsedRealtime()
-        if (now - lastNotificationAt < 1500L && overrideText == null) return
+        if (!speedUpdate && overrideText == null && now - lastNotificationAt < 1_000L) return
         lastNotificationAt = now
-        val state = NetRustState.snapshot.value.state
-        val title = when (state) {
+        val title = when (snapshot.state) {
             "connected" -> "NetRust · Connected"
             "connecting" -> "NetRust · Connecting"
+            "disconnecting" -> "NetRust · Disconnecting"
             "error" -> "NetRust · Error"
             else -> "NetRust · Disconnected"
         }
-        val detail = overrideText ?: speedLine()
+        val detail = overrideText ?: when (snapshot.state) {
+            "connected" -> connectedDetail()
+            "connecting" -> "Starting the tunnel"
+            "disconnecting" -> "Closing the tunnel"
+            "error" -> "The tunnel stopped unexpectedly"
+            else -> "No active tunnel"
+        }
         runCatching {
             NotificationManagerCompat.from(this).notify(
                 NOTIFICATION_ID,
@@ -1245,27 +1325,37 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         }
     }
 
-    /** Live rates published by the one-second meter, rendered for the shade. */
-    private fun speedLine(): String {
+    /** Server, live rates, and monotonic session uptime for the shade. */
+    private fun connectedDetail(): String {
         val snapshot = NetRustState.snapshot.value
-        return "↑ ${humanRate(snapshot.uploadBytesPerSecond)}   ↓ ${
-            humanRate(snapshot.downloadBytesPerSecond)
-        }"
+        val server = lastProfileName.ifBlank { "Active server" }
+        val duration = formatSessionDuration(snapshot.sessionUptimeSeconds())
+        return "$server · ↓ ${humanRate(snapshot.downloadBytesPerSecond)}" +
+            " · ↑ ${humanRate(snapshot.uploadBytesPerSecond)} · $duration"
     }
 
     private fun buildNotification(title: String, detail: String): Notification {
+        // Explicit, immutable intents with distinct request codes: the stop
+        // action survives service recreation and can never collide with the
+        // content intent. Both CONNECTING (Cancel) and CONNECTED (Disconnect)
+        // land on the same serialized ACTION_STOP teardown.
         val disconnect = PendingIntent.getService(
             this,
-            0,
+            NOTIFICATION_STOP_REQUEST,
             stopIntent(this),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val open = PendingIntent.getActivity(
             this,
-            1,
+            NOTIFICATION_OPEN_REQUEST,
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        val actionLabel = if (NetRustState.snapshot.value.state == "connected") {
+            getString(R.string.notification_disconnect)
+        } else {
+            getString(R.string.notification_cancel)
+        }
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_vpn)
             .setContentTitle(title)
@@ -1274,7 +1364,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-            .addAction(0, getString(R.string.notification_disconnect), disconnect)
+            .addAction(0, actionLabel, disconnect)
             .build()
     }
 }

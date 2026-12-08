@@ -19,7 +19,7 @@ use crate::models::{AppSettings, ConnectionMode, Profile, RouteAction, RoutingRu
 const SCHEMA_VERSION: u32 = 2;
 const PROFILES_FILE: &str = "profiles.json";
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const SETTINGS_SCHEMA_VERSION: u32 = 6;
+const SETTINGS_SCHEMA_VERSION: u32 = 7;
 const SETTINGS_FILE: &str = "settings.json";
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 
@@ -66,6 +66,10 @@ struct SettingsDocument<'a> {
     auto_connect_on_startup: bool,
     default_route_action: RouteAction,
     routing_rules: &'a [RoutingRule],
+    secondary_proxy_enabled: bool,
+    secondary_profile_id: Option<&'a str>,
+    secondary_proxy_port: u16,
+    secondary_app_path: &'a str,
 }
 
 /// Schema 1 files have no network fields; the `AppSettings` defaults fill them.
@@ -121,6 +125,14 @@ struct LoadedSettings {
     default_route_action: RouteAction,
     #[serde(default)]
     routing_rules: Vec<RoutingRule>,
+    #[serde(default)]
+    secondary_proxy_enabled: bool,
+    #[serde(default)]
+    secondary_profile_id: Option<String>,
+    #[serde(default)]
+    secondary_proxy_port: u16,
+    #[serde(default)]
+    secondary_app_path: String,
 }
 
 fn default_lan_port() -> u16 {
@@ -289,6 +301,10 @@ fn load_settings_from(path: &Path) -> Result<Option<AppSettings>, String> {
         auto_connect_on_startup: loaded.auto_connect_on_startup,
         default_route_action: loaded.default_route_action,
         routing_rules: loaded.routing_rules,
+        secondary_proxy_enabled: loaded.secondary_proxy_enabled,
+        secondary_profile_id: loaded.secondary_profile_id,
+        secondary_proxy_port: loaded.secondary_proxy_port,
+        secondary_app_path: loaded.secondary_app_path,
     };
     // A schema 1 file has no port, so `0` means "never set" and must not
     // silently become an invalid listener.
@@ -337,6 +353,10 @@ fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<(), String> {
         auto_connect_on_startup: settings.auto_connect_on_startup,
         default_route_action: settings.default_route_action,
         routing_rules: settings.routing_rules.as_slice(),
+        secondary_proxy_enabled: settings.secondary_proxy_enabled,
+        secondary_profile_id: settings.secondary_profile_id.as_deref(),
+        secondary_proxy_port: settings.secondary_proxy_port,
+        secondary_app_path: settings.secondary_app_path.as_str(),
     };
     let bytes = serde_json::to_vec_pretty(&document)
         .map_err(|error| format!("Could not encode settings.json: {error}"))?;
@@ -876,12 +896,16 @@ mod tests {
             minimize_to_tray_on_close: false,
             connection_mode: ConnectionMode::Tun,
             auto_connect_on_startup: true,
+            secondary_proxy_enabled: true,
+            secondary_profile_id: Some(String::from("7")),
+            secondary_proxy_port: 18089,
+            secondary_app_path: String::from("/usr/bin/capy"),
             ..AppSettings::default()
         };
         save_settings_to(&path, &settings).expect("settings save should work");
 
         let raw = fs::read_to_string(&path).expect("settings file should exist");
-        assert!(raw.contains("\"schema_version\": 6"));
+        assert!(raw.contains("\"schema_version\": 7"));
         assert!(raw.contains("\"local_socks_port\": 18080"));
         assert!(raw.contains("\"allow_lan\": true"));
         assert!(raw.contains("\"lan_port\": 18082"));
@@ -893,6 +917,10 @@ mod tests {
         assert!(raw.contains("\"minimize_to_tray_on_close\": false"));
         assert!(raw.contains("\"connection_mode\": \"tun\""));
         assert!(raw.contains("\"auto_connect_on_startup\": true"));
+        assert!(raw.contains("\"secondary_proxy_enabled\": true"));
+        assert!(raw.contains("\"secondary_profile_id\": \"7\""));
+        assert!(raw.contains("\"secondary_proxy_port\": 18089"));
+        assert!(raw.contains("\"secondary_app_path\": \"/usr/bin/capy\""));
         assert!(raw.contains("test-password"));
         let loaded = load_settings_from(&path)
             .expect("settings load should work")

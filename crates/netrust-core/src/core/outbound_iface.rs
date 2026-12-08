@@ -15,6 +15,11 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(target_os = "linux")]
+use std::ffi::CString;
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
+
 /// Interface index of the active TUN session's physical NIC, or zero.
 static INTERFACE_INDEX: AtomicU32 = AtomicU32::new(0);
 /// Local IPv4 address of the same physical NIC, or zero when unset.
@@ -24,11 +29,20 @@ static INTERFACE_INDEX: AtomicU32 = AtomicU32::new(0);
 /// stamp `198.19.255.1` on packets that leave the physical NIC. Every outbound
 /// socket must therefore bind this address before the interface option is set.
 static LOCAL_IPV4: AtomicU32 = AtomicU32::new(0);
+/// Physical interface name used for Linux `SO_BINDTODEVICE` pinning.
+#[cfg(target_os = "linux")]
+static INTERFACE_NAME: Mutex<Option<CString>> = Mutex::new(None);
 
 /// Clear the active physical-interface pin and its source address.
 pub(crate) fn clear_pin() {
     INTERFACE_INDEX.store(0, Ordering::Relaxed);
     LOCAL_IPV4.store(0, Ordering::Relaxed);
+    #[cfg(target_os = "linux")]
+    {
+        *INTERFACE_NAME
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+    }
 }
 
 /// Record the physical interface index and local IPv4 for the active session.
@@ -136,14 +150,71 @@ pub(crate) fn pin_ipv6<S: std::os::windows::io::AsRawSocket>(socket: &S) -> io::
     }
 }
 
-/// Pin an IPv4 socket on non-Windows builds: nothing to do.
-#[cfg(not(windows))]
+/// Record the physical interface for Linux outbound socket pinning.
+///
+/// The TUN worker owns route installation, but the engine's own connector runs
+/// in the GUI process. Binding the transport socket to the physical device
+/// keeps the secondary/primary upstream out of `netrust0` even when a `/32`
+/// bypass needs elevated privileges the GUI does not have.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_interface_name(name: &str) -> io::Result<()> {
+    let name = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name contains NUL"))?;
+    *INTERFACE_NAME
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(name);
+    Ok(())
+}
+
+/// Pin an IPv4 socket on Linux with `SO_BINDTODEVICE`; no-op on other targets.
+#[cfg(target_os = "linux")]
+pub(crate) fn pin_ipv4<S: std::os::fd::AsRawFd>(socket: &S) -> io::Result<()> {
+    bind_device(socket.as_raw_fd())
+}
+
+/// Pin an IPv6 socket on Linux with `SO_BINDTODEVICE`; no-op on other targets.
+#[cfg(target_os = "linux")]
+pub(crate) fn pin_ipv6<S: std::os::fd::AsRawFd>(socket: &S) -> io::Result<()> {
+    bind_device(socket.as_raw_fd())
+}
+
+#[cfg(target_os = "linux")]
+fn bind_device(fd: std::os::fd::RawFd) -> io::Result<()> {
+    let (name, length) = {
+        let guard = INTERFACE_NAME
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(name) = guard.as_ref() else {
+            return Ok(());
+        };
+        (name.clone(), name.as_bytes_with_nul().len())
+    };
+    // SAFETY: `fd` is owned by the caller's live socket, `name` is a live
+    // NUL-terminated CString, and the length includes that terminator.
+    let status = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_BINDTODEVICE,
+            name.as_ptr().cast(),
+            length as libc::socklen_t,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Pin an IPv4 socket on non-Linux, non-Windows builds: nothing to do.
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn pin_ipv4<S>(_socket: &S) -> io::Result<()> {
     Ok(())
 }
 
-/// Pin an IPv6 socket on non-Windows builds: nothing to do.
-#[cfg(not(windows))]
+/// Pin an IPv6 socket on non-Linux, non-Windows builds: nothing to do.
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn pin_ipv6<S>(_socket: &S) -> io::Result<()> {
     Ok(())
 }

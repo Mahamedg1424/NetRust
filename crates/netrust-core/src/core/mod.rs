@@ -13,6 +13,7 @@ pub mod instance;
 pub mod lan;
 pub mod outbound_iface;
 pub mod proxy_server;
+pub mod secondary_proxy;
 pub mod socket_protect;
 pub mod ssh_tunnel;
 pub mod system_proxy;

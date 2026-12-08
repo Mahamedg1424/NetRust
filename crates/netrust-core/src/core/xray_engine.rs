@@ -1577,7 +1577,12 @@ async fn prepare_route(
                 profile.address
             ),
         );
-        let bypass_ips = vec![server_ip];
+        let mut bypass_ips = vec![server_ip];
+        for extra in crate::core::secondary_proxy::active_server_ips() {
+            if !bypass_ips.contains(&extra) {
+                bypass_ips.push(extra);
+            }
+        }
         profile = tun_mode::pin_server_ip(&profile, server_ip);
         (Some(server_ip), bypass_ips)
     } else {
@@ -1954,6 +1959,14 @@ fn log(events: &EventSender, level: LogLevel, target: &'static str, message: imp
 
 #[cfg(test)]
 fn build_connector(
+    profile: &Profile,
+    bind_ip: Option<Ipv4Addr>,
+) -> Result<Arc<dyn OutboundConnector>, String> {
+    build_connector_with(profile, bind_ip, Arc::new(TrafficCounters::default()), None)
+}
+
+/// Build an independent connector for the secondary proxy listener.
+pub(crate) fn build_secondary_connector(
     profile: &Profile,
     bind_ip: Option<Ipv4Addr>,
 ) -> Result<Arc<dyn OutboundConnector>, String> {

@@ -145,6 +145,12 @@ pub enum FfiError {
         /// Human-readable detail; never contains subscription keys.
         message: String,
     },
+    /// The independent secondary proxy could not start or stop.
+    #[error("secondary proxy error: {message}")]
+    SecondaryProxy {
+        /// Human-readable detail; never contains profile credentials.
+        message: String,
+    },
 }
 
 /// One available release reported to the Android host.
@@ -181,6 +187,16 @@ pub struct FreeNodeInfo {
     pub source_name: String,
     /// Last measured latency, when the host has measured it.
     pub latency_ms: Option<u32>,
+}
+
+/// Live status of the independent secondary SOCKS5/HTTP listener.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct SecondaryProxyStatusInfo {
+    pub active: bool,
+    pub port: u16,
+    pub profile_id: Option<String>,
+    pub profile_name: String,
+    pub error: Option<String>,
 }
 
 /// Every displayable field of one free-node profile.
@@ -849,14 +865,17 @@ impl NetRustEngine {
         })
     }
 
-    /// Fetch the global Free Nodes feed or one country feed.
+    /// Fetch one Free Nodes source for the global feed or one country feed.
     ///
-    /// Runs a blocking HTTPS request; call from a background coroutine.
+    /// `source_filter` is `v2nodes` (default), `openkeys`, or `all`. Runs
+    /// blocking HTTPS work with hard deadlines; call from a background
+    /// coroutine.
     pub fn fetch_free_nodes(
         &self,
         country_code: Option<String>,
+        source_filter: String,
     ) -> Result<Vec<FreeNodeInfo>, FfiError> {
-        let nodes = netrust_core::free_nodes::fetch_free_nodes(country_code)
+        let nodes = netrust_core::free_nodes::fetch_free_nodes(country_code, &source_filter)
             .map_err(|message| FfiError::FreeNodes { message })?;
         nodes
             .into_iter()
@@ -875,6 +894,34 @@ impl NetRustEngine {
                 })
             })
             .collect()
+    }
+
+    /// Drop the per-source Free Nodes cache before a user Refresh.
+    pub fn clear_free_node_cache(&self) {
+        netrust_core::free_nodes::clear_free_node_cache();
+    }
+
+    /// Start or hot-switch the independent secondary proxy listener.
+    pub fn start_secondary_proxy(&self, profile_id: String, port: u16) -> Result<(), FfiError> {
+        netrust_core::core::secondary_proxy::start_secondary_proxy(&profile_id, port)
+            .map_err(|message| FfiError::SecondaryProxy { message })
+    }
+
+    /// Stop the secondary listener and remove its TUN bypass route.
+    pub fn stop_secondary_proxy(&self) {
+        netrust_core::core::secondary_proxy::stop_secondary_proxy();
+    }
+
+    /// Read the live secondary proxy status for the Routing card.
+    pub fn get_secondary_proxy_status(&self) -> SecondaryProxyStatusInfo {
+        let status = netrust_core::core::secondary_proxy::get_secondary_proxy_status();
+        SecondaryProxyStatusInfo {
+            active: status.active,
+            port: status.port,
+            profile_id: status.profile_id,
+            profile_name: status.profile_name,
+            error: status.error,
+        }
     }
 
     /// Build the inspector view for a free-node profile JSON.

@@ -56,7 +56,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -129,6 +131,10 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
         )
         Spacer(Modifier.height(24.dp))
         StatsRow(snapshot)
+        if (snapshot.connected) {
+            Spacer(Modifier.height(10.dp))
+            SessionUptime(snapshot)
+        }
         lanEndpoint?.let { endpoint ->
             Spacer(Modifier.height(14.dp))
             Surface(
@@ -197,6 +203,16 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
                         fontSize = 11.sp,
                         color = NetRustMuted,
                     )
+                    if (snapshot.connected) {
+                        Text(
+                            text = ltr(
+                                "Session ${formatSessionDuration(snapshot.sessionUptimeSeconds())}",
+                            ),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = NetRustGreen,
+                        )
+                    }
                 }
                 Box {
                     OutlinedButton(
@@ -369,6 +385,48 @@ private fun GlowPower(snapshot: VpnSnapshot, onToggle: () -> Unit) {
 }
 
 @Composable
+private fun SessionUptime(snapshot: VpnSnapshot) {
+    // A one-second local tick keeps the label live across rotations and
+    // backgrounding; the baseline is monotonic and published by the service.
+    var now by remember(snapshot.connectedSinceElapsedMs) {
+        mutableStateOf(SystemClock.elapsedRealtime())
+    }
+    LaunchedEffect(snapshot.connectedSinceElapsedMs) {
+        while (true) {
+            now = SystemClock.elapsedRealtime()
+            delay(1_000L)
+        }
+    }
+    Surface(
+        color = NetRustGreen.copy(alpha = 0.12f),
+        shape = RoundedCornerShape(50),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "SESSION UPTIME",
+                fontSize = 9.sp,
+                letterSpacing = 1.2.sp,
+                fontWeight = FontWeight.Bold,
+                color = NetRustMuted,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = ltr(formatSessionDuration(snapshot.sessionUptimeSeconds(now))),
+                style = TextStyle(
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFeatureSettings = "tnum",
+                ),
+                color = NetRustGreen,
+            )
+        }
+    }
+}
+
+@Composable
 private fun StatsRow(snapshot: VpnSnapshot) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -441,6 +499,7 @@ private fun statusColor(snapshot: VpnSnapshot): Color = when {
 
 private fun statusTitle(snapshot: VpnSnapshot): String = when {
     snapshot.connected -> "Protected"
+    snapshot.state == "disconnecting" -> "Disconnecting…"
     snapshot.busy -> "Connecting…"
     snapshot.failed -> "Connection error"
     else -> "Disconnected"
@@ -448,6 +507,7 @@ private fun statusTitle(snapshot: VpnSnapshot): String = when {
 
 private fun statusHint(snapshot: VpnSnapshot): String = when {
     snapshot.connected -> "Traffic is routed through the tunnel."
+    snapshot.state == "disconnecting" -> "Releasing the tunnel and restoring the network."
     snapshot.busy -> "Dialing the server and attaching the TUN device."
     snapshot.failed -> "Open the notification or retry from here."
     else -> "Tap the power button to start the tunnel."

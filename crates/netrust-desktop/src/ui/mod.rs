@@ -140,6 +140,8 @@ pub struct NetrustApp {
     bulk_tools: tools::BulkToolsUi,
     /// Free Nodes directory cache, filters, and background workers.
     free_nodes: free_nodes::FreeNodesUi,
+    /// Independent secondary proxy controls and status worker.
+    secondary: routing::SecondaryProxyUi,
     /// Cached log filter output and wrapped-row geometry.
     log_view: logs::LogViewCache,
     /// Background update check, download progress, and verified installer.
@@ -298,6 +300,7 @@ impl NetrustApp {
             last_page: initial_page,
             bulk_tools: tools::BulkToolsUi::default(),
             free_nodes: free_nodes::FreeNodesUi::default(),
+            secondary: routing::SecondaryProxyUi::default(),
             log_view: logs::LogViewCache::default(),
             update: crate::updater::UpdateUi::default(),
             pending_install: None,
@@ -928,6 +931,7 @@ impl eframe::App for NetrustApp {
             self.finish_update_install(&ctx, path);
         }
         self.bulk_tools.poll();
+        self.secondary.poll(&mut self.state, &ctx);
         self.state.tick();
         self.dispatch_pending();
         self.consume_clipboard_paste(&ctx);
@@ -990,7 +994,9 @@ impl eframe::App for NetrustApp {
                             Page::FreeNodes => {
                                 free_nodes::show(ui, &mut self.state, &mut self.free_nodes)
                             }
-                            Page::Routing => routing::show(ui, &mut self.state),
+                            Page::Routing => {
+                                routing::show(ui, &mut self.state, &mut self.secondary)
+                            }
                             Page::Tools => tools::show(ui, &mut self.state, &mut self.bulk_tools),
                             Page::Logs => logs::show(ui, &mut self.state, &mut self.log_view),
                             Page::Settings => settings::show(ui, &mut self.state, &mut self.update),
