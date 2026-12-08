@@ -1521,6 +1521,12 @@ mod tests {
             parse_uri("vless://test@example.com:443#Short").expect("short custom id should parse");
         assert_eq!(short.credential, "test");
 
+        let single = parse_uri("vless://N@chatgpt.com:80?security=none&type=tcp#OpenKeys")
+            .expect("single-character OpenKeys id should parse");
+        assert_eq!(single.credential, "N");
+        assert_eq!(single.address, "chatgpt.com");
+        assert_eq!(single.port, 80);
+
         let uuid = parse_uri("vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443")
             .expect("standard UUID should still parse");
         assert_eq!(uuid.credential, "8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");

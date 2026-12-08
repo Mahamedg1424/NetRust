@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that resolves V2Nodes subscriptions and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
-| Spec version | 0.24 |
-| Application version | 0.38.0 |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that merges V2Nodes subscriptions and OpenKeys HTML crawls and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.39.0 release adds the enabled OpenKeys multi-page crawler with source badges and toggles on both hosts and accepts non-standard VLESS ids; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
+| Spec version | 0.25 |
+| Application version | 0.39.0 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -535,7 +535,7 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `v` + `BuildConfig.VERSION_NAME`, the `@net_rust` Telegram link (opened through
   an `ACTION_VIEW` intent), and the APK actions. Directly below **Check for Updates**, a
   successful check paints a green banner (`#163828` background, `#4ADE80` border/text)
-  reading `You are on the latest version (v0.38.0)`, or an amber banner (`#3A2E12`,
+  reading `You are on the latest version (v0.39.0)`, or an amber banner (`#3A2E12`,
   `#FACC15`) reading `Update available: v<new_version> — Please update to the latest
   release` with the changelog and **Update Now**; a failed check paints a red/amber error card
   with the reason. The card never renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
@@ -612,8 +612,8 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.38.0` (Android `versionCode = 3800`,
-`versionName = "0.38.0"`, with `buildConfig = true`) and expose only the project name
+Both applications report version `0.39.0` (Android `versionCode = 3900`,
+`versionName = "0.39.0"`, with `buildConfig = true`) and expose only the project name
 `NetRust`, that version, and the official Telegram channel
 `https://t.me/net_rust`. No repository URL is rendered in the desktop or
 Android UI, update dialog, error text, or user-visible log. The channel
@@ -1119,17 +1119,17 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
-  7. **About & Updates:** the project name `NetRust`, `Version v0.38.0` from
+  7. **About & Updates:** the project name `NetRust`, `Version v0.39.0` from
      `env!("CARGO_PKG_VERSION")`, the Telegram link `https://t.me/net_rust`, update status, release
      notes, download progress, and `Check for Updates` / `Update Now` /
      `Restart & Install` actions. A successful check paints a green
-     `You are on the latest version (v0.38.0)` banner; a newer release paints an amber
+     `You are on the latest version (v0.39.0)` banner; a newer release paints an amber
      `Update available: v<version> — Please update to the latest release` banner with the
      changelog and `Update Now`; a failed check paints a red error card with the reason.
      No GitHub or repository URL is rendered anywhere in this card.
 - The sidebar lists eight pages in this order: Home, Profiles, Free Nodes, Routing, Tools, Logs, Settings,
   Info. **Info** sits directly below Settings with the info glyph and renders the project name
-  `NetRust`, `v0.38.0` from `env!("CARGO_PKG_VERSION")`, the
+  `NetRust`, `v0.39.0` from `env!("CARGO_PKG_VERSION")`, the
   `https://t.me/net_rust` Telegram link, and the same green/yellow/red update banners and
   `Check for Updates` / `Update Now` / `Restart & Install` controls as the Settings card.
   No GitHub or repository URL appears on this page or anywhere in the UI.
@@ -1898,6 +1898,9 @@ package installer.
   Newline-separated `vless://`, `vmess://`, `trojan://`, and `ss://` rows go
   through `parser::parse_uri`; malformed rows and every other protocol are
   skipped. ShadowSocks includes the Outline `ss://base64@host:port` form.
+  VLESS accepts any non-empty user id up to 30 bytes (for example the OpenKeys
+  single-character `N`) as well as standard 32/36-character UUID forms, so
+  non-UUID ids are not rejected by strict UUID validation.
 - **Live country discovery.** The homepage HTML is scanned for `/country/{slug}/` and
   `/countries/{slug}/` links. A two-letter slug becomes an ISO code, the visible pill label
   supplies a name for codes outside the static table, and duplicates keep the first occurrence.
@@ -1908,17 +1911,28 @@ package installer.
   in the profile remark, with `UN`/`Global` as the fallback. Country inference
   runs on the raw remark, then leading regional-indicator flags, separators, and
   whitespace are stripped for display; an all-flag remark falls back unchanged.
+- **OpenKeys crawler.** The built-in `OpenKeys` source (`https://openkeys.net/`) is
+  enabled by default and shares the same toggle list as the HTTPS feeds. A global fetch
+  reads up to five listing pages for each of `vless`, `trojan`, and `outline` at
+  `https://openkeys.net/protocols/{protocol}/?protocol={protocol}&page={page}` with an
+  eight-second connect/socket timeout and a browser user agent. Only cards rendered
+  `Online` are kept; an empty page or a missing next-page link stops that protocol early.
+  Key details come from the read-only textarea on `https://openkeys.net/key/{id}/`
+  (HTML entities are decoded, with the fallback "Open" link as a secondary source) and
+  are fetched by at most 15 concurrent workers. The card title supplies the remark and
+  country inference, and every accepted row is tagged `OpenKeys`.
 - **Fallbacks.** `default_free_node_sources()` enables two verified HTTPS raw feeds:
-  `barry-far/V2ray-Config` (`All_Configs_Sub.txt`) and `mahdibland/V2RayAggregator`
-  (`Eternity.txt`). Global fetches include them alongside V2Nodes; a country request
-  filters fallback rows through the same inference. The former V2ray-Configs,
-  Epodonios, and mfuu URLs return HTTP 404 and are removed from defaults. A saved
-  `free_node_sources.json` that still contains one of those URLs is migrated on load:
-  the broken entries are dropped, the two defaults are added, and user-added sources
-  are kept. Errors from secondary feeds are discarded whenever at least one node was
-  collected, so a V2Nodes success never paints a fallback error banner.
-  `get_free_node_sources`/`save_free_node_sources` keep the standard atomic user-only
-  writer and schema 1.
+  `barry-far/V2ray-Config` (`All_Configs_Sub.txt`), `mahdibland/V2RayAggregator`
+  (`Eternity.txt`), and the OpenKeys crawler. Global fetches include the raw feeds and
+  crawl OpenKeys alongside V2Nodes; a country request filters fallback rows through the
+  same inference. The former V2ray-Configs, Epodonios, and mfuu URLs return HTTP 404 and
+  are removed from defaults. A saved `free_node_sources.json` at schema 1 is migrated on
+  load: broken legacy entries are dropped, missing defaults (including OpenKeys) are
+  added, and user-added sources are kept. Saving writes schema 2, so a deliberate
+  OpenKeys removal is respected on later loads. Errors from secondary feeds are
+  discarded whenever at least one node was collected, so a V2Nodes success never paints
+  a fallback error banner. `get_free_node_sources`/`save_free_node_sources` keep the
+  standard atomic user-only writer.
 - **Deduplication and ids.** Rows deduplicate by
   `(protocol, address, port, credential)`. The node id is the first 16 hex
   characters of a SHA-256 over that identity, so ids and logs never contain a
@@ -2079,7 +2093,7 @@ cargo test -p netrust-ffi
 
 The binary is `target/debug/netrust` or `target/release/netrust` (`netrust.exe` under the target
 triple directory on Windows). Windows release packaging copies
-`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.38.0-windows-x86_64/`
+`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.39.0-windows-x86_64/`
 next to `wintun.dll` and `SPEC.md`, then zips that directory.
 
 ### 11.3 CI gates

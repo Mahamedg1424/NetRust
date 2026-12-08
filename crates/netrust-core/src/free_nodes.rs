@@ -3,10 +3,11 @@
 //!
 //! The primary source is V2Nodes, whose homepage exposes a short-lived
 //! subscription key. The global feed and per-country feeds both require that
-//! key, so the key is resolved lazily and cached for ten minutes. When
-//! V2Nodes is unreachable or returns no usable rows, enabled fallback feeds
-//! are parsed instead. Fetches and pings are blocking and belong on a worker
-//! thread; the desktop page and the Android host already call them that way.
+//! key, so the key is resolved lazily and cached for ten minutes. The built-in
+//! OpenKeys source is crawled from its public HTML directory, and enabled
+//! fallback feeds are parsed as raw subscriptions. Fetches and pings are
+//! blocking and belong on a worker thread; the desktop page and the Android
+//! host already call them that way.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -27,6 +28,16 @@ pub const FREE_NODES_GROUP: &str = "Free Nodes";
 const V2NODES_HOME: &str = "https://www.v2nodes.com/";
 const V2NODES_FEED_BASE: &str = "https://www.v2nodes.com/subscriptions/country";
 const V2NODES_KEY_TTL: Duration = Duration::from_secs(600);
+const OPENKEYS_NAME: &str = "OpenKeys";
+const OPENKEYS_HOME: &str = "https://openkeys.net/";
+const OPENKEYS_PAGE_BASE: &str = "https://openkeys.net/protocols";
+const OPENKEYS_DETAIL_BASE: &str = "https://openkeys.net/key";
+const OPENKEYS_PROTOCOLS: &[&str] = &["vless", "trojan", "outline"];
+const OPENKEYS_MAX_PAGES: u32 = 5;
+const OPENKEYS_TIMEOUT: Duration = Duration::from_secs(8);
+const OPENKEYS_DETAIL_WORKERS: usize = 15;
+const OPENKEYS_MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
+const SOURCES_SCHEMA_VERSION: u32 = 2;
 const MAX_FEED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SOURCES: usize = 64;
 const MAX_SOURCE_NAME: usize = 80;
@@ -60,7 +71,7 @@ pub struct FreeNode {
     pub country_code: String,
     /// Display name for the exit country.
     pub country_name: String,
-    /// Feed that supplied the node (`V2Nodes`, or a fallback source name).
+    /// Feed that supplied the node (`V2Nodes`, `OpenKeys`, or a fallback source name).
     pub source_name: String,
     /// Last locally measured TCP latency in milliseconds.
     pub latency_ms: Option<u32>,
@@ -369,7 +380,27 @@ pub fn default_free_node_sources() -> Vec<FreeNodeSource> {
             ),
             enabled: true,
         },
+        FreeNodeSource {
+            name: String::from(OPENKEYS_NAME),
+            url: String::from(OPENKEYS_HOME),
+            enabled: true,
+        },
     ]
+}
+
+/// True for the built-in OpenKeys crawler source. It is enabled and disabled
+/// like a feed, but fetched by the HTML crawler instead of the raw-feed reader.
+fn is_openkeys_source(source: &FreeNodeSource) -> bool {
+    let url = source.url.trim();
+    url == OPENKEYS_HOME.trim_end_matches('/') || url.starts_with(OPENKEYS_HOME)
+}
+
+fn built_in_openkeys_source() -> FreeNodeSource {
+    FreeNodeSource {
+        name: String::from(OPENKEYS_NAME),
+        url: String::from(OPENKEYS_HOME),
+        enabled: true,
+    }
 }
 
 fn migrate_legacy_sources(sources: Vec<FreeNodeSource>) -> Vec<FreeNodeSource> {
@@ -392,6 +423,9 @@ fn migrate_legacy_sources(sources: Vec<FreeNodeSource>) -> Vec<FreeNodeSource> {
             }
         }
         return merged;
+    }
+    if !kept.iter().any(is_openkeys_source) {
+        kept.push(built_in_openkeys_source());
     }
     kept
 }
@@ -420,20 +454,25 @@ pub fn get_free_node_sources() -> Result<Vec<FreeNodeSource>, String> {
         .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
     let document: SourcesDocument = serde_json::from_slice(&bytes)
         .map_err(|error| format!("Invalid free_node_sources.json: {error}"))?;
-    if document.schema_version > 1 {
+    if document.schema_version > SOURCES_SCHEMA_VERSION {
         return Err(format!(
-            "free_node_sources.json schema {} is newer than supported schema 1",
+            "free_node_sources.json schema {} is newer than supported schema {SOURCES_SCHEMA_VERSION}",
             document.schema_version
         ));
     }
-    normalize_sources(migrate_legacy_sources(document.sources))
+    let sources = if document.schema_version < SOURCES_SCHEMA_VERSION {
+        migrate_legacy_sources(document.sources)
+    } else {
+        document.sources
+    };
+    normalize_sources(sources)
 }
 
 /// Persist the fallback source list atomically.
 pub fn save_free_node_sources(sources: Vec<FreeNodeSource>) -> Result<(), String> {
     let sources = normalize_sources(sources)?;
     let document = SourcesDocument {
-        schema_version: 1,
+        schema_version: SOURCES_SCHEMA_VERSION,
         sources,
     };
     storage::write_private_json(&free_node_sources_path()?, &document)
@@ -492,8 +531,12 @@ pub fn fetch_free_nodes(country_code: Option<String>) -> Result<Vec<FreeNode>, S
         .into_iter()
         .filter(|source| source.enabled)
         .collect();
+    let openkeys_enabled = fallbacks.iter().any(is_openkeys_source);
     if country.is_none() {
-        for source in &fallbacks {
+        for source in fallbacks
+            .iter()
+            .filter(|source| !is_openkeys_source(source))
+        {
             jobs.push(FeedJob {
                 source_name: source.name.clone(),
                 url: source.url.clone(),
@@ -504,6 +547,13 @@ pub fn fetch_free_nodes(country_code: Option<String>) -> Result<Vec<FreeNode>, S
 
     collect_jobs(jobs, &user_agent, &mut collected, &mut errors);
 
+    if country.is_none() && openkeys_enabled {
+        match crawl_openkeys() {
+            Ok(mut nodes) => collected.append(&mut nodes),
+            Err(error) => errors.push(format!("{OPENKEYS_NAME}: {error}")),
+        }
+    }
+
     if let Some((code, _)) = &country {
         let mut cached = cached_country_nodes(code);
         cached.extend(collected);
@@ -511,6 +561,7 @@ pub fn fetch_free_nodes(country_code: Option<String>) -> Result<Vec<FreeNode>, S
         if collected.is_empty() {
             let fallback_jobs: Vec<FeedJob> = fallbacks
                 .iter()
+                .filter(|source| !is_openkeys_source(source))
                 .map(|source| FeedJob {
                     source_name: source.name.clone(),
                     url: source.url.clone(),
@@ -539,6 +590,306 @@ pub fn fetch_free_nodes(country_code: Option<String>) -> Result<Vec<FreeNode>, S
 
 fn v2nodes_feed_url(slug: &str, key: &str) -> String {
     format!("{V2NODES_FEED_BASE}/{slug}/?key={key}")
+}
+
+#[derive(Clone, Debug)]
+struct OpenKeysLink {
+    id: String,
+    title: String,
+}
+
+fn openkeys_list_url(protocol: &str, page: u32) -> String {
+    format!("{OPENKEYS_PAGE_BASE}/{protocol}/?protocol={protocol}&page={page}")
+}
+
+fn openkeys_get(url: &str) -> Result<String, String> {
+    http::get_text_with_timeout(
+        url,
+        BROWSER_USER_AGENT,
+        BROWSER_ACCEPT,
+        Some(BROWSER_LANGUAGE),
+        OPENKEYS_MAX_PAGE_BYTES,
+        OPENKEYS_TIMEOUT,
+    )
+}
+
+/// Crawl the enabled OpenKeys HTML directory. Listing pages are read in order
+/// so a missing next-page link or an empty page stops that protocol early;
+/// detail pages are then fetched by a bounded worker pool.
+fn crawl_openkeys() -> Result<Vec<FreeNode>, String> {
+    let mut links: Vec<OpenKeysLink> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut errors = Vec::new();
+    for protocol in OPENKEYS_PROTOCOLS {
+        for page in 1..=OPENKEYS_MAX_PAGES {
+            let url = openkeys_list_url(protocol, page);
+            let html = match openkeys_get(&url) {
+                Ok(html) => html,
+                Err(error) => {
+                    errors.push(format!("{protocol} page {page}: {error}"));
+                    break;
+                }
+            };
+            let (mut page_links, has_next) = extract_openkeys_cards(&html, page);
+            if page_links.is_empty() {
+                break;
+            }
+            page_links.retain(|link| seen.insert(link.id.clone()));
+            links.extend(page_links);
+            if !has_next {
+                break;
+            }
+        }
+    }
+    if links.is_empty() {
+        return Err(if errors.is_empty() {
+            String::from("no online keys were listed")
+        } else {
+            format!("no online keys were listed: {}", errors.join("; "))
+        });
+    }
+
+    let (nodes, detail_errors) = fetch_openkeys_details(links);
+    if nodes.is_empty() {
+        let mut message = String::from("no key details could be parsed");
+        if let Some(error) = detail_errors.into_iter().next() {
+            message.push_str(": ");
+            message.push_str(&error);
+        }
+        return Err(message);
+    }
+    Ok(nodes)
+}
+
+fn extract_openkeys_cards(html: &str, page: u32) -> (Vec<OpenKeysLink>, bool) {
+    let mut links = Vec::new();
+    let mut seen = HashSet::new();
+    let mut offset = 0;
+    while let Some(start) = openkeys_card_marker(html, offset) {
+        let next = openkeys_card_marker(html, start + 1).unwrap_or(html.len());
+        let card = &html[start..next];
+        offset = start + 1;
+        if !card.contains("Online") || card.contains("Offline") {
+            continue;
+        }
+        let Some(key_start) = card.find("/key/") else {
+            continue;
+        };
+        let id: String = card[key_start + "/key/".len()..]
+            .chars()
+            .take_while(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
+            })
+            .collect();
+        if id.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        let title = openkeys_card_title(card).unwrap_or_else(|| format!("OpenKeys #{id}"));
+        links.push(OpenKeysLink { id, title });
+    }
+    let next_page = format!("page={}", page + 1);
+    let has_next = page < OPENKEYS_MAX_PAGES && html.contains(&next_page);
+    (links, has_next)
+}
+
+/// OpenKeys renders cards as `class="card"` or `class="card mb-3"`; the
+/// nested `card-body`/`card-footer` classes must not split the outer card.
+fn openkeys_card_marker(html: &str, from: usize) -> Option<usize> {
+    let needle = "class=\"card";
+    let mut offset = from;
+    while let Some(found) = html[offset..].find(needle) {
+        let at = offset + found;
+        let after = html[at + needle.len()..].chars().next();
+        if matches!(after, Some(' ') | Some('"') | Some('>')) {
+            return Some(at);
+        }
+        offset = at + needle.len();
+    }
+    None
+}
+
+fn openkeys_card_title(card: &str) -> Option<String> {
+    let start = card.find("<h3")?;
+    let open = card[start..].find('>')? + start;
+    let rest = &card[open + 1..];
+    let end = rest.find("</h3>")?;
+    let title = decode_html_entities(&strip_html_tags(&rest[..end]));
+    let title = title.trim();
+    if title.is_empty() {
+        None
+    } else {
+        Some(title.to_owned())
+    }
+}
+
+fn fetch_openkeys_details(links: Vec<OpenKeysLink>) -> (Vec<FreeNode>, Vec<String>) {
+    let count = links.len();
+    let queue = Arc::new(Mutex::new(links));
+    let output = Arc::new(Mutex::new(Vec::with_capacity(count)));
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let workers = OPENKEYS_DETAIL_WORKERS.min(count);
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let queue = Arc::clone(&queue);
+        let output = Arc::clone(&output);
+        let errors = Arc::clone(&errors);
+        handles.push(std::thread::spawn(move || {
+            loop {
+                let link = {
+                    let mut queue = queue.lock().unwrap_or_else(|error| error.into_inner());
+                    queue.pop()
+                };
+                let Some(link) = link else {
+                    break;
+                };
+                let url = format!("{OPENKEYS_DETAIL_BASE}/{}/", link.id);
+                let html = match openkeys_get(&url) {
+                    Ok(html) => html,
+                    Err(error) => {
+                        errors
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .push(format!("{} detail: {error}", link.title));
+                        continue;
+                    }
+                };
+                let Some(uri) = extract_openkeys_config(&html) else {
+                    errors
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(format!("{} detail: no supported URI", link.title));
+                    continue;
+                };
+                let Ok(profile) = parser::parse_uri(&uri) else {
+                    errors
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .push(format!("{} detail: invalid URI", link.title));
+                    continue;
+                };
+                if !matches!(
+                    profile.protocol,
+                    Protocol::Vless | Protocol::Vmess | Protocol::Trojan | Protocol::Shadowsocks
+                ) {
+                    continue;
+                }
+                let (country_code, country_name) = infer_country(&link.title);
+                let mut profile = profile;
+                profile.name = clean_remark(&link.title);
+                if profile.name.trim().is_empty() {
+                    profile.name = profile.address.clone();
+                }
+                output
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(FreeNode {
+                        id: node_id(&profile),
+                        profile,
+                        country_code: country_code.to_owned(),
+                        country_name: country_name.to_owned(),
+                        source_name: String::from(OPENKEYS_NAME),
+                        latency_ms: None,
+                    });
+            }
+        }));
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+    let nodes = output
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .drain(..)
+        .collect();
+    let errors = errors
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .drain(..)
+        .collect();
+    (nodes, errors)
+}
+
+/// Read the read-only textarea (or the fallback "Open" link) on a key page.
+fn extract_openkeys_config(html: &str) -> Option<String> {
+    if let Some(start) = html.find("<textarea")
+        && let Some(open) = html[start..].find('>')
+    {
+        let body = &html[start + open + 1..];
+        if let Some(end) = body.find("</textarea>") {
+            let uri = decode_html_entities(&body[..end]).trim().to_owned();
+            if supported_config_uri(&uri) {
+                return Some(uri);
+            }
+        }
+    }
+    for scheme in ["vless://", "trojan://", "ss://", "vmess://"] {
+        let mut rest = html;
+        while let Some(index) = rest.find(scheme) {
+            let tail = &rest[index..];
+            let end = tail.find(is_openkeys_uri_delimiter).unwrap_or(tail.len());
+            let uri = decode_html_entities(&tail[..end]).trim().to_owned();
+            if supported_config_uri(&uri) {
+                return Some(uri);
+            }
+            rest = &tail[scheme.len()..];
+        }
+    }
+    None
+}
+
+fn is_openkeys_uri_delimiter(character: char) -> bool {
+    matches!(character, '"' | '\'' | '<' | '>' | ' ')
+}
+
+fn supported_config_uri(uri: &str) -> bool {
+    let lower = uri.to_ascii_lowercase();
+    lower.starts_with("vless://")
+        || lower.starts_with("vmess://")
+        || lower.starts_with("trojan://")
+        || lower.starts_with("ss://")
+}
+
+fn decode_html_entities(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find('&') {
+        output.push_str(&rest[..index]);
+        let entity = &rest[index..];
+        let Some(end) = entity.find(';') else {
+            output.push('&');
+            rest = &entity[1..];
+            continue;
+        };
+        if end > 10 {
+            output.push('&');
+            rest = &entity[1..];
+            continue;
+        }
+        let name = &entity[1..end];
+        let decoded = match name {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            _ if name.starts_with("#x") || name.starts_with("#X") => {
+                u32::from_str_radix(&name[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+            }
+            _ if name.starts_with('#') => name[1..].parse::<u32>().ok().and_then(char::from_u32),
+            _ => None,
+        };
+        if let Some(character) = decoded {
+            output.push(character);
+        } else {
+            output.push_str(&entity[..=end]);
+        }
+        rest = &entity[end + 1..];
+    }
+    output.push_str(rest);
+    output
 }
 
 fn collect_jobs(
@@ -1176,7 +1527,7 @@ mod tests {
     #[test]
     fn default_sources_are_enabled_https_and_not_legacy() {
         let sources = default_free_node_sources();
-        assert_eq!(sources.len(), 2);
+        assert_eq!(sources.len(), 3);
         assert!(sources.iter().all(|source| source.enabled));
         assert!(
             sources
@@ -1188,6 +1539,7 @@ mod tests {
                 .iter()
                 .all(|source| !LEGACY_SOURCE_URLS.contains(&source.url.as_str()))
         );
+        assert!(sources.iter().any(is_openkeys_source));
     }
 
     #[test]
@@ -1203,8 +1555,51 @@ mod tests {
             enabled: true,
         };
         let migrated = migrate_legacy_sources(vec![legacy.clone(), custom]);
-        assert_eq!(migrated.len(), 3);
+        assert_eq!(migrated.len(), 4);
         assert!(migrated.iter().any(|source| source.name == "custom"));
-        assert_eq!(migrate_legacy_sources(vec![legacy]).len(), 2);
+        assert!(migrated.iter().any(is_openkeys_source));
+        assert_eq!(migrate_legacy_sources(vec![legacy]).len(), 3);
+    }
+
+    #[test]
+    fn appends_openkeys_to_an_existing_saved_source_list() {
+        let custom = FreeNodeSource {
+            name: String::from("custom"),
+            url: String::from("https://example.com/feed.txt"),
+            enabled: false,
+        };
+        let migrated = migrate_legacy_sources(vec![custom.clone()]);
+        assert_eq!(migrated.len(), 2);
+        assert_eq!(migrated[0], custom);
+        assert!(migrated.iter().any(is_openkeys_source));
+    }
+
+    #[test]
+    fn parses_online_openkeys_cards_and_skips_offline_cards() {
+        let html = r#"
+            <div class="card mb-3"><a href="/key/781/"><div class="card-body">
+                <h3>Netherlands #781</h3></div><div class="card-footer">
+                <span class="text-success">Online</span></div></a></div>
+            <div class="card"><a href="/key/782/"><h3>Germany #782</h3>
+                <span class="text-danger">Offline</span></a></div>
+            <a href="?protocol=vless&amp;page=2">Next</a>
+        "#;
+        let (links, has_next) = extract_openkeys_cards(html, 1);
+        assert!(has_next);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].id, "781");
+        assert_eq!(links[0].title, "Netherlands #781");
+    }
+
+    #[test]
+    fn extracts_and_parses_an_openkeys_vless_config() {
+        let html = r#"<textarea class="form-control" readonly>vless://N@chatgpt.com:80?security=none&amp;type=tcp#Netherlands%20781%20/%20OpenKeys.net</textarea>
+            <a href="vless://N@chatgpt.com:80">Open</a>"#;
+        let uri = extract_openkeys_config(html).expect("config");
+        assert!(uri.contains("&type=tcp"));
+        let profile = parser::parse_uri(&uri).expect("short id parses");
+        assert_eq!(profile.protocol, Protocol::Vless);
+        assert_eq!(profile.credential, "N");
+        assert_eq!(profile.address, "chatgpt.com");
     }
 }

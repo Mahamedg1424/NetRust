@@ -754,8 +754,7 @@ pub fn show_sources_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
             );
             ui.label(
                 RichText::new(
-                    "V2Nodes is the primary source and always resolves its own country feeds. \
-                     The HTTPS feeds below are used when it is unreachable.",
+                    "V2Nodes is the primary source and always resolves its own country feeds. OpenKeys is the built-in HTML crawler listed below; turn it off to skip it. The HTTPS feeds are fallbacks.",
                 )
                 .size(11.5)
                 .color(MUTED),
@@ -768,7 +767,7 @@ pub fn show_sources_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new("Built-in: V2Nodes (v2nodes.com) · always enabled")
+                        RichText::new("Built-in: V2Nodes (always enabled) · OpenKeys (toggle below)")
                             .size(11.5)
                             .color(CYAN),
                     );
@@ -1035,16 +1034,24 @@ pub fn show_details_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
                             .strong()
                             .color(TEXT),
                     );
-                    ui.label(
-                        RichText::new(format!(
-                            "{} · {} · {}",
-                            node.country_name,
-                            protocol_label(node.profile.protocol),
-                            node.profile.transport.display()
-                        ))
-                        .size(11.0)
-                        .color(MUTED),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {} · {}",
+                                node.country_name,
+                                protocol_label(node.profile.protocol),
+                                node.profile.transport.display()
+                            ))
+                            .size(11.0)
+                            .color(MUTED),
+                        );
+                        let source_color = if node.source_name == "OpenKeys" {
+                            GREEN
+                        } else {
+                            MUTED
+                        };
+                        chip(ui, node.source_name.as_str(), source_color);
+                    });
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if secondary_button(ui, "Close").clicked() {
@@ -1183,6 +1190,12 @@ fn node_card(ui: &mut Ui, node: &FreeNode, saved: bool) -> Option<NodeAction> {
                 if node.profile.security != Security::None {
                     chip(ui, node.profile.security.display(), AMBER);
                 }
+                let source_color = if node.source_name == "OpenKeys" {
+                    GREEN
+                } else {
+                    MUTED
+                };
+                chip(ui, node.source_name.as_str(), source_color);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     latency_chip(ui, node.latency_ms);
                 });

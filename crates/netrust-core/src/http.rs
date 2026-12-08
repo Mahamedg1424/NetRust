@@ -18,6 +18,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
+#[derive(Clone, Copy)]
+struct Timeouts {
+    connect: Duration,
+    io: Duration,
+}
+
 static TLS_CONFIG: OnceLock<Option<Arc<rustls::ClientConfig>>> = OnceLock::new();
 
 /// Fetch one HTTPS URL and return its body as lossily decoded UTF-8.
@@ -32,7 +38,41 @@ pub(crate) fn get_text(
     accept_language: Option<&str>,
     max_bytes: usize,
 ) -> Result<String, String> {
-    get_text_inner(url, user_agent, accept, accept_language, max_bytes, 0)
+    get_text_inner(
+        url,
+        user_agent,
+        accept,
+        accept_language,
+        max_bytes,
+        Timeouts {
+            connect: CONNECT_TIMEOUT,
+            io: IO_TIMEOUT,
+        },
+        0,
+    )
+}
+
+/// Fetch one HTTPS URL with a caller-provided connect and socket timeout.
+pub(crate) fn get_text_with_timeout(
+    url: &str,
+    user_agent: &str,
+    accept: &str,
+    accept_language: Option<&str>,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<String, String> {
+    get_text_inner(
+        url,
+        user_agent,
+        accept,
+        accept_language,
+        max_bytes,
+        Timeouts {
+            connect: timeout,
+            io: timeout,
+        },
+        0,
+    )
 }
 
 fn get_text_inner(
@@ -41,6 +81,7 @@ fn get_text_inner(
     accept: &str,
     accept_language: Option<&str>,
     max_bytes: usize,
+    timeouts: Timeouts,
     redirects: u8,
 ) -> Result<String, String> {
     if redirects > MAX_REDIRECTS {
@@ -75,7 +116,7 @@ fn get_text_inner(
     }
     request.push_str("Accept-Encoding: identity\r\nConnection: close\r\n\r\n");
 
-    let mut stream = connect_tls(host, port)?;
+    let mut stream = connect_tls(host, port, timeouts)?;
     stream
         .write_all(request.as_bytes())
         .map_err(|error| format!("could not send the feed request: {error}"))?;
@@ -144,6 +185,7 @@ fn get_text_inner(
             accept,
             accept_language,
             max_bytes,
+            timeouts,
             redirects + 1,
         );
     }
@@ -229,6 +271,7 @@ fn read_chunked(reader: &mut BufReader<impl Read>, max_bytes: usize) -> Result<V
 fn connect_tls(
     host: &str,
     port: u16,
+    timeouts: Timeouts,
 ) -> Result<StreamOwned<rustls::ClientConnection, TcpStream>, String> {
     let mut last_error = None;
     let addresses = (host, port)
@@ -236,7 +279,7 @@ fn connect_tls(
         .map_err(|error| format!("could not resolve the feed host: {error}"))?;
     let mut tcp = None;
     for address in addresses {
-        match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+        match TcpStream::connect_timeout(&address, timeouts.connect) {
             Ok(stream) => {
                 tcp = Some(stream);
                 break;
@@ -252,9 +295,9 @@ fn connect_tls(
                 .unwrap_or_else(|| String::from("no address"))
         )
     })?;
-    tcp.set_read_timeout(Some(IO_TIMEOUT))
+    tcp.set_read_timeout(Some(timeouts.io))
         .map_err(|error| format!("could not configure the feed socket: {error}"))?;
-    tcp.set_write_timeout(Some(IO_TIMEOUT))
+    tcp.set_write_timeout(Some(timeouts.io))
         .map_err(|error| format!("could not configure the feed socket: {error}"))?;
 
     let config = tls_config()?;

@@ -351,18 +351,18 @@ internal class FreeNodesController {
 
 private fun defaultFreeNodeSources(): List<FreeNodeSourceInfo> = listOf(
     FreeNodeSourceInfo(
-        name = "V2ray Configs",
-        url = "https://raw.githubusercontent.com/barry-far/V2ray-Configs/main/All_Configs_Sub.txt",
+        name = "Barry V2ray Configs",
+        url = "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
         enabled = true,
     ),
     FreeNodeSourceInfo(
-        name = "Epodonios Configs",
-        url = "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/All_Configs_Sub.txt",
+        name = "Mahdibland Eternity",
+        url = "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/Eternity.txt",
         enabled = true,
     ),
     FreeNodeSourceInfo(
-        name = "mfuu V2ray",
-        url = "https://raw.githubusercontent.com/mfuu/v2ray/master/v2ray.txt",
+        name = "OpenKeys",
+        url = "https://openkeys.net/",
         enabled = true,
     ),
 )
@@ -706,13 +706,10 @@ private fun FreeNodeCard(
                     Badge(node.security.uppercase(), NetRustOrange)
                 }
                 Spacer(Modifier.weight(1f))
-                Text(
+                Badge(
                     node.sourceName,
-                    fontSize = 9.sp,
-                    color = NetRustMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 96.dp),
+                    if (node.sourceName == "OpenKeys") NetRustGreen else NetRustMuted,
+                    Modifier.widthIn(max = 96.dp),
                 )
             }
             Spacer(Modifier.height(6.dp))
@@ -788,11 +785,18 @@ private fun FreeNodeDetailsSheet(
         ) {
             Column(Modifier.weight(1f)) {
                 Text("Server Details", fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                Text(
-                    "${node.countryName} · ${node.protocol} · ${node.transport.uppercase()}",
-                    fontSize = 10.sp,
-                    color = NetRustMuted,
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "${node.countryName} · ${node.protocol} · ${node.transport.uppercase()}",
+                        fontSize = 10.sp,
+                        color = NetRustMuted,
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Badge(
+                        node.sourceName,
+                        if (node.sourceName == "OpenKeys") NetRustGreen else NetRustMuted,
+                    )
+                }
             }
             TextButton(onClick = onDismiss) { Text("Close", fontSize = 11.sp) }
         }
@@ -902,8 +906,9 @@ private fun DetailRow(label: String, value: String) {
 }
 
 @Composable
-private fun Badge(text: String, color: Color) {
+private fun Badge(text: String, color: Color, modifier: Modifier = Modifier) {
     Surface(
+        modifier = modifier,
         shape = RoundedCornerShape(5.dp),
         color = color.copy(alpha = 0.16f),
     ) {
@@ -913,6 +918,8 @@ private fun Badge(text: String, color: Color) {
             fontSize = 9.sp,
             color = color,
             fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -953,7 +960,7 @@ private fun FreeNodeSourcesDialog(
         text = {
             Column {
                 Text(
-                    "V2Nodes is always queried first. These HTTPS fallback feeds are used when it is unreachable.",
+                    "V2Nodes is always queried first. OpenKeys is the built-in HTML crawler below; turn it off to skip it. The HTTPS feeds are fallbacks.",
                     fontSize = 11.sp,
                     color = NetRustMuted,
                 )

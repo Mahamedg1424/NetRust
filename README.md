@@ -2,7 +2,7 @@
 
 **Cross-platform Rust proxy and VPN client: one protocol engine, a native egui desktop app for Windows and Linux, and a Kotlin / Jetpack Compose Android app.**
 
-![Version](https://img.shields.io/badge/version-v0.38.0-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-v0.39.0-2ea44f?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android-3b82f6?style=flat-square)
 ![Core](https://img.shields.io/badge/core-Rust-EA580C?style=flat-square)
 ![Android UI](https://img.shields.io/badge/Android%20UI-Kotlin%20%2F%20Jetpack%20Compose-7F52FF?style=flat-square)
@@ -40,7 +40,7 @@ The client can run in three modes:
 - **TLS SNI and HTTP Host sniffing** so domain rules still match connections that arrive as raw IP destinations in TUN mode.
 - **Real-time log stream** with bounded retention and 5-second duplicate suppression for repeated proxy errors.
 - **Latency probing** with a two-phase steady-state RTT measurement.
-- **Free Nodes directory:** parses the live country pills from the V2Nodes homepage and fans a global fetch out across every active country feed in parallel, merges cached country rows into each per-country view, strips leading flag emojis from remarks, deduplicates exits by protocol/endpoint/credential, and benchmarks end-to-end HTTP 204 latency through each node's real proxy transport with 25 bounded workers and a four-second timeout. Every node opens a full Server Details inspector with the share URI. Legacy 404 fallback feeds are removed automatically.
+- **Free Nodes directory:** parses the live country pills from the V2Nodes homepage and fans a global fetch out across every active country feed in parallel, merges the enabled OpenKeys HTML directory (up to five pages each for VLESS, Trojan, and Outline, online keys only, 15 concurrent detail fetches), merges cached country rows into each per-country view, strips leading flag emojis from remarks, deduplicates exits by protocol/endpoint/credential, and benchmarks end-to-end HTTP 204 latency through each node's real proxy transport with 25 bounded workers and a four-second timeout. Every node opens a full Server Details inspector with the share URI and a source badge; OpenKeys can be toggled in Sources. Legacy 404 fallback feeds are removed automatically, and non-standard VLESS ids such as `N` are accepted.
 - **LAN / hotspot sharing:** the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5 and HTTP Basic auth.
 - **Shadowsocks URI import:** SIP002 and legacy Base64 forms, standard/URL-safe and padded/unpadded alphabets, percent-encoded padding, Outline links, and the supported AEAD/2022 cipher set; unknown ciphers are rejected instead of falling back.
 - **Profile import and export:** URI paste, batch import, Android Base64 subscription decoding, and desktop QR export.
@@ -50,7 +50,7 @@ The client can run in three modes:
 
 - Native **eframe / egui** interface with eight pages: Home, Profiles, Free Nodes, Routing, Tools, Logs, Settings, and Info.
 - **Virtualized, cached lists:** the Profiles and Logs pages render only visible rows, reuse filtered indices and wrapped-row geometry, and avoid per-frame profile clones.
-- **Free Nodes browser:** country selector that lists only the live V2Nodes countries or countries with cached nodes, protocol and transport filters, fastest/protocol/country sorting, virtualized cards, color-coded local ping badges, a scrollable Server Details modal with Copy URI/Ping/Save/Connect, and instant `✓ Saved` feedback with asynchronous `profiles.json` persistence.
+- **Free Nodes browser:** country selector that lists only the live V2Nodes countries or countries with cached nodes, protocol and transport filters, fastest/protocol/country sorting, virtualized cards, color-coded local ping badges, a source badge on every card and in Server Details, a scrollable Server Details modal with Copy URI/Ping/Save/Connect, and instant `✓ Saved` feedback with asynchronous `profiles.json` persistence.
 - **Tabbed profile editor:** sticky header with live protocol/security pills, Copy URI, Cancel, and Save; Connection, Transport, Security, and Advanced tabs with protocol-aware fields and no nested scroll.
 - **Immediate lifecycle feedback:** Start and Stop publish Starting / Stopping on the next frame; disconnect clears the source pin and aborts relays within a 200 ms grace period while TUN and system-proxy teardown run concurrently.
 - **System tray** quick-hide and restore: native Win32 notification area on Windows, StatusNotifierItem over D-Bus on Linux. Windows tray and menu events call the shared egui context directly, so icon clicks wake the UI immediately.
@@ -65,7 +65,7 @@ The client can run in three modes:
 - **Jetpack Compose** interface with Material 3 styling, a foreground VPN service, a Quick Settings tile, and six single-line bottom navigation labels (`Home`, `Profiles`, `Nodes`, `Routing`, `Logs`, `Settings`).
 - **`VpnService` L3 TUN** with per-socket `protect(fd)` callbacks into the Rust engine, so proxy traffic cannot loop back into the tunnel.
 - **Binder-first Shizuku / Nightzuku integration** for the Android 11+ hidden test-network hotspot bridge; standard VPN use needs no root or Shizuku.
-- **Free Nodes screen** with a two-row control header, horizontally scrolling protocol chips, redesigned cards with fixed-width latency, local ping measurement, Connect Fastest, one-tap Save with immediate `✓ Saved` and a Snackbar, and a ModalBottomSheet Server Details inspector with the full parameter set and Copy URI. The country selector reloads the live V2Nodes set after each fetch.
+- **Free Nodes screen** with a two-row control header, horizontally scrolling protocol chips, redesigned cards with fixed-width latency, local ping measurement, Connect Fastest, one-tap Save with immediate `✓ Saved` and a Snackbar, and a compact source badge on cards and in the ModalBottomSheet Server Details inspector with the full parameter set and Copy URI. The country selector reloads the live V2Nodes set after each fetch, and the Sources dialog can enable or disable the built-in OpenKeys crawl.
 - **Automatic update banner:** a silent launch check paints a top banner above every tab with **Update Now** and **Later**; manual checks still open the detailed update dialog.
 - **Base64 subscription import**, routing editor, live logs, and in-app APK updates.
 
@@ -101,7 +101,7 @@ The workspace is Rust 2024, pinned to Rust 1.95 or newer, with three members. Ve
 | **Linux** | x86-64, X11 or Wayland desktop libraries. TUN mode uses a sudo worker unless the process already runs as root. | `netrust-<version>-desktop-linux-x86_64.zip` from GitHub Releases. |
 | **Android** | Android 8.0+ (API 26), arm64-v8a or x86_64. Android 11+ for the Shizuku hotspot bridge. | `netrust-<version>-android-arm64.apk` from GitHub Releases. |
 
-Current release: **NetRust 0.38.0**, Android `versionCode = 3800`, spec version **0.24**.
+Current release: **NetRust 0.39.0**, Android `versionCode = 3900`, spec version **0.25**.
 
 ## Installation and First Run
 
@@ -175,7 +175,7 @@ The binary is `target\release\netrust.exe`. Windows TUN resolves `wintun.dll` ne
 New-Item -ItemType Directory -Force staging | Out-Null
 Copy-Item target\release\netrust.exe staging\
 Copy-Item release_builds\wintun.dll staging\
-$version = "0.38.0"
+$version = "0.39.0"
 Compress-Archive -Path staging\* -DestinationPath "netrust-$version-desktop-windows-x86_64.zip" -Force
 ```
 
@@ -225,7 +225,7 @@ Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `AND
 
 ## Configuration and Security
 
-- Profiles and settings are stored as JSON in the platform user configuration directory. Free Nodes fallback sources live in `free_node_sources.json` and are written atomically with user-only permissions; legacy 404 defaults are removed on load and replaced with the verified feeds. Set `NETRUST_CONFIG_DIR` to isolate a test instance.
+- Profiles and settings are stored as JSON in the platform user configuration directory. Free Nodes sources live in `free_node_sources.json` and are written atomically with user-only permissions; schema 1 is migrated on load by removing legacy 404 entries and adding the verified feeds plus OpenKeys, while schema 2 preserves a deliberate OpenKeys removal. Set `NETRUST_CONFIG_DIR` to isolate a test instance.
 - Writes are atomic and schema handling is fail-closed. Unix configuration files are user-only.
 - The mixed listener binds loopback by default. Binding `0.0.0.0:<lan_port>` is opt-in and should use the optional SOCKS5 / HTTP Basic auth on untrusted networks.
 - TUN mode changes OS routes and requires privileges. NetRust removes its routes on shutdown, but route tests belong in a disposable VM, never on a primary network.
@@ -242,8 +242,8 @@ Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `AND
 
 | Component | Value |
 |---|---|
-| NetRust application and workspace | 0.38.0 |
-| Android `versionCode` / `versionName` | 3800 / `0.38.0` |
-| Spec version | 0.24 |
+| NetRust application and workspace | 0.39.0 |
+| Android `versionCode` / `versionName` | 3900 / `0.39.0` |
+| Spec version | 0.25 |
 | Rust edition / minimum toolchain | 2024 / 1.95 |
 | Android min / target SDK | 26 / 35 |
