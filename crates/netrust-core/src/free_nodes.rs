@@ -296,7 +296,7 @@ struct V2NodesHome {
     fetched_at: Instant,
 }
 
-static V2NODES_HOME: OnceLock<Mutex<Option<V2NodesHome>>> = OnceLock::new();
+static V2NODES_HOME_CACHE: OnceLock<Mutex<Option<V2NodesHome>>> = OnceLock::new();
 static NODE_CACHE: OnceLock<Mutex<HashMap<String, FreeNode>>> = OnceLock::new();
 
 /// Countries currently listed by the V2Nodes homepage, unioned with countries
@@ -331,7 +331,7 @@ pub fn free_node_countries() -> Vec<FreeNodeCountry> {
 }
 
 fn cached_active_countries() -> Vec<FreeNodeCountry> {
-    let cache = V2NODES_HOME.get_or_init(|| Mutex::new(None));
+    let cache = V2NODES_HOME_CACHE.get_or_init(|| Mutex::new(None));
     let cache = cache.lock().unwrap_or_else(|error| error.into_inner());
     cache
         .as_ref()
@@ -723,7 +723,7 @@ fn measure_tcp(address: &str, port: u16) -> Option<u32> {
 }
 
 fn v2nodes_home() -> Result<(String, Vec<FreeNodeCountry>), String> {
-    let cache = V2NODES_HOME.get_or_init(|| Mutex::new(None));
+    let cache = V2NODES_HOME_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(cache) = cache.lock()
         && let Some(home) = cache.as_ref()
         && home.fetched_at.elapsed() < V2NODES_KEY_TTL
