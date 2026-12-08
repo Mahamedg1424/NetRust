@@ -229,10 +229,30 @@ jobs:
       - name: Remove host-specific Cargo config
         run: rm -f .cargo/config.toml
 
+      - name: Configure APT mirror and cache
+        run: |
+          set -euo pipefail
+          sudo rm -f /etc/apt/apt.conf.d/docker-clean
+          sudo install -d /var/cache/apt/archives
+          sudo chmod 0777 /var/cache/apt/archives
+          while IFS= read -r -d '' list; do
+            sudo sed -i \
+              -e 's|https\?://[a-z0-9.-]*\.ec2\.archive\.ubuntu\.com|http://archive.ubuntu.com|g' \
+              "$list"
+          done < <(find /etc/apt/sources.list /etc/apt/sources.list.d -maxdepth 1 -type f -print0 2>/dev/null)
+
+      - name: Cache APT archives
+        uses: actions/cache@v4
+        with:
+          path: /var/cache/apt/archives
+          key: ${{ runner.os }}-apt-${{ hashFiles('.github/workflows/*.yml') }}
+
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          set -euo pipefail
+          APT_OPTIONS=(-o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=2 -o Acquire::ForceIPv4=true)
+          sudo apt-get "${APT_OPTIONS[@]}" update
+          sudo apt-get "${APT_OPTIONS[@]}" install -y --no-install-recommends \
             pkg-config \
             libdbus-1-dev \
             cmake \
@@ -251,6 +271,9 @@ jobs:
           if [ -n "$libclang_path" ]; then
             echo "LIBCLANG_PATH=$libclang_path" >> "$GITHUB_ENV"
           fi
+
+      - name: Make APT archive cache readable
+        run: sudo chmod -R a+rX /var/cache/apt/archives
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
