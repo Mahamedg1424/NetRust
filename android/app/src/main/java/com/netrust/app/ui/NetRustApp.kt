@@ -25,6 +25,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import kotlinx.coroutines.Dispatchers
@@ -35,7 +37,7 @@ private data class Tab(val label: String, val icon: androidx.compose.ui.graphics
 private val tabs = listOf(
     Tab("Home", Icons.Default.Home),
     Tab("Profiles", Icons.Default.List),
-    Tab("Free Nodes", Icons.Default.Star),
+    Tab("Nodes", Icons.Default.Star),
     Tab("Routing", Icons.Default.Build),
     Tab("Logs", Icons.Default.Info),
     Tab("Settings", Icons.Default.Settings),
@@ -70,7 +72,15 @@ fun NetRustApp(snapshot: VpnSnapshot, onToggle: () -> Unit, onConnectFreeNode: (
                             selected = selectedTab == index,
                             onClick = { selectedTab = index },
                             icon = { Icon(tab.icon, contentDescription = tab.label) },
-                            label = { Text(tab.label) },
+                            label = {
+                                Text(
+                                    tab.label,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
                         )
                     }
                 }

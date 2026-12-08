@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that resolves V2Nodes subscriptions and benchmarks local TCP latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
-| Spec version | 0.21 |
-| Application version | 0.34.0 |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that resolves V2Nodes subscriptions and benchmarks local TCP latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.35.0 release expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
+| Spec version | 0.22 |
+| Application version | 0.35.0 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -510,7 +510,12 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 - `NetRustTileService` toggles the same service from Quick Settings. If consent is still
   missing it surfaces the prepared intent (API 34 `PendingIntent` overload, older deprecated
   intent overload below that).
-- Compose UI: six tabs (Home, Profiles, Free Nodes, Routing, Logs, Settings). Profiles supports single or
+- Compose UI: six tabs (Home, Profiles, Nodes, Routing, Logs, Settings), each label pinned to one
+  line at 10 sp with ellipsis. The Free Nodes header uses two rows (country + Refresh, then Ping
+  Visible / Connect Fastest / Sources), protocol chips scroll in a LazyRow, and cards reserve a
+  fixed 58 dp latency cell with flags/country, badges, identity, and Details/Save/Connect actions.
+  Details opens a ModalBottomSheet with the full parameter list and Copy URI; Save paints
+  `✓ Saved` immediately and shows a Snackbar while the profile is written off the main thread. Profiles supports single or
   Base64 subscription import, batch parsing, and a field/raw-JSON edit dialog. Create profile
   and Edit profile share one protocol-aware form: the same dynamic field schema renders
   protocol-specific inputs for VLESS, VMess, Trojan, Shadowsocks, SSH, SOCKS5, and HTTP
@@ -530,7 +535,7 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `v` + `BuildConfig.VERSION_NAME`, the `@net_rust` Telegram link (opened through
   an `ACTION_VIEW` intent), and the APK actions. Directly below **Check for Updates**, a
   successful check paints a green banner (`#163828` background, `#4ADE80` border/text)
-  reading `You are on the latest version (v0.34.0)`, or an amber banner (`#3A2E12`,
+  reading `You are on the latest version (v0.35.0)`, or an amber banner (`#3A2E12`,
   `#FACC15`) reading `Update available: v<new_version> — Please update to the latest
   release` with the changelog and **Update Now**; a failed check paints a red/amber error card
   with the reason. The card never renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
@@ -605,8 +610,8 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.34.0` (Android `versionCode = 3400`,
-`versionName = "0.34.0"`, with `buildConfig = true`) and expose only the project name
+Both applications report version `0.35.0` (Android `versionCode = 3500`,
+`versionName = "0.35.0"`, with `buildConfig = true`) and expose only the project name
 `NetRust`, that version, and the official Telegram channel
 `https://t.me/net_rust`. No repository URL is rendered in the desktop or
 Android UI, update dialog, error text, or user-visible log. The channel
@@ -1106,17 +1111,17 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
-  7. **About & Updates:** the project name `NetRust`, `Version v0.34.0` from
+  7. **About & Updates:** the project name `NetRust`, `Version v0.35.0` from
      `env!("CARGO_PKG_VERSION")`, the Telegram link `https://t.me/net_rust`, update status, release
      notes, download progress, and `Check for Updates` / `Update Now` /
      `Restart & Install` actions. A successful check paints a green
-     `You are on the latest version (v0.34.0)` banner; a newer release paints an amber
+     `You are on the latest version (v0.35.0)` banner; a newer release paints an amber
      `Update available: v<version> — Please update to the latest release` banner with the
      changelog and `Update Now`; a failed check paints a red error card with the reason.
      No GitHub or repository URL is rendered anywhere in this card.
 - The sidebar lists eight pages in this order: Home, Profiles, Free Nodes, Routing, Tools, Logs, Settings,
   Info. **Info** sits directly below Settings with the info glyph and renders the project name
-  `NetRust`, `v0.34.0` from `env!("CARGO_PKG_VERSION")`, the
+  `NetRust`, `v0.35.0` from `env!("CARGO_PKG_VERSION")`, the
   `https://t.me/net_rust` Telegram link, and the same green/yellow/red update banners and
   `Check for Updates` / `Update Now` / `Restart & Install` controls as the Settings card.
   No GitHub or repository URL appears on this page or anywhere in the UI.
@@ -1177,11 +1182,28 @@ selector (vector flag, English name, current node count), **Refresh**, **Ping Vi
 (All/WS/gRPC/TCP/TLS/Reality), a sort selector (Fastest Ping/Protocol/Country/Default), and a
 search field over the name, host, port, and country.
 
+A global fetch is not limited to one feed: `fetch_free_nodes(None)` runs the V2Nodes `all` feed,
+the 15 high-yield country feeds in `GLOBAL_COUNTRY_CODES`, and every enabled fallback source
+through an eight-worker pool. A country fetch asks V2Nodes for that country and merges matching
+rows already in the process cache, so a per-country view retains every node discovered by earlier
+global fetches. No artificial cap is applied to the returned directory; the cache is bounded at
+20,000 rows.
+
 Cards render the exit vector flag and country name, protocol, transport, and security badges, the
 profile name and `host:port`, a color-coded latency badge (`< 120 ms` green, `120-250 ms` amber,
-`> 250 ms` or timeout red, `-- ms` untested), **Save**, and **Connect**. The list uses
-`ScrollArea::show_rows` with an 88 px row so a multi-thousand-row directory never builds
-off-screen cards; cards keep an 8 px gap.
+`> 250 ms` or timeout red, `-- ms` untested), **Details**, **Save**, and **Connect**. Clicking the
+profile name or **Details** opens a scrollable Server Details modal with every parsed parameter
+(protocol, server, port, credential, method, flow, encryption, security, SNI, ALPN, network,
+fingerprint, header type, Reality public key/short id, path, host header, service name, mode,
+remark, and share URI) in monospace rows, plus **Copy URI**, **Ping Server**, **Save**, and
+**Connect**. The list uses `ScrollArea::show_rows` with an 88 px row so a multi-thousand-row
+directory never builds off-screen cards; cards keep an 8 px gap.
+
+**Save** inserts the node id into the page's saved-state set on the same frame, paints the button
+`✓ Saved` in green, and raises the `Saved to Profiles → Free Nodes` toast before cloning the
+profile list to a worker thread for the `profiles.json` write. The saved set is prepopulated from
+every existing `Free Nodes` profile, so imported or previously saved nodes never look unsaved. A
+pending write is coalesced into one follow-up write rather than racing two snapshots.
 
 Selecting a country fetches its V2Nodes feed on demand and caches the result per country;
 **Refresh** re-fetches the current country. **Ping Visible** measures every filtered row through
@@ -1845,16 +1867,25 @@ package installer.
   `https://www.v2nodes.com/subscriptions/country/...?key=...` key is extracted
   and cached for ten minutes. The global feed uses
   `/subscriptions/country/all/?key={key}`; a selected country uses
-  `/subscriptions/country/{iso_lower}/?key={key}`. Country feeds tag every row
-  with the selected ISO code and name.
+  `/subscriptions/country/{iso_lower}/?key={key}`. A global fetch fans out across
+  the `all` feed and the 15 top country feeds (`de`, `us`, `nl`, `fr`, `gb`,
+  `sg`, `jp`, `ca`, `fi`, `tr`, `ae`, `se`, `ch`, `au`, `hk`) with eight
+  workers, so the pool reaches hundreds of exits while `all` alone stays small.
+  Country feeds tag every row with the selected ISO code and name.
+- **Country merge.** A country request keeps the selected feed result and adds
+  every cached row with that ISO code from earlier global fetches. If the feed
+  and cache are both empty, enabled fallback feeds are fetched and filtered by
+  inference. The merged list is deduplicated and cached again.
 - **Decoding and validation.** A payload is used verbatim when it contains `://`;
   otherwise standard, unpadded, and URL-safe Base64 are tried before giving up.
   Newline-separated `vless://`, `vmess://`, `trojan://`, and `ss://` rows go
   through `parser::parse_uri`; malformed rows and every other protocol are
   skipped. ShadowSocks includes the Outline `ss://base64@host:port` form.
-- **Country inference.** Global and fallback rows are tagged from a flag emoji
-  (regional-indicator pair), an English country name, or an ISO token in the
-  profile remark, with `UN`/`Global` as the fallback.
+- **Country inference and remarks.** Global and fallback rows are tagged from a
+  flag emoji (regional-indicator pair), an English country name, or an ISO token
+  in the profile remark, with `UN`/`Global` as the fallback. Country inference
+  runs on the raw remark, then leading regional-indicator flags, separators, and
+  whitespace are stripped for display; an all-flag remark falls back unchanged.
 - **Fallbacks.** `default_free_node_sources()` enables three HTTPS raw feeds
   (barry-far, Epodonios, and mfuu). They are tried only when V2Nodes fails or
   returns no usable rows; a country request filters fallback rows through the
@@ -1866,6 +1897,12 @@ package installer.
   characters of a SHA-256 over that identity, so ids and logs never contain a
   credential. Fetched rows are kept in a bounded process cache used by the
   pinger.
+- **Inspector.** `FreeNodeDetails::from_profile` derives every displayable field
+  from a parsed profile, including the method/encryption split, transport mode
+  and service name, and `parser::export_uri` for the share URI. `free_node_id`
+  exposes the 16-hex identity for prepopulating saved state. The FFI mirrors
+  both as `FreeNodeDetailsInfo`, `free_node_details(profile_json)`, and
+  `free_node_id(profile_json)`.
 - **Benchmark.** `ping_free_nodes` resolves cached ids and measures
   `TcpStream::connect_timeout` with at most 25 worker threads and a 3 s bound
   per address. Unknown ids return `None`. Fetches and pings are blocking and
@@ -2010,7 +2047,7 @@ cargo test -p netrust-ffi
 
 The binary is `target/debug/netrust` or `target/release/netrust` (`netrust.exe` under the target
 triple directory on Windows). Windows release packaging copies
-`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.34.0-windows-x86_64/`
+`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.35.0-windows-x86_64/`
 next to `wintun.dll` and `SPEC.md`, then zips that directory.
 
 ### 11.3 CI gates
@@ -2160,7 +2197,7 @@ backend or enabling additional transports requires a spec update.
   carries RCODE 2, and coalesced frames are decoded in order.
 - Mux: profile defaults (`false`/`8`), URI query round trips, and connector builds with the mux
   option applied.
-- Free Nodes: V2Nodes key extraction, plain and Base64 feed decoding, malformed-row skipping, flag/name/ISO country inference, identity deduplication, default sources, and a loopback TCP ping batch.
+- Free Nodes: V2Nodes key extraction, plain and Base64 feed decoding, malformed-row skipping, flag/name/ISO country inference, remark flag cleaning, details/share-URI export, global country-feed coverage, identity deduplication, default sources, and a loopback TCP ping batch.
 - Single instance: the first claim wins, the second claim is detected as a secondary, and the
   primary receives the `SHOW_WINDOW` wake-up.
 - First run: a missing `profiles.json` starts with an empty list and the empty-state actions are

@@ -1,7 +1,7 @@
 //! Free Nodes browser: country subscriptions, filters, local latency, and
 //! one-tap save/connect.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -11,11 +11,13 @@ use eframe::egui::{
 };
 
 use crate::free_nodes::{
-    FREE_NODES_GROUP, FreeNode, FreeNodePing, FreeNodeSource, default_free_node_sources,
-    fetch_free_nodes, free_node_countries, get_free_node_sources, ping_free_nodes,
-    save_free_node_sources,
+    FREE_NODES_GROUP, FreeNode, FreeNodeDetails, FreeNodePing, FreeNodeSource,
+    default_free_node_sources, fetch_free_nodes, free_node_countries, free_node_id,
+    get_free_node_sources, ping_free_nodes, save_free_node_sources,
 };
-use crate::models::{AppState, ConnectionStatus, Protocol, Security, ToastKind, Transport};
+use crate::models::{
+    AppState, ConnectionStatus, LogLevel, Protocol, Security, ToastKind, Transport,
+};
 use crate::ui::{
     ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, BORDER, CARD, CARD_ALT, CHART_LINE, CYAN, FAINT,
     FLAG_HEIGHT, FLAG_WIDTH, GREEN, INPUT, MUTED, PLUS, RED, TEXT, TRASH, chip, field_label,
@@ -153,6 +155,13 @@ pub struct FreeNodesUi {
     new_source_url: String,
     sources_rx: Option<Receiver<Result<Vec<FreeNodeSource>, String>>>,
     save_rx: Option<Receiver<(Vec<FreeNodeSource>, Result<(), String>)>>,
+    saved_node_ids: HashSet<String>,
+    saved_ids_ready: bool,
+    details: Option<FreeNode>,
+    details_ping_rx: Option<Receiver<Vec<FreeNodePing>>>,
+    details_ping_running: bool,
+    profile_save_rx: Option<Receiver<(usize, Result<(), String>)>>,
+    profile_save_pending: bool,
 }
 
 impl Default for FreeNodesUi {
@@ -184,11 +193,19 @@ impl Default for FreeNodesUi {
             new_source_url: String::new(),
             sources_rx: None,
             save_rx: None,
+            saved_node_ids: HashSet::new(),
+            saved_ids_ready: false,
+            details: None,
+            details_ping_rx: None,
+            details_ping_running: false,
+            profile_save_rx: None,
+            profile_save_pending: false,
         }
     }
 }
 
 enum NodeAction {
+    Details,
     Save,
     Connect,
 }
@@ -198,6 +215,16 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
     if !this.started && this.fetch_rx.is_none() && !this.loading {
         this.started = true;
         this.start_fetch(ui.ctx(), ALL_COUNTRIES.to_owned());
+    }
+
+    if !this.saved_ids_ready {
+        this.saved_ids_ready = true;
+        this.saved_node_ids = state
+            .profiles
+            .iter()
+            .filter(|profile| profile.group.as_deref() == Some(FREE_NODES_GROUP))
+            .map(free_node_id)
+            .collect();
     }
 
     page_heading_with_icon(
@@ -374,14 +401,18 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
             .show_rows(ui, NODE_ROW_HEIGHT, visible.len(), |ui, range| {
                 for offset in range {
                     let index = visible[offset];
-                    let node = &this.nodes[index];
-                    if let Some(action) = node_card(ui, node) {
+                    let node = this.nodes[index].clone();
+                    let saved = this.saved_node_ids.contains(&node.id);
+                    if let Some(action) = node_card(ui, &node, saved) {
                         match action {
+                            NodeAction::Details => {
+                                this.details = Some(node.clone());
+                            }
                             NodeAction::Save => {
-                                save_node(state, node);
+                                this.mark_saved(state, &node);
                             }
                             NodeAction::Connect => {
-                                connect_node(state, node);
+                                connect_node(state, &node);
                             }
                         }
                     }
@@ -407,6 +438,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
     if this.loading || this.ping_running {
         ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
+    show_details_modal(ui.ctx(), state, this);
 }
 
 impl FreeNodesUi {
@@ -491,6 +523,8 @@ impl FreeNodesUi {
         }
 
         self.poll_sources(state);
+        self.poll_details_ping(state);
+        self.poll_profile_save(state);
         if self.loading || self.ping_running {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -855,7 +889,276 @@ pub fn show_sources_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
     }
 }
 
-fn node_card(ui: &mut Ui, node: &FreeNode) -> Option<NodeAction> {
+impl FreeNodesUi {
+    fn mark_saved(&mut self, state: &mut AppState, node: &FreeNode) {
+        let already_saved = self.saved_node_ids.contains(&node.id);
+        self.saved_node_ids.insert(node.id.clone());
+        let (profile_id, created) = save_node(state, node);
+        state.select_profile(profile_id);
+        if created {
+            self.persist_profiles_async(state);
+        }
+        state.notify(
+            ToastKind::Success,
+            if already_saved {
+                "Already saved to Profiles → Free Nodes"
+            } else {
+                "Saved to Profiles → Free Nodes"
+            },
+        );
+    }
+
+    fn persist_profiles_async(&mut self, state: &mut AppState) {
+        if self.profile_save_rx.is_some() {
+            self.profile_save_pending = true;
+            return;
+        }
+        let profiles = state.profiles.clone();
+        let count = profiles.len();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send((count, crate::storage::save_profiles(&profiles)));
+        });
+        self.profile_save_rx = Some(rx);
+    }
+
+    fn poll_profile_save(&mut self, state: &mut AppState) {
+        if let Some(rx) = self.profile_save_rx.take() {
+            match rx.try_recv() {
+                Ok((count, Ok(()))) => {
+                    state.push_log(
+                        LogLevel::Debug,
+                        "PROFILES",
+                        format!("Saved {count} profile(s) to profiles.json"),
+                    );
+                }
+                Ok((_, Err(error))) => {
+                    state.push_log(
+                        LogLevel::Error,
+                        "PROFILES",
+                        format!("Could not save profiles: {error}"),
+                    );
+                    state.notify(ToastKind::Error, "Could not save profiles.json");
+                }
+                Err(TryRecvError::Empty) => self.profile_save_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {
+                    self.profile_save_pending = false;
+                    state.notify(ToastKind::Error, "Could not save profiles.json");
+                }
+            }
+        }
+        if self.profile_save_pending && self.profile_save_rx.is_none() {
+            self.profile_save_pending = false;
+            self.persist_profiles_async(state);
+        }
+    }
+
+    fn start_details_ping(&mut self, ctx: &egui::Context, node_id: &str) {
+        if self.details_ping_running {
+            return;
+        }
+        self.details_ping_running = true;
+        let node_id = node_id.to_owned();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(ping_free_nodes(vec![node_id]));
+        });
+        self.details_ping_rx = Some(rx);
+        ctx.request_repaint();
+    }
+
+    fn poll_details_ping(&mut self, state: &mut AppState) {
+        if let Some(rx) = self.details_ping_rx.take() {
+            match rx.try_recv() {
+                Ok(results) => {
+                    self.details_ping_running = false;
+                    let mut measured = None;
+                    for ping in results {
+                        if let Some(latency) = ping.latency_ms {
+                            self.latencies.insert(ping.id.clone(), latency);
+                            measured = Some((ping.id, latency));
+                        }
+                    }
+                    self.apply_latencies();
+                    if let Some((id, latency)) = measured {
+                        if let Some(details) = &mut self.details
+                            && details.id == id
+                        {
+                            details.latency_ms = Some(latency);
+                        }
+                    } else {
+                        state.notify(ToastKind::Warning, "The server did not respond in time");
+                    }
+                }
+                Err(TryRecvError::Empty) => self.details_ping_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {
+                    self.details_ping_running = false;
+                    state.notify(ToastKind::Error, "The latency probe stopped unexpectedly");
+                }
+            }
+        }
+    }
+}
+
+pub fn show_details_modal(ctx: &egui::Context, state: &mut AppState, this: &mut FreeNodesUi) {
+    this.poll_details_ping(state);
+    let Some(node) = this.details.clone() else {
+        return;
+    };
+    let details = FreeNodeDetails::from_profile(&node.profile);
+    let saved = this.saved_node_ids.contains(&node.id);
+    let ping_running = this.details_ping_running;
+    let mut close = false;
+    let mut copy_uri = false;
+    let mut ping = false;
+    let mut save = false;
+    let mut connect = false;
+
+    let response = egui::Modal::new(Id::unique("free_nodes_details_modal"))
+        .frame(
+            Frame::new()
+                .fill(CARD)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(egui::CornerRadius::same(14))
+                .inner_margin(Margin::same(20)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(680.0);
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(FLAG_WIDTH, FLAG_HEIGHT), Sense::hover());
+                paint_country_flag(ui, rect, &node.country_code);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(node.profile.name.as_str())
+                            .size(17.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} · {} · {}",
+                            node.country_name,
+                            protocol_label(node.profile.protocol),
+                            node.profile.transport.display()
+                        ))
+                        .size(11.0)
+                        .color(MUTED),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if secondary_button(ui, "Close").clicked() {
+                        close = true;
+                    }
+                    latency_chip(ui, node.latency_ms);
+                });
+            });
+            ui.add_space(10.0);
+            Frame::new()
+                .fill(INPUT)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        egui::Grid::new("free_nodes_details_fields")
+                            .num_columns(2)
+                            .spacing([16.0, 7.0])
+                            .show(ui, |ui| {
+                                for (label, value) in [
+                                    ("REMARK", details.remark.as_str()),
+                                    ("PROTOCOL TYPE", details.protocol_type.as_str()),
+                                    ("SERVER", details.server.as_str()),
+                                    ("PORT", details.port.as_str()),
+                                    ("CREDENTIAL", details.credential.as_str()),
+                                    ("METHOD", details.method.as_str()),
+                                    ("FLOW", details.flow.as_str()),
+                                    ("ENCRYPTION", details.encryption.as_str()),
+                                    ("SECURITY", details.security.as_str()),
+                                    ("SNI", details.sni.as_str()),
+                                    ("ALPN", details.alpn.as_str()),
+                                    ("NETWORK", details.network.as_str()),
+                                    ("FINGERPRINT", details.fingerprint.as_str()),
+                                    ("HEADER TYPE", details.header_type.as_str()),
+                                    ("REALITY PUBLIC KEY", details.reality_public_key.as_str()),
+                                    ("REALITY SHORT ID", details.reality_short_id.as_str()),
+                                    ("PATH", details.path.as_str()),
+                                    ("HOST HEADER", details.host_header.as_str()),
+                                    ("SERVICE NAME", details.service_name.as_str()),
+                                    ("MODE", details.mode.as_str()),
+                                    ("SHARE URI", details.share_uri.as_str()),
+                                ] {
+                                    if value.trim().is_empty() {
+                                        continue;
+                                    }
+                                    ui.label(RichText::new(label).size(10.0).strong().color(MUTED));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(value).monospace().size(11.0).color(TEXT),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if secondary_button(ui, "Copy URI").clicked() {
+                    copy_uri = true;
+                }
+                if secondary_button(
+                    ui,
+                    if ping_running {
+                        "Pinging..."
+                    } else {
+                        "Ping Server"
+                    },
+                )
+                .clicked()
+                {
+                    ping = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if primary_button(ui, "Connect").clicked() {
+                        connect = true;
+                    }
+                    let save_label = if saved { "✓ Saved" } else { "Save" };
+                    if small_button(ui, save_label, if saved { GREEN } else { MUTED }).clicked() {
+                        save = true;
+                    }
+                });
+            });
+        });
+
+    if copy_uri {
+        if details.share_uri.is_empty() {
+            state.notify(
+                ToastKind::Warning,
+                "This profile cannot be exported as a URI",
+            );
+        } else {
+            ctx.copy_text(details.share_uri.clone());
+            state.notify(ToastKind::Success, "Share URI copied to the clipboard");
+        }
+    }
+    if ping && !ping_running {
+        this.start_details_ping(ctx, &node.id);
+    }
+    if save {
+        this.mark_saved(state, &node);
+    }
+    if connect {
+        close = true;
+        connect_node(state, &node);
+    }
+    if response.should_close() || close {
+        this.details = None;
+    }
+}
+
+fn node_card(ui: &mut Ui, node: &FreeNode, saved: bool) -> Option<NodeAction> {
     let mut action = None;
     Frame::new()
         .fill(CARD)
@@ -887,11 +1190,17 @@ fn node_card(ui: &mut Ui, node: &FreeNode) -> Option<NodeAction> {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(node.profile.name.as_str())
-                            .size(13.0)
-                            .color(TEXT),
+                    let title = ui.add(
+                        egui::Label::new(
+                            RichText::new(node.profile.name.as_str())
+                                .size(13.0)
+                                .color(TEXT),
+                        )
+                        .sense(Sense::click()),
                     );
+                    if title.on_hover_text("Open Server Details").clicked() {
+                        action = Some(NodeAction::Details);
+                    }
                     ui.label(
                         RichText::new(format!("{}:{}", node.profile.address, node.profile.port))
                             .size(11.0)
@@ -902,8 +1211,12 @@ fn node_card(ui: &mut Ui, node: &FreeNode) -> Option<NodeAction> {
                     if small_button(ui, "Connect", ACCENT_BRIGHT).clicked() {
                         action = Some(NodeAction::Connect);
                     }
-                    if small_button(ui, "Save", MUTED).clicked() {
+                    let save_label = if saved { "✓ Saved" } else { "Save" };
+                    if small_button(ui, save_label, if saved { GREEN } else { MUTED }).clicked() {
                         action = Some(NodeAction::Save);
+                    }
+                    if small_button(ui, "Details", MUTED).clicked() {
+                        action = Some(NodeAction::Details);
                     }
                 });
             });
@@ -951,7 +1264,7 @@ fn protocol_label(protocol: Protocol) -> &'static str {
     }
 }
 
-fn save_node(state: &mut AppState, node: &FreeNode) -> u64 {
+fn save_node(state: &mut AppState, node: &FreeNode) -> (u64, bool) {
     if let Some(existing) = state.profiles.iter().find(|profile| {
         profile.group.as_deref() == Some(FREE_NODES_GROUP)
             && profile.protocol == node.profile.protocol
@@ -961,7 +1274,7 @@ fn save_node(state: &mut AppState, node: &FreeNode) -> u64 {
     }) {
         let id = existing.id;
         state.select_profile(id);
-        return id;
+        return (id, false);
     }
     let mut profile = node.profile.clone();
     profile.id = state.allocate_profile_id();
@@ -972,8 +1285,7 @@ fn save_node(state: &mut AppState, node: &FreeNode) -> u64 {
     }
     let id = profile.id;
     state.save_profile(profile, true);
-    super::persist_profiles(state);
-    id
+    (id, true)
 }
 
 fn connect_node(state: &mut AppState, node: &FreeNode) {
@@ -984,7 +1296,7 @@ fn connect_node(state: &mut AppState, node: &FreeNode) {
         );
         return;
     }
-    let id = save_node(state, node);
+    let (id, _) = save_node(state, node);
     state.select_profile(id);
     state.start_connection();
 }

@@ -19,7 +19,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::models::{Profile, Protocol};
+use crate::models::{Profile, Protocol, Transport};
 use crate::{http, parser, storage};
 
 /// Profile group used when a free node is saved or connected.
@@ -34,7 +34,14 @@ const MAX_SOURCE_NAME: usize = 80;
 const MAX_SOURCE_URL: usize = 2048;
 const PING_TIMEOUT: Duration = Duration::from_secs(3);
 const PING_WORKERS: usize = 25;
+const FETCH_WORKERS: usize = 8;
 const NODE_CACHE_LIMIT: usize = 20_000;
+
+/// Country feeds merged into every global fetch. V2Nodes' `all` feed does not
+/// cover every exit, so the directory fans out across these high-yield codes.
+const GLOBAL_COUNTRY_CODES: &[&str] = &[
+    "de", "us", "nl", "fr", "gb", "sg", "jp", "ca", "fi", "tr", "ae", "se", "ch", "au", "hk",
+];
 
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const BROWSER_ACCEPT: &str =
@@ -86,6 +93,103 @@ pub struct FreeNodePing {
     pub id: String,
     /// Measured TCP connect time; `None` when the node is unknown or timed out.
     pub latency_ms: Option<u32>,
+}
+
+/// Every displayable field of one free-node profile.
+///
+/// This mirrors the V2Nodes parameter breakdown so the desktop and Android
+/// inspectors render the same values. Credentials are intentionally included:
+/// the inspector is only shown after an explicit user action and the value is
+/// never logged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreeNodeDetails {
+    pub protocol_type: String,
+    pub server: String,
+    pub port: String,
+    pub credential: String,
+    pub method: String,
+    pub flow: String,
+    pub encryption: String,
+    pub security: String,
+    pub sni: String,
+    pub alpn: String,
+    pub network: String,
+    pub fingerprint: String,
+    pub header_type: String,
+    pub reality_public_key: String,
+    pub reality_short_id: String,
+    pub path: String,
+    pub host_header: String,
+    pub service_name: String,
+    pub mode: String,
+    pub remark: String,
+    pub share_uri: String,
+}
+
+impl FreeNodeDetails {
+    /// Build the inspector view for a parsed profile.
+    pub fn from_profile(profile: &Profile) -> Self {
+        let method = if profile.protocol == Protocol::Shadowsocks {
+            profile.username.clone()
+        } else {
+            String::new()
+        };
+        let encryption = match profile.protocol {
+            Protocol::Shadowsocks => method.clone(),
+            Protocol::Vless | Protocol::Vmess | Protocol::Trojan => String::from("none"),
+            _ => String::new(),
+        };
+        let mode = match profile.transport {
+            Transport::Xhttp => profile.xhttp_mode_value().to_owned(),
+            Transport::Grpc => profile.grpc_mode.clone(),
+            _ => String::new(),
+        };
+        let service_name = if profile.transport == Transport::Grpc {
+            profile.path.clone()
+        } else {
+            String::new()
+        };
+        let header_type = if profile.transport == Transport::Tcp {
+            String::from("none")
+        } else {
+            String::new()
+        };
+        Self {
+            protocol_type: profile.protocol.label().to_owned(),
+            server: profile.address.clone(),
+            port: profile.port.to_string(),
+            credential: profile.credential.clone(),
+            method,
+            flow: profile.flow.clone(),
+            encryption,
+            security: profile.security.display().to_owned(),
+            sni: profile.sni.clone(),
+            alpn: profile.alpn.clone(),
+            network: profile.transport.display().to_owned(),
+            fingerprint: profile.fingerprint.clone(),
+            header_type,
+            reality_public_key: profile.reality_public_key.clone(),
+            reality_short_id: profile.reality_short_id.clone(),
+            path: profile.path.clone(),
+            host_header: profile.host.clone(),
+            service_name,
+            mode,
+            remark: clean_remark(&profile.name),
+            share_uri: parser::export_uri(profile).unwrap_or_default(),
+        }
+    }
+}
+
+struct FeedJob {
+    source_name: String,
+    url: String,
+    forced: Option<(String, String)>,
+}
+
+struct FeedPayload {
+    source_name: String,
+    forced: Option<(String, String)>,
+    payload: Result<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -280,9 +384,10 @@ pub fn save_free_node_sources(sources: Vec<FreeNodeSource>) -> Result<(), String
 
 /// Fetch the global feed or one country feed, deduplicated and sorted.
 ///
-/// A country-specific request first asks V2Nodes for that country. If that
-/// feed fails or contains no usable rows, the enabled fallback feeds are
-/// parsed and filtered to the same country using remark/flag inference.
+/// A global request fans out across the V2Nodes global feed, the top country
+/// feeds, and every enabled fallback feed in parallel. A country request asks
+/// V2Nodes for that country and merges matching rows from the process cache,
+/// so each country shows every node discovered by earlier global fetches.
 pub fn fetch_free_nodes(country_code: Option<String>) -> Result<Vec<FreeNode>, String> {
     let requested = country_code
         .as_deref()
@@ -293,66 +398,72 @@ pub fn fetch_free_nodes(country_code: Option<String>) -> Result<Vec<FreeNode>, S
     let country = requested
         .as_deref()
         .map(|code| (code.to_owned(), free_node_country_name(code)));
-    let forced = country
-        .as_ref()
-        .map(|(code, name)| (code.as_str(), name.as_str()));
 
     let mut collected = Vec::new();
     let mut errors = Vec::new();
-    let mut primary_ok = false;
+    let mut jobs = Vec::new();
+    let user_agent = format!("NetRust/{}", env!("CARGO_PKG_VERSION"));
 
     match v2nodes_key() {
         Ok(key) => {
-            let slug = requested
-                .as_deref()
-                .map(|code| code.to_ascii_lowercase())
-                .unwrap_or_else(|| String::from("all"));
-            let url = format!("{V2NODES_FEED_BASE}/{slug}/?key={key}");
-            let user_agent = format!("NetRust/{}", env!("CARGO_PKG_VERSION"));
-            match http::get_text(
-                &url,
-                &user_agent,
-                "text/plain,text/html,*/*",
-                None,
-                MAX_FEED_BYTES,
-            ) {
-                Ok(payload) => {
-                    let before = collected.len();
-                    parse_payload(&payload, "V2Nodes", forced, &mut collected);
-                    primary_ok = collected.len() > before;
-                    if !primary_ok {
-                        errors.push(String::from("V2Nodes feed contained no usable nodes"));
-                    }
+            if let Some((code, name)) = &country {
+                jobs.push(FeedJob {
+                    source_name: String::from("V2Nodes"),
+                    url: v2nodes_feed_url(&code.to_ascii_lowercase(), &key),
+                    forced: Some((code.clone(), name.clone())),
+                });
+            } else {
+                jobs.push(FeedJob {
+                    source_name: String::from("V2Nodes"),
+                    url: v2nodes_feed_url("all", &key),
+                    forced: None,
+                });
+                for code in GLOBAL_COUNTRY_CODES {
+                    jobs.push(FeedJob {
+                        source_name: String::from("V2Nodes"),
+                        url: v2nodes_feed_url(code, &key),
+                        forced: Some((code.to_ascii_uppercase(), free_node_country_name(code))),
+                    });
                 }
-                Err(error) => errors.push(format!("V2Nodes feed: {error}")),
             }
         }
         Err(error) => errors.push(error),
     }
 
-    if !primary_ok {
-        let sources = get_free_node_sources().unwrap_or_else(|_| default_free_node_sources());
-        for source in sources.into_iter().filter(|source| source.enabled) {
-            match http::get_text(
-                &source.url,
-                &format!("NetRust/{}", env!("CARGO_PKG_VERSION")),
-                "text/plain,*/*",
-                None,
-                MAX_FEED_BYTES,
-            ) {
-                Ok(payload) => {
-                    let mut parsed = Vec::new();
-                    parse_payload(&payload, &source.name, forced, &mut parsed);
-                    if let Some((code, _)) = forced {
-                        parsed.retain(|node| node.country_code == code);
-                    }
-                    if parsed.is_empty() {
-                        errors.push(format!("{} returned no usable nodes", source.name));
-                    }
-                    collected.extend(parsed);
-                }
-                Err(error) => errors.push(format!("{}: {error}", source.name)),
-            }
+    let fallbacks: Vec<FreeNodeSource> = get_free_node_sources()
+        .unwrap_or_else(|_| default_free_node_sources())
+        .into_iter()
+        .filter(|source| source.enabled)
+        .collect();
+    if country.is_none() {
+        for source in &fallbacks {
+            jobs.push(FeedJob {
+                source_name: source.name.clone(),
+                url: source.url.clone(),
+                forced: None,
+            });
+        }
+    }
+
+    collect_jobs(jobs, &user_agent, &mut collected, &mut errors);
+
+    if let Some((code, _)) = &country {
+        let mut cached = cached_country_nodes(code);
+        cached.extend(collected);
+        collected = cached;
+        if collected.is_empty() {
+            let fallback_jobs: Vec<FeedJob> = fallbacks
+                .iter()
+                .map(|source| FeedJob {
+                    source_name: source.name.clone(),
+                    url: source.url.clone(),
+                    forced: None,
+                })
+                .collect();
+            let mut fallback_nodes = Vec::new();
+            collect_jobs(fallback_jobs, &user_agent, &mut fallback_nodes, &mut errors);
+            fallback_nodes.retain(|node| node.country_code == *code);
+            collected = fallback_nodes;
         }
     }
 
@@ -366,6 +477,96 @@ pub fn fetch_free_nodes(country_code: Option<String>) -> Result<Vec<FreeNode>, S
     }
     cache_nodes(&nodes);
     Ok(nodes)
+}
+
+fn v2nodes_feed_url(slug: &str, key: &str) -> String {
+    format!("{V2NODES_FEED_BASE}/{slug}/?key={key}")
+}
+
+fn collect_jobs(
+    jobs: Vec<FeedJob>,
+    user_agent: &str,
+    collected: &mut Vec<FreeNode>,
+    errors: &mut Vec<String>,
+) {
+    if jobs.is_empty() {
+        return;
+    }
+    let count = jobs.len();
+    let queue = Arc::new(Mutex::new(jobs.into_iter()));
+    let output = Arc::new(Mutex::new(Vec::with_capacity(count)));
+    let workers = FETCH_WORKERS.min(count);
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let queue = Arc::clone(&queue);
+        let output = Arc::clone(&output);
+        let user_agent = user_agent.to_owned();
+        handles.push(std::thread::spawn(move || {
+            loop {
+                let job = {
+                    let mut queue = queue.lock().unwrap_or_else(|error| error.into_inner());
+                    queue.next()
+                };
+                let Some(job) = job else {
+                    break;
+                };
+                let payload = http::get_text(
+                    &job.url,
+                    &user_agent,
+                    "text/plain,text/html,*/*",
+                    None,
+                    MAX_FEED_BYTES,
+                );
+                output
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(FeedPayload {
+                        source_name: job.source_name,
+                        forced: job.forced,
+                        payload,
+                    });
+            }
+        }));
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+    let results = output
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .drain(..)
+        .collect::<Vec<_>>();
+    for result in results {
+        match result.payload {
+            Ok(payload) => {
+                let mut parsed = Vec::new();
+                let forced = result
+                    .forced
+                    .as_ref()
+                    .map(|(code, name)| (code.as_str(), name.as_str()));
+                parse_payload(&payload, &result.source_name, forced, &mut parsed);
+                if let Some((code, _)) = forced {
+                    parsed.retain(|node| node.country_code == code);
+                }
+                if parsed.is_empty() {
+                    errors.push(format!("{} returned no usable nodes", result.source_name));
+                }
+                collected.extend(parsed);
+            }
+            Err(error) => errors.push(format!("{}: {error}", result.source_name)),
+        }
+    }
+}
+
+fn cached_country_nodes(code: &str) -> Vec<FreeNode> {
+    let cache = node_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cache
+        .values()
+        .filter(|node| node.country_code == code)
+        .cloned()
+        .collect()
 }
 
 /// Measure TCP connect latency for the requested nodes from this host.
@@ -584,6 +785,11 @@ fn parse_payload(
                 (code.to_owned(), name.to_owned())
             }
         };
+        let mut profile = profile;
+        profile.name = clean_remark(&profile.name);
+        if profile.name.trim().is_empty() {
+            profile.name = profile.address.clone();
+        }
         out.push(FreeNode {
             id: node_id(&profile),
             profile,
@@ -652,8 +858,37 @@ fn identity_key(profile: &Profile) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-fn node_id(profile: &Profile) -> String {
+/// Stable identifier for a profile, shared with the desktop saved-state cache
+/// and the Android inspector.
+pub fn free_node_id(profile: &Profile) -> String {
     identity_key(profile)[..16].to_owned()
+}
+
+fn node_id(profile: &Profile) -> String {
+    free_node_id(profile)
+}
+
+/// Strip leading regional-indicator flags and separators from a remark.
+fn clean_remark(name: &str) -> String {
+    let trimmed = name.trim();
+    let stripped: String = trimmed
+        .chars()
+        .skip_while(|character| {
+            character.is_whitespace() || (0x1F1E6..=0x1F1FF).contains(&(*character as u32))
+        })
+        .collect();
+    let cleaned = stripped.trim_start_matches(|character: char| {
+        character.is_whitespace()
+            || matches!(
+                character,
+                '|' | '-' | '–' | '—' | ':' | '•' | '·' | '[' | ']'
+            )
+    });
+    if cleaned.trim().is_empty() {
+        trimmed.to_owned()
+    } else {
+        cleaned.trim().to_owned()
+    }
 }
 
 fn protocol_key(protocol: Protocol) -> &'static str {
@@ -771,6 +1006,36 @@ mod tests {
         let unique = deduplicate(first);
         assert_eq!(unique.len(), 1);
         assert_eq!(unique[0].id.len(), 16);
+    }
+
+    #[test]
+    fn strips_flag_emoji_and_separators_from_remarks() {
+        assert_eq!(clean_remark("🇫🇷 Paris"), "Paris");
+        assert_eq!(clean_remark("🇺🇸 | Los Angeles"), "Los Angeles");
+        assert_eq!(clean_remark("Amsterdam NL"), "Amsterdam NL");
+        assert_eq!(clean_remark("🇩🇪"), "🇩🇪");
+    }
+
+    #[test]
+    fn details_expose_parameters_and_a_share_uri() {
+        let uri = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&type=tcp&sni=example.com#Paris";
+        let profile = parser::parse_uri(uri).expect("valid profile");
+        let details = FreeNodeDetails::from_profile(&profile);
+        assert_eq!(details.protocol_type, "VLESS");
+        assert_eq!(details.server, "example.com");
+        assert_eq!(details.port, "443");
+        assert_eq!(details.network, "TCP");
+        assert_eq!(details.security, "TLS");
+        assert_eq!(details.sni, "example.com");
+        assert!(details.share_uri.starts_with("vless://"));
+        assert_eq!(free_node_id(&profile), node_id(&profile));
+    }
+
+    #[test]
+    fn global_fetch_targets_many_country_feeds() {
+        assert!(GLOBAL_COUNTRY_CODES.len() >= 12);
+        assert!(GLOBAL_COUNTRY_CODES.contains(&"de"));
+        assert!(GLOBAL_COUNTRY_CODES.contains(&"us"));
     }
 
     #[test]

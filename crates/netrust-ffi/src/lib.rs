@@ -183,6 +183,32 @@ pub struct FreeNodeInfo {
     pub latency_ms: Option<u32>,
 }
 
+/// Every displayable field of one free-node profile.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FreeNodeDetailsInfo {
+    pub protocol_type: String,
+    pub server: String,
+    pub port: String,
+    pub credential: String,
+    pub method: String,
+    pub flow: String,
+    pub encryption: String,
+    pub security: String,
+    pub sni: String,
+    pub alpn: String,
+    pub network: String,
+    pub fingerprint: String,
+    pub header_type: String,
+    pub reality_public_key: String,
+    pub reality_short_id: String,
+    pub path: String,
+    pub host_header: String,
+    pub service_name: String,
+    pub mode: String,
+    pub remark: String,
+    pub share_uri: String,
+}
+
 /// One free-node latency result.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FreeNodePingInfo {
@@ -836,6 +862,47 @@ impl NetRustEngine {
                 })
             })
             .collect()
+    }
+
+    /// Build the inspector view for a free-node profile JSON.
+    pub fn free_node_details(&self, profile_json: String) -> Result<FreeNodeDetailsInfo, FfiError> {
+        let profile: netrust_core::models::Profile =
+            serde_json::from_str(&profile_json).map_err(|error| FfiError::FreeNodes {
+                message: format!("could not decode a free node profile: {error}"),
+            })?;
+        let details = netrust_core::free_nodes::FreeNodeDetails::from_profile(&profile);
+        Ok(FreeNodeDetailsInfo {
+            protocol_type: details.protocol_type,
+            server: details.server,
+            port: details.port,
+            credential: details.credential,
+            method: details.method,
+            flow: details.flow,
+            encryption: details.encryption,
+            security: details.security,
+            sni: details.sni,
+            alpn: details.alpn,
+            network: details.network,
+            fingerprint: details.fingerprint,
+            header_type: details.header_type,
+            reality_public_key: details.reality_public_key,
+            reality_short_id: details.reality_short_id,
+            path: details.path,
+            host_header: details.host_header,
+            service_name: details.service_name,
+            mode: details.mode,
+            remark: details.remark,
+            share_uri: details.share_uri,
+        })
+    }
+
+    /// Stable saved-state identifier for a free-node profile JSON.
+    pub fn free_node_id(&self, profile_json: String) -> Result<String, FfiError> {
+        let profile: netrust_core::models::Profile =
+            serde_json::from_str(&profile_json).map_err(|error| FfiError::FreeNodes {
+                message: format!("could not decode a free node profile: {error}"),
+            })?;
+        Ok(netrust_core::free_nodes::free_node_id(&profile))
     }
 
     /// Measure TCP latency for fetched free nodes from this device.

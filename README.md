@@ -2,7 +2,7 @@
 
 **Cross-platform Rust proxy and VPN client: one protocol engine, a native egui desktop app for Windows and Linux, and a Kotlin / Jetpack Compose Android app.**
 
-![Version](https://img.shields.io/badge/version-v0.34.0-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-v0.35.0-2ea44f?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android-3b82f6?style=flat-square)
 ![Core](https://img.shields.io/badge/core-Rust-EA580C?style=flat-square)
 ![Android UI](https://img.shields.io/badge/Android%20UI-Kotlin%20%2F%20Jetpack%20Compose-7F52FF?style=flat-square)
@@ -40,7 +40,7 @@ The client can run in three modes:
 - **TLS SNI and HTTP Host sniffing** so domain rules still match connections that arrive as raw IP destinations in TUN mode.
 - **Real-time log stream** with bounded retention and 5-second duplicate suppression for repeated proxy errors.
 - **Latency probing** with a two-phase steady-state RTT measurement.
-- **Free Nodes directory:** resolves the live V2Nodes country subscriptions plus HTTPS fallback feeds, deduplicates exits by protocol/endpoint/credential, infers flags and countries from remarks, and benchmarks TCP latency from the local network with 25 bounded workers.
+- **Free Nodes directory:** fans a global fetch out across the live V2Nodes global feed and 15 high-yield country feeds in parallel, merges cached country rows into each per-country view, strips leading flag emojis from remarks, deduplicates exits by protocol/endpoint/credential, and benchmarks TCP latency from the local network with 25 bounded workers. Every node opens a full Server Details inspector with the share URI.
 - **LAN / hotspot sharing:** the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5 and HTTP Basic auth.
 - **Profile import and export:** URI paste, batch import, Android Base64 subscription decoding, and desktop QR export.
 - **Persistent profiles and settings** in JSON with atomic writes, fail-closed schema handling, and user-only permissions on Unix.
@@ -49,7 +49,7 @@ The client can run in three modes:
 
 - Native **eframe / egui** interface with eight pages: Home, Profiles, Free Nodes, Routing, Tools, Logs, Settings, and Info.
 - **Virtualized, cached lists:** the Profiles and Logs pages render only visible rows, reuse filtered indices and wrapped-row geometry, and avoid per-frame profile clones.
-- **Free Nodes browser:** country selector with vector flags, protocol and transport filters, fastest/protocol/country sorting, virtualized cards, color-coded local ping badges, and one-tap Save or Connect into the `Free Nodes` profile group.
+- **Free Nodes browser:** country selector with vector flags, protocol and transport filters, fastest/protocol/country sorting, virtualized cards, color-coded local ping badges, a scrollable Server Details modal with Copy URI/Ping/Save/Connect, and instant `✓ Saved` feedback with asynchronous `profiles.json` persistence.
 - **Tabbed profile editor:** sticky header with live protocol/security pills, Copy URI, Cancel, and Save; Connection, Transport, Security, and Advanced tabs with protocol-aware fields and no nested scroll.
 - **Immediate lifecycle feedback:** Start and Stop publish Starting / Stopping on the next frame; disconnect clears the source pin and aborts relays within a 200 ms grace period while TUN and system-proxy teardown run concurrently.
 - **System tray** quick-hide and restore: native Win32 notification area on Windows, StatusNotifierItem over D-Bus on Linux. Windows tray and menu events call the shared egui context directly, so icon clicks wake the UI immediately.
@@ -59,10 +59,10 @@ The client can run in three modes:
 
 ### Android app (`android/`)
 
-- **Jetpack Compose** interface with Material 3 styling, a foreground VPN service, and a Quick Settings tile.
+- **Jetpack Compose** interface with Material 3 styling, a foreground VPN service, a Quick Settings tile, and six single-line bottom navigation labels (`Home`, `Profiles`, `Nodes`, `Routing`, `Logs`, `Settings`).
 - **`VpnService` L3 TUN** with per-socket `protect(fd)` callbacks into the Rust engine, so proxy traffic cannot loop back into the tunnel.
 - **Binder-first Shizuku / Nightzuku integration** for the Android 11+ hidden test-network hotspot bridge; standard VPN use needs no root or Shizuku.
-- **Free Nodes screen** with country and protocol filters, local ping measurement, Connect Fastest, and one-tap Save/Connect.
+- **Free Nodes screen** with a two-row control header, horizontally scrolling protocol chips, redesigned cards with fixed-width latency, local ping measurement, Connect Fastest, one-tap Save with immediate `✓ Saved` and a Snackbar, and a ModalBottomSheet Server Details inspector with the full parameter set and Copy URI.
 - **Base64 subscription import**, routing editor, live logs, and in-app APK updates.
 
 ### Built-in updater
@@ -96,7 +96,7 @@ The workspace is Rust 2024, pinned to Rust 1.95 or newer, with three members. Ve
 | **Linux** | x86-64, X11 or Wayland desktop libraries. TUN mode uses a sudo worker unless the process already runs as root. | `netrust-<version>-desktop-linux-x86_64.zip` from GitHub Releases. |
 | **Android** | Android 8.0+ (API 26), arm64-v8a or x86_64. Android 11+ for the Shizuku hotspot bridge. | `netrust-<version>-android-arm64.apk` from GitHub Releases. |
 
-Current release: **NetRust 0.34.0**, Android `versionCode = 3400`, spec version **0.21**.
+Current release: **NetRust 0.35.0**, Android `versionCode = 3500`, spec version **0.22**.
 
 ## Installation and First Run
 
@@ -170,7 +170,7 @@ The binary is `target\release\netrust.exe`. Windows TUN resolves `wintun.dll` ne
 New-Item -ItemType Directory -Force staging | Out-Null
 Copy-Item target\release\netrust.exe staging\
 Copy-Item release_builds\wintun.dll staging\
-$version = "0.34.0"
+$version = "0.35.0"
 Compress-Archive -Path staging\* -DestinationPath "netrust-$version-desktop-windows-x86_64.zip" -Force
 ```
 
@@ -237,8 +237,8 @@ Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `AND
 
 | Component | Value |
 |---|---|
-| NetRust application and workspace | 0.34.0 |
-| Android `versionCode` / `versionName` | 3400 / `0.34.0` |
-| Spec version | 0.21 |
+| NetRust application and workspace | 0.35.0 |
+| Android `versionCode` / `versionName` | 3500 / `0.35.0` |
+| Spec version | 0.22 |
 | Rust edition / minimum toolchain | 2024 / 1.95 |
 | Android min / target SDK | 26 / 35 |

@@ -1,10 +1,10 @@
 package com.netrust.app.ui
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -13,9 +13,12 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Refresh
@@ -26,13 +29,18 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -43,8 +51,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -53,6 +65,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import uniffi.netrust_ffi.FreeNodeDetailsInfo
 import uniffi.netrust_ffi.FreeNodeInfo
 import uniffi.netrust_ffi.FreeNodeSourceInfo
 import uniffi.netrust_ffi.freeNodeCountries
@@ -99,11 +112,70 @@ internal class FreeNodesController {
     private var pendingConnect = false
     private var queuedCountry: String? = null
 
+    var savedIds by mutableStateOf<Set<String>>(emptySet())
+        private set
+    var detailsNode by mutableStateOf<UiFreeNode?>(null)
+        private set
+    var detailsInfo by mutableStateOf<FreeNodeDetailsInfo?>(null)
+        private set
+    var detailsLoading by mutableStateOf(false)
+        private set
+    var detailsError by mutableStateOf<String?>(null)
+        private set
+
     fun ensureStarted(scope: CoroutineScope, context: android.content.Context) {
         if (started) return
         started = true
         loadCountries()
+        loadSavedIds(scope, context)
         refresh(scope, context)
+    }
+
+    private fun loadSavedIds(scope: CoroutineScope, context: android.content.Context) {
+        scope.launch(Dispatchers.IO) {
+            val ids = runCatching {
+                val engine = EngineHolder.engine()
+                ProfileStore.all(context)
+                    .asSequence()
+                    .filter { it.group.equals(FREE_NODES_GROUP, ignoreCase = true) && it.json.isNotBlank() }
+                    .mapNotNull { profile -> runCatching { engine.freeNodeId(profile.json) }.getOrNull() }
+                    .toSet()
+            }.getOrDefault(emptySet())
+            withContext(Dispatchers.Main) { savedIds = savedIds + ids }
+        }
+    }
+
+    fun markSaved(id: String) {
+        savedIds = savedIds + id
+    }
+
+    fun unmarkSaved(id: String) {
+        savedIds = savedIds - id
+    }
+
+    fun isSaved(id: String): Boolean = id in savedIds
+
+    fun openDetails(scope: CoroutineScope, node: UiFreeNode) {
+        detailsNode = node
+        detailsInfo = null
+        detailsLoading = true
+        detailsError = null
+        scope.launch(Dispatchers.IO) {
+            val result = runCatching { EngineHolder.engine().freeNodeDetails(node.profileJson) }
+            withContext(Dispatchers.Main) {
+                if (detailsNode?.id != node.id) return@withContext
+                detailsLoading = false
+                result.onSuccess { detailsInfo = it }
+                    .onFailure { detailsError = describeThrowable(it) }
+            }
+        }
+    }
+
+    fun closeDetails() {
+        detailsNode = null
+        detailsInfo = null
+        detailsLoading = false
+        detailsError = null
     }
 
     fun loadCountries() {
@@ -316,22 +388,37 @@ private fun toUiNode(info: FreeNodeInfo): UiFreeNode? = runCatching {
     )
 }.getOrNull()
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FreeNodesScreen(active: Boolean, onConnect: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val controller = remember { FreeNodesController() }
+    val clipboard = LocalClipboardManager.current
+    val snackbarHostState = remember { SnackbarHostState() }
     var countryMenu by remember { mutableStateOf(false) }
     var sourcesDialog by remember { mutableStateOf(false) }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     LaunchedEffect(Unit) { controller.ensureStarted(scope, context) }
 
+    fun notify(message: String) {
+        scope.launch { snackbarHostState.showSnackbar(message) }
+    }
+
     fun saveNode(node: UiFreeNode) {
+        controller.markSaved(node.id)
+        notify("Saved to Profiles → Free Nodes")
         scope.launch(Dispatchers.IO) {
-            runCatching {
+            val result = runCatching {
                 ProfileStore.saveFreeNode(context, profileWithGroup(node.profileJson, FREE_NODES_GROUP))
-            }.onFailure {
-                NetRustState.log("error", "FREE_NODES", describeThrowable(it))
+            }
+            withContext(Dispatchers.Main) {
+                result.onFailure {
+                    controller.unmarkSaved(node.id)
+                    NetRustState.log("error", "FREE_NODES", describeThrowable(it))
+                    notify("Could not save profile")
+                }
             }
         }
     }
@@ -341,6 +428,7 @@ fun FreeNodesScreen(active: Boolean, onConnect: () -> Unit) {
             runCatching {
                 ProfileStore.saveFreeNode(context, profileWithGroup(node.profileJson, FREE_NODES_GROUP))
             }.onSuccess {
+                controller.markSaved(node.id)
                 withContext(Dispatchers.Main) { onConnect() }
             }.onFailure {
                 NetRustState.log("error", "FREE_NODES", describeThrowable(it))
@@ -348,117 +436,210 @@ fun FreeNodesScreen(active: Boolean, onConnect: () -> Unit) {
         }
     }
 
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Text("Free Nodes", fontSize = 22.sp, fontWeight = FontWeight.Bold)
-        Text(
-            "Public exits by country, with latency measured from this device.",
-            fontSize = 11.sp,
-            color = NetRustMuted,
-        )
-        Spacer(Modifier.height(10.dp))
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().padding(16.dp)) {
+            Text("Free Nodes", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            Text(
+                "Public exits by country, with latency measured from this device.",
+                fontSize = 11.sp,
+                color = NetRustMuted,
+            )
+            Spacer(Modifier.height(10.dp))
 
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box {
-                OutlinedButton(onClick = { countryMenu = true }) {
-                    Text(controller.countries.firstOrNull { it.first == controller.country }?.second ?: "Countries")
-                }
-                DropdownMenu(expanded = countryMenu, onDismissRequest = { countryMenu = false }) {
-                    controller.countries.forEach { (code, name) ->
-                        DropdownMenuItem(
-                            text = { Text(if (code == "ALL") name else "$code  $name") },
-                            onClick = {
-                                countryMenu = false
-                                controller.selectCountry(scope, context, code)
-                            },
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.weight(1f)) {
+                    OutlinedButton(
+                        onClick = { countryMenu = true },
+                        modifier = Modifier.fillMaxWidth(),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) {
+                        Text(
+                            controller.countries.firstOrNull { it.first == controller.country }?.second
+                                ?: "Countries",
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
-                }
-            }
-            OutlinedButton(onClick = { controller.refresh(scope, context) }, enabled = !controller.loading) {
-                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Refresh")
-            }
-            OutlinedButton(onClick = { controller.pingVisible(scope) }, enabled = !controller.pinging) {
-                Text(if (controller.pinging) "Pinging..." else "Ping Visible")
-            }
-            Button(
-                onClick = {
-                    if (!active) {
-                        val fastest = controller.fastestVisible()
-                        if (fastest != null) {
-                            connectNode(fastest)
-                        } else {
-                            controller.queueConnectFastest()
-                            controller.pingVisible(scope) { node ->
-                                if (node != null) connectNode(node)
-                            }
+                    DropdownMenu(expanded = countryMenu, onDismissRequest = { countryMenu = false }) {
+                        controller.countries.forEach { (code, name) ->
+                            DropdownMenuItem(
+                                text = { Text(if (code == "ALL") name else "$code  $name", fontSize = 12.sp) },
+                                onClick = {
+                                    countryMenu = false
+                                    controller.selectCountry(scope, context, code)
+                                },
+                            )
                         }
                     }
-                },
-                enabled = !active,
+                }
+                OutlinedButton(
+                    onClick = { controller.refresh(scope, context) },
+                    enabled = !controller.loading,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Refresh", fontSize = 11.sp, maxLines = 1, softWrap = false)
+                }
+            }
+
+            Spacer(Modifier.height(6.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("Connect Fastest")
+                OutlinedButton(
+                    onClick = { controller.pingVisible(scope) },
+                    enabled = !controller.pinging,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 7.dp),
+                ) {
+                    Text(
+                        if (controller.pinging) "Pinging..." else "Ping Visible",
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Button(
+                    onClick = {
+                        if (!active) {
+                            val fastest = controller.fastestVisible()
+                            if (fastest != null) {
+                                connectNode(fastest)
+                            } else {
+                                controller.queueConnectFastest()
+                                controller.pingVisible(scope) { node ->
+                                    if (node != null) connectNode(node)
+                                }
+                            }
+                        }
+                    },
+                    enabled = !active,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 7.dp),
+                ) {
+                    Text(
+                        "Connect Fastest",
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        sourcesDialog = true
+                        controller.openSources(scope)
+                    },
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 7.dp),
+                ) {
+                    Text(
+                        "Sources",
+                        fontSize = 10.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
-            OutlinedButton(onClick = {
-                sourcesDialog = true
-                controller.openSources(scope)
-            }) {
-                Text("Sources")
-            }
-        }
 
-        Spacer(Modifier.height(8.dp))
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            PROTOCOL_FILTERS.forEach { filter ->
-                FilterChip(
-                    selected = controller.protocol == filter,
-                    onClick = { controller.protocol = filter },
-                    label = { Text(filter, fontSize = 11.sp) },
-                )
-            }
-        }
-        OutlinedTextField(
-            value = controller.search,
-            onValueChange = { controller.search = it },
-            modifier = Modifier.fillMaxWidth(),
-            placeholder = { Text("Search name, host, port...", fontSize = 12.sp) },
-            singleLine = true,
-            textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp),
-        )
-
-        controller.error?.let {
             Spacer(Modifier.height(8.dp))
-            Text(it, color = NetRustOrange, fontSize = 11.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
-        }
-        if (controller.loading && controller.nodes.isEmpty()) {
-            Spacer(Modifier.height(24.dp))
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(modifier = Modifier.size(28.dp))
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp),
+            ) {
+                items(PROTOCOL_FILTERS) { filter ->
+                    FilterChip(
+                        selected = controller.protocol == filter,
+                        onClick = { controller.protocol = filter },
+                        label = { Text(filter, fontSize = 11.sp, maxLines = 1) },
+                    )
+                }
+            }
+            OutlinedTextField(
+                value = controller.search,
+                onValueChange = { controller.search = it },
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = { Text("Search name, host, port...", fontSize = 12.sp) },
+                singleLine = true,
+                textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp),
+            )
+
+            controller.error?.let {
+                Spacer(Modifier.height(8.dp))
+                Text(it, color = NetRustOrange, fontSize = 11.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            }
+            if (controller.loading && controller.nodes.isEmpty()) {
+                Spacer(Modifier.height(24.dp))
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            LazyColumn(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(controller.visibleNodes(), key = { it.id }) { node ->
+                    FreeNodeCard(
+                        node = node,
+                        latency = controller.latency(node.id),
+                        saved = controller.isSaved(node.id),
+                        canConnect = !active,
+                        onDetails = { controller.openDetails(scope, node) },
+                        onSave = { saveNode(node) },
+                        onConnect = { connectNode(node) },
+                    )
+                }
             }
         }
 
-        Spacer(Modifier.height(8.dp))
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp),
+        )
+    }
+
+    controller.detailsNode?.let { node ->
+        ModalBottomSheet(
+            onDismissRequest = { controller.closeDetails() },
+            sheetState = sheetState,
+            containerColor = NetRustSurface,
         ) {
-            items(controller.visibleNodes(), key = { it.id }) { node ->
-                FreeNodeCard(
-                    node = node,
-                    latency = controller.latency(node.id),
-                    canConnect = !active,
-                    onSave = { saveNode(node) },
-                    onConnect = { connectNode(node) },
-                )
-            }
+            FreeNodeDetailsSheet(
+                node = node,
+                details = controller.detailsInfo,
+                loading = controller.detailsLoading,
+                error = controller.detailsError,
+                saved = controller.isSaved(node.id),
+                onCopy = {
+                    val uri = controller.detailsInfo?.shareUri.orEmpty()
+                    if (uri.isNotEmpty()) {
+                        clipboard.setText(AnnotatedString(uri))
+                        notify("Share URI copied to the clipboard")
+                    }
+                },
+                onSave = { saveNode(node) },
+                onConnect = {
+                    if (!active) {
+                        connectNode(node)
+                        controller.closeDetails()
+                    }
+                },
+                onDismiss = { controller.closeDetails() },
+            )
         }
     }
 
@@ -482,12 +663,14 @@ fun FreeNodesScreen(active: Boolean, onConnect: () -> Unit) {
 private fun FreeNodeCard(
     node: UiFreeNode,
     latency: UInt?,
+    saved: Boolean,
     canConnect: Boolean,
+    onDetails: () -> Unit,
     onSave: () -> Unit,
     onConnect: () -> Unit,
 ) {
     Surface(
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(12.dp),
         color = NetRustSurface,
         border = BorderStroke(1.dp, NetRustSurfaceHigh),
     ) {
@@ -495,8 +678,18 @@ private fun FreeNodeCard(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(countryFlagEmoji(node.countryCode), fontSize = 16.sp)
                 Spacer(Modifier.width(6.dp))
-                Text(node.countryName, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                Spacer(Modifier.width(6.dp))
+                Text(
+                    node.countryName,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                LatencyLabel(latency, Modifier.width(58.dp))
+            }
+            Spacer(Modifier.height(5.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Badge(node.protocol, NetRustBlue)
                 Spacer(Modifier.width(4.dp))
                 Badge(node.transport.uppercase(), NetRustMuted)
@@ -505,33 +698,198 @@ private fun FreeNodeCard(
                     Badge(node.security.uppercase(), NetRustOrange)
                 }
                 Spacer(Modifier.weight(1f))
-                LatencyLabel(latency)
+                Text(
+                    node.sourceName,
+                    fontSize = 9.sp,
+                    color = NetRustMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 96.dp),
+                )
             }
             Spacer(Modifier.height(6.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        node.name,
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        "${node.address}:${node.port}",
-                        fontSize = 10.sp,
-                        color = NetRustMuted,
-                    )
+            Text(
+                node.name,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                "${node.address}:${node.port}",
+                fontSize = 10.sp,
+                color = NetRustMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = onDetails,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Text("Details", fontSize = 11.sp)
                 }
-                TextButton(onClick = onSave) { Text("Save", fontSize = 11.sp) }
+                TextButton(
+                    onClick = onSave,
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    colors = ButtonDefaults.textButtonColors(
+                        contentColor = if (saved) NetRustGreen else NetRustMuted,
+                    ),
+                ) {
+                    Text(if (saved) "✓ Saved" else "Save", fontSize = 11.sp, maxLines = 1)
+                }
                 Button(
                     onClick = onConnect,
                     enabled = canConnect,
-                    contentPadding = ButtonDefaults.ContentPadding,
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                 ) {
                     Text("Connect", fontSize = 11.sp)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun FreeNodeDetailsSheet(
+    node: UiFreeNode,
+    details: FreeNodeDetailsInfo?,
+    loading: Boolean,
+    error: String?,
+    saved: Boolean,
+    onCopy: () -> Unit,
+    onSave: () -> Unit,
+    onConnect: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("Server Details", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "${node.countryName} · ${node.protocol} · ${node.transport.uppercase()}",
+                    fontSize = 10.sp,
+                    color = NetRustMuted,
+                )
+            }
+            TextButton(onClick = onDismiss) { Text("Close", fontSize = 11.sp) }
+        }
+        Spacer(Modifier.height(8.dp))
+        when {
+            loading -> Box(
+                Modifier.fillMaxWidth().height(160.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(28.dp))
+            }
+            error != null -> Text(
+                error,
+                color = NetRustOrange,
+                fontSize = 11.sp,
+                maxLines = 5,
+                overflow = TextOverflow.Ellipsis,
+            )
+            details != null -> {
+                Text(node.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(8.dp))
+                DetailRow("Protocol Type", details.protocolType)
+                DetailRow("Server", details.server)
+                DetailRow("Port", details.port)
+                DetailRow("Credential", details.credential)
+                DetailRow("Method", details.method)
+                DetailRow("Flow", details.flow)
+                DetailRow("Encryption", details.encryption)
+                DetailRow("Security", details.security)
+                DetailRow("SNI", details.sni)
+                DetailRow("ALPN", details.alpn)
+                DetailRow("Network", details.network)
+                DetailRow("Fingerprint", details.fingerprint)
+                DetailRow("Header Type", details.headerType)
+                DetailRow("Reality Public Key", details.realityPublicKey)
+                DetailRow("Reality Short ID", details.realityShortId)
+                DetailRow("Path", details.path)
+                DetailRow("Host Header", details.hostHeader)
+                DetailRow("Service Name", details.serviceName)
+                DetailRow("Mode", details.mode)
+                DetailRow("Remark", details.remark)
+                if (details.shareUri.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "SHARE URI",
+                        fontSize = 9.sp,
+                        color = NetRustMuted,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        details.shareUri,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedButton(
+                        onClick = onCopy,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 7.dp),
+                    ) {
+                        Text("Copy URI", fontSize = 10.sp, maxLines = 1, softWrap = false)
+                    }
+                    OutlinedButton(
+                        onClick = onSave,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 7.dp),
+                    ) {
+                        Text(
+                            if (saved) "✓ Saved" else "Save",
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                            color = if (saved) NetRustGreen else NetRustMuted,
+                        )
+                    }
+                    Button(
+                        onClick = onConnect,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 7.dp),
+                    ) {
+                        Text("Connect", fontSize = 10.sp, maxLines = 1, softWrap = false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailRow(label: String, value: String) {
+    if (value.isBlank()) return
+    Column(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+        Text(
+            label.uppercase(),
+            fontSize = 9.sp,
+            color = NetRustMuted,
+            fontWeight = FontWeight.SemiBold,
+        )
+        Text(value, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
     }
 }
 
@@ -552,7 +910,7 @@ private fun Badge(text: String, color: Color) {
 }
 
 @Composable
-private fun LatencyLabel(latency: UInt?) {
+private fun LatencyLabel(latency: UInt?, modifier: Modifier = Modifier) {
     val (label, color) = when (val value = latency) {
         null -> "-- ms" to NetRustMuted
         else -> when {
@@ -561,7 +919,15 @@ private fun LatencyLabel(latency: UInt?) {
             else -> "${value.toInt()} ms" to Color(0xFFE53935)
         }
     }
-    Text(label, fontSize = 11.sp, color = color, fontWeight = FontWeight.SemiBold)
+    Text(
+        label,
+        modifier = modifier,
+        fontSize = 11.sp,
+        color = color,
+        fontWeight = FontWeight.SemiBold,
+        textAlign = TextAlign.End,
+        maxLines = 1,
+    )
 }
 
 @Composable
