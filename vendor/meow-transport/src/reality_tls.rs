@@ -600,7 +600,7 @@ impl AsyncRead for RealityTlsStream {
                     }
                     let (inner_type, len) = this
                         .read_key
-                        .open_in_place_mut(&header, &mut this.read_buf)
+                        .open_in_place(&header, &mut this.read_buf)
                         .map_err(transport_io_error)?;
                     match inner_type {
                         TLS_RECORD_APPLICATION_DATA => {
