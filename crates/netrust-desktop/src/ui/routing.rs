@@ -153,7 +153,6 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
     let mut start = false;
     let mut stop = false;
     let mut launch = false;
-    let mut browse = false;
     let mut restart_for_profile = false;
     let mut restart_for_port = false;
     card(ui, |ui| {
@@ -279,9 +278,6 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
                     .margin(Margin::symmetric(8, 6)),
             );
             changed |= response.changed();
-            if secondary_button(ui, "Browse...").clicked() {
-                browse = true;
-            }
             if primary_button(ui, icon_text(LIGHTNING, "Launch App")).clicked() {
                 launch = true;
             }
@@ -295,15 +291,6 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
         );
     });
 
-    if browse {
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("Select an app to launch through the secondary proxy")
-            .pick_file()
-        {
-            state.settings.secondary_app_path = path.to_string_lossy().into_owned();
-            changed = true;
-        }
-    }
     let profile_id = this.effective_profile_id(state);
     if restart_for_profile || restart_for_port {
         if let Some(profile_id) = profile_id {
