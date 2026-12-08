@@ -1133,12 +1133,16 @@ impl TunRuntime {
 
 impl Drop for TunRuntime {
     fn drop(&mut self) {
-        drop(self.device_fd.take());
+        // Restore DNS and remove the split routes while the Wintun adapter is
+        // still open. Closing the device first makes netsh resolve an invalid
+        // interface and produces "The filename, directory name, or volume
+        // label syntax is incorrect" warnings during teardown.
         if let Some(mut routes) = self.routes.take() {
             // Teardown shells out to ip/netsh; never let that block the engine
             // runtime worker that happened to drop this session.
             run_blocking_cleanup(move || routes.teardown());
         }
+        drop(self.device_fd.take());
         self.cancel.cancel();
         if let Some(task) = self.task.take() {
             task.abort();
@@ -1561,7 +1565,7 @@ impl RouteGuard {
             ),
             Err(error) if route_is_already_absent(&error) => emit(
                 &self.logs,
-                LogLevel::Success,
+                LogLevel::Debug,
                 format!("LAN bypass {cidr} was already absent."),
             ),
             Err(error) => emit(
@@ -1586,7 +1590,7 @@ impl RouteGuard {
             ),
             Err(error) if route_is_already_absent(&error) => emit(
                 &self.logs,
-                LogLevel::Success,
+                LogLevel::Debug,
                 format!("Multicast bypass {MULTICAST_BYPASS} was already absent."),
             ),
             Err(error) => emit(
@@ -1612,7 +1616,7 @@ impl RouteGuard {
             ),
             Err(error) if route_is_already_absent(&error) => emit(
                 &self.logs,
-                LogLevel::Success,
+                LogLevel::Debug,
                 format!("On-link TUN subnet {subnet} was already absent."),
             ),
             Err(error) => emit(
@@ -1637,7 +1641,7 @@ impl RouteGuard {
             ),
             Err(error) if route_is_already_absent(&error) => emit(
                 &self.logs,
-                LogLevel::Success,
+                LogLevel::Debug,
                 format!("Split default {cidr} was already absent."),
             ),
             Err(error) => emit(
@@ -1662,7 +1666,7 @@ impl RouteGuard {
             ),
             Err(error) if route_is_already_absent(&error) => emit(
                 &self.logs,
-                LogLevel::Success,
+                LogLevel::Debug,
                 format!("IPv6 split route {prefix} was already absent."),
             ),
             Err(error) => emit(
@@ -1687,7 +1691,7 @@ impl RouteGuard {
             ),
             Err(error) if route_is_already_absent(&error) => emit(
                 &self.logs,
-                LogLevel::Success,
+                LogLevel::Debug,
                 format!("IPv6 address {address} was already absent."),
             ),
             Err(error) => emit(
@@ -2101,6 +2105,9 @@ fn route_is_already_absent(message: &str) -> bool {
         "not found",
         "element not found",
         "cannot find the file specified",
+        "filename, directory name, or volume label syntax is incorrect",
+        "interface not found",
+        "the system cannot find the file specified",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -2303,6 +2310,11 @@ fn platform_disable_dns(logs: &LogSink) {
             logs,
             LogLevel::Success,
             "Wintun DNS configuration restored.",
+        ),
+        Err(error) if route_is_already_absent(&error) => emit(
+            logs,
+            LogLevel::Debug,
+            format!("Wintun adapter was already gone; DNS restore skipped: {error}"),
         ),
         Err(error) => emit(
             logs,

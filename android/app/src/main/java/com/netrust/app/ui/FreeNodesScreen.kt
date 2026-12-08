@@ -245,6 +245,7 @@ internal class FreeNodesController {
             .sortedWith(
                 compareBy(
                     { latencies[it.id] ?: UInt.MAX_VALUE },
+                    { protocolPriority(it.protocol) },
                     { it.name.lowercase() },
                 ),
             )
@@ -365,6 +366,12 @@ private fun defaultFreeNodeSources(): List<FreeNodeSourceInfo> = listOf(
         enabled = true,
     ),
 )
+
+private fun protocolPriority(protocol: String): Int = when (protocol) {
+    "VLESS", "Trojan" -> 0
+    "Shadowsocks" -> 2
+    else -> 1
+}
 
 private fun toUiNode(info: FreeNodeInfo): UiFreeNode? = runCatching {
     val json = JSONObject(info.profileJson)

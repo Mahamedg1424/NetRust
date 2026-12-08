@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that resolves V2Nodes subscriptions and benchmarks local TCP latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
-| Spec version | 0.23 |
-| Application version | 0.36.0 |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that resolves V2Nodes subscriptions and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
+| Spec version | 0.24 |
+| Application version | 0.38.0 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -535,7 +535,7 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `v` + `BuildConfig.VERSION_NAME`, the `@net_rust` Telegram link (opened through
   an `ACTION_VIEW` intent), and the APK actions. Directly below **Check for Updates**, a
   successful check paints a green banner (`#163828` background, `#4ADE80` border/text)
-  reading `You are on the latest version (v0.36.0)`, or an amber banner (`#3A2E12`,
+  reading `You are on the latest version (v0.38.0)`, or an amber banner (`#3A2E12`,
   `#FACC15`) reading `Update available: v<new_version> — Please update to the latest
   release` with the changelog and **Update Now**; a failed check paints a red/amber error card
   with the reason. The card never renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
@@ -612,8 +612,8 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.36.0` (Android `versionCode = 3600`,
-`versionName = "0.36.0"`, with `buildConfig = true`) and expose only the project name
+Both applications report version `0.38.0` (Android `versionCode = 3800`,
+`versionName = "0.38.0"`, with `buildConfig = true`) and expose only the project name
 `NetRust`, that version, and the official Telegram channel
 `https://t.me/net_rust`. No repository URL is rendered in the desktop or
 Android UI, update dialog, error text, or user-visible log. The channel
@@ -1119,17 +1119,17 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
-  7. **About & Updates:** the project name `NetRust`, `Version v0.36.0` from
+  7. **About & Updates:** the project name `NetRust`, `Version v0.38.0` from
      `env!("CARGO_PKG_VERSION")`, the Telegram link `https://t.me/net_rust`, update status, release
      notes, download progress, and `Check for Updates` / `Update Now` /
      `Restart & Install` actions. A successful check paints a green
-     `You are on the latest version (v0.36.0)` banner; a newer release paints an amber
+     `You are on the latest version (v0.38.0)` banner; a newer release paints an amber
      `Update available: v<version> — Please update to the latest release` banner with the
      changelog and `Update Now`; a failed check paints a red error card with the reason.
      No GitHub or repository URL is rendered anywhere in this card.
 - The sidebar lists eight pages in this order: Home, Profiles, Free Nodes, Routing, Tools, Logs, Settings,
   Info. **Info** sits directly below Settings with the info glyph and renders the project name
-  `NetRust`, `v0.36.0` from `env!("CARGO_PKG_VERSION")`, the
+  `NetRust`, `v0.38.0` from `env!("CARGO_PKG_VERSION")`, the
   `https://t.me/net_rust` Telegram link, and the same green/yellow/red update banners and
   `Check for Updates` / `Update Now` / `Restart & Install` controls as the Settings card.
   No GitHub or repository URL appears on this page or anywhere in the UI.
@@ -1240,7 +1240,7 @@ a round-trippable profile.
 | `vmess://` | Base64 of the v2rayN JSON object | URL-safe and standard base64, padded or unpadded; JSON field validation; `allowInsecure` accepts a boolean, `1`, or `"1"`/`"true"`. |
 | `vless://` | URL with relaxed id user info and query parameters | TLS/Reality, TCP/WebSocket/gRPC/H2/XHTTP, SNI, ALPN, fingerprint, `pbk`/`sid`/`spx` REALITY parameters, flow, and an explicit `insecure`/`allowInsecure` override. XHTTP accepts `type=xhttp`/`splithttp`, `mode`, `path` (default `/`), `host` (falling back to `sni`), and URL-decoded `extra` JSON. |
 | `trojan://` | URL with password user info and query parameters | `tcp` requires TLS and the adapter always performs that handshake; `xhttp` honors explicit `security` and accepts `mode`/`path`/`host`/`extra`. SNI, ALPN, and insecure override only when explicit. |
-| `ss://` | `ss://base64(method:password)@host:port#name`, `ss://method:password@host:port#name`, or legacy `ss://base64(method:password@host:port)#name` | AEAD methods only (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`, `xchacha20-ietf-poly1305`, `2022-blake3-*`); the method is stored in `username`, the password in `credential`, and SIP003 `plugin=` parameters are rejected. |
+| `ss://` | `ss://base64(method:password)@host:port#name`, `ss://method:password@host:port#name`, or legacy `ss://base64(method:password@host:port)#name` | SIP002 userinfo and legacy bodies accept standard or URL-safe Base64, padded or unpadded, including percent-encoded and double-encoded padding; `?outline=1` is ignored. AEAD methods only (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`, `xchacha20-ietf-poly1305`, all three `2022-blake3-*` ciphers); the method is stored in `username`, the password in `credential`, and an unknown cipher or SIP003 `plugin=` is rejected with a clear error. |
 | `mux query` | `mux=1&mux_concurrency=8` on any query-bearing scheme, or `mux`/`mux_concurrency` in the VMess JSON | Round-trips through `export_uri`; omitted while mux is disabled. |
 | `ssh://` | `ssh://user:password@host:port` or `ssh://user@host:port` | Imports an SSH outbound profile. The password is persisted with the profile; a private key path and optional passphrase are entered in the profile editor. |
 
@@ -1593,10 +1593,14 @@ A password is never passed in argv or written to a log.
   subinterface to MTU 1400, add the on-link subnet route, and point both IPv4 split defaults at
   the selected virtual peer gateway with metric 1 using `netsh interface ipv4 add route ...
   store=active`. Also add `224.0.0.0/4` through the physical gateway so mDNS/LLMNR
-  never enters Wintun. On teardown, delete the split routes, the on-link subnet, and the
-  multicast bypass with `netsh interface ipv4 delete route`; bind the server `/32` and LAN
-  bypasses to the physical default gateway's `IF <default_if_index>`. The resolved indices and
-  every installed route are emitted to the Logs tab.
+  never enters Wintun. On teardown, restore the Wintun DNS to DHCP, then delete the IPv4/IPv6
+  split routes, the on-link subnet, the IPv6 address, and the multicast bypass while the
+  adapter is still open; only then drop the device handle. A closed adapter makes
+  `netsh` fail with `ERROR_INVALID_NAME` (`The filename, directory name, or volume label
+  syntax is incorrect`), so already-gone interfaces and that error are treated as benign
+  debug lines instead of warnings. Bind the server `/32` and LAN bypasses to the physical
+  default gateway's `IF <default_if_index>`. The resolved indices and every installed route
+  are emitted to the Logs tab.
 - In TUN mode, bind outbound TCP and UDP sockets to the detected physical local IPv4 address
   before connecting, including the VLESS/VMess direct dialer and the SOCKS5/HTTP proxy sockets.
   On Windows, store the local IPv4 together with the interface index returned by
@@ -1926,11 +1930,16 @@ package installer.
   exposes the 16-hex identity for prepopulating saved state. The FFI mirrors
   both as `FreeNodeDetailsInfo`, `free_node_details(profile_json)`, and
   `free_node_id(profile_json)`.
-- **Benchmark.** `ping_free_nodes` resolves cached ids and measures
-  `TcpStream::connect_timeout` with at most 25 worker threads and a 3 s bound
-  per address. Unknown ids return `None`. Fetches and pings are blocking and
-  must run on a worker thread; the desktop page and the Android host call them
-  from dedicated threads/coroutines.
+- **Benchmark.** `ping_free_nodes` resolves cached ids and runs a four-second
+  end-to-end probe through each node's actual proxy transport: an HTTP/1.1
+  `GET /generate_204` to `cp.cloudflare.com:80` that must return `204`. A node
+  that accepts raw TCP but resets or refuses the proxied stream is reported as
+  `None` instead of a false low ping. At most 25 worker threads run probes;
+  unknown ids return `None`. Shadowsocks resets/refusals carry a concise
+  cipher/password-or-expired-node diagnostic. The returned default order puts
+  VLESS and Trojan before VMess/other protocols and Shadowsocks last. Fetches
+  and pings are blocking and must run on a worker thread; the desktop page and
+  the Android host call them from dedicated threads/coroutines.
 - **HTTP helper.** The internal `http` module reuses the Rustls/ring backend and
   system + webpki root store already linked for updates, follows at most six
   HTTPS redirects, decodes chunked bodies, enforces header/body limits, and
@@ -2070,7 +2079,7 @@ cargo test -p netrust-ffi
 
 The binary is `target/debug/netrust` or `target/release/netrust` (`netrust.exe` under the target
 triple directory on Windows). Windows release packaging copies
-`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.36.0-windows-x86_64/`
+`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.38.0-windows-x86_64/`
 next to `wintun.dll` and `SPEC.md`, then zips that directory.
 
 ### 11.3 CI gates
@@ -2220,7 +2229,9 @@ backend or enabling additional transports requires a spec update.
   carries RCODE 2, and coalesced frames are decoded in order.
 - Mux: profile defaults (`false`/`8`), URI query round trips, and connector builds with the mux
   option applied.
-- Free Nodes: V2Nodes key extraction, live country-pill parsing, plain and Base64 feed decoding, malformed-row skipping, flag/name/ISO country inference, remark flag cleaning, details/share-URI export, legacy-source migration, identity deduplication, default sources, and a loopback TCP ping batch.
+- Free Nodes: V2Nodes key extraction, live country-pill parsing, plain and Base64 feed decoding, malformed-row skipping, flag/name/ISO country inference, remark flag cleaning, details/share-URI export, legacy-source migration, identity deduplication, default sources, protocol-priority ordering, and an end-to-end proxy probe batch.
+- Shadowsocks: SIP002/legacy Base64 variants, percent-encoded padding, Outline query handling, 2022 cipher keys, unsupported-cipher rejection, and export round-trips.
+- Windows TUN: teardown restores DNS and removes routes before the adapter handle drops; `ERROR_INVALID_NAME` is benign.
 - Updates: manifest parsing, version ordering, platform asset selection, silent-check failure handling, SHA-256 verification, and archive naming.
 - Single instance: the first claim wins, the second claim is detected as a secondary, and the
   primary receives the `SHOW_WINDOW` wake-up.

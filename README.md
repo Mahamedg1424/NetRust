@@ -2,7 +2,7 @@
 
 **Cross-platform Rust proxy and VPN client: one protocol engine, a native egui desktop app for Windows and Linux, and a Kotlin / Jetpack Compose Android app.**
 
-![Version](https://img.shields.io/badge/version-v0.36.0-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-v0.38.0-2ea44f?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android-3b82f6?style=flat-square)
 ![Core](https://img.shields.io/badge/core-Rust-EA580C?style=flat-square)
 ![Android UI](https://img.shields.io/badge/Android%20UI-Kotlin%20%2F%20Jetpack%20Compose-7F52FF?style=flat-square)
@@ -40,8 +40,9 @@ The client can run in three modes:
 - **TLS SNI and HTTP Host sniffing** so domain rules still match connections that arrive as raw IP destinations in TUN mode.
 - **Real-time log stream** with bounded retention and 5-second duplicate suppression for repeated proxy errors.
 - **Latency probing** with a two-phase steady-state RTT measurement.
-- **Free Nodes directory:** parses the live country pills from the V2Nodes homepage and fans a global fetch out across every active country feed in parallel, merges cached country rows into each per-country view, strips leading flag emojis from remarks, deduplicates exits by protocol/endpoint/credential, and benchmarks TCP latency from the local network with 25 bounded workers. Every node opens a full Server Details inspector with the share URI. Legacy 404 fallback feeds are removed automatically.
+- **Free Nodes directory:** parses the live country pills from the V2Nodes homepage and fans a global fetch out across every active country feed in parallel, merges cached country rows into each per-country view, strips leading flag emojis from remarks, deduplicates exits by protocol/endpoint/credential, and benchmarks end-to-end HTTP 204 latency through each node's real proxy transport with 25 bounded workers and a four-second timeout. Every node opens a full Server Details inspector with the share URI. Legacy 404 fallback feeds are removed automatically.
 - **LAN / hotspot sharing:** the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5 and HTTP Basic auth.
+- **Shadowsocks URI import:** SIP002 and legacy Base64 forms, standard/URL-safe and padded/unpadded alphabets, percent-encoded padding, Outline links, and the supported AEAD/2022 cipher set; unknown ciphers are rejected instead of falling back.
 - **Profile import and export:** URI paste, batch import, Android Base64 subscription decoding, and desktop QR export.
 - **Persistent profiles and settings** in JSON with atomic writes, fail-closed schema handling, and user-only permissions on Unix.
 
@@ -54,6 +55,7 @@ The client can run in three modes:
 - **Immediate lifecycle feedback:** Start and Stop publish Starting / Stopping on the next frame; disconnect clears the source pin and aborts relays within a 200 ms grace period while TUN and system-proxy teardown run concurrently.
 - **System tray** quick-hide and restore: native Win32 notification area on Windows, StatusNotifierItem over D-Bus on Linux. Windows tray and menu events call the shared egui context directly, so icon clicks wake the UI immediately.
 - **Windows physical-NIC pinning** with `IP_UNICAST_IF` / `IPV6_UNICAST_IF` and an explicit bind to the physical LAN IPv4, preventing Wintun's metric-1 `198.19.255.1` from being selected as the source for upstream packets.
+- **Clean Windows TUN teardown:** DNS and split routes are removed while the Wintun adapter is still open, and already-gone-interface `netsh` errors are benign debug lines instead of warnings.
 - **Single-instance guard**, optional system-proxy control, QR export, profile editor, and a live traffic chart.
 - **Automatic update banner:** a background manifest check starts one second after launch and every 12 hours; a newer release paints a global top bar with **Update Now** and **Dismiss**, plus an amber dot beside Info in the sidebar. Download progress, SHA-256 verification, replacement, and restart stay in the existing verified updater flow.
 - **Idle working-set trimming** while the window sits in the tray, deferred five seconds after hiding so a quick restore stays warm and then re-trimmed every 30 seconds.
@@ -99,7 +101,7 @@ The workspace is Rust 2024, pinned to Rust 1.95 or newer, with three members. Ve
 | **Linux** | x86-64, X11 or Wayland desktop libraries. TUN mode uses a sudo worker unless the process already runs as root. | `netrust-<version>-desktop-linux-x86_64.zip` from GitHub Releases. |
 | **Android** | Android 8.0+ (API 26), arm64-v8a or x86_64. Android 11+ for the Shizuku hotspot bridge. | `netrust-<version>-android-arm64.apk` from GitHub Releases. |
 
-Current release: **NetRust 0.36.0**, Android `versionCode = 3600`, spec version **0.23**.
+Current release: **NetRust 0.38.0**, Android `versionCode = 3800`, spec version **0.24**.
 
 ## Installation and First Run
 
@@ -173,7 +175,7 @@ The binary is `target\release\netrust.exe`. Windows TUN resolves `wintun.dll` ne
 New-Item -ItemType Directory -Force staging | Out-Null
 Copy-Item target\release\netrust.exe staging\
 Copy-Item release_builds\wintun.dll staging\
-$version = "0.36.0"
+$version = "0.38.0"
 Compress-Archive -Path staging\* -DestinationPath "netrust-$version-desktop-windows-x86_64.zip" -Force
 ```
 
@@ -240,8 +242,8 @@ Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `AND
 
 | Component | Value |
 |---|---|
-| NetRust application and workspace | 0.36.0 |
-| Android `versionCode` / `versionName` | 3600 / `0.36.0` |
-| Spec version | 0.23 |
+| NetRust application and workspace | 0.38.0 |
+| Android `versionCode` / `versionName` | 3800 / `0.38.0` |
+| Spec version | 0.24 |
 | Rust edition / minimum toolchain | 2024 / 1.95 |
 | Android min / target SDK | 26 / 35 |

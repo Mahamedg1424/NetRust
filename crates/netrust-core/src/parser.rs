@@ -729,6 +729,26 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     Err(String::from("VMess payload is not valid base64"))
 }
 
+/// Decode SIP002 userinfo in any Base64 alphabet, including percent-encoded
+/// padding or a doubly percent-encoded payload.
+fn decode_shadowsocks_userinfo(raw: &str) -> Result<String, String> {
+    let mut candidate = raw.trim().to_owned();
+    for _ in 0..3 {
+        if let Ok(decoded) = decode_base64(&candidate) {
+            return String::from_utf8(decoded)
+                .map_err(|_| String::from("Shadowsocks credentials are not UTF-8"));
+        }
+        let decoded = percent_decode_str(&candidate)
+            .decode_utf8()
+            .map_err(|_| String::from("Shadowsocks credentials are not valid UTF-8"))?;
+        if decoded == candidate {
+            break;
+        }
+        candidate = decoded.into_owned();
+    }
+    Err(String::from("Shadowsocks credentials are not valid base64"))
+}
+
 fn json_string(value: &Value, key: &str) -> Option<String> {
     match value.get(key) {
         Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
@@ -819,19 +839,11 @@ fn parse_shadowsocks_uri(input: &str, fragment: Option<&str>) -> Result<Profile,
         (method, password)
     } else {
         // SIP002 asks for base64url without padding, but some clients
-        // percent-encode the padding instead (`…%3D`), which URL parsing keeps
-        // literal. Base64 alphabets never contain '%', so this cannot
-        // reinterpret a genuine payload. The legacy body is already decoded
-        // text and must never be percent-decoded a second time.
-        let encoded = if !legacy && userinfo.contains('%') {
-            decode_component(&userinfo, "Shadowsocks credentials")?
-        } else {
-            userinfo.clone()
-        };
-        let decoded = decode_base64(&encoded)
-            .map_err(|_| String::from("Shadowsocks credentials are not valid base64"))?;
-        let text = String::from_utf8(decoded)
-            .map_err(|_| String::from("Shadowsocks credentials are not UTF-8"))?;
+        // percent-encode the padding instead (`…%3D`), and a few subscriptions
+        // encode that layer twice. Try the raw text first, then decode percent
+        // escapes until the payload is Base64. The legacy body is already
+        // decoded text and never reaches this branch.
+        let text = decode_shadowsocks_userinfo(&userinfo)?;
         let (method, password) = text
             .split_once(':')
             .ok_or_else(|| String::from("Shadowsocks credentials are missing the method"))?;
@@ -1621,6 +1633,25 @@ mod tests {
         let reparsed = parse_uri(&export_uri(&legacy).expect("legacy exports"))
             .expect("exported legacy profile parses");
         assert_eq!(reparsed.credential, "legacy-pass");
+
+        // URL-safe 2022 ciphers and Outline query parameters.
+        let psk = STANDARD.encode([0x42u8; 32]);
+        let encoded_2022 =
+            URL_SAFE_NO_PAD.encode(format!("2022-blake3-aes-256-gcm:{psk}").as_bytes());
+        let outline = parse_uri(&format!(
+            "ss://{encoded_2022}@outline.example.net:8388/?outline=1#Outline"
+        ))
+        .expect("Outline 2022-blake3 URI parses");
+        assert_eq!(outline.username, "2022-blake3-aes-256-gcm");
+        assert_eq!(outline.credential, psk);
+        assert_eq!(outline.address, "outline.example.net");
+
+        // Padded standard Base64 with percent-encoded and double-encoded padding.
+        let padded = STANDARD.encode(b"aes-256-gcm:p@ss/word+");
+        let padded = padded.replace('=', "%253D");
+        let decoded_padding = parse_uri(&format!("ss://{padded}@encoded.example.net:8388"))
+            .expect("percent-encoded padded Base64 parses");
+        assert_eq!(decoded_padding.credential, "p@ss/word+");
 
         // Unsupported methods and plugins are rejected with clear errors.
         let bad = URL_SAFE_NO_PAD.encode(b"rc4-md5:pass");

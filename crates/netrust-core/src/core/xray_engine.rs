@@ -54,6 +54,16 @@ use crate::models::{
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// End-to-end Free Nodes probe: a tiny HTTP 204 exchange through the node's
+/// real proxy transport, not a raw TCP handshake.
+const FREE_NODE_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
+const FREE_NODE_PROBE_HOST: &str = "cp.cloudflare.com";
+const FREE_NODE_PROBE_REQUEST: &[u8] = b"GET /generate_204 HTTP/1.1
+Host: cp.cloudflare.com
+Connection: close
+User-Agent: NetRust-probe
+
+";
 /// Per-address budget for one TCP attempt. A blocked or throttled CDN edge
 /// falls over to the next A record instead of consuming the caller's 20-25 s
 /// timeout.
@@ -1979,6 +1989,79 @@ fn build_connector_with(
     }
 }
 
+/// Probe a node through its actual proxy transport with a 4-second HTTP 204
+/// request. Raw TCP connectivity is not enough for stateless protocols: an
+/// expired Shadowsocks node can accept TCP and still reset every proxied
+/// stream, so only an end-to-end response proves that the node forwards data.
+pub fn probe_proxy_profile(profile: &Profile) -> Result<u32, String> {
+    let connector =
+        build_connector_with(profile, None, Arc::new(TrafficCounters::default()), None)?;
+    let started = Instant::now();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("could not start the latency probe runtime: {error}"))?;
+    runtime.block_on(async {
+        let exchange = async {
+            let target = Target {
+                host: String::from(FREE_NODE_PROBE_HOST),
+                port: 80,
+            };
+            let mut stream = connector
+                .connect(&target)
+                .await
+                .map_err(|error| probe_failure(profile, error.to_string()))?;
+            stream
+                .write_all(FREE_NODE_PROBE_REQUEST)
+                .await
+                .map_err(|error| probe_failure(profile, error.to_string()))?;
+            let mut response = [0u8; 128];
+            let read = stream
+                .read(&mut response)
+                .await
+                .map_err(|error| probe_failure(profile, error.to_string()))?;
+            let response = String::from_utf8_lossy(&response[..read]);
+            let status = response.lines().next().unwrap_or_default();
+            if status.starts_with("HTTP/1.1 204") || status.starts_with("HTTP/1.0 204") {
+                Ok(())
+            } else {
+                Err(probe_failure(
+                    profile,
+                    format!("unexpected HTTP probe response: {status}"),
+                ))
+            }
+        };
+        timeout(FREE_NODE_PROBE_TIMEOUT, exchange)
+            .await
+            .map_err(|_| String::from("probe timed out after 4s"))??;
+        Ok(started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32)
+    })
+}
+
+fn probe_failure_message(label: &str, message: String) -> String {
+    let lower = message.to_ascii_lowercase();
+    let rejected = lower.contains("10054")
+        || lower.contains("10061")
+        || lower.contains("connection reset")
+        || lower.contains("connection refused")
+        || lower.contains("forcibly closed");
+    if label.starts_with("Shadowsocks") && rejected {
+        format!(
+            "Shadowsocks server rejected or closed the stream — cipher/password mismatch or expired node: {message}"
+        )
+    } else {
+        message
+    }
+}
+
+fn probe_failure(profile: &Profile, message: String) -> String {
+    if profile.protocol == Protocol::Shadowsocks {
+        probe_failure_message("Shadowsocks", message)
+    } else {
+        message
+    }
+}
+
 /// Trojan owns its TLS handshake inside the adapter, so only `tcp` is valid
 /// there. XHTTP uses a transport chain and a hand-built Trojan header.
 fn build_trojan_connector(
@@ -2871,7 +2954,15 @@ impl OutboundConnector for MeowRoute {
                     format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
                 )
             })?
-            .map_err(|error| ConnectError::new("protocol handshake", error.to_string()))?;
+            .map_err(|error| {
+                let message = error.to_string();
+                let message = if self.label.starts_with("Shadowsocks") {
+                    probe_failure_message(&self.label, message)
+                } else {
+                    message
+                };
+                ConnectError::new("protocol handshake", message)
+            })?;
         Ok(Box::new(dial))
     }
 

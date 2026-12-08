@@ -9,7 +9,6 @@
 //! thread; the desktop page and the Android host already call them that way.
 
 use std::collections::{HashMap, HashSet};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -32,7 +31,6 @@ const MAX_FEED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SOURCES: usize = 64;
 const MAX_SOURCE_NAME: usize = 80;
 const MAX_SOURCE_URL: usize = 2048;
-const PING_TIMEOUT: Duration = Duration::from_secs(3);
 const PING_WORKERS: usize = 25;
 const FETCH_WORKERS: usize = 8;
 const NODE_CACHE_LIMIT: usize = 20_000;
@@ -526,7 +524,8 @@ pub fn fetch_free_nodes(country_code: Option<String>) -> Result<Vec<FreeNode>, S
         }
     }
 
-    let nodes = deduplicate(collected);
+    let mut nodes = deduplicate(collected);
+    nodes.sort_by_key(|node| protocol_priority(node.profile.protocol));
     if nodes.is_empty() {
         return Err(if errors.is_empty() {
             String::from("no free nodes are available")
@@ -628,28 +627,26 @@ fn cached_country_nodes(code: &str) -> Vec<FreeNode> {
         .collect()
 }
 
-/// Measure TCP connect latency for the requested nodes from this host.
+/// Measure end-to-end latency for the requested nodes from this host.
 ///
-/// Work is bounded to 25 worker threads and a three-second timeout per node.
-/// Unknown ids are returned with `None` instead of failing the batch.
+/// Each probe sends an HTTP 204 request through the node's real proxy
+/// transport, so an expired node that accepts TCP but cannot forward traffic
+/// reports `None`. Work is bounded to 25 worker threads and a four-second
+/// timeout per node. Unknown ids are returned with `None`.
 pub fn ping_free_nodes(node_ids: Vec<String>) -> Vec<FreeNodePing> {
     if node_ids.is_empty() {
         return Vec::new();
     }
-    let endpoints: Vec<(String, String, u16)> = {
+    let targets: Vec<(String, Profile)> = {
         let cache = node_cache()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         node_ids
             .iter()
-            .filter_map(|id| {
-                cache
-                    .get(id)
-                    .map(|node| (id.clone(), node.profile.address.clone(), node.profile.port))
-            })
+            .filter_map(|id| cache.get(id).map(|node| (id.clone(), node.profile.clone())))
             .collect()
     };
-    let queue = Arc::new(Mutex::new(endpoints));
+    let queue = Arc::new(Mutex::new(targets));
     let results = Arc::new(Mutex::new(HashMap::new()));
     let workers = PING_WORKERS.min({
         let queue = queue.lock().unwrap_or_else(|error| error.into_inner());
@@ -665,10 +662,18 @@ pub fn ping_free_nodes(node_ids: Vec<String>) -> Vec<FreeNodePing> {
                     let mut queue = queue.lock().unwrap_or_else(|error| error.into_inner());
                     queue.pop()
                 };
-                let Some((id, address, port)) = next else {
+                let Some((id, profile)) = next else {
                     break;
                 };
-                let latency = measure_tcp(&address, port);
+                let latency = match crate::core::xray_engine::probe_proxy_profile(&profile) {
+                    Ok(latency) => Some(latency),
+                    Err(error) => {
+                        if error.starts_with("Shadowsocks") {
+                            eprintln!("[FREE_NODES] node {id}: {error}");
+                        }
+                        None
+                    }
+                };
                 results
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
@@ -703,23 +708,6 @@ fn cache_nodes(nodes: &[FreeNode]) {
     for node in nodes {
         cache.insert(node.id.clone(), node.clone());
     }
-}
-
-fn measure_tcp(address: &str, port: u16) -> Option<u32> {
-    let host = if address.contains(':') && !address.starts_with('[') {
-        format!("[{address}]")
-    } else {
-        address.to_owned()
-    };
-    let endpoint = format!("{host}:{port}");
-    let started = Instant::now();
-    let addresses = endpoint.to_socket_addrs().ok()?;
-    for address in addresses {
-        if TcpStream::connect_timeout(&address, PING_TIMEOUT).is_ok() {
-            return Some(started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32);
-        }
-    }
-    None
 }
 
 fn v2nodes_home() -> Result<(String, Vec<FreeNodeCountry>), String> {
@@ -951,6 +939,14 @@ fn decode_payload(payload: &str) -> String {
     trimmed.to_owned()
 }
 
+fn protocol_priority(protocol: Protocol) -> u8 {
+    match protocol {
+        Protocol::Vless | Protocol::Trojan => 0,
+        Protocol::Shadowsocks => 2,
+        _ => 1,
+    }
+}
+
 fn deduplicate(nodes: Vec<FreeNode>) -> Vec<FreeNode> {
     let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(nodes.len());
@@ -1168,6 +1164,13 @@ mod tests {
         assert_eq!(codes, ["AL", "DE", "FR"]);
         assert_eq!(countries[0].name, "Albania");
         assert_eq!(countries[1].name, "Germany");
+    }
+
+    #[test]
+    fn default_order_prefers_vless_and_trojan_over_shadowsocks() {
+        assert!(protocol_priority(Protocol::Vless) < protocol_priority(Protocol::Shadowsocks));
+        assert!(protocol_priority(Protocol::Trojan) < protocol_priority(Protocol::Shadowsocks));
+        assert!(protocol_priority(Protocol::Vmess) < protocol_priority(Protocol::Shadowsocks));
     }
 
     #[test]
