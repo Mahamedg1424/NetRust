@@ -211,6 +211,7 @@ internal class FreeNodesController {
                         nodes = fetched.mapNotNull(::toUiNode)
                         latencies = emptyMap()
                     }
+                    loadCountries()
                     loading = false
                     val queued = queuedCountry
                     queuedCountry = null

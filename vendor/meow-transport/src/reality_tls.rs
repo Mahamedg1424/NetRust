@@ -600,7 +600,7 @@ impl AsyncRead for RealityTlsStream {
                     }
                     let (inner_type, len) = this
                         .read_key
-                        .open_in_place(&header, &mut this.read_buf)
+                        .open_in_place_mut(&header, &mut this.read_buf)
                         .map_err(transport_io_error)?;
                     match inner_type {
                         TLS_RECORD_APPLICATION_DATA => {
@@ -1401,8 +1401,8 @@ impl RecordKey {
         let nonce = self.next_nonce();
         let (header, body) = out[start..].split_at_mut(5);
         let (data, tag) = body.split_at_mut(body_len);
-        self.aead
-            .seal_in_place(&nonce, data, tag, header)
+        let aead = &mut self.aead;
+        aead.seal_in_place_mut(&nonce, data, tag, header)
             .map(|_| ())
             .map_err(|e| TransportError::Tls(format!("TLS record encrypt: {e}")))
     }
@@ -1424,8 +1424,8 @@ impl RecordKey {
         };
         let nonce = self.next_nonce();
         let (data, tag) = payload.split_at_mut(split);
-        self.aead
-            .open_in_place(&nonce, data, tag, header)
+        let aead = &mut self.aead;
+        aead.open_in_place_mut(&nonce, data, tag, header)
             .map_err(|e| TransportError::Tls(format!("TLS record decrypt: {e}")))?;
 
         let Some(pos) = data.iter().rposition(|b| *b != 0) else {

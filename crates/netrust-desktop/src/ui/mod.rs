@@ -967,7 +967,7 @@ impl eframe::App for NetrustApp {
         }
         self.sync_tray(&ctx);
 
-        let rail_status = nav_rail(ui, &mut self.state);
+        let rail_status = nav_rail(ui, &mut self.state, self.update.has_available_update());
         debug_assert!(
             rail_status.card.height() > 0.0
                 && !rail_status.state_text.intersects(rail_status.mode_pill),
@@ -1188,7 +1188,11 @@ impl Default for RailStatusLayout {
 }
 
 /// Paint the left navigation rail and return the bottom status card geometry.
-pub(crate) fn nav_rail(ui: &mut Ui, state: &mut AppState) -> RailStatusLayout {
+pub(crate) fn nav_rail(
+    ui: &mut Ui,
+    state: &mut AppState,
+    update_available: bool,
+) -> RailStatusLayout {
     let mut status = RailStatusLayout::default();
     egui::Panel::left("nav_rail")
         .exact_size(NAV_RAIL_WIDTH)
@@ -1208,7 +1212,7 @@ pub(crate) fn nav_rail(ui: &mut Ui, state: &mut AppState) -> RailStatusLayout {
             field_label(ui, "WORKSPACE");
             ui.add_space(4.0);
             for page in Page::ALL {
-                if rail_item(ui, page, state.page).clicked() {
+                if rail_item(ui, page, state.page, update_available).clicked() {
                     state.page = page;
                 }
                 ui.add_space(RAIL_ITEM_GAP);
@@ -1254,7 +1258,7 @@ fn brand(ui: &mut Ui) {
 
 /// One left-rail navigation entry: evenly sized, left aligned, with an accent
 /// bar for the active page.
-fn rail_item(ui: &mut Ui, page: Page, current: Page) -> Response {
+fn rail_item(ui: &mut Ui, page: Page, current: Page, update_available: bool) -> Response {
     let (rect, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), RAIL_ITEM_HEIGHT), Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
@@ -1295,6 +1299,9 @@ fn rail_item(ui: &mut Ui, page: Page, current: Page) -> Response {
         FontId::proportional(12.5),
         text_color,
     );
+    if page == Page::Info && update_available {
+        painter.circle_filled(rect.right_center() - vec2(12.0, 0.0), 4.0, AMBER);
+    }
     response
 }
 

@@ -41,6 +41,7 @@ data class UpdateUiState(
     val readyPath: String? = null,
     val error: String? = null,
     val dialogVisible: Boolean = false,
+    val bannerDismissed: Boolean = false,
 )
 
 /** Process-wide Android updater backed by the Rust manifest/SHA-256 code. */
@@ -76,6 +77,7 @@ object UpdateManager {
                 available = false,
                 progress = null,
                 readyPath = null,
+                bannerDismissed = false,
             )
         }
         try {
@@ -92,7 +94,8 @@ object UpdateManager {
                     mandatory = result.mandatory,
                     downloadUrl = result.downloadUrl,
                     sha256 = result.sha256,
-                    dialogVisible = result.updateAvailable,
+                    dialogVisible = !automatic && result.updateAvailable,
+                    bannerDismissed = if (result.updateAvailable) false else it.bannerDismissed,
                     error = null,
                 )
             }
@@ -115,7 +118,9 @@ object UpdateManager {
                     dialogVisible = false,
                 )
             }
-            if (!automatic) {
+            if (automatic) {
+                NetRustState.log("debug", "UPDATE", "Automatic update check failed: $message")
+            } else {
                 NetRustState.log("warn", "UPDATE", "Update check failed: $message")
             }
         }
@@ -231,6 +236,11 @@ object UpdateManager {
     fun dismissDialog() {
         if (_state.value.mandatory) return
         _state.update { it.copy(dialogVisible = false) }
+    }
+
+    /** Hide the top banner without changing the available update. */
+    fun dismissBanner() {
+        _state.update { it.copy(bannerDismissed = true) }
     }
 
     fun showDialog() {

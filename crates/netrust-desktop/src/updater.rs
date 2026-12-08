@@ -24,7 +24,7 @@ use crate::ui::{
 use netrust_core::updater::{self, UpdateCheck};
 
 /// Automatic check once the first frame has settled.
-const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
+const FIRST_CHECK_DELAY: Duration = Duration::from_secs(1);
 /// Periodic re-check while the app stays open.
 const CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 /// Folder under the user temp directory that holds a downloaded archive.
@@ -215,6 +215,11 @@ impl UpdateUi {
 
     pub fn is_busy(&self) -> bool {
         self.checking || self.progress.is_some()
+    }
+
+    /// True while a newer release is known and not yet installed.
+    pub fn has_available_update(&self) -> bool {
+        self.available.is_some()
     }
 
     pub fn progress_fraction(&self) -> Option<f32> {
@@ -462,7 +467,7 @@ fn accent_frame() -> Frame {
         .inner_margin(Margin::symmetric(14, 10))
 }
 
-/// Compact update banner above the active page.
+/// Global update banner above the active page.
 pub fn show_banner(ui: &mut Ui, update: &mut UpdateUi) {
     let Some(version) = update
         .available
@@ -475,24 +480,22 @@ pub fn show_banner(ui: &mut Ui, update: &mut UpdateUi) {
         return;
     }
     accent_frame().show(ui, |ui| {
+        ui.set_min_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.label(RichText::new(GLOBE).size(12.0).color(ACCENT_BRIGHT));
             ui.label(
-                RichText::new(format!("NetRust {version} is available"))
+                RichText::new(format!("New update available: NetRust v{version}"))
                     .size(12.0)
                     .strong()
                     .color(TEXT),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if secondary_button(ui, "Later").clicked() {
+                if secondary_button(ui, "×").on_hover_text("Dismiss").clicked() {
                     update.banner_dismissed = true;
                 }
                 if primary_button(ui, "Update Now").clicked() {
                     update.dialog_open = true;
                     update.start_download();
-                }
-                if secondary_button(ui, "Details").clicked() {
-                    update.dialog_open = true;
                 }
             });
         });

@@ -1465,7 +1465,7 @@ impl Profile {
         address: impl Into<String>,
         port: u16,
     ) -> Self {
-        let mut profile = Self {
+        let profile = Self {
             id,
             name: name.into(),
             group: None,

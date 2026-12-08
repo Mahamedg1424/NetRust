@@ -188,6 +188,21 @@ pub fn check_for_update(current_version: &str) -> Result<UpdateCheck, String> {
     check_for_update_in(current_version, &manifest)
 }
 
+/// Run a launch-time update check without surfacing network failures.
+///
+/// Manual checks call [`check_for_update`] so the UI can explain a failure.
+/// This wrapper returns `None` and logs a debug line instead, keeping startup
+/// resilient to offline machines and blocked GitHub access.
+pub fn check_for_update_silent(current_version: &str) -> Option<UpdateCheck> {
+    match check_for_update(current_version) {
+        Ok(check) => Some(check),
+        Err(error) => {
+            eprintln!("[UPDATE][debug] silent update check failed: {error}");
+            None
+        }
+    }
+}
+
 /// Compare a running version with an already-fetched manifest.
 pub fn check_for_update_in(
     current_version: &str,

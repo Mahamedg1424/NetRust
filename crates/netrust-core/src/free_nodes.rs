@@ -37,10 +37,12 @@ const PING_WORKERS: usize = 25;
 const FETCH_WORKERS: usize = 8;
 const NODE_CACHE_LIMIT: usize = 20_000;
 
-/// Country feeds merged into every global fetch. V2Nodes' `all` feed does not
-/// cover every exit, so the directory fans out across these high-yield codes.
-const GLOBAL_COUNTRY_CODES: &[&str] = &[
-    "de", "us", "nl", "fr", "gb", "sg", "jp", "ca", "fi", "tr", "ae", "se", "ch", "au", "hk",
+/// Built-in fallback URLs that used to be shipped but now return HTTP 404.
+/// They are removed from both the defaults and any previously saved list.
+const LEGACY_SOURCE_URLS: &[&str] = &[
+    "https://raw.githubusercontent.com/barry-far/V2ray-Configs/main/All_Configs_Sub.txt",
+    "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/All_Configs_Sub.txt",
+    "https://raw.githubusercontent.com/mfuu/v2ray/master/v2ray.txt",
 ];
 
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -80,7 +82,7 @@ pub struct FreeNodeSource {
 /// One country entry offered by the country selector.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FreeNodeCountry {
-    /// ISO 3166-1 alpha-2 code, or `UN` for the global bucket.
+    /// ISO 3166-1 alpha-2 code.
     pub code: String,
     /// English country name.
     pub name: String,
@@ -201,6 +203,7 @@ struct SourcesDocument {
 /// Country table used by the selector and by remark/flag inference.
 const COUNTRIES: &[(&str, &str)] = &[
     ("AE", "United Arab Emirates"),
+    ("AL", "Albania"),
     ("AR", "Argentina"),
     ("AT", "Austria"),
     ("AU", "Australia"),
@@ -209,6 +212,7 @@ const COUNTRIES: &[(&str, &str)] = &[
     ("BE", "Belgium"),
     ("BG", "Bulgaria"),
     ("BR", "Brazil"),
+    ("BY", "Belarus"),
     ("CA", "Canada"),
     ("CH", "Switzerland"),
     ("CL", "Chile"),
@@ -237,6 +241,7 @@ const COUNTRIES: &[(&str, &str)] = &[
     ("KE", "Kenya"),
     ("KR", "South Korea"),
     ("KZ", "Kazakhstan"),
+    ("LK", "Sri Lanka"),
     ("LT", "Lithuania"),
     ("LU", "Luxembourg"),
     ("LV", "Latvia"),
@@ -285,58 +290,112 @@ const ALIASES: &[(&str, &str)] = &[
     ("USA", "US"),
 ];
 
-static V2NODES_KEY: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+struct V2NodesHome {
+    key: Option<String>,
+    countries: Vec<FreeNodeCountry>,
+    fetched_at: Instant,
+}
+
+static V2NODES_HOME: OnceLock<Mutex<Option<V2NodesHome>>> = OnceLock::new();
 static NODE_CACHE: OnceLock<Mutex<HashMap<String, FreeNode>>> = OnceLock::new();
 
-/// Return every country offered by the selector, with the global bucket last.
+/// Countries currently listed by the V2Nodes homepage, unioned with countries
+/// that already supplied at least one cached node. The global bucket is added
+/// by the host UI, not here.
 pub fn free_node_countries() -> Vec<FreeNodeCountry> {
-    let mut countries: Vec<FreeNodeCountry> = COUNTRIES
-        .iter()
-        .map(|(code, name)| FreeNodeCountry {
-            code: (*code).to_owned(),
-            name: (*name).to_owned(),
-        })
+    let mut countries: HashMap<String, String> = HashMap::new();
+    for country in cached_active_countries() {
+        countries.insert(country.code, country.name);
+    }
+    let cache = node_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for node in cache.values() {
+        if node.country_code == "UN" {
+            continue;
+        }
+        countries
+            .entry(node.country_code.clone())
+            .or_insert_with(|| node.country_name.clone());
+    }
+    let mut countries: Vec<FreeNodeCountry> = countries
+        .into_iter()
+        .map(|(code, name)| FreeNodeCountry { code, name })
         .collect();
-    countries.push(FreeNodeCountry {
-        code: String::from("UN"),
-        name: String::from("Global"),
+    countries.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.code.cmp(&right.code))
     });
     countries
+}
+
+fn cached_active_countries() -> Vec<FreeNodeCountry> {
+    let cache = V2NODES_HOME.get_or_init(|| Mutex::new(None));
+    let cache = cache.lock().unwrap_or_else(|error| error.into_inner());
+    cache
+        .as_ref()
+        .map(|home| home.countries.clone())
+        .unwrap_or_default()
 }
 
 /// English display name for an ISO code, or `Global` when unknown.
 pub fn free_node_country_name(code: &str) -> String {
     let code = code.trim().to_ascii_uppercase();
+    static_country_name(&code)
+        .map(str::to_owned)
+        .unwrap_or_else(|| String::from("Global"))
+}
+
+fn static_country_name(code: &str) -> Option<&'static str> {
     COUNTRIES
         .iter()
-        .find(|(candidate, _)| *candidate == code.as_str())
-        .map(|(_, name)| (*name).to_owned())
-        .unwrap_or_else(|| String::from("Global"))
+        .find(|(candidate, _)| *candidate == code)
+        .map(|(_, name)| *name)
 }
 
 /// Built-in fallback feeds used when V2Nodes is unreachable.
 pub fn default_free_node_sources() -> Vec<FreeNodeSource> {
     vec![
         FreeNodeSource {
-            name: String::from("V2ray Configs"),
+            name: String::from("Barry V2ray Configs"),
             url: String::from(
-                "https://raw.githubusercontent.com/barry-far/V2ray-Configs/main/All_Configs_Sub.txt",
+                "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
             ),
             enabled: true,
         },
         FreeNodeSource {
-            name: String::from("Epodonios Configs"),
+            name: String::from("Mahdibland Eternity"),
             url: String::from(
-                "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/All_Configs_Sub.txt",
+                "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/Eternity.txt",
             ),
-            enabled: true,
-        },
-        FreeNodeSource {
-            name: String::from("mfuu V2ray"),
-            url: String::from("https://raw.githubusercontent.com/mfuu/v2ray/master/v2ray.txt"),
             enabled: true,
         },
     ]
+}
+
+fn migrate_legacy_sources(sources: Vec<FreeNodeSource>) -> Vec<FreeNodeSource> {
+    let mut removed_legacy = false;
+    let mut kept: Vec<FreeNodeSource> = sources
+        .into_iter()
+        .filter(|source| {
+            let legacy = LEGACY_SOURCE_URLS
+                .iter()
+                .any(|url| source.url.trim() == *url);
+            removed_legacy |= legacy;
+            !legacy
+        })
+        .collect();
+    if removed_legacy {
+        let mut merged = default_free_node_sources();
+        for source in kept {
+            if !merged.iter().any(|candidate| candidate.url == source.url) {
+                merged.push(source);
+            }
+        }
+        return merged;
+    }
+    kept
 }
 
 /// Path of the persisted fallback-source list.
@@ -369,7 +428,7 @@ pub fn get_free_node_sources() -> Result<Vec<FreeNodeSource>, String> {
             document.schema_version
         ));
     }
-    normalize_sources(document.sources)
+    normalize_sources(migrate_legacy_sources(document.sources))
 }
 
 /// Persist the fallback source list atomically.
@@ -404,8 +463,8 @@ pub fn fetch_free_nodes(country_code: Option<String>) -> Result<Vec<FreeNode>, S
     let mut jobs = Vec::new();
     let user_agent = format!("NetRust/{}", env!("CARGO_PKG_VERSION"));
 
-    match v2nodes_key() {
-        Ok(key) => {
+    match v2nodes_home() {
+        Ok((key, active_countries)) => {
             if let Some((code, name)) = &country {
                 jobs.push(FeedJob {
                     source_name: String::from("V2Nodes"),
@@ -418,11 +477,11 @@ pub fn fetch_free_nodes(country_code: Option<String>) -> Result<Vec<FreeNode>, S
                     url: v2nodes_feed_url("all", &key),
                     forced: None,
                 });
-                for code in GLOBAL_COUNTRY_CODES {
+                for active in active_countries {
                     jobs.push(FeedJob {
                         source_name: String::from("V2Nodes"),
-                        url: v2nodes_feed_url(code, &key),
-                        forced: Some((code.to_ascii_uppercase(), free_node_country_name(code))),
+                        url: v2nodes_feed_url(&active.code.to_ascii_lowercase(), &key),
+                        forced: Some((active.code, active.name)),
                     });
                 }
             }
@@ -663,13 +722,14 @@ fn measure_tcp(address: &str, port: u16) -> Option<u32> {
     None
 }
 
-fn v2nodes_key() -> Result<String, String> {
-    let cache = V2NODES_KEY.get_or_init(|| Mutex::new(None));
+fn v2nodes_home() -> Result<(String, Vec<FreeNodeCountry>), String> {
+    let cache = V2NODES_HOME.get_or_init(|| Mutex::new(None));
     if let Ok(cache) = cache.lock()
-        && let Some((key, fetched_at)) = cache.as_ref()
-        && fetched_at.elapsed() < V2NODES_KEY_TTL
+        && let Some(home) = cache.as_ref()
+        && home.fetched_at.elapsed() < V2NODES_KEY_TTL
+        && let Some(key) = home.key.as_ref()
     {
-        return Ok(key.clone());
+        return Ok((key.clone(), home.countries.clone()));
     }
     let html = http::get_text(
         V2NODES_HOME,
@@ -679,12 +739,76 @@ fn v2nodes_key() -> Result<String, String> {
         4 * 1024 * 1024,
     )
     .map_err(|error| format!("V2Nodes homepage: {error}"))?;
-    let key = extract_v2nodes_key(&html)
-        .ok_or_else(|| String::from("V2Nodes homepage did not expose a subscription key"))?;
+    let countries = extract_active_countries(&html);
+    let key = extract_v2nodes_key(&html);
     if let Ok(mut cache) = cache.lock() {
-        *cache = Some((key.clone(), Instant::now()));
+        *cache = Some(V2NodesHome {
+            key: key.clone(),
+            countries: countries.clone(),
+            fetched_at: Instant::now(),
+        });
     }
-    Ok(key)
+    match key {
+        Some(key) => Ok((key, countries)),
+        None => Err(String::from(
+            "V2Nodes homepage did not expose a subscription key",
+        )),
+    }
+}
+
+/// Extract the country pills that the live homepage currently links to.
+fn extract_active_countries(html: &str) -> Vec<FreeNodeCountry> {
+    let mut seen = HashSet::new();
+    let mut countries = Vec::new();
+    for marker in ["/country/", "/countries/"] {
+        let mut offset = 0;
+        while let Some(found) = html[offset..].find(marker) {
+            let start = offset + found;
+            let tail = &html[start + marker.len()..];
+            let slug: String = tail
+                .chars()
+                .take_while(|character| character.is_ascii_alphanumeric() || *character == '-')
+                .collect();
+            if slug.len() == 2
+                && slug
+                    .chars()
+                    .all(|character| character.is_ascii_alphabetic())
+            {
+                let code = slug.to_ascii_uppercase();
+                if seen.insert(code.clone()) {
+                    let name = static_country_name(&code)
+                        .map(str::to_owned)
+                        .or_else(|| anchor_text(tail))
+                        .unwrap_or_else(|| code.clone());
+                    countries.push(FreeNodeCountry { code, name });
+                }
+            }
+            offset = start + marker.len();
+        }
+    }
+    countries
+}
+
+fn anchor_text(tail: &str) -> Option<String> {
+    let open = tail.find('>')?;
+    let rest = &tail[open + 1..];
+    let end = rest.find("</a>")?;
+    let text = clean_remark(&strip_html_tags(&rest[..end]));
+    if text.is_empty() { None } else { Some(text) }
+}
+
+fn strip_html_tags(text: &str) -> String {
+    let mut output = String::new();
+    let mut in_tag = false;
+    for character in text.chars() {
+        match character {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => output.push(character),
+            _ => {}
+        }
+    }
+    output
 }
 
 /// Extract the first dynamic subscription key from the homepage HTML.
@@ -1032,21 +1156,52 @@ mod tests {
     }
 
     #[test]
-    fn global_fetch_targets_many_country_feeds() {
-        assert!(GLOBAL_COUNTRY_CODES.len() >= 12);
-        assert!(GLOBAL_COUNTRY_CODES.contains(&"de"));
-        assert!(GLOBAL_COUNTRY_CODES.contains(&"us"));
+    fn parses_live_country_pills_from_homepage() {
+        let html = r#"<a class="btn" href="/country/al/">🇦🇱 Albania</a>
+            <a class="btn" href="/country/de/">🇩🇪 Germany</a>
+            <a class="btn" href="/countries/fr/">🇫🇷 France</a>"#;
+        let countries = extract_active_countries(html);
+        let codes: Vec<&str> = countries
+            .iter()
+            .map(|country| country.code.as_str())
+            .collect();
+        assert_eq!(codes, ["AL", "DE", "FR"]);
+        assert_eq!(countries[0].name, "Albania");
+        assert_eq!(countries[1].name, "Germany");
     }
 
     #[test]
-    fn default_sources_are_enabled_and_https() {
+    fn default_sources_are_enabled_https_and_not_legacy() {
         let sources = default_free_node_sources();
-        assert!(sources.len() >= 2);
+        assert_eq!(sources.len(), 2);
         assert!(sources.iter().all(|source| source.enabled));
         assert!(
             sources
                 .iter()
                 .all(|source| source.url.starts_with("https://"))
         );
+        assert!(
+            sources
+                .iter()
+                .all(|source| !LEGACY_SOURCE_URLS.contains(&source.url.as_str()))
+        );
+    }
+
+    #[test]
+    fn migrates_legacy_sources_without_dropping_custom_entries() {
+        let legacy = FreeNodeSource {
+            name: String::from("old"),
+            url: String::from(LEGACY_SOURCE_URLS[0]),
+            enabled: true,
+        };
+        let custom = FreeNodeSource {
+            name: String::from("custom"),
+            url: String::from("https://example.com/feed.txt"),
+            enabled: true,
+        };
+        let migrated = migrate_legacy_sources(vec![legacy.clone(), custom]);
+        assert_eq!(migrated.len(), 3);
+        assert!(migrated.iter().any(|source| source.name == "custom"));
+        assert_eq!(migrate_legacy_sources(vec![legacy]).len(), 2);
     }
 }

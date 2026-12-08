@@ -232,7 +232,7 @@ pub struct FreeNodeSourceInfo {
 /// One entry in the country selector.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FreeNodeCountryInfo {
-    /// ISO 3166-1 alpha-2 code, or `UN` for the global bucket.
+    /// ISO 3166-1 alpha-2 code.
     pub code: String,
     /// English country name.
     pub name: String,
@@ -251,7 +251,7 @@ pub fn telegram_channel_url() -> String {
     String::from(netrust_core::updater::TELEGRAM_CHANNEL_URL)
 }
 
-/// Countries offered by the Free Nodes selector, global bucket last.
+/// Live V2Nodes countries plus countries with cached nodes; hosts add `All`.
 #[uniffi::export]
 pub fn free_node_countries() -> Vec<FreeNodeCountryInfo> {
     netrust_core::free_nodes::free_node_countries()
@@ -264,6 +264,19 @@ pub fn free_node_countries() -> Vec<FreeNodeCountryInfo> {
 }
 
 /// Fetch the release manifest and compare it with the installed version.
+#[uniffi::export]
+pub fn check_for_update_silent(current_version: String) -> Option<UpdateCheck> {
+    netrust_core::updater::check_for_update_silent(&current_version).map(|check| UpdateCheck {
+        current_version: check.current_version,
+        latest_version: check.latest_version,
+        update_available: check.update_available,
+        mandatory: check.mandatory,
+        changelog: check.changelog,
+        download_url: check.download_url,
+        sha256: check.sha256,
+    })
+}
+
 #[uniffi::export]
 pub fn check_for_update(current_version: String) -> Result<UpdateCheck, FfiError> {
     netrust_core::updater::check_for_update(&current_version)

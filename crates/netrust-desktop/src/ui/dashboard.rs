@@ -1052,7 +1052,7 @@ mod tests {
             egui::CentralPanel::default()
                 .frame(Frame::NONE)
                 .show(ctx, |ui| {
-                    rail = crate::ui::nav_rail(ui, &mut state);
+                    rail = crate::ui::nav_rail(ui, &mut state, false);
                     show(ui, &mut state);
                     page = ui.min_rect();
                 });

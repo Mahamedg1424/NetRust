@@ -1,7 +1,9 @@
 package com.netrust.app.ui
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Build
@@ -86,18 +88,25 @@ fun NetRustApp(snapshot: VpnSnapshot, onToggle: () -> Unit, onConnectFreeNode: (
                 }
             },
         ) { innerPadding ->
-            Box(
+            Column(
                 Modifier
                     .fillMaxSize()
                     .padding(innerPadding),
             ) {
-                when (selectedTab) {
-                    0 -> HomeScreen(snapshot = snapshot, onToggle = onToggle)
-                    1 -> ProfilesScreen()
-                    2 -> FreeNodesScreen(active = snapshot.active, onConnect = onConnectFreeNode)
-                    3 -> RoutingScreen()
-                    4 -> LogsScreen()
-                    else -> SettingsScreen()
+                UpdateBanner()
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                ) {
+                    when (selectedTab) {
+                        0 -> HomeScreen(snapshot = snapshot, onToggle = onToggle)
+                        1 -> ProfilesScreen()
+                        2 -> FreeNodesScreen(active = snapshot.active, onConnect = onConnectFreeNode)
+                        3 -> RoutingScreen()
+                        4 -> LogsScreen()
+                        else -> SettingsScreen()
+                    }
                 }
             }
         }
