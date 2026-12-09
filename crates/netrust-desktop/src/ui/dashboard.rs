@@ -45,18 +45,22 @@ const AXIS_HEIGHT: f32 = 16.0;
 const STATUS_LABEL_WIDTH: f32 = 68.0;
 
 pub fn show(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
+    // One shared width budget for the whole page: the control strip and
+    // the LIVE TRAFFIC card both fill exactly this width, so their right
+    // edges always agree and never exceed the central panel.
+    let page_width = ui.available_width();
     if state.profiles.is_empty() {
-        onboarding_card(ui, state);
+        onboarding_card(ui, state, page_width);
     } else {
-        control_strip(ui, state, secondary);
+        control_strip(ui, state, secondary, page_width);
     }
     ui.add_space(STRIP_GAP);
-    analytics_card(ui, state);
+    analytics_card(ui, state, page_width);
 }
 
 /// First-run card shown instead of the control strip while no profile exists.
-fn onboarding_card(ui: &mut Ui, state: &mut AppState) {
-    fixed_card(ui, ONBOARDING_HEIGHT, |ui| {
+fn onboarding_card(ui: &mut Ui, state: &mut AppState, page_width: f32) {
+    fixed_card(ui, page_width, ONBOARDING_HEIGHT, |ui| {
         ui.spacing_mut().item_spacing.y = COLUMN_SPACING;
         field_label(ui, "GET STARTED");
         ui.add_space(2.0);
@@ -95,20 +99,20 @@ fn onboarding_card(ui: &mut Ui, state: &mut AppState) {
     });
 }
 
-/// Wrap `add` in a card whose total outer height is exactly `height`,
-/// including the shared inner padding.
-fn fixed_card<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+/// Wrap `add` in a card whose total outer size is exactly
+/// `outer_width` × `height`, including the shared inner padding. The
+/// inner width budget is derived from the shared page width captured in
+/// `show`, so sibling cards align on both edges.
+fn fixed_card<R>(ui: &mut Ui, outer_width: f32, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let inner_width = (outer_width - 2.0 * f32::from(CARD_PADDING)).max(0.0);
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(CARD_RADIUS))
         .inner_margin(Margin::same(CARD_PADDING))
         .show(ui, |ui| {
-            // Fill the panel width but never exceed it: a wide child (for
-            // example a long profile name in a selector) must ellipsize
-            // inside its column instead of widening the whole card.
-            ui.set_min_width(ui.available_width());
-            ui.set_max_width(ui.available_width());
+            ui.set_min_width(inner_width);
+            ui.set_max_width(inner_width);
             ui.set_min_height(height - 2.0 * f32::from(CARD_PADDING));
             ui.set_max_height(height - 2.0 * f32::from(CARD_PADDING));
             add(ui)
@@ -116,7 +120,12 @@ fn fixed_card<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R 
         .inner
 }
 
-fn control_strip(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
+fn control_strip(
+    ui: &mut Ui,
+    state: &mut AppState,
+    secondary: &mut SecondaryProxyUi,
+    page_width: f32,
+) {
     let summary = selected_profile_summary(ui, state);
     // The LAN badge is one extra compact row under the routing summary.
     let mut height = STRIP_HEIGHT;
@@ -126,11 +135,46 @@ fn control_strip(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryPro
     if state.secondary_proxy_active {
         height += 24.0;
     }
-    fixed_card(ui, height, |ui| {
-        ui.columns(3, |columns| {
-            endpoint_column(&mut columns[0], state, &summary);
-            session_column(&mut columns[1], state, &summary);
-            routing_column(&mut columns[2], state, secondary);
+    fixed_card(ui, page_width, height, |ui| {
+        // Explicit column budget: ENDPOINT 31%, SESSION 26%, ROUTING 43%
+        // of the inner width (after the two 8 px column gaps), each in a
+        // hard-capped allocation so no column can push its neighbour —
+        // or the card's right edge — off-screen.
+        const COLUMN_GAP: f32 = 8.0;
+        let card_horizontal_padding = 2.0 * f32::from(CARD_PADDING);
+        let inner_width = (page_width - card_horizontal_padding).max(620.0);
+        let usable = inner_width - 2.0 * COLUMN_GAP;
+        let col1_w = usable * 0.31;
+        let col2_w = usable * 0.26;
+        let col3_w = usable - col1_w - col2_w;
+        let column_height = ui.available_height();
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(col1_w, column_height),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_max_width(col1_w);
+                    endpoint_column(ui, state, &summary, col1_w);
+                },
+            );
+            ui.add_space(COLUMN_GAP);
+            ui.allocate_ui_with_layout(
+                vec2(col2_w, column_height),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_max_width(col2_w);
+                    session_column(ui, state, &summary);
+                },
+            );
+            ui.add_space(COLUMN_GAP);
+            ui.allocate_ui_with_layout(
+                vec2(col3_w, column_height),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_max_width(col3_w);
+                    routing_column(ui, state, secondary, col3_w);
+                },
+            );
         });
     });
 }
@@ -139,23 +183,50 @@ fn control_strip(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryPro
 // Row 1, column 1: endpoint selection
 // ---------------------------------------------------------------------------
 
-fn endpoint_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache) {
+/// Shorten a selector label to fit `combo_w` pixels: egui's
+/// `ComboBox::width` is only a minimum and its button still grows with
+/// long text, so the displayed string itself is ellipsized (full name
+/// stays available in the popup list). ~6.5 px per char at selector
+/// font size, minus button padding and the dropdown arrow.
+fn ellipsize_label(text: &str, combo_w: f32) -> String {
+    let max_chars = (((combo_w - 34.0) / 6.5) as usize).max(10);
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let head: String = text.chars().take(keep).collect();
+    format!("{head}…")
+}
+
+fn endpoint_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache, col_w: f32) {
     ui.spacing_mut().item_spacing.y = COLUMN_SPACING;
     field_label(ui, "ENDPOINT");
 
     match summary.profile.as_ref() {
         Some(profile) => {
             let mut next_id = state.selected_profile_id;
-            egui::ComboBox::from_id_salt("home_profile")
-                .selected_text(profile.title.as_str())
-                .width((ui.available_width() - 4.0).max(120.0))
-                .truncate()
-                .show_ui(ui, |ui| {
-                    for candidate in &state.profiles {
-                        let label = format!("{}  ({})", candidate.name, candidate.protocol.label());
-                        ui.selectable_value(&mut next_id, Some(candidate.id), label);
-                    }
-                });
+            // Hard clamp: fixed-width container capped at the column, and
+            // the label itself ellipsized to fit it.
+            let combo_w = (col_w - 4.0).max(95.0);
+            let combo_label = ellipsize_label(profile.title.as_str(), combo_w);
+            ui.allocate_ui_with_layout(
+                vec2(combo_w, 32.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_max_width(combo_w);
+                    egui::ComboBox::from_id_salt("home_profile")
+                        .selected_text(combo_label.as_str())
+                        .width(combo_w)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for candidate in &state.profiles {
+                                let label =
+                                    format!("{}  ({})", candidate.name, candidate.protocol.label());
+                                ui.selectable_value(&mut next_id, Some(candidate.id), label);
+                            }
+                        });
+                },
+            );
             if let Some(next_id) = next_id
                 && Some(next_id) != state.selected_profile_id
             {
@@ -405,7 +476,7 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
 // Row 1, column 3: routing mode
 // ---------------------------------------------------------------------------
 
-fn routing_column(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
+fn routing_column(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi, col_w: f32) {
     ui.spacing_mut().item_spacing.y = COLUMN_SPACING;
     field_label(ui, "ROUTING MODE");
     let mut next_mode = state.mode;
@@ -514,7 +585,7 @@ fn routing_column(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryPr
         }
     }
 
-    second_proxy_block(ui, state, secondary);
+    second_proxy_block(ui, state, secondary, col_w);
 
     if state.lan_sharing_active() {
         let addresses = detected_lan_addresses(ui);
@@ -547,13 +618,17 @@ fn routing_column(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryPr
 /// selector plus Start/Stop for the independent listener, mirroring the
 /// Routing page card. Changing the profile while the listener is active
 /// hot-restarts it on the new exit.
-fn second_proxy_block(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
+fn second_proxy_block(
+    ui: &mut Ui,
+    state: &mut AppState,
+    secondary: &mut SecondaryProxyUi,
+    col_w: f32,
+) {
     let active = secondary.status().active;
     let busy = secondary.is_busy();
-    // Column width captured before any row layout: the selector below is
-    // budgeted from this so long profile names ellipsize inside the box
-    // and can never widen the routing column or the control strip.
-    let col_width = ui.available_width();
+    // The selector below is budgeted from the explicit column width so
+    // long profile names ellipsize inside the box and can never widen
+    // the routing column or the control strip.
     const TOGGLE_WIDTH: f32 = 54.0;
     ui.add_space(2.0);
     ui.horizontal(|ui| {
@@ -580,28 +655,39 @@ fn second_proxy_block(ui: &mut Ui, state: &mut AppState, secondary: &mut Seconda
             .map(|profile| profile.name.clone())
             .unwrap_or_else(|| String::from("No profiles"));
         // Combo + item spacing + Start/Stop toggle (+ spinner while busy)
-        // must fit the column exactly; the 110 px floor is well under the
-        // narrowest column at the minimum window size.
+        // must fit the column exactly; the 95 px floor is well under the
+        // narrowest routing column at the minimum window size.
         let spacing = ui.spacing().item_spacing.x;
         let spinner_reserve = if busy { 26.0 } else { 0.0 };
-        let combo_width = (col_width - TOGGLE_WIDTH - spacing - spinner_reserve).max(110.0);
+        let combo_w = (col_w - TOGGLE_WIDTH - spacing - spinner_reserve).max(95.0);
+        let combo_label = ellipsize_label(&label, combo_w);
         let mut next = selected.clone();
-        egui::ComboBox::from_id_salt("home_secondary_profile")
-            .width(combo_width)
-            .selected_text(label)
-            .truncate()
-            .show_ui(ui, |ui| {
-                for profile in &state.profiles {
-                    let id = profile.id.to_string();
-                    let text = format!("{}  ({})", profile.name, profile.protocol.label());
-                    if ui
-                        .selectable_label(next.as_deref() == Some(id.as_str()), text)
-                        .clicked()
-                    {
-                        next = Some(id);
-                    }
-                }
-            });
+        // Hard clamp: egui's ComboBox::width is only a minimum, so the
+        // selector sits in a fixed-width, max-width-capped container and
+        // its label is ellipsized to fit — it can never widen col_w.
+        ui.allocate_ui_with_layout(
+            vec2(combo_w, 28.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.set_max_width(combo_w);
+                egui::ComboBox::from_id_salt("home_secondary_profile")
+                    .width(combo_w)
+                    .selected_text(combo_label.as_str())
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for profile in &state.profiles {
+                            let id = profile.id.to_string();
+                            let text = format!("{}  ({})", profile.name, profile.protocol.label());
+                            if ui
+                                .selectable_label(next.as_deref() == Some(id.as_str()), text)
+                                .clicked()
+                            {
+                                next = Some(id);
+                            }
+                        }
+                    });
+            },
+        );
         if next.is_some() && next != selected {
             restart_with = next;
         }
@@ -729,15 +815,21 @@ fn mode_button(ui: &mut Ui, width: f32, label: String, selected: bool) -> Respon
 // Row 2: analytics
 // ---------------------------------------------------------------------------
 
-fn analytics_card(ui: &mut Ui, state: &mut AppState) {
+fn analytics_card(ui: &mut Ui, state: &mut AppState, page_width: f32) {
     let height = (ui.available_height() - 4.0).max(200.0);
+    // Same outer width budget as the control strip (captured in `show`):
+    // header pill/legend right-align inside it and the sparkline allocates
+    // exactly the remaining inner width, so the `now` axis label at the
+    // plot's right edge stays inside the card at minimum window size.
+    let inner_width = (page_width - 2.0 * f32::from(CARD_PADDING)).max(0.0);
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(CARD_RADIUS))
         .inner_margin(Margin::same(CARD_PADDING))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            ui.set_min_width(inner_width);
+            ui.set_max_width(inner_width);
             let inner = (height - 2.0 * f32::from(CARD_PADDING)).max(160.0);
             ui.set_min_height(inner);
             let labels = traffic_labels(ui, state);
