@@ -24,11 +24,11 @@ use crate::ui::{
     protocol_color, tun_driver_label, tun_privilege_hint, tun_privilege_label,
 };
 
-/// Fixed height of the top control strip. 196 px keeps the three columns
-/// inside the card with the session orb at 64 px and 3 px row spacing,
-/// including the always-visible 2nd-proxy block in the routing column
-/// (an active secondary listener adds its 24 px copy row on top).
-const STRIP_HEIGHT: f32 = 196.0;
+/// Fixed height of the top control strip: ~188 px standby, keeping the
+/// three columns inside the card with the session orb at 64 px and 3 px
+/// row spacing (an active secondary listener adds its 24 px copy row,
+/// for ~212 px total).
+const STRIP_HEIGHT: f32 = 188.0;
 /// Height of the first-run card, which has no routing column to fill.
 const ONBOARDING_HEIGHT: f32 = 148.0;
 const STRIP_GAP: f32 = 12.0;
@@ -47,20 +47,20 @@ const STATUS_LABEL_WIDTH: f32 = 68.0;
 pub fn show(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
     // One shared width budget for the whole page: the control strip and
     // the LIVE TRAFFIC card both fill exactly this width, so their right
-    // edges always agree and never exceed the central panel.
-    let page_width = ui.available_width();
+    // edges align flush and never exceed the central panel.
+    let card_outer_w = ui.available_width();
     if state.profiles.is_empty() {
-        onboarding_card(ui, state, page_width);
+        onboarding_card(ui, state, card_outer_w);
     } else {
-        control_strip(ui, state, secondary, page_width);
+        control_strip(ui, state, secondary, card_outer_w);
     }
     ui.add_space(STRIP_GAP);
-    analytics_card(ui, state, page_width);
+    analytics_card(ui, state, card_outer_w);
 }
 
 /// First-run card shown instead of the control strip while no profile exists.
-fn onboarding_card(ui: &mut Ui, state: &mut AppState, page_width: f32) {
-    fixed_card(ui, page_width, ONBOARDING_HEIGHT, |ui| {
+fn onboarding_card(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) {
+    fixed_card(ui, card_outer_w, ONBOARDING_HEIGHT, |ui| {
         ui.spacing_mut().item_spacing.y = COLUMN_SPACING;
         field_label(ui, "GET STARTED");
         ui.add_space(2.0);
@@ -100,19 +100,19 @@ fn onboarding_card(ui: &mut Ui, state: &mut AppState, page_width: f32) {
 }
 
 /// Wrap `add` in a card whose total outer size is exactly
-/// `outer_width` × `height`, including the shared inner padding. The
-/// inner width budget is derived from the shared page width captured in
-/// `show`, so sibling cards align on both edges.
-fn fixed_card<R>(ui: &mut Ui, outer_width: f32, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let inner_width = (outer_width - 2.0 * f32::from(CARD_PADDING)).max(0.0);
+/// `card_outer_w` × `height`, including the shared inner padding. Both
+/// Home cards derive their inner budget from the same captured outer
+/// width, so neither can render wider or narrower than the other.
+fn fixed_card<R>(ui: &mut Ui, card_outer_w: f32, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let inner_w = (card_outer_w - 2.0 * f32::from(CARD_PADDING)).max(580.0);
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(CARD_RADIUS))
         .inner_margin(Margin::same(CARD_PADDING))
         .show(ui, |ui| {
-            ui.set_min_width(inner_width);
-            ui.set_max_width(inner_width);
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
             ui.set_min_height(height - 2.0 * f32::from(CARD_PADDING));
             ui.set_max_height(height - 2.0 * f32::from(CARD_PADDING));
             add(ui)
@@ -124,7 +124,7 @@ fn control_strip(
     ui: &mut Ui,
     state: &mut AppState,
     secondary: &mut SecondaryProxyUi,
-    page_width: f32,
+    card_outer_w: f32,
 ) {
     let summary = selected_profile_summary(ui, state);
     // The LAN badge is one extra compact row under the routing summary.
@@ -135,18 +135,17 @@ fn control_strip(
     if state.secondary_proxy_active {
         height += 24.0;
     }
-    fixed_card(ui, page_width, height, |ui| {
-        // Explicit column budget: ENDPOINT 31%, SESSION 26%, ROUTING 43%
-        // of the inner width (after the two 8 px column gaps), each in a
-        // hard-capped allocation so no column can push its neighbour —
-        // or the card's right edge — off-screen.
-        const COLUMN_GAP: f32 = 8.0;
-        let card_horizontal_padding = 2.0 * f32::from(CARD_PADDING);
-        let inner_width = (page_width - card_horizontal_padding).max(620.0);
-        let usable = inner_width - 2.0 * COLUMN_GAP;
-        let col1_w = usable * 0.31;
-        let col2_w = usable * 0.26;
-        let col3_w = usable - col1_w - col2_w;
+    fixed_card(ui, card_outer_w, height, |ui| {
+        // Explicit column budget summing exactly to the card inner width:
+        // ENDPOINT 31%, SESSION 25%, ROUTING takes the remainder, each in
+        // a hard-capped allocation so the strip's right border aligns
+        // flush with the LIVE TRAFFIC card below.
+        let inner_w = (card_outer_w - 2.0 * f32::from(CARD_PADDING)).max(580.0);
+        let col_gap = 10.0;
+        let usable_w = inner_w - 2.0 * col_gap;
+        let col1_w = (usable_w * 0.31).floor();
+        let col2_w = (usable_w * 0.25).floor();
+        let col3_w = (usable_w - col1_w - col2_w).max(180.0);
         let column_height = ui.available_height();
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
@@ -157,16 +156,16 @@ fn control_strip(
                     endpoint_column(ui, state, &summary, col1_w);
                 },
             );
-            ui.add_space(COLUMN_GAP);
+            ui.add_space(col_gap);
             ui.allocate_ui_with_layout(
                 vec2(col2_w, column_height),
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_max_width(col2_w);
-                    session_column(ui, state, &summary);
+                    session_column(ui, state, &summary, column_height);
                 },
             );
-            ui.add_space(COLUMN_GAP);
+            ui.add_space(col_gap);
             ui.allocate_ui_with_layout(
                 vec2(col3_w, column_height),
                 Layout::top_down(Align::Min),
@@ -239,7 +238,7 @@ fn endpoint_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache
                     );
                 }
             }
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 compact_badge(
                     ui,
@@ -253,7 +252,7 @@ fn endpoint_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache
                     security_color(profile.security),
                 );
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
 
             // Ping state is read before any mutation so the button can borrow
             // the state mutably afterwards.
@@ -303,6 +302,60 @@ fn endpoint_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache
                     ui.spinner();
                 }
             });
+            ui.add_space(4.0);
+            // Compact info block filling the column remainder at the same
+            // visual density as the routing summary: selected endpoint,
+            // plus the local gateway with one-click copy.
+            let gateway = format!("127.0.0.1:{}", state.settings.listener_port());
+            let mut copy_gateway = false;
+            Frame::new()
+                .fill(CARD_ALT)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_max_width((col_w - 16.0).max(120.0));
+                    ui.horizontal(|ui| {
+                        field_label(ui, "ENDPOINT");
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(profile.endpoint.as_str())
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(TEXT),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(profile.endpoint.as_str());
+                    });
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        field_label(ui, "LOCAL GATEWAY");
+                        ui.add_space(6.0);
+                        let response = ui.add(
+                            egui::Button::new(
+                                RichText::new(gateway.as_str())
+                                    .size(10.5)
+                                    .monospace()
+                                    .color(MUTED),
+                            )
+                            .frame(false)
+                            .sense(Sense::click()),
+                        );
+                        if response
+                            .on_hover_text("Click to copy the local gateway address")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            copy_gateway = true;
+                        }
+                    });
+                });
+            if copy_gateway {
+                ui.ctx().copy_text(gateway);
+                state.notify(ToastKind::Success, "Local gateway address copied");
+            }
         }
         None => {
             ui.label(
@@ -325,9 +378,15 @@ fn endpoint_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache
 // Row 1, column 2: session action
 // ---------------------------------------------------------------------------
 
-fn session_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache) {
+fn session_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache, col_h: f32) {
     ui.spacing_mut().item_spacing.y = COLUMN_SPACING;
     field_label(ui, "SESSION");
+    // Vertically center the orb/readout/subtitle block in the column:
+    // symmetric padding derived from the remaining column height so it
+    // sits cleanly between the taller side columns (no dead zone below).
+    let content_h = 13.0 + ORB_SIZE + 2.0 + 14.0 + 2.0 + 14.0;
+    let top_pad = ((col_h - 13.0 - content_h) / 2.0).max(0.0);
+    ui.add_space(top_pad);
     ui.vertical_centered(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
         if connect_orb(ui, state.status).clicked() {
@@ -815,13 +874,13 @@ fn mode_button(ui: &mut Ui, width: f32, label: String, selected: bool) -> Respon
 // Row 2: analytics
 // ---------------------------------------------------------------------------
 
-fn analytics_card(ui: &mut Ui, state: &mut AppState, page_width: f32) {
+fn analytics_card(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) {
     let height = (ui.available_height() - 4.0).max(200.0);
     // Same outer width budget as the control strip (captured in `show`):
     // header pill/legend right-align inside it and the sparkline allocates
     // exactly the remaining inner width, so the `now` axis label at the
     // plot's right edge stays inside the card at minimum window size.
-    let inner_width = (page_width - 2.0 * f32::from(CARD_PADDING)).max(0.0);
+    let inner_width = (card_outer_w - 2.0 * f32::from(CARD_PADDING)).max(580.0);
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(1.0, BORDER))
