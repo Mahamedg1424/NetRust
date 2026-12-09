@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that merges V2Nodes subscriptions and OpenKeys HTML crawls and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.40.1 release adds a full task/socket and memory lifecycle audit, Android session uptime on Home and Server Details, and a notification speed/teardown path that shares the service StateFlow; the 0.40.0-era selector and Secondary Proxy Outbound work adds the V2Nodes/OpenKeys/All Sources selector with per-source caches and hard deadlines, and the independent Secondary Proxy Outbound listener with a parallel-exit TUN bypass and app launcher; the 0.39.0 release adds the enabled OpenKeys multi-page crawler with source badges and toggles on both hosts and accepts non-standard VLESS ids; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
-| Spec version | 0.27 |
-| Application version | 0.40.1 |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that merges V2Nodes subscriptions and OpenKeys HTML crawls and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.40.2 release adds a lock-free native tunnel stop that signals the engine/TUN/event pump before any join, a 1.5-second Android JNI bound with a 2.5-second repository Disconnecting watchdog, and unconditional duplicate-stop state reset; the 0.40.1 release added a full task/socket and memory lifecycle audit, Android session uptime on Home and Server Details, and a notification speed/teardown path that shares the service StateFlow; the 0.40.0-era selector and Secondary Proxy Outbound work adds the V2Nodes/OpenKeys/All Sources selector with per-source caches and hard deadlines, and the independent Secondary Proxy Outbound listener with a parallel-exit TUN bypass and app launcher; the 0.39.0 release adds the enabled OpenKeys multi-page crawler with source badges and toggles on both hosts and accepts non-standard VLESS ids; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
+| Spec version | 0.28 |
+| Application version | 0.40.2 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -485,23 +485,27 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   once per second while Connected and shows `server · ↓ rate · ↑ rate · HH:MM:SS`. Its
   Disconnect/Cancel action is an explicit `PendingIntent.getService` with request code
   `1001` and `FLAG_UPDATE_CURRENT or FLAG_IMMUTABLE`. `ACTION_STOP` runs one at-most-once
-  `stopVpnAndService()`: it bumps the generation, sets `disconnecting`, cancels the meter
-  before `stopForeground(STOP_FOREGROUND_REMOVE)`, cancels `NOTIFICATION_ID`, closes and
-  nulls any Kotlin-owned `tunInterface` in `try/catch`, then runs the bounded native
-  `engine.stopVpn()` on `Dispatchers.IO` with `withTimeoutOrNull(3000)` while the main
-  thread is never blocked. Final teardown resets `NetRustState`, drops profile/routing JSON,
-  and calls `stopSelf()`. Speed ticks guard on `Connected && isRunning && !stopping`, so an
-  in-flight tick cannot re-post a removed notification. `onRevoke` reuses the same path.
-  `onDestroy` closes the descriptor, removes the shade entry, detaches the weak callback,
-  and starts the idempotent native stop on a short detached thread so ActivityManager never
-  waits on a wedged socket.
-  It also handles `ACTION_SYNC_LAN`: when the persisted LAN share switch, port, or
-  credentials differ from the live session it stops the old engine and rebuilds the session so
-  the mixed listener rebinds between `127.0.0.1` and `0.0.0.0:<lan_port>` without a manual
-  disconnect. Every start, stop, restart, LAN rebind, and reconnect transition is serialized
-  through one `vpnMutex`; a restart always awaits `engine.stopVpn()`,
-  `tunInterface?.close()`, and a 250 ms socket-release settle before calling
-  `Builder.establish()` and `engine.startVpnWithLan(...)`. A 15 s startup watchdog moves
+  `stopVpnAndService()`: it bumps the generation, publishes `disconnecting`, cancels the
+  meter, removes the foreground notification, and closes/nulls any Kotlin-owned
+  `tunInterface` in `try/catch` before any native work. `engine.stopVpn()` then runs on a
+  dedicated thread and is raced against `withTimeoutOrNull(1500)`; timeout can now actually
+  resume the teardown coroutine because the blocking JNI call is not inline. The `finally`
+  block unconditionally (for the owning generation) resets `NetRustState`, drops
+  profile/routing JSON, and calls `stopSelf()`. A duplicate stop while `stopInProgress` is
+  true still executes `finishStop()`, so the UI cannot remain on Disconnecting. Speed ticks
+  guard on `Connected && isRunning && !stopping`, so an in-flight tick cannot re-post a
+  removed notification. `onRevoke` reuses the same path. The repository also arms a
+  2.5-second watchdog from every Compose/tile stop: if the service dies, the intent is
+  dropped, or the flow is still Disconnecting, it clears the notification, resets the
+  shared flow and session timers, and refreshes the tile. `onDestroy` closes the descriptor,
+  removes the shade entry, detaches the weak callback, and starts the idempotent native
+  stop on a short detached thread so ActivityManager never waits on a wedged socket.
+  `ACTION_SYNC_LAN` still rebuilds a live session when the persisted LAN share switch, port,
+  or credentials differ, so the mixed listener rebinds between `127.0.0.1` and
+  `0.0.0.0:<lan_port>` without a manual disconnect. Start/stop/restart/LAN transitions are
+  serialized through `vpnMutex` and `engineMutex`; a replacement session still closes the old
+  `tunInterface` and waits the 250 ms socket-release settle before `Builder.establish()` and
+  `engine.startVpnWithLan(...)`. A 15 s startup watchdog moves
   the UI to `Disconnected` and logs the exact bind/proxy error instead of leaving it stuck on
   `Connecting`. `MainActivity` requests VPN consent, notification permission, and the
   start/stop intents. The service applies `SettingsStore` (DNS pair, MTU, bypass apps,
@@ -545,7 +549,7 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `v` + `BuildConfig.VERSION_NAME`, the `@net_rust` Telegram link (opened through
   an `ACTION_VIEW` intent), and the APK actions. Directly below **Check for Updates**, a
   successful check paints a green banner (`#163828` background, `#4ADE80` border/text)
-  reading `You are on the latest version (v0.40.1)`, or an amber banner (`#3A2E12`,
+  reading `You are on the latest version (v0.40.2)`, or an amber banner (`#3A2E12`,
   `#FACC15`) reading `Update available: v<new_version> — Please update to the latest
   release` with the changelog and **Update Now**; a failed check paints a red/amber error card
   with the reason. The card never renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
@@ -622,8 +626,8 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.40.1` (Android `versionCode = 4001`,
-`versionName = "0.40.1"`, with `buildConfig = true`) and expose only the project name
+Both applications report version `0.40.2` (Android `versionCode = 4002`,
+`versionName = "0.40.2"`, with `buildConfig = true`) and expose only the project name
 `NetRust`, that version, and the official Telegram channel
 `https://t.me/net_rust`. No repository URL is rendered in the desktop or
 Android UI, update dialog, error text, or user-visible log. The channel
@@ -1141,17 +1145,17 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
-  7. **About & Updates:** the project name `NetRust`, `Version v0.40.1` from
+  7. **About & Updates:** the project name `NetRust`, `Version v0.40.2` from
      `env!("CARGO_PKG_VERSION")`, the Telegram link `https://t.me/net_rust`, update status, release
      notes, download progress, and `Check for Updates` / `Update Now` /
      `Restart & Install` actions. A successful check paints a green
-     `You are on the latest version (v0.40.1)` banner; a newer release paints an amber
+     `You are on the latest version (v0.40.2)` banner; a newer release paints an amber
      `Update available: v<version> — Please update to the latest release` banner with the
      changelog and `Update Now`; a failed check paints a red error card with the reason.
      No GitHub or repository URL is rendered anywhere in this card.
 - The sidebar lists eight pages in this order: Home, Profiles, Free Nodes, Routing, Tools, Logs, Settings,
   Info. **Info** sits directly below Settings with the info glyph and renders the project name
-  `NetRust`, `v0.40.1` from `env!("CARGO_PKG_VERSION")`, the
+  `NetRust`, `v0.40.2` from `env!("CARGO_PKG_VERSION")`, the
   `https://t.me/net_rust` Telegram link, and the same green/yellow/red update banners and
   `Check for Updates` / `Update Now` / `Restart & Install` controls as the Settings card.
   No GitHub or repository URL appears on this page or anywhere in the UI.
@@ -2025,7 +2029,7 @@ package installer.
   `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`. The path is persisted in
   `settings.json`; no profile credential enters the child process arguments.
 
-### 7.13 Lifecycle, task, and memory budget (0.40.1 audit)
+### 7.13 Lifecycle, task, and memory budget (0.40.2 audit)
 
 - **Engine ownership.** Every engine route is an `ActiveRoute` holding the proxy
   `JoinHandle`, shutdown watch, TUN session, and DNS cache. `ActiveRoute::stop`
@@ -2042,8 +2046,12 @@ package installer.
   sudo worker is killed as a process group if it misses the startup or teardown
   deadline. The FFI bridges both the VpnService descriptor and the Shizuku test
   descriptor in RAII owners, caps TUN teardown at 900 ms, rejects overlapping
-  starts with `starting`, publishes `stop_requested` before waiting, and never
-  joins a dialing startup from `stop_vpn`.
+  starts with `starting`, and publishes `stop_requested` before any lock. `stop_vpn`
+  signals the engine stop watch, pump flag, and TUN oneshot, resets the host-visible
+  counters/state, and returns before the blocking session join. The removed
+  `Session` and hotspot runtime then run their bounded teardown on the detached
+  `netrust-stop-vpn` worker. Android races the JNI call on its own thread with
+  `withTimeoutOrNull(1500)` and runs `finishStop()` from `finally`.
 - **Secondary listener.** `secondary_proxy` owns its current-thread runtime,
   shutdown watch, traffic counters, TUN bypass lease, and join handle. A start
   hot-switches only after the old listener thread and route are released; the
@@ -2055,6 +2063,12 @@ package installer.
   rows, 128 cached country/source lists per built-in source, 512 UI source
   lists, and 20,000 desktop latency rows; bulk-test error details stop at 200.
   Every hard-refresh path clears the node, source, and homepage caches.
+- **Disconnecting escape hatch.** The Android repository arms a 2.5 s watchdog
+  whenever Compose or the Quick Settings tile starts a stop. If the service was
+  killed, the stop intent was dropped, or the shared state is still
+  `disconnecting`, it removes the notification, clears `isRunning`, resets the
+  session timers/rates, and refreshes the tile. A duplicate `ACTION_STOP` while
+  `stopInProgress` is true calls `finishStop()` instead of returning silently.
 - **UI repaint budget.** Idle desktop frames schedule no repaint unless a
   connected tunnel, a running operation, a toast/update deadline, a hidden
   window trim, or a retry timer needs one. Android's meter and notification
@@ -2195,7 +2209,7 @@ cargo test -p netrust-ffi
 
 The binary is `target/debug/netrust` or `target/release/netrust` (`netrust.exe` under the target
 triple directory on Windows). Windows release packaging copies
-`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.40.1-windows-x86_64/`
+`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.40.2-windows-x86_64/`
 next to `wintun.dll` and `SPEC.md`, then zips that directory.
 
 ### 11.3 CI gates

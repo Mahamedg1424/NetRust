@@ -7,10 +7,18 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import com.netrust.app.NetRustTileService
+import com.netrust.app.NetRustVpnService
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import rikka.shizuku.Shizuku
@@ -24,6 +32,9 @@ import java.util.Locale
 
 /** Hard cap for the in-memory engine log; the oldest lines are evicted first. */
 private const val MAX_LOG_LINES = 500
+
+/** Hard upper bound for a UI-visible Disconnecting transition. */
+private const val DISCONNECT_WATCHDOG_MS = 2_500L
 
 /** Group shown for profiles that are not assigned to a named group. */
 const val DEFAULT_PROFILE_GROUP = "Default"
@@ -93,6 +104,9 @@ object NetRustState {
     @Volatile
     private var minimumLogRank = 0
 
+    private val disconnectScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var disconnectWatchdog: Job? = null
+
     /** Apply the Settings tab's minimum level to the in-memory log stream. */
     fun setLogLevel(level: String) {
         minimumLogRank = logRank(level)
@@ -106,6 +120,7 @@ object NetRustState {
      * error snapshots never show a stale speed.
      */
     fun stats(bytesUp: ULong, bytesDown: ULong, state: String) {
+        if (state != "disconnecting") clearDisconnectWatchdog()
         _snapshot.update { previous ->
             val connected = state == "connected"
             VpnSnapshot(
@@ -163,9 +178,35 @@ object NetRustState {
         _hotspot.value = HotspotBridgeState(active = active, detail = detail)
     }
 
+    /**
+     * Arm the repository-level 2.5 s escape hatch for a Disconnecting UI.
+     *
+     * The service normally resets the flow itself. If Android killed the
+     * service, the stop intent was dropped, or a native teardown is wedged,
+     * this clears the notification and forces the shared state to Disconnected
+     * so the Compose power control can never stay stuck.
+     */
+    fun armDisconnectWatchdog(context: Context) {
+        val app = context.applicationContext
+        disconnectWatchdog?.cancel()
+        disconnectWatchdog = disconnectScope.launch {
+            delay(DISCONNECT_WATCHDOG_MS)
+            if (_snapshot.value.state == "disconnected") return@launch
+            runCatching { NetRustVpnService.forceStopped(app) }
+            reset()
+            runCatching { NetRustTileService.requestTileRefresh(app) }
+        }
+    }
+
+    fun clearDisconnectWatchdog() {
+        disconnectWatchdog?.cancel()
+        disconnectWatchdog = null
+    }
+
     fun reset() {
         _snapshot.value = VpnSnapshot()
         _hotspot.value = HotspotBridgeState()
+        clearDisconnectWatchdog()
     }
 }
 

@@ -42,13 +42,12 @@ class NetRustTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val snapshot = NetRustState.snapshot.value
-        if (snapshot.state == "disconnecting") {
-            scheduleTileRefresh()
-            return
-        }
-        // Stop whenever the tunnel may be up or still being built, matching the
-        // in-app power button.
+        // Stop whenever the tunnel may be up or still being built, including a
+        // repeated tap while Disconnecting; the service's duplicate-stop path
+        // force-finishes the state reset.
         if (snapshot.active || NetRustVpnService.isRunning) {
+            NetRustState.stats(0uL, 0uL, "disconnecting")
+            NetRustState.armDisconnectWatchdog(this)
             startService(NetRustVpnService.stopIntent(this))
             scheduleTileRefresh()
             return

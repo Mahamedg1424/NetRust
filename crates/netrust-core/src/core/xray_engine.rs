@@ -614,6 +614,24 @@ impl EngineHandle {
         self.events.try_recv().ok()
     }
 
+    /// Clone the engine stop watch so a host can cancel a dialing handshake
+    /// without waiting for its event pump to observe `pump_stop`.
+    pub fn stop_watch(&self) -> tokio::sync::watch::Sender<bool> {
+        self.stop.clone()
+    }
+
+    /// Publish shutdown without joining the engine thread.
+    ///
+    /// The watch wakes `run_engine` even when the bounded command queue is full;
+    /// the disconnect command is best-effort. Hosts use this from a
+    /// latency-sensitive stop path, then let the event pump perform the join.
+    pub fn signal_stop(&self) {
+        let _ = self.stop.send(true);
+        if let Some(commands) = self.commands.as_ref() {
+            let _ = commands.try_send(EngineCommand::Disconnect);
+        }
+    }
+
     /// Stop the engine and wait for its route/TUN cleanup before process exit.
     ///
     /// Closing the command sender is the engine's shutdown signal. The engine
@@ -626,11 +644,8 @@ impl EngineHandle {
         self.dns_cache.clear();
         // The watch flag wakes the engine even when the bounded command
         // queue is full, so exit cannot be delayed by queued connects.
-        let _ = self.stop.send(true);
-        if let Some(commands) = self.commands.take() {
-            let _ = commands.try_send(EngineCommand::Disconnect);
-            drop(commands);
-        }
+        self.signal_stop();
+        self.commands.take();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

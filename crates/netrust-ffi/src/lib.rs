@@ -31,7 +31,7 @@ use netrust_core::models::{
 };
 use netrust_core::parser;
 use tokio::runtime::Runtime;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle as TaskJoinHandle;
 
 uniffi::setup_scaffolding!();
@@ -395,6 +395,9 @@ type TunDescriptor = i32;
 
 struct Session {
     pump_stop: Arc<AtomicBool>,
+    /// Cloned from the engine before its event pump takes ownership. Sending
+    /// here wakes `run_engine` without waiting for the 80 ms pump poll.
+    engine_stop: Option<watch::Sender<bool>>,
     pump: Option<ThreadJoinHandle<()>>,
     tun_stop: Option<oneshot::Sender<()>>,
     tun_task: Option<TaskJoinHandle<()>>,
@@ -411,6 +414,9 @@ impl Session {
     /// waits on tun2proxy, so a wedged bridge can no longer hold the VPN key
     /// open. Dropping the runtime below then releases the remaining task.
     fn shut_down(&mut self) {
+        if let Some(stop) = self.engine_stop.take() {
+            let _ = stop.send(true);
+        }
         if let Some(runtime) = self.runtime.take() {
             runtime.block_on(async {
                 if let Some(stop) = self.tun_stop.take() {
@@ -548,14 +554,21 @@ impl NetRustEngine {
                 logs,
             )
             .map_err(|message| FfiError::Tun { message })?;
-            let mut slot = self
+            // Do not tear down a previous bridge while holding the mutex:
+            // its native stop can block for up to 500 ms, and stop_vpn must
+            // never wait behind that lock.
+            let previous = self
                 .hotspot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(previous) = slot.take() {
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(previous) = previous {
                 previous.stop();
             }
-            *slot = Some(runtime);
+            *self
+                .hotspot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(runtime);
             Ok(())
         }
         #[cfg(not(unix))]
@@ -766,22 +779,22 @@ impl NetRustEngine {
 
     /// Stop the TUN bridge and the engine, then report `disconnected`.
     ///
-    /// The request is published before waiting for any lock, so a
-    /// [`Self::start_vpn_with_mtu`] that is still dialing aborts and cleans up
-    /// instead of publishing a session after the host already stopped the
-    /// service. This method never waits for such a startup to finish: it
-    /// returns as soon as any already-committed session is torn down.
+    /// The request and every cancellation signal are published before any
+    /// blocking join, so a [`Self::start_vpn_with_mtu`] that is still dialing
+    /// aborts instead of publishing a session after the host stopped. The
+    /// method resets the host-visible state and returns immediately; the
+    /// Session/hotspot teardown runs on the detached `netrust-stop-vpn`
+    /// worker. This keeps the Android stop path independent of network state.
     ///
-    /// Idempotent: calling it with no active session is a no-op.
+    /// Idempotent: calling it with no active session still resets counters and
+    /// reports `disconnected`.
     pub fn stop_vpn(&self) {
         // Publish the request first: the Android service has already told the
         // user the tunnel is going away, and a dialing start must lose.
         self.stop_requested.store(true, Ordering::Release);
-        // The hotspot bridge shares the engine but not the VpnService
-        // descriptor; releasing it here prevents a testtun device being left
-        // behind when the host only calls stop_vpn.
-        self.stop_hotspot_tun();
         let session = {
+            // `lifecycle` is only ever held for the short session commit/take;
+            // no tunnel dial, handshake, or relay runs under it.
             let _lifecycle = self
                 .lifecycle
                 .lock()
@@ -801,21 +814,63 @@ impl NetRustEngine {
                 None
             }
         };
-        let Some(mut session) = session else {
+        // Take the hotspot bridge too, but never wait for its binder/native
+        // teardown inline. `start_hotspot_tun` no longer holds this mutex while
+        // stopping a previous bridge.
+        let hotspot = self
+            .hotspot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+
+        // The host-visible state resets immediately, even when a dialing start
+        // has not committed a Session yet. The blocking joins and route cleanup
+        // run on a detached worker below.
+        self.traffic.reset();
+        self.host.on_stats(0, 0, String::from("disconnected"));
+        if let Some(mut session) = session.as_mut() {
+            // Signal the core engine, TUN bridge, and event pump before the
+            // worker waits on any JoinHandle. This is the <10 ms cancellation
+            // path, including while the engine is still dialing.
+            session.pump_stop.store(true, Ordering::Release);
+            if let Some(stop) = session.engine_stop.take() {
+                let _ = stop.send(true);
+            }
+            if let Some(stop) = session.tun_stop.take() {
+                let _ = stop.send(());
+            }
+        }
+        if session.is_none() && hotspot.is_none() {
             // A startup that is still dialing observes `stop_requested` and
             // tears itself down. Waiting for it here would reintroduce the
             // hanging disconnect this method exists to prevent.
             return;
-        };
+        }
 
         self.host.on_log(
             String::from("info"),
             String::from("CORE"),
             String::from("Stopping the NetRust VPN bridge."),
         );
-        session.shut_down();
-        self.traffic.reset();
-        self.host.on_stats(0, 0, String::from("disconnected"));
+        let spawned = std::thread::Builder::new()
+            .name(String::from("netrust-stop-vpn"))
+            .spawn(move || {
+                if let Some(runtime) = hotspot {
+                    runtime.stop();
+                }
+                if let Some(mut session) = session {
+                    // Session::shut_down owns all bounded joins, TUN cleanup,
+                    // and the engine-thread shutdown. It never touches the
+                    // host callback state again.
+                    session.shut_down();
+                }
+            });
+        if let Err(error) = spawned {
+            // A thread-spawn failure is exceptional. Dropping the owned
+            // resources still drops the Tokio runtime and closes the VpnService
+            // descriptor; the host has already been reset to Disconnected.
+            eprintln!("[CORE] could not spawn the VPN stop worker: {error}");
+        }
     }
 
     /// Normalize a profile URI (or pass through profile JSON) as JSON.
@@ -1073,6 +1128,7 @@ impl NetRustEngine {
             Ok(engine) => engine,
             Err(error) => return Err(error),
         };
+        let engine_stop = engine.stop_watch();
         if self.stop_requested.load(Ordering::Acquire) {
             engine.shutdown();
             return Err(cancelled_startup());
@@ -1149,6 +1205,7 @@ impl NetRustEngine {
 
         let mut pending = Some(Session {
             pump_stop,
+            engine_stop: Some(engine_stop),
             pump: Some(pump),
             tun_stop: Some(tun_stop),
             tun_task: Some(tun_task),
@@ -1208,6 +1265,9 @@ impl Drop for NetRustEngine {
             return;
         };
         session.pump_stop.store(true, Ordering::Release);
+        if let Some(stop) = session.engine_stop.take() {
+            let _ = stop.send(true);
+        }
         if let Some(stop) = session.tun_stop.take() {
             let _ = stop.send(());
         }

@@ -25,6 +25,7 @@ import com.netrust.app.ui.SettingsStore
 import com.netrust.app.ui.describeThrowable
 import com.netrust.app.ui.formatSessionDuration
 import com.netrust.app.ui.humanRate
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,6 +41,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.netrust_ffi.AndroidVpnHost
 import uniffi.netrust_ffi.FfiException
+import uniffi.netrust_ffi.NetRustEngine
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicLong
 
@@ -79,6 +81,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
          * therefore the system VPN key) is released.
          */
         private const val STOP_TIMEOUT_MS = 3_000L
+        private const val NATIVE_STOP_TIMEOUT_MS = 1_500L
 
         /** Hard bound for one engine/TUN startup before reporting a clean failure. */
         private const val START_TIMEOUT_MS = 15_000L
@@ -170,6 +173,30 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
          */
         fun lanSyncIntent(context: Context): Intent =
             Intent(context, NetRustVpnService::class.java).setAction(ACTION_SYNC_LAN)
+
+        /** Remove the foreground notification from outside the service. */
+        fun cancelNotification(context: Context) {
+            runCatching {
+                NotificationManagerCompat.from(context.applicationContext).cancel(NOTIFICATION_ID)
+            }
+        }
+
+        /**
+         * Repository watchdog fallback: the service may already be killed or
+         * deadlocked, so clear the process-visible running flag and shade entry
+         * without waiting for another start command.
+         */
+        fun forceStopped(context: Context) {
+            isRunning = false
+            cancelNotification(context)
+            // If the service instance is still alive but wedged, this asks
+            // Android to run onDestroy; if it is already gone, it is a no-op.
+            runCatching {
+                context.applicationContext.stopService(
+                    Intent(context.applicationContext, NetRustVpnService::class.java),
+                )
+            }
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -794,9 +821,13 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
      */
     @Synchronized
     private fun stopVpnAndService() {
-        // A notification tap, in-app tap, and onRevoke can arrive back-to-back;
-        // only the first owns the single teardown transition.
-        if (stopInProgress) return
+        // A notification tap, in-app tap, and onRevoke can arrive back-to-back.
+        // A duplicate must still guarantee the repository leaves Disconnecting
+        // and the service disappears, even if the first native teardown wedged.
+        if (stopInProgress) {
+            finishStop()
+            return
+        }
         stopInProgress = true
         // Publish the stop before touching the engine: every stale coroutine
         // observes the new generation, and the UI reflects the disconnect
@@ -822,58 +853,72 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         stopHotspotBridge()
         stopMeter()
         hideForegroundNotification()
+        NetRustState.armDisconnectWatchdog(this)
         NetRustTileService.requestTileRefresh(this)
         scope.launch {
-            // `stopSelf()` eventually destroys the service, so teardown must be
-            // non-cancellable: Android only removes the VPN key after the TUN
-            // descriptor is closed, and that must finish first.
-            withContext(NonCancellable) {
-                // Signal Rust outside [engineMutex] first. A start that is
-                // already dialing holds that mutex and cannot be cancelled
-                // cooperatively, but the engine observes this request within
-                // one event poll and tears its half-built session down. The
-                // service scope is Dispatchers.IO, so this never blocks main.
-                if (token == generation.get()) {
-                    runCatching { EngineHolder.active()?.stopVpn() }
+            try {
+                withContext(NonCancellable) {
+                    // `stopVpn` is now lock-free on the native side, but keep a
+                    // separate thread anyway: a stalled JNI call must never
+                    // keep this coroutine (and the UI) on Disconnecting.
+                    if (token == generation.get()) {
+                        engineStarted = false
+                        stopNativeBounded(EngineHolder.active())
+                    }
+                    // After detachFd the kernel fd is Rust-owned; this also
+                    // covers the pre-detach establish window.
+                    closeTunInterface(previousGeneration)
                 }
-                // Queue behind any in-flight start/restart. The bounded wait
-                // keeps a wedged native dial from blocking service shutdown.
-                withTimeoutOrNull(STOP_TIMEOUT_MS + 1_000L) {
-                    vpnMutex.withLock {
-                        withTimeoutOrNull(STOP_TIMEOUT_MS) {
-                            engineMutex.withLock {
-                                // A newer start may already own the engine; only
-                                // stop the session this generation belongs to.
-                                if (token == generation.get()) {
-                                    stopEngine()
-                                }
-                            }
+            } finally {
+                // Guaranteed UI reset even when the bounded native stop timed
+                // out or threw. Only the generation that owns the teardown may
+                // finish it; a newer start resets stopInProgress and wins.
+                withContext(NonCancellable) {
+                    withContext(Dispatchers.Main) {
+                        val stillOwner = synchronized(lifecycleLock) {
+                            token == generation.get() && stopping
                         }
-                        // Close the stopped session's Kotlin descriptor even
-                        // when the engine exceeded the bound.
-                        closeTunInterface(previousGeneration)
+                        if (stillOwner) finishStop()
                     }
-                }
-                // After detachFd the kernel fd is Rust-owned; this also covers
-                // the pre-detach establish window.
-                closeTunInterface(previousGeneration)
-                withContext(Dispatchers.Main) {
-                    val stillOwner = synchronized(lifecycleLock) {
-                        token == generation.get() && stopping
-                    }
-                    if (!stillOwner) return@withContext
-                    NetRustState.reset()
-                    // Do not retain profile/routing JSON (credentials) after
-                    // the session that needed it has fully stopped.
-                    lastProfileJson = ""
-                    lastProfileName = ""
-                    lastRoutingJson = ""
-                    NetRustTileService.requestTileRefresh(this@NetRustVpnService)
-                    hideForegroundNotification()
-                    stopSelf()
                 }
             }
         }
+    }
+
+    /** Bounded, non-blocking native stop; the JNI call runs off-coroutine. */
+    private suspend fun stopNativeBounded(engine: NetRustEngine?) {
+        if (engine == null) return
+        val done = CompletableDeferred<Unit>()
+        val started = runCatching {
+            Thread(
+                {
+                    try {
+                        runCatching { engine.stopVpn() }
+                    } finally {
+                        done.complete(Unit)
+                    }
+                },
+                "netrust-stop-vpn",
+            ).start()
+        }.isSuccess
+        if (!started) {
+            done.complete(Unit)
+            return
+        }
+        withTimeoutOrNull(NATIVE_STOP_TIMEOUT_MS) { done.await() }
+    }
+
+    /** Final, idempotent UI/service reset used by the stop path and watchdog. */
+    private fun finishStop() {
+        NetRustState.reset()
+        // Do not retain profile/routing JSON (credentials) after the session
+        // that needed it has fully stopped.
+        lastProfileJson = ""
+        lastProfileName = ""
+        lastRoutingJson = ""
+        NetRustTileService.requestTileRefresh(this)
+        hideForegroundNotification()
+        stopSelf()
     }
 
     /** Remove the foreground notification without waiting for native teardown. */
@@ -978,7 +1023,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         scope.launch {
             withContext(NonCancellable) {
                 if (token == generation.get()) {
-                    runCatching { EngineHolder.active()?.stopVpn() }
+                    engineStarted = false
+                    stopNativeBounded(EngineHolder.active())
                 }
                 withTimeoutOrNull(STOP_TIMEOUT_MS + 1_000L) {
                     vpnMutex.withLock {

@@ -83,15 +83,20 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun toggleVpn(snapshot: VpnSnapshot) {
-        // Ignore duplicate taps while the one serialized teardown is running.
-        if (snapshot.state == "disconnecting") return
         // Stop whenever the tunnel may be up or still being built. This is a
         // pure state check, so the tap reacts immediately.
         if (snapshot.active || NetRustVpnService.isRunning) {
             // A late Rust callback or a stale snapshot can leave the UI on
             // "Connected" after the service already stopped. Reset locally when
-            // no service is running; the service reset covers the live case.
-            if (!NetRustVpnService.isRunning) NetRustState.reset()
+            // no service is running; the live path publishes Disconnecting,
+            // arms the repository watchdog, and sends ACTION_STOP.
+            if (!NetRustVpnService.isRunning) {
+                NetRustState.reset()
+                stopTunnel()
+                return
+            }
+            NetRustState.stats(0uL, 0uL, "disconnecting")
+            NetRustState.armDisconnectWatchdog(applicationContext)
             stopTunnel()
             return
         }
