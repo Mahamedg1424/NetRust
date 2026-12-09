@@ -59,7 +59,7 @@ impl ProtocolFilter {
             Self::Vless => "VLESS",
             Self::Vmess => "VMess",
             Self::Trojan => "Trojan",
-            Self::Shadowsocks => "Shadowsocks",
+            Self::Shadowsocks => "SS",
         }
     }
 
@@ -252,7 +252,10 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
         .corner_radius(egui::CornerRadius::same(10))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            // Wrapped rows: at the minimum window width the controls step
+            // to a second line instead of ever widening the filter frame
+            // past the central panel (which clipped the node cards below).
+            ui.horizontal_wrapped(|ui| {
                 if this.country == ALL_COUNTRIES {
                     // Neutral globe for the aggregate view instead of any
                     // one country's flag.
@@ -273,6 +276,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                 ComboBox::from_id_salt("free_nodes_country")
                     .width(190.0)
                     .selected_text(this.country_text())
+                    .truncate()
                     .show_ui(ui, |ui| {
                         if ui
                             .selectable_label(
@@ -297,6 +301,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                 ComboBox::from_id_salt("free_nodes_source_filter")
                     .width(110.0)
                     .selected_text(this.source_filter.label())
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for filter in [
                             FreeNodeSourceFilter::V2Nodes,
@@ -337,19 +342,24 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                 }
             });
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
                 ui.label(RichText::new("PROTOCOL").size(10.0).strong().color(MUTED));
                 for filter in ProtocolFilter::ALL {
-                    if ui
-                        .selectable_label(this.protocol == filter, filter.label())
-                        .clicked()
-                    {
+                    let pill = ui.selectable_label(this.protocol == filter, filter.label());
+                    if filter == ProtocolFilter::Shadowsocks {
+                        pill.on_hover_text("Shadowsocks");
+                    }
+                    if pill.clicked() {
                         this.protocol = filter;
                     }
                 }
-                ui.add_space(10.0);
+                ui.add_space(6.0);
                 ComboBox::from_id_salt("free_nodes_transport")
+                    .width(115.0)
                     .selected_text(this.transport.label())
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for filter in [
                             TransportFilter::All,
@@ -363,7 +373,9 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                         }
                     });
                 ComboBox::from_id_salt("free_nodes_sort")
+                    .width(95.0)
                     .selected_text(this.sort.label())
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for mode in [
                             SortMode::FastestPing,
@@ -374,8 +386,12 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                             ui.selectable_value(&mut this.sort, mode, mode.label());
                         }
                     });
+                // Search takes only the space left on the current line
+                // (wrapped layout moves it whole to the next line when
+                // narrow), clamped so it can never widen the frame.
+                let search_width = (ui.available_width() - 4.0).clamp(140.0, 280.0);
                 ui.allocate_ui_with_layout(
-                    vec2((ui.available_width() - 4.0).max(140.0), 32.0),
+                    vec2(search_width, 32.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         search_input(ui, &mut this.search, "Search name, host, port...");
@@ -1269,11 +1285,24 @@ fn node_card(ui: &mut Ui, node: &FreeNode, saved: bool) -> Option<NodeAction> {
                 let (rect, _) =
                     ui.allocate_exact_size(vec2(FLAG_WIDTH, FLAG_HEIGHT), Sense::hover());
                 paint_country_flag(ui, rect, &node.country_code);
-                ui.label(
-                    RichText::new(node.country_name.as_str())
-                        .size(12.0)
-                        .strong()
-                        .color(TEXT),
+                // Bounded, truncating country label: long country/source
+                // names must ellipsize here instead of pushing the latency
+                // pill off the card's right edge.
+                ui.allocate_ui_with_layout(
+                    vec2((ui.available_width() * 0.32).max(72.0), FLAG_HEIGHT),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(node.country_name.as_str())
+                                    .size(12.0)
+                                    .strong()
+                                    .color(TEXT),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(node.country_name.as_str());
+                    },
                 );
                 ui.add_space(4.0);
                 chip(ui, protocol_label(node.profile.protocol), ACCENT_BRIGHT);
@@ -1293,24 +1322,40 @@ fn node_card(ui: &mut Ui, node: &FreeNode, saved: bool) -> Option<NodeAction> {
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    let title = ui.add(
-                        egui::Label::new(
-                            RichText::new(node.profile.name.as_str())
-                                .size(13.0)
-                                .color(TEXT),
+                // Reserve the action cluster's width first (3 buttons at
+                // their 64 px minimums plus spacing) so a long remark or
+                // hostname truncates inside its zone and can never push
+                // Details/Save/Connect past the card's right edge.
+                let text_width = (ui.available_width() - 216.0).max(120.0);
+                ui.allocate_ui_with_layout(
+                    vec2(text_width, 36.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        let title = ui.add(
+                            egui::Label::new(
+                                RichText::new(node.profile.name.as_str())
+                                    .size(13.0)
+                                    .color(TEXT),
+                            )
+                            .sense(Sense::click())
+                            .truncate(),
+                        );
+                        if title
+                            .on_hover_text(format!("{} — Open Server Details", node.profile.name))
+                            .clicked()
+                        {
+                            action = Some(NodeAction::Details);
+                        }
+                        let endpoint = format!("{}:{}", node.profile.address, node.profile.port);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(endpoint.as_str()).size(11.0).color(MUTED),
+                            )
+                            .truncate(),
                         )
-                        .sense(Sense::click()),
-                    );
-                    if title.on_hover_text("Open Server Details").clicked() {
-                        action = Some(NodeAction::Details);
-                    }
-                    ui.label(
-                        RichText::new(format!("{}:{}", node.profile.address, node.profile.port))
-                            .size(11.0)
-                            .color(MUTED),
-                    );
-                });
+                        .on_hover_text(endpoint.as_str());
+                    },
+                );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if small_button(ui, "Connect", ACCENT_BRIGHT).clicked() {
                         action = Some(NodeAction::Connect);

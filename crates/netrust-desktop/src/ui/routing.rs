@@ -267,6 +267,7 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
             ComboBox::from_id_salt("secondary_profile")
                 .width(260.0)
                 .selected_text(label)
+                .truncate()
                 .show_ui(ui, |ui| {
                     for profile in &state.profiles {
                         let id = profile.id.to_string();
@@ -999,6 +1000,7 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                     egui::ComboBox::from_id_salt("routing_match_type")
                         .selected_text(editor.match_type.label())
                         .width(212.0)
+                        .truncate()
                         .show_ui(ui, |ui| {
                             for option in RuleMatchType::ALL {
                                 if ui
@@ -1017,6 +1019,7 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
                     egui::ComboBox::from_id_salt("routing_action")
                         .selected_text(editor.action.label())
                         .width(212.0)
+                        .truncate()
                         .show_ui(ui, |ui| {
                             for option in RouteAction::ALL {
                                 if ui

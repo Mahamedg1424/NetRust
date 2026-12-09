@@ -473,6 +473,7 @@ fn protocol_filter(ui: &mut Ui, state: &mut AppState) {
         egui::ComboBox::from_id_salt("profile_protocol_filter")
             .selected_text(selected)
             .width(PROFILE_FILTER_WIDTH - 8.0)
+            .truncate()
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut state.profile_protocol_filter, None, "All");
                 for protocol in Protocol::ALL {
@@ -1351,6 +1352,7 @@ fn editor_connection_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
             egui::ComboBox::from_id_salt("profile_protocol")
                 .selected_text(editor.profile.protocol.label())
                 .width(ui.available_width())
+                .truncate()
                 .show_ui(ui, |ui| {
                     for protocol in Protocol::ALL {
                         ui.selectable_value(
@@ -1430,6 +1432,7 @@ fn editor_connection_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
                     egui::ComboBox::from_id_salt("shadowsocks_cipher")
                         .selected_text(current.as_str())
                         .width(ui.available_width())
+                        .truncate()
                         .show_ui(ui, |ui| {
                             for method in crate::models::SHADOWSOCKS_METHODS {
                                 ui.selectable_value(
@@ -1616,6 +1619,7 @@ fn editor_transport_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
                 egui::ComboBox::from_id_salt("profile_transport")
                     .selected_text(caption)
                     .width(ui.available_width())
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for transport in transports.iter().copied() {
                             ui.selectable_value(
@@ -1679,6 +1683,7 @@ fn editor_transport_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
                 egui::ComboBox::from_id_salt("profile_grpc_mode")
                     .selected_text(current.as_str())
                     .width(ui.available_width())
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for mode in ["gun", "multi"] {
                             ui.selectable_value(
@@ -1704,6 +1709,7 @@ fn editor_transport_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
                 egui::ComboBox::from_id_salt("profile_xhttp_mode")
                     .selected_text(mode.as_str())
                     .width(ui.available_width())
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for candidate in crate::models::XHTTP_MODES {
                             ui.selectable_value(&mut mode, String::from(candidate), candidate);
@@ -1763,6 +1769,7 @@ fn editor_security_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
                 egui::ComboBox::from_id_salt("profile_security")
                     .selected_text(editor.profile.security.label())
                     .width(ui.available_width())
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for security in Security::ALL {
                             ui.selectable_value(

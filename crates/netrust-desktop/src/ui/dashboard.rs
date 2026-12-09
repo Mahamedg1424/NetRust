@@ -104,7 +104,11 @@ fn fixed_card<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R 
         .corner_radius(CornerRadius::same(CARD_RADIUS))
         .inner_margin(Margin::same(CARD_PADDING))
         .show(ui, |ui| {
+            // Fill the panel width but never exceed it: a wide child (for
+            // example a long profile name in a selector) must ellipsize
+            // inside its column instead of widening the whole card.
             ui.set_min_width(ui.available_width());
+            ui.set_max_width(ui.available_width());
             ui.set_min_height(height - 2.0 * f32::from(CARD_PADDING));
             ui.set_max_height(height - 2.0 * f32::from(CARD_PADDING));
             add(ui)
@@ -546,6 +550,11 @@ fn routing_column(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryPr
 fn second_proxy_block(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
     let active = secondary.status().active;
     let busy = secondary.is_busy();
+    // Column width captured before any row layout: the selector below is
+    // budgeted from this so long profile names ellipsize inside the box
+    // and can never widen the routing column or the control strip.
+    let col_width = ui.available_width();
+    const TOGGLE_WIDTH: f32 = 54.0;
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         field_label(ui, "2ND PROXY");
@@ -570,7 +579,12 @@ fn second_proxy_block(ui: &mut Ui, state: &mut AppState, secondary: &mut Seconda
             })
             .map(|profile| profile.name.clone())
             .unwrap_or_else(|| String::from("No profiles"));
-        let combo_width = (ui.available_width() - 66.0).max(90.0);
+        // Combo + item spacing + Start/Stop toggle (+ spinner while busy)
+        // must fit the column exactly; the 110 px floor is well under the
+        // narrowest column at the minimum window size.
+        let spacing = ui.spacing().item_spacing.x;
+        let spinner_reserve = if busy { 26.0 } else { 0.0 };
+        let combo_width = (col_width - TOGGLE_WIDTH - spacing - spinner_reserve).max(110.0);
         let mut next = selected.clone();
         egui::ComboBox::from_id_salt("home_secondary_profile")
             .width(combo_width)
@@ -615,7 +629,7 @@ fn second_proxy_block(ui: &mut Ui, state: &mut AppState, secondary: &mut Seconda
                     },
                 ))
                 .corner_radius(CornerRadius::same(6))
-                .min_size(vec2(54.0, 28.0)),
+                .min_size(vec2(TOGGLE_WIDTH, 28.0)),
             )
             .on_hover_text(if active {
                 "Stop the secondary proxy listener"
