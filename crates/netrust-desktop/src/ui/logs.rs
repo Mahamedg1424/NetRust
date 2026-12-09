@@ -383,7 +383,7 @@ fn wrap_message(message: &str, chars_per_line: usize) -> Vec<String> {
     let limit = chars_per_line.max(1);
     let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
-    let mut place_token = |token: &str, lines: &mut Vec<String>, current: &mut String| {
+    let place_token = |token: &str, lines: &mut Vec<String>, current: &mut String| {
         let token_len = token.chars().count();
         if token_len <= limit {
             if current.is_empty() {

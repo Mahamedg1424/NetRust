@@ -347,9 +347,9 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                 ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
                 ui.label(RichText::new("PROTOCOL").size(10.0).strong().color(MUTED));
                 for filter in ProtocolFilter::ALL {
-                    let pill = ui.selectable_label(this.protocol == filter, filter.label());
+                    let mut pill = ui.selectable_label(this.protocol == filter, filter.label());
                     if filter == ProtocolFilter::Shadowsocks {
-                        pill.on_hover_text("Shadowsocks");
+                        pill = pill.on_hover_text("Shadowsocks");
                     }
                     if pill.clicked() {
                         this.protocol = filter;
