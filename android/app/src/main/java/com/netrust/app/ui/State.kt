@@ -191,7 +191,11 @@ object NetRustState {
         disconnectWatchdog?.cancel()
         disconnectWatchdog = disconnectScope.launch {
             delay(DISCONNECT_WATCHDOG_MS)
-            if (_snapshot.value.state == "disconnected") return@launch
+            // Fire only from a stop-owned state. A newer session publishes
+            // "connecting"/"connected" (which also disarms the watchdog via
+            // stats()), and it must never be torn down by a stale timer.
+            val state = _snapshot.value.state
+            if (state != "disconnecting" && state != "error") return@launch
             runCatching { NetRustVpnService.forceStopped(app) }
             reset()
             runCatching { NetRustTileService.requestTileRefresh(app) }

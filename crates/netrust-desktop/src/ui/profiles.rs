@@ -12,22 +12,23 @@ use crate::models::{
     AppState, BulkImportSummary, ConnectionStatus, DEFAULT_PROFILE_GROUP, Page, ProbeOutcome,
     Profile, ProfileEditor, Protocol, Security, ToastKind, Transport, normalize_connection_id,
 };
+use crate::ui::routing::SecondaryProxyUi;
 use crate::ui::{
     ACCENT, ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, ARROW_DOWN, BORDER, CARD, CARD_ALT, CARET_DOWN,
     CARET_RIGHT, CHECK, CLIPBOARD_TEXT, COPY, CYAN, FAINT, FLAG_HEIGHT, FLAG_WIDTH, FOLDER, GLOBE,
-    GREEN, MUTED, PLUS, POWER, PURPLE, QR_CODE, RED, TEXT, TRASH, WRENCH, X, card, chip,
-    danger_button, empty_state, field_label, icon_text, multiline_input, page_heading_with_icon,
-    paint_country_flag, primary_button, protocol_badge, search_input, secondary_button,
-    secret_input, text_input,
+    GREEN, MUTED, PLUS, POWER, PURPLE, QR_CODE, RED, SHIELD_CHECK, TEXT, TRASH, WRENCH, X, card,
+    chip, danger_button, empty_state, field_label, icon_text, multiline_input,
+    page_heading_with_icon, paint_country_flag, persist_settings, primary_button, protocol_badge,
+    search_input, secondary_button, secret_input, text_input,
 };
 
-pub fn show(ui: &mut Ui, state: &mut AppState) {
+pub fn show(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
     // The page header stays fixed; only the saved-profile list scrolls. The
     // list renders just the rows intersecting the viewport.
-    show_inner(ui, state);
+    show_inner(ui, state, secondary);
 }
 
-fn show_inner(ui: &mut Ui, state: &mut AppState) {
+fn show_inner(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
     page_heading_with_icon(
         ui,
         GLOBE,
@@ -249,7 +250,7 @@ fn show_inner(ui: &mut Ui, state: &mut AppState) {
                                         // firing the wrong row.
                                         let row = ui
                                             .push_id(profile.id, |ui| {
-                                                profile_row(ui, state, profile)
+                                                profile_row(ui, state, secondary, profile)
                                             })
                                             .inner;
                                         debug_assert!(
@@ -598,7 +599,12 @@ impl Default for RowLayout {
 
 /// One profile row in two balanced zones: identity on the left, a
 /// right-aligned and vertically centred action zone on the right.
-fn profile_row(ui: &mut Ui, state: &mut AppState, profile: &ProfileRow) -> RowLayout {
+fn profile_row(
+    ui: &mut Ui,
+    state: &mut AppState,
+    secondary: &mut SecondaryProxyUi,
+    profile: &ProfileRow,
+) -> RowLayout {
     let active = state.active_profile_id() == Some(profile.id);
     let selected = state.selected_profile_id == Some(profile.id);
     let fill = if active {
@@ -644,7 +650,7 @@ fn profile_row(ui: &mut Ui, state: &mut AppState, profile: &ProfileRow) -> RowLa
                 identity_rect = identity.response.rect;
                 let actions = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.set_min_height(PROFILE_ROW_CONTENT_HEIGHT);
-                    actions_zone(ui, state, profile, active);
+                    actions_zone(ui, state, secondary, profile, active);
                     ui.min_rect()
                 });
                 actions_rect = actions.inner;
@@ -715,11 +721,17 @@ fn identity_zone(ui: &mut Ui, profile: &ProfileRow, active: bool, selected: bool
     });
 }
 
-/// Right zone: latency pill then the action buttons, right-aligned and
-/// vertically centred. Children are added in reverse because the layout runs
-/// right-to-left; the on-screen order is latency, Ping, URI, QR, Connect/Edit,
-/// Delete.
-fn actions_zone(ui: &mut Ui, state: &mut AppState, profile: &ProfileRow, active: bool) {
+/// Right zone: latency/ping pill, the `2nd` quick-assign, then the action
+/// buttons, right-aligned and vertically centred. Children are added in
+/// reverse because the layout runs right-to-left; the on-screen order is
+/// latency (click to ping), 2nd, URI, QR, Connect/Edit, Delete.
+fn actions_zone(
+    ui: &mut Ui,
+    state: &mut AppState,
+    secondary: &mut SecondaryProxyUi,
+    profile: &ProfileRow,
+    active: bool,
+) {
     ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
     ui.spacing_mut().button_padding = vec2(8.0, 3.0);
     ui.spacing_mut().interact_size.y = ROW_ACTION_HEIGHT;
@@ -786,20 +798,50 @@ fn actions_zone(ui: &mut Ui, state: &mut AppState, profile: &ProfileRow, active:
     if row_action(ui, COPY, None, "Copy URI", ButtonTone::Neutral).clicked() {
         copy = true;
     }
-    let probing = state.ping_all.probing.contains(&profile.id);
-    let ping = ui.add_enabled(
-        !probing,
-        action_button(ARROW_CLOCKWISE, Some("Ping"), ButtonTone::Neutral),
-    );
-    let ping = if probing {
-        ping.on_disabled_hover_text("Measuring this profile's tunnel RTT")
+    // `2nd` quick-assign: route the independent secondary listener through
+    // this profile. Clicking the already-active assignment stops it;
+    // clicking any other profile assigns and (hot-)starts it.
+    let profile_id_string = profile.id.to_string();
+    let assigned =
+        state.settings.secondary_profile_id.as_deref() == Some(profile_id_string.as_str());
+    let active_this = assigned && secondary.status().active;
+    let second_tooltip = if active_this {
+        String::from("Stop the secondary proxy (running on this profile)")
+    } else if assigned {
+        String::from("Start the secondary proxy on this profile")
     } else {
-        ping.on_hover_text("Measure the steady-state tunnel RTT of this profile")
+        String::from("Use this profile for the secondary proxy (2nd)")
     };
-    if ping.clicked() {
+    let second_button = action_button(
+        SHIELD_CHECK,
+        Some("2nd"),
+        if assigned {
+            ButtonTone::Primary
+        } else {
+            ButtonTone::Neutral
+        },
+    );
+    let second_response = if secondary.is_busy() {
+        ui.add_enabled(false, second_button)
+    } else {
+        ui.add(second_button)
+    };
+    if second_response.on_hover_text(second_tooltip).clicked() {
+        if active_this {
+            secondary.spawn_stop();
+        } else {
+            state.settings.secondary_profile_id = Some(profile_id_string.clone());
+            persist_settings(state);
+            secondary.spawn_start(profile_id_string, state.settings.secondary_proxy_port);
+        }
+    }
+    // The latency pill doubles as the Ping button: showing the last result
+    // and measuring a new one are the same control.
+    let probing = state.ping_all.probing.contains(&profile.id);
+    let pill = latency_pill(ui, state.ping_all.results.get(&profile.id), probing);
+    if pill.clicked() && !probing {
         state.start_ping_profile(profile.id);
     }
-    latency_pill(ui, state.ping_all.results.get(&profile.id), probing);
 
     if copy {
         copy_uri(ui, state, profile.id);
@@ -838,33 +880,32 @@ fn action_button(icon: &str, label: Option<&str>, tone: ButtonTone) -> egui::But
         ))
 }
 
-/// Latency pill: `-- ms` until the first probe, then the measured latency
-/// coloured by speed. Replaces the cramped `PING --` label.
+/// Latency pill and Ping button in one: `-- ms` until the first probe, then
+/// the measured latency coloured by speed. Clicking it (when not already
+/// probing) measures this profile's steady-state tunnel RTT.
 fn latency_pill(ui: &mut Ui, outcome: Option<&ProbeOutcome>, testing: bool) -> Response {
     let (text, color, hover) = match (testing, outcome) {
-        (true, None) => (
-            String::from("... ms"),
-            FAINT,
-            Some("Measuring the handshake…"),
+        (true, None) => (String::from("... ms"), FAINT, "Measuring the handshake…"),
+        (_, None) => (String::from("-- ms"), FAINT, "Click to ping this profile"),
+        (_, Some(ProbeOutcome::Latency(ms))) if *ms < 120 => (
+            format!("{ms} ms"),
+            GREEN,
+            "Fast tunnel response — click to re-ping",
         ),
-        (_, None) => (
-            String::from("-- ms"),
-            FAINT,
-            Some("No probe yet; press Ping to measure this profile"),
+        (_, Some(ProbeOutcome::Latency(ms))) if *ms < 300 => (
+            format!("{ms} ms"),
+            AMBER,
+            "Moderate tunnel response — click to re-ping",
         ),
-        (_, Some(ProbeOutcome::Latency(ms))) if *ms < 120 => {
-            (format!("{ms} ms"), GREEN, Some("Fast tunnel response"))
-        }
-        (_, Some(ProbeOutcome::Latency(ms))) if *ms < 300 => {
-            (format!("{ms} ms"), AMBER, Some("Moderate tunnel response"))
-        }
-        (_, Some(ProbeOutcome::Latency(ms))) => {
-            (format!("{ms} ms"), RED, Some("Slow tunnel response"))
-        }
+        (_, Some(ProbeOutcome::Latency(ms))) => (
+            format!("{ms} ms"),
+            RED,
+            "Slow tunnel response — click to re-ping",
+        ),
         (_, Some(ProbeOutcome::Timeout)) => (
             String::from("timeout"),
             AMBER,
-            Some("No response within the 3.5 s handshake + 2.5 s RTT budget"),
+            "No response within the 3.5 s handshake + 2.5 s RTT budget — click to retry",
         ),
         (_, Some(ProbeOutcome::Unreachable(message))) => {
             let reason = if message.trim().is_empty() {
@@ -872,12 +913,13 @@ fn latency_pill(ui: &mut Ui, outcome: Option<&ProbeOutcome>, testing: bool) -> R
             } else {
                 message.as_str()
             };
-            (String::from("error"), RED, Some(reason))
+            (String::from("error"), RED, reason)
         }
     };
-    let response = ui.add(
+    let response = ui.add_enabled(
+        !testing,
         egui::Button::new(
-            RichText::new(text)
+            RichText::new(format!("{ARROW_CLOCKWISE} {text}"))
                 .monospace()
                 .size(10.0)
                 .strong()
@@ -886,12 +928,14 @@ fn latency_pill(ui: &mut Ui, outcome: Option<&ProbeOutcome>, testing: bool) -> R
         .fill(color.gamma_multiply(0.12))
         .stroke(Stroke::new(1.0, color.gamma_multiply(0.3)))
         .corner_radius(CornerRadius::same(7))
-        .min_size(vec2(58.0, ROW_ACTION_HEIGHT)),
+        .min_size(vec2(74.0, ROW_ACTION_HEIGHT)),
     );
-    if let Some(hover) = hover {
-        response.on_hover_text(hover)
+    if testing {
+        response.on_disabled_hover_text(hover)
     } else {
         response
+            .on_hover_text(hover)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 }
 
@@ -2626,7 +2670,10 @@ mod tests {
         let output = ctx.run_ui(input, |ctx| {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
-                .show(ctx, |ui| show_inner(ui, &mut state));
+                .show(ctx, |ui| {
+                    let mut secondary = SecondaryProxyUi::default();
+                    show_inner(ui, &mut state, &mut secondary)
+                });
         });
         let mut textures = output.textures_delta;
         textures.clear();
@@ -2733,12 +2780,13 @@ mod tests {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
+                    let mut secondary = SecondaryProxyUi::default();
                     egui::Frame::new()
                         .inner_margin(Margin::symmetric(14, 0))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             for row in &rows {
-                                layouts.push(profile_row(ui, &mut state, row));
+                                layouts.push(profile_row(ui, &mut state, &mut secondary, row));
                                 ui.add_space(6.0);
                             }
                         });

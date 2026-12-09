@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that merges V2Nodes subscriptions and OpenKeys HTML crawls and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.40.2 release adds a lock-free native tunnel stop that signals the engine/TUN/event pump before any join, a 1.5-second Android JNI bound with a 2.5-second repository Disconnecting watchdog, and unconditional duplicate-stop state reset; the 0.40.1 release added a full task/socket and memory lifecycle audit, Android session uptime on Home and Server Details, and a notification speed/teardown path that shares the service StateFlow; the 0.40.0-era selector and Secondary Proxy Outbound work adds the V2Nodes/OpenKeys/All Sources selector with per-source caches and hard deadlines, and the independent Secondary Proxy Outbound listener with a parallel-exit TUN bypass and app launcher; the 0.39.0 release adds the enabled OpenKeys multi-page crawler with source badges and toggles on both hosts and accepts non-standard VLESS ids; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that merges V2Nodes subscriptions and OpenKeys HTML crawls and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.40.2 release adds a lock-free native tunnel stop that signals the engine/TUN/event pump before any join, a 1.5-second Android JNI bound with a 2.5-second repository Disconnecting watchdog, and unconditional duplicate-stop state reset; the 0.41.0 release strips regional-indicator flags, pictographs, and broken leading bracket artifacts from node/profile display names, maps Cloudflare HTTP 520-526 origin failures to named diagnostics that fail free-node pings, persists a list of secondary-proxy launch apps in settings schema 8 (migrating the single `secondary_app_path`), and closes the remaining Android stop paths that could still block on a lock or join; the 0.40.1 release added a full task/socket and memory lifecycle audit, Android session uptime on Home and Server Details, and a notification speed/teardown path that shares the service StateFlow; the 0.40.0-era selector and Secondary Proxy Outbound work adds the V2Nodes/OpenKeys/All Sources selector with per-source caches and hard deadlines, and the independent Secondary Proxy Outbound listener with a parallel-exit TUN bypass and app launcher; the 0.39.0 release adds the enabled OpenKeys multi-page crawler with source badges and toggles on both hosts and accepts non-standard VLESS ids; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
 | Spec version | 0.28 |
-| Application version | 0.40.2 |
+| Application version | 0.41.0 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -549,7 +549,7 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `v` + `BuildConfig.VERSION_NAME`, the `@net_rust` Telegram link (opened through
   an `ACTION_VIEW` intent), and the APK actions. Directly below **Check for Updates**, a
   successful check paints a green banner (`#163828` background, `#4ADE80` border/text)
-  reading `You are on the latest version (v0.40.2)`, or an amber banner (`#3A2E12`,
+  reading `You are on the latest version (v0.41.0)`, or an amber banner (`#3A2E12`,
   `#FACC15`) reading `Update available: v<new_version> — Please update to the latest
   release` with the changelog and **Update Now**; a failed check paints a red/amber error card
   with the reason. The card never renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
@@ -626,8 +626,8 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.40.2` (Android `versionCode = 4002`,
-`versionName = "0.40.2"`, with `buildConfig = true`) and expose only the project name
+Both applications report version `0.41.0` (Android `versionCode = 4100`,
+`versionName = "0.41.0"`, with `buildConfig = true`) and expose only the project name
 `NetRust`, that version, and the official Telegram channel
 `https://t.me/net_rust`. No repository URL is rendered in the desktop or
 Android UI, update dialog, error text, or user-visible log. The channel
@@ -780,7 +780,7 @@ deltas, and sanitized log lines.
 
 Persisted JSON has a `schema_version` and is stored as three files in the platform config
 directory: `free_node_sources.json` (schema 2: the built-in OpenKeys plus fallback feed list), `profiles.json` (profiles with their credentials; schema 2 adds persisted
-credentials and schema 1 still loads with empty credentials) and `settings.json` (schema 7,
+credentials and schema 1 still loads with empty credentials) and `settings.json` (schema 8,
 holding `save_sudo_password`, the optional plaintext sudo password,
 `auto_set_system_proxy`, `local_socks_port`, `allow_lan`, `lan_port`, optional
 `lan_username`/`lan_password`, `primary_dns`, `secondary_dns`,
@@ -788,9 +788,10 @@ holding `save_sudo_password`, the optional plaintext sudo password,
 `block_ipv6_in_tun`, `block_quic_udp`, `minimize_to_tray_on_close`, `connection_mode`,
 `auto_connect_on_startup`, `default_route_action`, `routing_rules`,
 `secondary_proxy_enabled`, `secondary_profile_id`, `secondary_proxy_port`, and
-`secondary_app_path`; schemas 1-6 still load and every new field falls back to its default,
+`secondary_apps` (a list of `{path, name}` launch entries); schemas 1-7 still load and every new field falls back to its default,
 including `secondary_proxy_enabled = false`, `secondary_profile_id = None`,
-`secondary_proxy_port = 10809`, and an empty `secondary_app_path`; older defaults: `minimize_to_tray_on_close = true`,
+`secondary_proxy_port = 10809`, and an empty `secondary_apps` list. Schema 8 replaces the
+schema 7 single `secondary_app_path` string: a schema 7 file with a non-blank legacy path migrates to a one-entry list (name derived from the executable stem), and saving writes only `secondary_apps`; older defaults: `minimize_to_tray_on_close = true`,
 `connection_mode = "proxy"`, `auto_connect_on_startup = false`,
 `default_route_action = "proxy_auto"`, an empty rule list, `block_quic_udp = true`,
 `allow_lan = false`, `lan_port = 10808`, and no LAN credentials. A schema 4
@@ -1145,17 +1146,17 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
-  7. **About & Updates:** the project name `NetRust`, `Version v0.40.2` from
+  7. **About & Updates:** the project name `NetRust`, `Version v0.41.0` from
      `env!("CARGO_PKG_VERSION")`, the Telegram link `https://t.me/net_rust`, update status, release
      notes, download progress, and `Check for Updates` / `Update Now` /
      `Restart & Install` actions. A successful check paints a green
-     `You are on the latest version (v0.40.2)` banner; a newer release paints an amber
+     `You are on the latest version (v0.41.0)` banner; a newer release paints an amber
      `Update available: v<version> — Please update to the latest release` banner with the
      changelog and `Update Now`; a failed check paints a red error card with the reason.
      No GitHub or repository URL is rendered anywhere in this card.
 - The sidebar lists eight pages in this order: Home, Profiles, Free Nodes, Routing, Tools, Logs, Settings,
   Info. **Info** sits directly below Settings with the info glyph and renders the project name
-  `NetRust`, `v0.40.2` from `env!("CARGO_PKG_VERSION")`, the
+  `NetRust`, `v0.41.0` from `env!("CARGO_PKG_VERSION")`, the
   `https://t.me/net_rust` Telegram link, and the same green/yellow/red update banners and
   `Check for Updates` / `Update Now` / `Restart & Install` controls as the Settings card.
   No GitHub or repository URL appears on this page or anywhere in the UI.
@@ -2073,6 +2074,18 @@ package installer.
   connected tunnel, a running operation, a toast/update deadline, a hidden
   window trim, or a retry timer needs one. Android's meter and notification
   share one 1-second `StateFlow` tick rather than independent timers.
+- **0.41.0 stop-path closure.** `stop_vpn` publishes every cancellation signal
+  (engine stop watch, TUN stop watch, event-pump flag) from a cloneable signals
+  hub before acquiring any session lock; the blocking session/hotspot teardown
+  still runs on the detached worker, and the event-pump join inside it is itself
+  bounded. A startup cancelled by `stop_requested` hands its `EngineHandle` to a
+  detached `netrust-engine-stop` thread instead of joining the engine thread on
+  the JNI start thread. The Android `fail()` path arms the same 2.5 s repository
+  watchdog (which now fires only from `disconnecting`/`error`, never from a newer
+  session's `connecting`/`connected`) and guarantees its reset from `finally`.
+  Cloudflare HTTP 520-526 answers seen during WebSocket/TLS setup or the
+  end-to-end probe map to named origin-failure diagnostics and always count as
+  probe failures.
 
 ## 8. Security and Privacy
 
@@ -2209,7 +2222,7 @@ cargo test -p netrust-ffi
 
 The binary is `target/debug/netrust` or `target/release/netrust` (`netrust.exe` under the target
 triple directory on Windows). Windows release packaging copies
-`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.40.2-windows-x86_64/`
+`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.41.0-windows-x86_64/`
 next to `wintun.dll` and `SPEC.md`, then zips that directory.
 
 ### 11.3 CI gates

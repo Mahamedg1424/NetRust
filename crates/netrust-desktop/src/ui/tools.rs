@@ -35,6 +35,49 @@ pub(crate) fn show(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
         });
 }
 
+/// Tools sub-pages. Only one card renders at a time so the page never
+/// stacks the bulk tester, host checker, and payload generator into a
+/// single clipped scroll column at the minimum window height.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ToolsTab {
+    #[default]
+    Bulk,
+    Host,
+    Payload,
+}
+
+impl ToolsTab {
+    const ALL: [Self; 3] = [Self::Bulk, Self::Host, Self::Payload];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Bulk => "Bulk Tester & Importer",
+            Self::Host => "Host & DNS Probe",
+            Self::Payload => "Payload Generator",
+        }
+    }
+}
+
+fn tools_tab_button(ui: &mut Ui, tab: ToolsTab, selected: bool) -> Response {
+    let (fill, color, stroke) = if selected {
+        (
+            ACCENT.gamma_multiply(0.20),
+            TEXT,
+            Stroke::new(1.0, ACCENT_BRIGHT),
+        )
+    } else {
+        (CARD_ALT, MUTED, Stroke::new(1.0, BORDER))
+    };
+    ui.add(
+        egui::Button::new(RichText::new(tab.label()).size(11.5).strong().color(color))
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(CornerRadius::same(7))
+            .min_size(vec2(0.0, 30.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn show_inner(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
     page_heading_with_icon(
         ui,
@@ -42,26 +85,26 @@ fn show_inner(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
         "Tools",
         "Validate routing, switch TUN mode, compose payloads, and bulk-test server links.",
     );
-    ui.add_space(18.0);
-    bulk_tester_card(ui, state, bulk);
-    ui.add_space(18.0);
-    let gap = 16.0;
-    let left_width = ((ui.available_width() - gap) * 0.57).max(360.0);
-    ui.horizontal_top(|ui| {
-        ui.allocate_ui_with_layout(vec2(left_width, 0.0), Layout::top_down(Align::Min), |ui| {
-            host_checker_card(ui, state)
-        });
-        ui.add_space(gap);
-        ui.allocate_ui_with_layout(
-            vec2(ui.available_width(), 0.0),
-            Layout::top_down(Align::Min),
-            |ui| {
-                payload_card(ui, state);
-                ui.add_space(gap);
-                tun_card(ui, state);
-            },
-        );
+    ui.add_space(12.0);
+    let mut tab_clicked: Option<ToolsTab> = None;
+    ui.horizontal(|ui| {
+        for tab in ToolsTab::ALL {
+            if tools_tab_button(ui, tab, bulk.tab == tab).clicked() {
+                tab_clicked = Some(tab);
+            }
+        }
     });
+    if let Some(tab) = tab_clicked {
+        bulk.tab = tab;
+    }
+    ui.add_space(12.0);
+    match bulk.tab {
+        ToolsTab::Bulk => bulk_tester_card(ui, state, bulk),
+        ToolsTab::Host => host_checker_card(ui, state),
+        ToolsTab::Payload => payload_card(ui, state),
+    }
+    ui.add_space(16.0);
+    tun_card(ui, state);
 }
 
 /// Platform-aware TUN control.
@@ -571,6 +614,8 @@ fn action_button(ui: &mut Ui, label: &str, color: Color32) -> Response {
 /// Worker handles and event receivers stay on the desktop side so
 /// netrust-core models keeps its documented dependency boundary.
 pub(crate) struct BulkToolsUi {
+    /// Selected sub-tab; kept here so it survives page switches.
+    tab: ToolsTab,
     input: String,
     show_input: bool,
     deduplicate: bool,
@@ -597,6 +642,7 @@ pub(crate) struct BulkToolsUi {
 impl Default for BulkToolsUi {
     fn default() -> Self {
         Self {
+            tab: ToolsTab::Bulk,
             input: String::new(),
             show_input: true,
             deduplicate: true,

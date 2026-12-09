@@ -14,12 +14,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::{AppSettings, ConnectionMode, Profile, RouteAction, RoutingRule};
+use crate::models::{
+    AppSettings, ConnectionMode, Profile, RouteAction, RoutingRule, SecondaryAppEntry,
+    clean_display_name,
+};
 
 const SCHEMA_VERSION: u32 = 2;
 const PROFILES_FILE: &str = "profiles.json";
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const SETTINGS_SCHEMA_VERSION: u32 = 7;
+const SETTINGS_SCHEMA_VERSION: u32 = 8;
 const SETTINGS_FILE: &str = "settings.json";
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 
@@ -69,7 +72,7 @@ struct SettingsDocument<'a> {
     secondary_proxy_enabled: bool,
     secondary_profile_id: Option<&'a str>,
     secondary_proxy_port: u16,
-    secondary_app_path: &'a str,
+    secondary_apps: &'a [SecondaryAppEntry],
 }
 
 /// Schema 1 files have no network fields; the `AppSettings` defaults fill them.
@@ -131,8 +134,12 @@ struct LoadedSettings {
     secondary_profile_id: Option<String>,
     #[serde(default)]
     secondary_proxy_port: u16,
+    /// Legacy single launch path (schema 7 and older). Migrated into
+    /// `secondary_apps` on load; never written again.
     #[serde(default)]
     secondary_app_path: String,
+    #[serde(default)]
+    secondary_apps: Vec<SecondaryAppEntry>,
 }
 
 fn default_lan_port() -> u16 {
@@ -304,7 +311,15 @@ fn load_settings_from(path: &Path) -> Result<Option<AppSettings>, String> {
         secondary_proxy_enabled: loaded.secondary_proxy_enabled,
         secondary_profile_id: loaded.secondary_profile_id,
         secondary_proxy_port: loaded.secondary_proxy_port,
-        secondary_app_path: loaded.secondary_app_path,
+        // Schema 8 stores the app list. A schema 7 file with one legacy path
+        // migrates to a single entry; only a non-blank path migrates.
+        secondary_apps: if !loaded.secondary_apps.is_empty() {
+            loaded.secondary_apps
+        } else if loaded.secondary_app_path.trim().is_empty() {
+            Vec::new()
+        } else {
+            vec![SecondaryAppEntry::new(loaded.secondary_app_path.trim())]
+        },
     };
     // A schema 1 file has no port, so `0` means "never set" and must not
     // silently become an invalid listener.
@@ -356,7 +371,7 @@ fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<(), String> {
         secondary_proxy_enabled: settings.secondary_proxy_enabled,
         secondary_profile_id: settings.secondary_profile_id.as_deref(),
         secondary_proxy_port: settings.secondary_proxy_port,
-        secondary_app_path: settings.secondary_app_path.as_str(),
+        secondary_apps: settings.secondary_apps.as_slice(),
     };
     let bytes = serde_json::to_vec_pretty(&document)
         .map_err(|error| format!("Could not encode settings.json: {error}"))?;
@@ -423,6 +438,16 @@ fn load_profiles_from(path: &Path) -> Result<Option<Vec<Profile>>, String> {
     };
     for profile in &mut profiles {
         profile.migrate_legacy_ssh_auth();
+        // Display names from subscriptions often carry flag emojis and broken
+        // bracket remnants egui cannot render. Clean at the load boundary;
+        // a name that was only decoration falls back to its endpoint. Country
+        // inference for free-node feeds runs before this on the raw remark.
+        let cleaned = clean_display_name(&profile.name);
+        profile.name = if cleaned.is_empty() {
+            profile.endpoint()
+        } else {
+            cleaned
+        };
     }
     if schema_version > SCHEMA_VERSION {
         return Err(format!(
@@ -899,13 +924,22 @@ mod tests {
             secondary_proxy_enabled: true,
             secondary_profile_id: Some(String::from("7")),
             secondary_proxy_port: 18089,
-            secondary_app_path: String::from("/usr/bin/capy"),
+            secondary_apps: vec![
+                SecondaryAppEntry {
+                    path: String::from("/usr/bin/capy"),
+                    name: String::from("capy"),
+                },
+                SecondaryAppEntry {
+                    path: String::from("/usr/bin/firefox"),
+                    name: String::from("firefox"),
+                },
+            ],
             ..AppSettings::default()
         };
         save_settings_to(&path, &settings).expect("settings save should work");
 
         let raw = fs::read_to_string(&path).expect("settings file should exist");
-        assert!(raw.contains("\"schema_version\": 7"));
+        assert!(raw.contains("\"schema_version\": 8"));
         assert!(raw.contains("\"local_socks_port\": 18080"));
         assert!(raw.contains("\"allow_lan\": true"));
         assert!(raw.contains("\"lan_port\": 18082"));
@@ -920,7 +954,10 @@ mod tests {
         assert!(raw.contains("\"secondary_proxy_enabled\": true"));
         assert!(raw.contains("\"secondary_profile_id\": \"7\""));
         assert!(raw.contains("\"secondary_proxy_port\": 18089"));
-        assert!(raw.contains("\"secondary_app_path\": \"/usr/bin/capy\""));
+        assert!(raw.contains("\"secondary_apps\": ["));
+        assert!(raw.contains("\"path\": \"/usr/bin/capy\""));
+        assert!(raw.contains("\"name\": \"firefox\""));
+        assert!(!raw.contains("\"secondary_app_path\""));
         assert!(raw.contains("test-password"));
         let loaded = load_settings_from(&path)
             .expect("settings load should work")
@@ -943,6 +980,40 @@ mod tests {
                 & 0o777;
             assert_eq!(parent_mode, 0o700);
         }
+
+        if let Some(parent) = path.parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn schema7_secondary_app_path_migrates_to_secondary_apps() {
+        let path = temp_path().with_file_name(SETTINGS_FILE);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("test directory should exist");
+        }
+        fs::write(
+            &path,
+            r#"{"schema_version":7,"secondary_proxy_port":18089,"secondary_app_path":"/usr/bin/capy"}"#,
+        )
+        .expect("legacy settings should write");
+        let loaded = load_settings_from(&path)
+            .expect("legacy settings should load")
+            .expect("settings file should exist");
+        assert_eq!(
+            loaded.secondary_apps,
+            vec![SecondaryAppEntry {
+                path: String::from("/usr/bin/capy"),
+                name: String::from("capy"),
+            }]
+        );
+
+        fs::write(&path, r#"{"schema_version":7,"secondary_app_path":"  "}"#)
+            .expect("legacy settings should write");
+        let loaded = load_settings_from(&path)
+            .expect("legacy settings should load")
+            .expect("settings file should exist");
+        assert!(loaded.secondary_apps.is_empty());
 
         if let Some(parent) = path.parent() {
             let _ = fs::remove_dir_all(parent);

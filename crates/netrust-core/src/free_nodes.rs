@@ -1308,7 +1308,10 @@ pub fn ping_free_nodes(node_ids: Vec<String>) -> Vec<FreeNodePing> {
                 let latency = match crate::core::xray_engine::probe_proxy_profile(&profile) {
                     Ok(latency) => Some(latency),
                     Err(error) => {
-                        if error.starts_with("Shadowsocks") {
+                        // Cloudflare origin failures (520-526) and Shadowsocks
+                        // rejections are worth a stderr diagnostic; every other
+                        // probe failure still counts as no latency.
+                        if error.starts_with("Shadowsocks") || error.contains("Cloudflare 52") {
                             eprintln!("[FREE_NODES] node {id}: {error}");
                         }
                         None
@@ -1633,27 +1636,13 @@ fn node_id(profile: &Profile) -> String {
     free_node_id(profile)
 }
 
-/// Strip leading regional-indicator flags and separators from a remark.
+/// Strip flag emojis, pictographs, separators, and broken leading bracket
+/// artifacts from a remark. The canonical implementation lives in
+/// `models` so storage/import boundaries clean names the same way; country
+/// inference always runs on the raw remark before this is applied. An empty
+/// result means no usable text remained and callers substitute the address.
 fn clean_remark(name: &str) -> String {
-    let trimmed = name.trim();
-    let stripped: String = trimmed
-        .chars()
-        .skip_while(|character| {
-            character.is_whitespace() || (0x1F1E6..=0x1F1FF).contains(&(*character as u32))
-        })
-        .collect();
-    let cleaned = stripped.trim_start_matches(|character: char| {
-        character.is_whitespace()
-            || matches!(
-                character,
-                '|' | '-' | '–' | '—' | ':' | '•' | '·' | '[' | ']'
-            )
-    });
-    if cleaned.trim().is_empty() {
-        trimmed.to_owned()
-    } else {
-        cleaned.trim().to_owned()
-    }
+    crate::models::clean_display_name(name)
 }
 
 fn protocol_key(protocol: Protocol) -> &'static str {
@@ -1778,7 +1767,15 @@ mod tests {
         assert_eq!(clean_remark("🇫🇷 Paris"), "Paris");
         assert_eq!(clean_remark("🇺🇸 | Los Angeles"), "Los Angeles");
         assert_eq!(clean_remark("Amsterdam NL"), "Amsterdam NL");
-        assert_eq!(clean_remark("🇩🇪"), "🇩🇪");
+        // A flag-only remark has no usable text left; callers fall back to
+        // the profile address.
+        assert_eq!(clean_remark("🇩🇪"), "");
+        assert_eq!(clean_remark("Paris 🇫🇷 France"), "Paris France");
+        assert_eq!(clean_remark("🚀 Tokyo ★"), "Tokyo");
+        assert_eq!(clean_remark("www.v2nodes.com] 🇩🇪 Berlin"), "Berlin");
+        assert_eq!(clean_remark("[www.v2nodes.com] Berlin"), "Berlin");
+        assert_eq!(clean_remark("🇯🇵 日本語 東京"), "日本語 東京");
+        assert_eq!(clean_remark("👨‍💻 Dev"), "Dev");
     }
 
     #[test]

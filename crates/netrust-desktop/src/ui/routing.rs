@@ -31,6 +31,10 @@ pub struct SecondaryProxyUi {
     busy: bool,
     error: Option<String>,
     result_rx: Option<Receiver<Result<String, String>>>,
+    /// In-flight native file-picker probe; kept off the UI thread because
+    /// the dialog blocks until the user answers.
+    app_pick_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
+    picking_app: bool,
     next_poll: Instant,
     persisted_enabled: Option<bool>,
 }
@@ -42,6 +46,8 @@ impl Default for SecondaryProxyUi {
             busy: false,
             error: None,
             result_rx: None,
+            app_pick_rx: None,
+            picking_app: false,
             next_poll: Instant::now(),
             persisted_enabled: None,
         }
@@ -51,6 +57,47 @@ impl Default for SecondaryProxyUi {
 impl SecondaryProxyUi {
     /// Poll the listener and mirror its compact status into `AppState`.
     pub fn poll(&mut self, state: &mut AppState, ctx: &egui::Context) {
+        if let Some(rx) = self.app_pick_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(Some(path))) => {
+                    self.picking_app = false;
+                    let path_string = path.to_string_lossy().into_owned();
+                    if state
+                        .settings
+                        .secondary_apps
+                        .iter()
+                        .any(|entry| same_app_path(&entry.path, &path_string))
+                    {
+                        state.notify(
+                            ToastKind::Warning,
+                            "That application is already in the list",
+                        );
+                    } else {
+                        let entry = crate::models::SecondaryAppEntry::new(path_string);
+                        let name = entry.name.clone();
+                        state.settings.secondary_apps.push(entry);
+                        state.settings.normalize();
+                        persist_settings(state);
+                        state.notify(ToastKind::Success, format!("Added {name}"));
+                    }
+                }
+                // Cancelling the dialog is not an error.
+                Ok(Ok(None)) => self.picking_app = false,
+                Ok(Err(error)) => {
+                    self.picking_app = false;
+                    state.notify(ToastKind::Warning, error);
+                }
+                Err(TryRecvError::Empty) => self.app_pick_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {
+                    self.picking_app = false;
+                    state.notify(
+                        ToastKind::Error,
+                        "The application picker stopped unexpectedly",
+                    );
+                }
+            }
+            self.next_poll = Instant::now();
+        }
         if let Some(rx) = self.result_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(message)) => {
@@ -90,19 +137,43 @@ impl SecondaryProxyUi {
                 self.persisted_enabled = Some(self.status.active);
             }
         }
-        if self.busy || self.status.active {
+        if self.busy || self.status.active || self.picking_app {
             ctx.request_repaint_after(Duration::from_millis(750));
         }
     }
 
-    fn spawn_start(&mut self, profile_id: String, port: u16) {
+    /// True while a start/stop/launch worker is in flight.
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy
+    }
+
+    /// Latest listener status mirrored from the core.
+    pub(crate) fn status(&self) -> &SecondaryProxyStatus {
+        &self.status
+    }
+
+    /// Open the native application picker on a worker thread. The dialog
+    /// blocks that thread until answered; `poll` collects the result.
+    fn spawn_app_pick(&mut self) {
+        if self.picking_app {
+            return;
+        }
+        self.picking_app = true;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(pick_app_path());
+        });
+        self.app_pick_rx = Some(rx);
+    }
+
+    pub(crate) fn spawn_start(&mut self, profile_id: String, port: u16) {
         self.start_action(move || {
             secondary_proxy::start_secondary_proxy(&profile_id, port)?;
             Ok(format!("Secondary proxy listening on 127.0.0.1:{port}"))
         });
     }
 
-    fn spawn_stop(&mut self) {
+    pub(crate) fn spawn_stop(&mut self) {
         self.start_action(|| {
             secondary_proxy::stop_secondary_proxy();
             Ok(String::from("Secondary proxy stopped"))
@@ -129,7 +200,7 @@ impl SecondaryProxyUi {
         self.result_rx = Some(rx);
     }
 
-    fn effective_profile_id(&self, state: &AppState) -> Option<String> {
+    pub(crate) fn effective_profile_id(&self, state: &AppState) -> Option<String> {
         state
             .settings
             .secondary_profile_id
@@ -152,7 +223,9 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
     );
     let mut start = false;
     let mut stop = false;
-    let mut launch = false;
+    let mut launch_app: Option<PathBuf> = None;
+    let mut remove_app: Option<usize> = None;
+    let mut add_app = false;
     let mut restart_for_profile = false;
     let mut restart_for_port = false;
     card(ui, |ui| {
@@ -269,22 +342,49 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
         ui.add_space(9.0);
         ui.separator();
         ui.add_space(7.0);
-        field_label(ui, "LAUNCH APP VIA SECONDARY PROXY");
         ui.horizontal(|ui| {
-            let response = ui.add_sized(
-                vec2((ui.available_width() - 190.0).max(180.0), 32.0),
-                egui::TextEdit::singleline(&mut state.settings.secondary_app_path)
-                    .hint_text("Path to a Chromium/Electron or other app executable")
-                    .margin(Margin::symmetric(8, 6)),
-            );
-            changed |= response.changed();
-            if primary_button(ui, icon_text(LIGHTNING, "Launch App")).clicked() {
-                launch = true;
-            }
+            field_label(ui, "APPS VIA SECONDARY PROXY");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut add_clicked = false;
+                ui.add_enabled_ui(!this.picking_app && !this.busy, |ui| {
+                    let add = secondary_button(ui, icon_text(PLUS, "Add App...")).on_hover_text(
+                        "Choose an executable to launch through the secondary proxy",
+                    );
+                    if add.clicked() {
+                        add_clicked = true;
+                    }
+                });
+                if add_clicked {
+                    add_app = true;
+                }
+                if this.picking_app {
+                    ui.spinner();
+                }
+            });
         });
+        ui.add_space(4.0);
+        if state.settings.secondary_apps.is_empty() {
+            ui.label(
+                RichText::new("No apps yet — add an executable above, then launch it here.")
+                    .size(10.5)
+                    .color(FAINT),
+            );
+        } else {
+            for (index, entry) in state.settings.secondary_apps.iter().enumerate() {
+                app_row(
+                    ui,
+                    index,
+                    entry,
+                    this.busy,
+                    &mut launch_app,
+                    &mut remove_app,
+                );
+                ui.add_space(6.0);
+            }
+        }
         ui.label(
             RichText::new(
-                "Sets ALL_PROXY, HTTP(S)_PROXY, and NO_PROXY. Chromium/Electron apps also get a SOCKS5 proxy-server flag and remote DNS host-resolver rules.",
+                "Launching sets ALL_PROXY, HTTP(S)_PROXY, and NO_PROXY. Chromium/Electron apps also get a SOCKS5 proxy-server flag and remote DNS host-resolver rules.",
             )
             .size(9.5)
             .color(FAINT),
@@ -292,6 +392,16 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
     });
 
     let profile_id = this.effective_profile_id(state);
+    if add_app {
+        this.spawn_app_pick();
+    }
+    if let Some(index) = remove_app
+        && index < state.settings.secondary_apps.len()
+    {
+        let removed = state.settings.secondary_apps.remove(index);
+        changed = true;
+        state.notify(ToastKind::Success, format!("Removed {}", removed.name));
+    }
     if restart_for_profile || restart_for_port {
         if let Some(profile_id) = profile_id {
             let port = state.settings.secondary_proxy_port;
@@ -308,19 +418,165 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
         }
     } else if stop {
         this.spawn_stop();
-    } else if launch {
-        let path = state.settings.secondary_app_path.trim().to_owned();
-        if path.is_empty() {
-            this.error = Some(String::from("Choose an executable to launch"));
-        } else if let Some(profile_id) = profile_id {
+    } else if let Some(path) = launch_app {
+        if let Some(profile_id) = profile_id {
             let port = state.settings.secondary_proxy_port;
             state.settings.secondary_profile_id = Some(profile_id.clone());
-            this.spawn_launch(PathBuf::from(path), profile_id, port);
+            this.spawn_launch(path, profile_id, port);
         } else {
             this.error = Some(String::from("Create or import a profile first"));
         }
     }
     changed
+}
+
+/// One secondary-app row: derived name over the full path, with Launch and
+/// Remove actions on the right. Actions are reported through the out-params
+/// so the caller can mutate the list after the immutable render pass.
+fn app_row(
+    ui: &mut Ui,
+    index: usize,
+    entry: &crate::models::SecondaryAppEntry,
+    busy: bool,
+    launch_out: &mut Option<PathBuf>,
+    remove_out: &mut Option<usize>,
+) {
+    Frame::new()
+        .fill(CARD_ALT)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 5))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let text_width = (ui.available_width() - 172.0).max(140.0);
+                ui.allocate_ui_with_layout(
+                    vec2(text_width, 36.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(entry.name.as_str())
+                                    .size(12.0)
+                                    .strong()
+                                    .color(TEXT),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(entry.path.as_str());
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(entry.path.as_str())
+                                    .size(10.0)
+                                    .monospace()
+                                    .color(MUTED),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(entry.path.as_str());
+                    },
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if secondary_button(ui, icon_text(TRASH, "Remove")).clicked() {
+                        *remove_out = Some(index);
+                    }
+                    let mut launch_clicked = false;
+                    ui.add_enabled_ui(!busy, |ui| {
+                        let launch = primary_button(ui, icon_text(LIGHTNING, "Launch"))
+                            .on_hover_text(
+                                "Start the secondary proxy if needed and launch this app through it",
+                            );
+                        if launch.clicked() {
+                            launch_clicked = true;
+                        }
+                    });
+                    if launch_clicked {
+                        *launch_out = Some(PathBuf::from(entry.path.as_str()));
+                    }
+                });
+            });
+        });
+}
+
+/// Path equality for dedupe: Windows paths compare case-insensitively.
+fn same_app_path(left: &str, right: &str) -> bool {
+    #[cfg(windows)]
+    {
+        left.trim().eq_ignore_ascii_case(right.trim())
+    }
+    #[cfg(not(windows))]
+    {
+        left.trim() == right.trim()
+    }
+}
+
+/// Ask the OS for one executable path. Uses only platform tools already on
+/// the machine — PowerShell's WinForms dialog on Windows, `zenity` on
+/// Linux, `osascript` on macOS — so no picker crate is needed. Runs on a
+/// worker thread; `Ok(None)` means the user cancelled.
+fn pick_app_path() -> Result<Option<PathBuf>, String> {
+    #[cfg(windows)]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; \
+            $d = New-Object System.Windows.Forms.OpenFileDialog; \
+            $d.Title = 'Select an application'; \
+            $d.Filter = 'Applications (*.exe)|*.exe|All files (*.*)|*.*'; \
+            $d.Multiselect = $false; \
+            if ($d.ShowDialog() -eq 'OK') { $d.FileName }";
+        let mut command = std::process::Command::new("powershell.exe");
+        command.args(["-NoProfile", "-STA", "-Command", script]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NO_WINDOW (0x0800_0000): keep the console hidden; the
+            // WinForms dialog is a GUI window and still shows.
+            command.creation_flags(0x0800_0000);
+        }
+        let output = command
+            .output()
+            .map_err(|error| format!("could not start the file picker: {error}"))?;
+        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        Ok((!chosen.is_empty()).then(|| PathBuf::from(chosen)))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let output = std::process::Command::new("zenity")
+            .args(["--file-selection", "--title=Select an application"])
+            .output()
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    String::from("zenity is not installed; install it to pick an application")
+                } else {
+                    format!("could not start the file picker: {error}")
+                }
+            })?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        Ok((!chosen.is_empty()).then(|| PathBuf::from(chosen)))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose file with prompt \"Select an application\")",
+            ])
+            .output()
+            .map_err(|error| format!("could not start the file picker: {error}"))?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        Ok((!chosen.is_empty()).then(|| PathBuf::from(chosen)))
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        Err(String::from(
+            "no native file picker is available on this platform",
+        ))
+    }
 }
 
 fn launch_through_secondary(
@@ -949,7 +1205,8 @@ mod tests {
                         .inner_margin(Margin::symmetric(16, 12)),
                 )
                 .show(ctx, |ui| {
-                    show(ui, state);
+                    let mut secondary = SecondaryProxyUi::default();
+                    show(ui, state, &mut secondary);
                     content = ui.min_rect();
                 });
         });

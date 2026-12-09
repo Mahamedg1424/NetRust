@@ -52,6 +52,10 @@ const EVENT_POLL: Duration = Duration::from_millis(80);
 /// the last owner drops it. Keep this well under a second: the old eight-second
 /// grace period let the system keep routing traffic into a closed service.
 const TUN_STOP_TIMEOUT: Duration = Duration::from_millis(900);
+/// Upper bound for waiting on the event-pump thread during session teardown.
+/// The pump exits on its own flag, but a wedged host callback must not keep
+/// the detached stop worker (or repeated stop calls) blocked behind it.
+const PUMP_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Callbacks implemented by the Android host.
 ///
@@ -378,6 +382,10 @@ pub struct NetRustEngine {
     /// cannot own the engine; a stop publishes `stop_requested` instead of
     /// waiting on such a startup.
     starting: AtomicBool,
+    /// Cloneable cancellation hub for the committed session. `stop_vpn`
+    /// clones and fires it before acquiring any session lock, so cancelling a
+    /// dialing or established tunnel never waits behind lock holders.
+    stop_signals: Mutex<Option<SessionSignals>>,
     /// Loopback port of the active mixed listener, `0` while stopped.
     active_port: AtomicU32,
     /// Secondary tun2proxy bridge for the Shizuku test-network hotspot.
@@ -393,13 +401,32 @@ type TunDescriptor = std::os::fd::OwnedFd;
 #[cfg(not(target_os = "android"))]
 type TunDescriptor = i32;
 
-struct Session {
+/// Cloneable cancellation signals for one session. Every sender is cheap to
+/// clone, so `stop_vpn` can publish the stop through a cloned hub before it
+/// acquires the session locks that ownership transfer requires.
+#[derive(Clone)]
+struct SessionSignals {
     pump_stop: Arc<AtomicBool>,
     /// Cloned from the engine before its event pump takes ownership. Sending
     /// here wakes `run_engine` without waiting for the 80 ms pump poll.
-    engine_stop: Option<watch::Sender<bool>>,
+    engine_stop: watch::Sender<bool>,
+    tun_stop: watch::Sender<bool>,
+}
+
+impl SessionSignals {
+    fn signal_stop(&self) {
+        self.pump_stop.store(true, Ordering::Release);
+        let _ = self.engine_stop.send(true);
+        let _ = self.tun_stop.send(true);
+    }
+}
+
+struct Session {
+    signals: SessionSignals,
     pump: Option<ThreadJoinHandle<()>>,
-    tun_stop: Option<oneshot::Sender<()>>,
+    /// Signalled by the pump thread as its last action; teardown waits with
+    /// a bound instead of joining unconditionally.
+    pump_done: Option<std::sync::mpsc::Receiver<()>>,
     tun_task: Option<TaskJoinHandle<()>>,
     runtime: Option<Runtime>,
 }
@@ -414,14 +441,9 @@ impl Session {
     /// waits on tun2proxy, so a wedged bridge can no longer hold the VPN key
     /// open. Dropping the runtime below then releases the remaining task.
     fn shut_down(&mut self) {
-        if let Some(stop) = self.engine_stop.take() {
-            let _ = stop.send(true);
-        }
+        self.signals.signal_stop();
         if let Some(runtime) = self.runtime.take() {
             runtime.block_on(async {
-                if let Some(stop) = self.tun_stop.take() {
-                    let _ = stop.send(());
-                }
                 if let Some(task) = self.tun_task.take() {
                     // `TunRuntime::stop` cancels and aborts tun2proxy itself;
                     // wait for that bounded hand-off, never for the old
@@ -442,8 +464,16 @@ impl Session {
                 }
             });
         }
-        self.pump_stop.store(true, Ordering::Release);
-        if let Some(pump) = self.pump.take() {
+        // The pump was already signalled above. Wait for its completion
+        // signal with a bound: a pump wedged in a host callback or in the
+        // engine-thread join is detached instead of blocking teardown.
+        let pump_finished = match self.pump_done.take() {
+            Some(done) => done.recv_timeout(PUMP_STOP_TIMEOUT).is_ok(),
+            None => false,
+        };
+        if let Some(pump) = self.pump.take()
+            && pump_finished
+        {
             let _ = pump.join();
         }
     }
@@ -476,6 +506,7 @@ impl NetRustEngine {
             lifecycle: Mutex::new(()),
             stop_requested: AtomicBool::new(false),
             starting: AtomicBool::new(false),
+            stop_signals: Mutex::new(None),
             active_port: AtomicU32::new(0),
             hotspot: Mutex::new(None),
             traffic: Arc::new(TrafficCounters::default()),
@@ -801,6 +832,19 @@ impl NetRustEngine {
         // Publish the request first: the Android service has already told the
         // user the tunnel is going away, and a dialing start must lose.
         self.stop_requested.store(true, Ordering::Release);
+        // Fire every cancellation signal through the cloned hub before any
+        // session lock is acquired. The hub lock is only ever held to clone
+        // or store the Arc — never across a dial, handshake, or join — so a
+        // stop for a still-dialing startup aborts it immediately instead of
+        // queueing behind whoever holds session state.
+        let signals = self
+            .stop_signals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(signals) = &signals {
+            signals.signal_stop();
+        }
         let mut session = {
             // `lifecycle` is only ever held for the short session commit/take;
             // no tunnel dial, handshake, or relay runs under it.
@@ -817,6 +861,16 @@ impl NetRustEngine {
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .take();
+                // Ownership moved to the stop worker below; clear the hub
+                // slot for this session so a later stop cannot re-signal a
+                // torn-down bridge. Commit stores session and hub together
+                // under this same lifecycle lock, so they always agree.
+                if session.is_some() {
+                    *self
+                        .stop_signals
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                }
                 self.active_port.store(0, Ordering::Release);
                 session
             } else {
@@ -837,18 +891,6 @@ impl NetRustEngine {
         // run on a detached worker below.
         self.traffic.reset();
         self.host.on_stats(0, 0, String::from("disconnected"));
-        if let Some(session) = session.as_mut() {
-            // Signal the core engine, TUN bridge, and event pump before the
-            // worker waits on any JoinHandle. This is the <10 ms cancellation
-            // path, including while the engine is still dialing.
-            session.pump_stop.store(true, Ordering::Release);
-            if let Some(stop) = session.engine_stop.take() {
-                let _ = stop.send(true);
-            }
-            if let Some(stop) = session.tun_stop.take() {
-                let _ = stop.send(());
-            }
-        }
         if session.is_none() && hotspot.is_none() {
             // A startup that is still dialing observes `stop_requested` and
             // tears itself down. Waiting for it here would reintroduce the
@@ -1146,9 +1188,10 @@ impl NetRustEngine {
         let pump_stop = Arc::new(AtomicBool::new(false));
         let pump_host = Arc::clone(&self.host);
         let pump_flag = Arc::clone(&pump_stop);
+        let (pump_done_tx, pump_done_rx) = std::sync::mpsc::channel();
         let pump = std::thread::Builder::new()
             .name(String::from("netrust-ffi-events"))
-            .spawn(move || pump_events(engine, pump_host, pump_flag))
+            .spawn(move || pump_events(engine, pump_host, pump_flag, pump_done_tx))
             .map_err(|error| FfiError::Engine {
                 message: format!("failed to spawn the engine event pump: {error}"),
             })?;
@@ -1190,7 +1233,7 @@ impl NetRustEngine {
                 });
             }
         };
-        let (tun_stop, tun_stop_rx) = oneshot::channel();
+        let (tun_stop, tun_stop_rx) = watch::channel(false);
         // Hand the descriptor to the core exactly once. `start_with_fd`
         // wraps it in its own close-on-drop guard, so dropping the bridge
         // closes it; Kotlin must not close the raw fd it detached.
@@ -1213,10 +1256,13 @@ impl NetRustEngine {
         };
 
         let mut pending = Some(Session {
-            pump_stop,
-            engine_stop: Some(engine_stop),
+            signals: SessionSignals {
+                pump_stop,
+                engine_stop,
+                tun_stop,
+            },
             pump: Some(pump),
-            tun_stop: Some(tun_stop),
+            pump_done: Some(pump_done_rx),
             tun_task: Some(tun_task),
             runtime: Some(runtime),
         });
@@ -1228,10 +1274,18 @@ impl NetRustEngine {
             if self.stop_requested.load(Ordering::Acquire) {
                 false
             } else {
+                // Publish the stop hub together with the session, under the
+                // same lifecycle lock, so `stop_vpn` always signals exactly
+                // the session that is committed.
+                let hub = pending.as_ref().map(|session| session.signals.clone());
                 *self
                     .session
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = pending.take();
+                *self
+                    .stop_signals
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = hub;
                 self.active_port
                     .store(u32::from(local_port), Ordering::Release);
                 true
@@ -1270,16 +1324,10 @@ impl Drop for NetRustEngine {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
-        let Some(mut session) = session else {
+        let Some(session) = session else {
             return;
         };
-        session.pump_stop.store(true, Ordering::Release);
-        if let Some(stop) = session.engine_stop.take() {
-            let _ = stop.send(true);
-        }
-        if let Some(stop) = session.tun_stop.take() {
-            let _ = stop.send(());
-        }
+        session.signals.signal_stop();
     }
 }
 
@@ -1314,7 +1362,11 @@ fn await_connected(
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     loop {
         if stop_requested.load(Ordering::Acquire) {
-            engine.shutdown();
+            // The host already told the user the tunnel is going away; hand
+            // the joining shutdown to a detached thread so this JNI start
+            // call (and the Android locks around it) can never block behind
+            // a wedged dial.
+            engine.shutdown_in_background();
             return Err(cancelled_startup());
         }
         while let Some(event) = engine.try_event() {
@@ -1328,7 +1380,7 @@ fn await_connected(
             }
         }
         if Instant::now() >= deadline {
-            engine.shutdown();
+            engine.shutdown_in_background();
             return Err(FfiError::Timeout {
                 message: format!(
                     "the engine did not connect within {} seconds",
@@ -1342,7 +1394,12 @@ fn await_connected(
 
 /// Drain engine events for the lifetime of the session, then shut the engine
 /// down. Runs on its own thread so it never blocks a host callback.
-fn pump_events(mut engine: EngineHandle, host: Arc<dyn AndroidVpnHost>, stop: Arc<AtomicBool>) {
+fn pump_events(
+    mut engine: EngineHandle,
+    host: Arc<dyn AndroidVpnHost>,
+    stop: Arc<AtomicBool>,
+    done: std::sync::mpsc::Sender<()>,
+) {
     while !stop.load(Ordering::Acquire) {
         while let Some(event) = engine.try_event() {
             forward_event(&host, event, "connected", &engine);
@@ -1350,6 +1407,7 @@ fn pump_events(mut engine: EngineHandle, host: Arc<dyn AndroidVpnHost>, stop: Ar
         std::thread::sleep(EVENT_POLL);
     }
     engine.shutdown();
+    let _ = done.send(());
 }
 
 /// Translate one engine event into the Android callback surface.
@@ -1403,13 +1461,13 @@ async fn attach_tun(
     options: TunOptions,
     logs: LogSink,
     host: Arc<dyn AndroidVpnHost>,
-    stop: oneshot::Receiver<()>,
+    mut stop: watch::Receiver<bool>,
 ) -> Result<TaskJoinHandle<()>, String> {
     let tun = netrust_core::core::tun_mode::start_with_fd(fd, mtu, options, logs).await?;
     let task = tokio::spawn(async move {
         let mut failure = tun.failure_receiver();
         tokio::select! {
-            _ = stop => {}
+            _ = stop.wait_for(|value| *value) => {}
             message = wait_for_bridge_failure(&mut failure) => {
                 host.on_log(String::from("error"), String::from("TUN"), message);
                 host.on_stats(0, 0, String::from("error"));
@@ -1428,7 +1486,7 @@ async fn attach_tun(
     _options: TunOptions,
     _logs: LogSink,
     _host: Arc<dyn AndroidVpnHost>,
-    _stop: oneshot::Receiver<()>,
+    _stop: watch::Receiver<bool>,
 ) -> Result<TaskJoinHandle<()>, String> {
     Err(String::from(
         "attaching a VpnService TUN descriptor is only supported on Android",

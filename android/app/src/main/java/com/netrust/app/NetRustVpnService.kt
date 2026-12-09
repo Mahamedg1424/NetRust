@@ -1020,32 +1020,45 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         NetRustState.stats(0uL, 0uL, "error")
         updateNotification(message, allowWhileStopping = true)
         NetRustTileService.requestTileRefresh(this)
+        // Same repository escape hatch as a user disconnect: if the mutex
+        // waits below wedge past the watchdog bound, the UI still lands on
+        // Disconnected instead of sitting on the failure state.
+        NetRustState.armDisconnectWatchdog(this)
         scope.launch {
             withContext(NonCancellable) {
-                if (token == generation.get()) {
-                    engineStarted = false
-                    stopNativeBounded(EngineHolder.active())
-                }
-                withTimeoutOrNull(STOP_TIMEOUT_MS + 1_000L) {
-                    vpnMutex.withLock {
-                        engineMutex.withLock {
-                            if (token == generation.get()) {
-                                stopEngine()
-                            }
-                        }
-                        closeTunInterface(previousGeneration)
+                try {
+                    if (token == generation.get()) {
+                        engineStarted = false
+                        stopNativeBounded(EngineHolder.active())
                     }
-                }
-                closeTunInterface(previousGeneration)
-                delay(1500)
-                if (token != generation.get()) return@withContext
-                NetRustState.reset()
-                NetRustTileService.requestTileRefresh(this@NetRustVpnService)
-                withContext(Dispatchers.Main) {
-                    if (token != generation.get()) return@withContext
+                    withTimeoutOrNull(STOP_TIMEOUT_MS + 1_000L) {
+                        vpnMutex.withLock {
+                            engineMutex.withLock {
+                                if (token == generation.get()) {
+                                    stopEngine()
+                                }
+                            }
+                            closeTunInterface(previousGeneration)
+                        }
+                    }
                     closeTunInterface(previousGeneration)
-                    runCatching { stopForeground(Service.STOP_FOREGROUND_REMOVE) }
-                    stopSelf()
+                    // Keep the failure visible briefly; the watchdog above
+                    // bounds the total wait if anything here wedges.
+                    delay(1500)
+                } finally {
+                    // Guaranteed reset for the generation that owns this
+                    // failure, even when a block above threw or timed out.
+                    // A newer start owns the service and wins silently.
+                    if (token == generation.get()) {
+                        NetRustState.reset()
+                        NetRustTileService.requestTileRefresh(this@NetRustVpnService)
+                        withContext(Dispatchers.Main) {
+                            if (token != generation.get()) return@withContext
+                            closeTunInterface(previousGeneration)
+                            runCatching { stopForeground(Service.STOP_FOREGROUND_REMOVE) }
+                            stopSelf()
+                        }
+                    }
                 }
             }
         }

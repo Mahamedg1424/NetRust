@@ -650,6 +650,24 @@ impl EngineHandle {
             let _ = thread.join();
         }
     }
+
+    /// Signal stop now and perform the joining shutdown on a detached
+    /// thread. Latency-sensitive hosts (the Android startup path) use this
+    /// from a cancelled-start path so a wedged dial can never keep the
+    /// calling thread — and the locks it sits under — blocked on the join.
+    pub fn shutdown_in_background(mut self) {
+        self.signal_stop();
+        let spawned = std::thread::Builder::new()
+            .name(String::from("netrust-engine-stop"))
+            .spawn(move || self.shutdown());
+        // On spawn failure the closure (and the handle inside it) is dropped,
+        // which runs the idempotent `Drop` shutdown path inline. On success
+        // the handle is dropped at the end of this call, detaching the
+        // worker thread.
+        if let Err(error) = spawned {
+            eprintln!("[CORE] could not spawn the engine stop worker: {error}");
+        }
+    }
 }
 
 impl Drop for EngineHandle {
@@ -1134,7 +1152,8 @@ where
         .map_err(|_| String::from("probe response timed out"))??;
     let mut response = parse_probe_response(&head)?;
     if !matches!(response.status, 200 | 204) {
-        return Err(format!("probe target answered HTTP {}", response.status));
+        return Err(cloudflare_diagnostic(response.status)
+            .unwrap_or_else(|| format!("probe target answered HTTP {}", response.status)));
     }
     if keep_alive && !drain_probe_body(stream, &response, overread, deadline).await? {
         // A chunked or oversized body cannot be consumed safely. Mark the
@@ -2050,8 +2069,20 @@ pub fn probe_proxy_profile(profile: &Profile) -> Result<u32, String> {
                 .map_err(|error| probe_failure(profile, error.to_string()))?;
             let response = String::from_utf8_lossy(&response[..read]);
             let status = response.lines().next().unwrap_or_default();
+            let status_code = status
+                .split_whitespace()
+                .nth(1)
+                .and_then(|value| value.parse::<u16>().ok());
             if status.starts_with("HTTP/1.1 204") || status.starts_with("HTTP/1.0 204") {
                 Ok(())
+            } else if let Some(code) = status_code.filter(|code| (520..=526).contains(code)) {
+                // A Cloudflare origin failure answering the tunneled probe is
+                // a dead node with a named cause, never a latency sample.
+                Err(probe_failure(
+                    profile,
+                    cloudflare_diagnostic(code)
+                        .unwrap_or_else(|| format!("unexpected HTTP probe response: {status}")),
+                ))
             } else {
                 Err(probe_failure(
                     profile,
@@ -2064,6 +2095,74 @@ pub fn probe_proxy_profile(profile: &Profile) -> Result<u32, String> {
             .map_err(|_| String::from("probe timed out after 4s"))??;
         Ok(started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32)
     })
+}
+
+/// Named diagnostic for a Cloudflare origin-failure status (520-526). These
+/// codes mean the CDN edge answered a handshake or probe but its origin
+/// failed, so the node is unusable — never a local configuration fault.
+fn cloudflare_diagnostic(code: u16) -> Option<String> {
+    let label = match code {
+        520 => "Unknown Error",
+        521 => "Web Server Is Down",
+        522 => "Origin Connection Timed Out",
+        523 => "Origin Is Unreachable",
+        524 => "A Timeout Occurred",
+        525 => "SSL Handshake Failed",
+        526 => "Invalid SSL Certificate",
+        _ => return None,
+    };
+    Some(format!(
+        "Cloudflare {code} ({label}): the CDN front accepted the connection but the origin failed — this node/CDN is down"
+    ))
+}
+
+/// Extract a Cloudflare 520-526 status from an error string, requiring an
+/// HTTP-ish context so port numbers or byte counts that merely contain those
+/// digits (`52025`, `1520 ms`) never match.
+fn cloudflare_status_in(message: &str) -> Option<u16> {
+    const CONTEXTS: [&str; 4] = ["HTTP/", "HTTP error:", "status ", "Status "];
+    for code in 520..=526u16 {
+        let needle = code.to_string();
+        let mut search_from = 0;
+        while let Some(found) = message[search_from..].find(&needle) {
+            let start = search_from + found;
+            let end = start + needle.len();
+            let before_ok = message[..start]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_ascii_digit());
+            let after_ok = message[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_digit());
+            if before_ok && after_ok {
+                // The status must sit close behind an HTTP context marker,
+                // as in `HTTP/1.1 520 …` or `HTTP error: 521 …`.
+                let window: String = message[..start]
+                    .chars()
+                    .rev()
+                    .take(24)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect();
+                if CONTEXTS.iter().any(|context| window.contains(context)) {
+                    return Some(code);
+                }
+            }
+            search_from = end;
+        }
+    }
+    None
+}
+
+/// Map a probe/connect error through the Cloudflare diagnostic table when it
+/// carries a 520-526 status; otherwise return the message unchanged.
+fn map_cloudflare_error(message: &str) -> String {
+    match cloudflare_status_in(message) {
+        Some(code) => cloudflare_diagnostic(code).unwrap_or_else(|| message.to_owned()),
+        None => message.to_owned(),
+    }
 }
 
 fn probe_failure_message(label: &str, message: String) -> String {
@@ -2083,6 +2182,10 @@ fn probe_failure_message(label: &str, message: String) -> String {
 }
 
 fn probe_failure(profile: &Profile, message: String) -> String {
+    let mapped = map_cloudflare_error(&message);
+    if mapped != message {
+        return mapped;
+    }
     if profile.protocol == Protocol::Shadowsocks {
         probe_failure_message("Shadowsocks", message)
     } else {
@@ -4616,6 +4719,31 @@ mod tests {
     }
 
     #[test]
+    fn cloudflare_statuses_map_to_named_diagnostics() {
+        assert_eq!(
+            cloudflare_status_in("HTTP error: 520 Unknown Error"),
+            Some(520)
+        );
+        assert_eq!(
+            cloudflare_status_in("websocket handshake: HTTP/1.1 525 SSL Handshake Failed"),
+            Some(525)
+        );
+        assert_eq!(cloudflare_status_in("status 522"), Some(522));
+        assert_eq!(cloudflare_status_in("dial port 52025 refused"), None);
+        assert_eq!(cloudflare_status_in("handshake took 1520 ms"), None);
+        assert_eq!(
+            cloudflare_status_in("unexpected HTTP probe response: HTTP/1.1 503"),
+            None
+        );
+        let diagnostic = cloudflare_diagnostic(521).expect("521 is a Cloudflare code");
+        assert!(diagnostic.contains("Cloudflare 521"), "{diagnostic}");
+        assert!(diagnostic.contains("Web Server Is Down"), "{diagnostic}");
+        assert!(cloudflare_diagnostic(503).is_none());
+        let mapped = map_cloudflare_error("HTTP error: 526 Invalid SSL Certificate");
+        assert!(mapped.contains("Cloudflare 526"), "{mapped}");
+    }
+
+    #[test]
     fn probe_budget_expiry_reports_a_timeout() {
         let error = probe_budget(Instant::now() - Duration::from_millis(1), "response")
             .expect_err("an expired budget must fail");
@@ -4635,6 +4763,19 @@ mod tests {
         .await
         .expect_err("a 503 reply must not count as latency");
         assert!(error.contains("503"), "{error}");
+
+        let address =
+            mock_http_server(b"HTTP/1.1 522 Connection Timed Out\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        let error = measure_tunnel_rtt(
+            &LocalHttpConnector(address),
+            DELAY_HANDSHAKE_TIMEOUT,
+            DELAY_RTT_TIMEOUT,
+        )
+        .await
+        .expect_err("a Cloudflare 522 reply must not count as latency");
+        assert!(error.contains("Cloudflare 522"), "{error}");
+        assert!(error.contains("Origin Connection Timed Out"), "{error}");
 
         struct FailingConnector;
 

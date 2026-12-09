@@ -140,9 +140,13 @@ impl BulkEntry {
 /// reduced to printable ASCII. Runs of whitespace and punctuation collapse, and
 /// the caller substitutes `host:port` when the result is empty.
 pub fn sanitize_display_name(raw: &str) -> String {
-    let mut output = String::with_capacity(raw.len());
+    // Drop a broken leading bracket artifact (`www.v2nodes.com] …`) before
+    // the ASCII reduction; ordinary bracketed labels such as `[DE]-01`
+    // survive because the artifact rule only matches host-like tokens.
+    let artifact_free = crate::models::strip_leading_bracket_artifact(raw);
+    let mut output = String::with_capacity(artifact_free.len());
     let mut previous: Option<char> = None;
-    for character in raw.chars() {
+    for character in artifact_free.chars() {
         if !character.is_ascii() || character.is_ascii_control() {
             continue;
         }
@@ -1380,6 +1384,8 @@ mod tests {
         assert_eq!(sanitize_display_name("🇷🇺 ★ RU-Server □□"), "RU-Server");
         assert_eq!(sanitize_display_name("  Ready---Set!!  "), "Ready-Set!");
         assert_eq!(sanitize_display_name("[DE]-01"), "[DE]-01");
+        assert_eq!(sanitize_display_name("www.v2nodes.com] Berlin"), "Berlin");
+        assert_eq!(sanitize_display_name("[www.v2nodes.com] Berlin"), "Berlin");
         assert!(sanitize_display_name("Тест 🇩🇪").is_empty());
     }
 

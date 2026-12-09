@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -52,6 +53,8 @@ pub const MAX_LOG_ENTRIES: usize = 1_000;
 pub const MAX_LOG_MESSAGE_CHARS: usize = 2_000;
 /// Relaxed VLESS/VMess id limit. Standard UUIDs are accepted separately.
 pub const MAX_CONNECTION_ID_BYTES: usize = 30;
+/// Maximum persisted secondary-proxy launch applications.
+pub const MAX_SECONDARY_APPS: usize = 16;
 
 /// Top-level navigation destination.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,6 +93,124 @@ impl Page {
             Self::Settings => "Settings",
             Self::Info => "Info",
         }
+    }
+}
+
+/// True for glyphs subscription remarks frequently carry but egui's default
+/// fonts cannot render: regional-indicator flag pairs, pictographs and
+/// decorative symbols, variation selectors, ZWJ sequences, and keycap marks.
+fn is_stripped_name_glyph(character: char) -> bool {
+    let value = character as u32;
+    (0x1F1E6..=0x1F1FF).contains(&value)
+        || (0x1F300..=0x1FAFF).contains(&value)
+        || (0x2600..=0x27BF).contains(&value)
+        || (0x2300..=0x23FF).contains(&value)
+        || matches!(value, 0xFE0E | 0xFE0F | 0x200D | 0x20E3)
+}
+
+/// Strip a broken leading bracket artifact such as `www.v2nodes.com] …` or
+/// `[www.v2nodes.com] …` left behind when a feed remark is cut at a bracket.
+/// Only host-like tokens (containing a dot, no whitespace) terminated by `]`
+/// qualify, so ordinary bracketed labels such as `[DE]-01` survive.
+pub(crate) fn strip_leading_bracket_artifact(name: &str) -> String {
+    fn is_separator(character: char) -> bool {
+        matches!(character, '|' | '-' | '–' | '—' | ':' | '•' | '·')
+    }
+    let mut rest = name.trim();
+    loop {
+        rest = rest.trim_start();
+        let stripped = rest.trim_start_matches(is_separator);
+        if stripped.len() != rest.len() {
+            rest = stripped.trim_start();
+        }
+        if let Some(after) = rest.strip_prefix(']') {
+            rest = after.trim_start();
+            continue;
+        }
+        let candidate = rest.strip_prefix('[').unwrap_or(rest);
+        let Some(index) = candidate.find(']') else {
+            break;
+        };
+        let token = &candidate[..index];
+        let after_ok = candidate[index + ']'.len_utf8()..]
+            .chars()
+            .next()
+            .is_none_or(|next| {
+                next.is_whitespace() || is_separator(next) || is_stripped_name_glyph(next)
+            });
+        if !token.is_empty()
+            && token.contains('.')
+            && !token.chars().any(char::is_whitespace)
+            && after_ok
+        {
+            rest = candidate[index + ']'.len_utf8()..].trim_start();
+            continue;
+        }
+        break;
+    }
+    rest.to_owned()
+}
+
+/// Reduce a node/profile remark to a displayable name: flag emojis and
+/// pictographs anywhere in the string are removed, whitespace runs collapse,
+/// leading separators and broken bracket artifacts are stripped. An empty
+/// result means the remark carried no usable text; callers substitute the
+/// profile address or endpoint.
+pub(crate) fn clean_display_name(name: &str) -> String {
+    let mut filtered = String::with_capacity(name.len());
+    for character in name.chars() {
+        if is_stripped_name_glyph(character) {
+            continue;
+        }
+        if character.is_whitespace() {
+            if !filtered.is_empty() && !filtered.ends_with(' ') {
+                filtered.push(' ');
+            }
+        } else {
+            filtered.push(character);
+        }
+    }
+    let artifact_free = strip_leading_bracket_artifact(filtered.trim_end());
+    artifact_free
+        .trim_start_matches(|character: char| {
+            character.is_whitespace()
+                || matches!(
+                    character,
+                    '|' | '-' | '–' | '—' | ':' | '•' | '·' | '[' | ']'
+                )
+        })
+        .trim()
+        .to_owned()
+}
+
+/// One executable the Routing page can launch through the secondary proxy.
+/// `name` is a display label derived from the file stem when the app is
+/// added; the launch itself always uses the card's profile and port.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SecondaryAppEntry {
+    pub path: String,
+    pub name: String,
+}
+
+impl SecondaryAppEntry {
+    /// Build an entry from a picked path, deriving the display name from the
+    /// file stem (`capy.exe` → `capy`).
+    pub fn new(path: impl Into<String>) -> Self {
+        let path = path.into();
+        let name = Path::new(&path)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .map(str::trim)
+            .filter(|stem| !stem.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                Path::new(&path)
+                    .file_name()
+                    .and_then(|file_name| file_name.to_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| path.clone());
+        Self { path, name }
     }
 }
 
@@ -165,9 +286,9 @@ pub struct AppSettings {
     /// Loopback port for the independent secondary listener (`10809`).
     #[serde(default)]
     pub secondary_proxy_port: u16,
-    /// Executable launched through the secondary listener.
+    /// Executables launched through the secondary listener, in add order.
     #[serde(default)]
-    pub secondary_app_path: String,
+    pub secondary_apps: Vec<SecondaryAppEntry>,
 }
 
 impl Default for AppSettings {
@@ -196,7 +317,7 @@ impl Default for AppSettings {
             secondary_proxy_enabled: false,
             secondary_profile_id: None,
             secondary_proxy_port: DEFAULT_SECONDARY_PROXY_PORT,
-            secondary_app_path: String::new(),
+            secondary_apps: Vec::new(),
         }
     }
 }
@@ -220,7 +341,7 @@ impl AppSettings {
             .take()
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
-        self.secondary_app_path = self.secondary_app_path.trim().to_owned();
+        self.normalize_secondary_apps();
         self.lan_username = self
             .lan_username
             .take()
@@ -231,6 +352,31 @@ impl AppSettings {
         self.primary_dns = primary.to_string();
         self.secondary_dns = secondary.to_string();
         self.normalize_routing_rules();
+    }
+
+    /// Trim, drop blank paths, dedupe, and cap the secondary launch apps.
+    /// Display names are re-derived when a hand-edited file leaves them blank.
+    fn normalize_secondary_apps(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.secondary_apps.retain(|entry| {
+            let path = entry.path.trim();
+            if path.is_empty() {
+                return false;
+            }
+            #[cfg(windows)]
+            let key = path.to_ascii_lowercase();
+            #[cfg(not(windows))]
+            let key = path.to_owned();
+            seen.insert(key)
+        });
+        for entry in &mut self.secondary_apps {
+            entry.path = entry.path.trim().to_owned();
+            entry.name = entry.name.trim().to_owned();
+            if entry.name.is_empty() {
+                entry.name = SecondaryAppEntry::new(entry.path.clone()).name;
+            }
+        }
+        self.secondary_apps.truncate(MAX_SECONDARY_APPS);
     }
 
     /// Drop rules that could never match safely and cap the list length.
@@ -3085,6 +3231,10 @@ impl AppState {
         let mut imported = Vec::with_capacity(report.profiles.len());
         for mut profile in report.profiles {
             profile.id = self.allocate_profile_id();
+            let cleaned = clean_display_name(&profile.name);
+            if !cleaned.is_empty() {
+                profile.name = cleaned;
+            }
             profile.set_group(group);
             imported.push(profile);
         }

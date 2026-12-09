@@ -21,7 +21,7 @@ use crate::models::{
 };
 use crate::ui::{
     ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, BORDER, CARD, CARD_ALT, CHART_LINE, CYAN, FAINT,
-    FLAG_HEIGHT, FLAG_WIDTH, GREEN, INPUT, MUTED, PLUS, RED, TEXT, TRASH, chip, field_label,
+    FLAG_HEIGHT, FLAG_WIDTH, GLOBE, GREEN, INPUT, MUTED, PLUS, RED, TEXT, TRASH, chip, field_label,
     icon_text, page_heading_with_icon, paint_country_flag, primary_button, search_input,
     secondary_button,
 };
@@ -252,18 +252,26 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
         .corner_radius(egui::CornerRadius::same(10))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let current_code = if this.country == ALL_COUNTRIES {
-                    "UN"
+            ui.horizontal(|ui| {
+                if this.country == ALL_COUNTRIES {
+                    // Neutral globe for the aggregate view instead of any
+                    // one country's flag.
+                    ui.allocate_ui_with_layout(
+                        vec2(FLAG_WIDTH, FLAG_HEIGHT),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(RichText::new(GLOBE).size(13.0).color(MUTED))
+                                .on_hover_text("All Countries");
+                        },
+                    );
                 } else {
-                    this.country.as_str()
-                };
-                let (rect, _) =
-                    ui.allocate_exact_size(vec2(FLAG_WIDTH, FLAG_HEIGHT), Sense::hover());
-                paint_country_flag(ui, rect, current_code);
+                    let (rect, _) =
+                        ui.allocate_exact_size(vec2(FLAG_WIDTH, FLAG_HEIGHT), Sense::hover());
+                    paint_country_flag(ui, rect, this.country.as_str());
+                }
                 ui.add_space(2.0);
                 ComboBox::from_id_salt("free_nodes_country")
-                    .width(250.0)
+                    .width(190.0)
                     .selected_text(this.country_text())
                     .show_ui(ui, |ui| {
                         if ui
@@ -287,7 +295,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                     });
                 ui.add_space(8.0);
                 ComboBox::from_id_salt("free_nodes_source_filter")
-                    .width(130.0)
+                    .width(110.0)
                     .selected_text(this.source_filter.label())
                     .show_ui(ui, |ui| {
                         for filter in [
@@ -311,69 +319,70 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                 if this.loading {
                     ui.spinner();
                 }
-                if secondary_button(ui, icon_text(CHART_LINE, "Ping Visible")).clicked()
-                    && !this.ping_running
-                {
+                let ping_button = secondary_button(ui, icon_text(CHART_LINE, "Ping"))
+                    .on_hover_text("Ping all visible nodes");
+                if ping_button.clicked() && !this.ping_running {
                     ping = true;
                 }
                 if this.ping_running {
                     ui.spinner();
                 }
-                if primary_button(ui, icon_text(CHART_LINE, "Connect Fastest")).clicked() {
+                let fastest_button = primary_button(ui, icon_text(CHART_LINE, "Fastest"))
+                    .on_hover_text("Connect the fastest visible node");
+                if fastest_button.clicked() {
                     connect_fastest = true;
                 }
                 if secondary_button(ui, icon_text(PLUS, "Sources")).clicked() {
                     open_sources = true;
                 }
             });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("PROTOCOL").size(10.0).strong().color(MUTED));
+                for filter in ProtocolFilter::ALL {
+                    if ui
+                        .selectable_label(this.protocol == filter, filter.label())
+                        .clicked()
+                    {
+                        this.protocol = filter;
+                    }
+                }
+                ui.add_space(10.0);
+                ComboBox::from_id_salt("free_nodes_transport")
+                    .selected_text(this.transport.label())
+                    .show_ui(ui, |ui| {
+                        for filter in [
+                            TransportFilter::All,
+                            TransportFilter::Ws,
+                            TransportFilter::Grpc,
+                            TransportFilter::Tcp,
+                            TransportFilter::Tls,
+                            TransportFilter::Reality,
+                        ] {
+                            ui.selectable_value(&mut this.transport, filter, filter.label());
+                        }
+                    });
+                ComboBox::from_id_salt("free_nodes_sort")
+                    .selected_text(this.sort.label())
+                    .show_ui(ui, |ui| {
+                        for mode in [
+                            SortMode::FastestPing,
+                            SortMode::Protocol,
+                            SortMode::Country,
+                            SortMode::Default,
+                        ] {
+                            ui.selectable_value(&mut this.sort, mode, mode.label());
+                        }
+                    });
+                ui.allocate_ui_with_layout(
+                    vec2((ui.available_width() - 4.0).max(140.0), 32.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        search_input(ui, &mut this.search, "Search name, host, port...");
+                    },
+                );
+            });
         });
-
-    ui.add_space(8.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("PROTOCOL").size(10.0).strong().color(MUTED));
-        for filter in ProtocolFilter::ALL {
-            if ui
-                .selectable_label(this.protocol == filter, filter.label())
-                .clicked()
-            {
-                this.protocol = filter;
-            }
-        }
-        ui.add_space(10.0);
-        ComboBox::from_id_salt("free_nodes_transport")
-            .selected_text(this.transport.label())
-            .show_ui(ui, |ui| {
-                for filter in [
-                    TransportFilter::All,
-                    TransportFilter::Ws,
-                    TransportFilter::Grpc,
-                    TransportFilter::Tcp,
-                    TransportFilter::Tls,
-                    TransportFilter::Reality,
-                ] {
-                    ui.selectable_value(&mut this.transport, filter, filter.label());
-                }
-            });
-        ComboBox::from_id_salt("free_nodes_sort")
-            .selected_text(this.sort.label())
-            .show_ui(ui, |ui| {
-                for mode in [
-                    SortMode::FastestPing,
-                    SortMode::Protocol,
-                    SortMode::Country,
-                    SortMode::Default,
-                ] {
-                    ui.selectable_value(&mut this.sort, mode, mode.label());
-                }
-            });
-        ui.allocate_ui_with_layout(
-            vec2(260.0, 32.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                search_input(ui, &mut this.search, "Search name, host, port...");
-            },
-        );
-    });
 
     if let Some(code) = country_change {
         this.select_country(ui.ctx(), code);

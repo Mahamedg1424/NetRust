@@ -317,11 +317,9 @@ pub fn show(ui: &mut Ui, state: &mut AppState, cache: &mut LogViewCache) {
 }
 
 fn wrapped_lines(message: &str, chars_per_line: usize) -> usize {
-    let count = message.chars().count();
-    if count == 0 {
-        return 1;
-    }
-    count.div_ceil(chars_per_line.max(1))
+    // Delegate to the painter's wrapper so virtual row heights can never
+    // drift from the lines actually drawn.
+    wrap_message(message, chars_per_line).len()
 }
 
 /// Paint one row: faint time, colored level, cyan target, and the wrapped
@@ -361,7 +359,7 @@ fn paint_entry(
     );
 
     let message_x = origin.x + prefix_columns as f32 * char_width + PREFIX_GAP;
-    for (index, chunk) in chunk_message(&entry.message, chars_per_line)
+    for (index, chunk) in wrap_message(&entry.message, chars_per_line)
         .into_iter()
         .enumerate()
     {
@@ -375,15 +373,48 @@ fn paint_entry(
     }
 }
 
-fn chunk_message(message: &str, chars_per_line: usize) -> Vec<String> {
-    let chars_per_line = chars_per_line.max(1);
-    let mut lines = Vec::new();
+/// Word-aware message wrapping. Words move whole to the next line when
+/// they do not fit the remainder — IPs, hostnames, and URLs are single
+/// whitespace-free tokens and stay intact whenever they fit a fresh line.
+/// Only a token longer than a full line is hard-split. Whitespace runs
+/// collapse to single spaces, so joining the lines with `' '` reproduces
+/// the message with normalized spacing (hard-split tokens excluded).
+fn wrap_message(message: &str, chars_per_line: usize) -> Vec<String> {
+    let limit = chars_per_line.max(1);
+    let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
-    for ch in message.chars() {
-        if current.chars().count() >= chars_per_line {
-            lines.push(std::mem::take(&mut current));
+    let mut place_token = |token: &str, lines: &mut Vec<String>, current: &mut String| {
+        let token_len = token.chars().count();
+        if token_len <= limit {
+            if current.is_empty() {
+                current.push_str(token);
+            } else if current.chars().count() + 1 + token_len <= limit {
+                current.push(' ');
+                current.push_str(token);
+            } else {
+                lines.push(std::mem::take(current));
+                current.push_str(token);
+            }
+            return;
         }
-        current.push(ch);
+        // Token longer than a full line: flush, then hard-split.
+        if !current.is_empty() {
+            lines.push(std::mem::take(current));
+        }
+        let mut chunk_start = 0;
+        let mut chunk_chars = 0usize;
+        for (index, _) in token.char_indices() {
+            if chunk_chars == limit {
+                lines.push(token[chunk_start..index].to_owned());
+                chunk_start = index;
+                chunk_chars = 0;
+            }
+            chunk_chars += 1;
+        }
+        current.push_str(&token[chunk_start..]);
+    };
+    for word in message.split_whitespace() {
+        place_token(word, &mut lines, &mut current);
     }
     if !current.is_empty() || lines.is_empty() {
         lines.push(current);
@@ -457,10 +488,35 @@ mod tests {
         assert_eq!(wrapped_lines("abcdefgh", 4), 2);
         assert_eq!(wrapped_lines("", 4), 1);
         let long = "hello world, this is a long log line that must wrap";
-        let chunks = chunk_message(long, 7);
-        assert!(chunks.len() > 1);
-        assert_eq!(chunks.concat(), long, "wrapping must not lose characters");
-        assert_eq!(chunk_message("", 7), vec![String::new()]);
+        let lines = wrap_message(long, 7);
+        assert!(lines.len() > 1);
+        assert!(
+            lines.iter().all(|line| line.chars().count() <= 7),
+            "no line may exceed the limit: {lines:?}"
+        );
+        assert_eq!(
+            lines.join(" "),
+            long,
+            "word wrapping must not lose or split words"
+        );
+        assert_eq!(wrap_message("", 7), vec![String::new()]);
+        // Height accounting and painting share one wrapper by construction.
+        assert_eq!(wrapped_lines(long, 7), lines.len());
+    }
+
+    #[test]
+    fn wrap_keeps_ip_tokens_whole_when_they_fit_a_fresh_line() {
+        let lines = wrap_message("dialing server at 185.220.101.47 port 443 now", 20);
+        assert!(
+            lines.iter().any(|line| line.contains("185.220.101.47")),
+            "the IPv4 token must stay intact: {lines:?}"
+        );
+        assert!(lines.iter().all(|line| line.chars().count() <= 20));
+        // A token longer than a full line still hard-splits losslessly.
+        let token = "a".repeat(30);
+        let lines = wrap_message(&token, 10);
+        assert_eq!(lines.concat(), token);
+        assert!(lines.iter().all(|line| line.chars().count() <= 10));
     }
 
     #[test]

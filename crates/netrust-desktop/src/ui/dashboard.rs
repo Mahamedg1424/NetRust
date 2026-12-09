@@ -16,6 +16,7 @@ use eframe::egui::{
 };
 
 use crate::models::{AppState, ConnectionMode, ConnectionStatus, ProbeOutcome, ToastKind};
+use crate::ui::routing::SecondaryProxyUi;
 use crate::ui::{
     ACCENT, ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, ARROW_DOWN, ARROW_UP, BORDER, CARD, CARD_ALT,
     CARD_PADDING, CARD_RADIUS, CHART_LINE, CYAN, FAINT, GLOBE, GREEN, MUTED, PURPLE, RED,
@@ -23,9 +24,13 @@ use crate::ui::{
     protocol_color, tun_driver_label, tun_privilege_hint, tun_privilege_label,
 };
 
-/// Fixed height of the top control strip. 148 px keeps the three columns
-/// inside the card with the session orb at 64 px and 3 px row spacing.
-const STRIP_HEIGHT: f32 = 148.0;
+/// Fixed height of the top control strip. 196 px keeps the three columns
+/// inside the card with the session orb at 64 px and 3 px row spacing,
+/// including the always-visible 2nd-proxy block in the routing column
+/// (an active secondary listener adds its 24 px copy row on top).
+const STRIP_HEIGHT: f32 = 196.0;
+/// Height of the first-run card, which has no routing column to fill.
+const ONBOARDING_HEIGHT: f32 = 148.0;
 const STRIP_GAP: f32 = 12.0;
 /// Diameter of the compact START / STOP button.
 const ORB_SIZE: f32 = 64.0;
@@ -39,11 +44,11 @@ const AXIS_HEIGHT: f32 = 16.0;
 /// width.
 const STATUS_LABEL_WIDTH: f32 = 68.0;
 
-pub fn show(ui: &mut Ui, state: &mut AppState) {
+pub fn show(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
     if state.profiles.is_empty() {
         onboarding_card(ui, state);
     } else {
-        control_strip(ui, state);
+        control_strip(ui, state, secondary);
     }
     ui.add_space(STRIP_GAP);
     analytics_card(ui, state);
@@ -51,7 +56,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState) {
 
 /// First-run card shown instead of the control strip while no profile exists.
 fn onboarding_card(ui: &mut Ui, state: &mut AppState) {
-    fixed_card(ui, STRIP_HEIGHT, |ui| {
+    fixed_card(ui, ONBOARDING_HEIGHT, |ui| {
         ui.spacing_mut().item_spacing.y = COLUMN_SPACING;
         field_label(ui, "GET STARTED");
         ui.add_space(2.0);
@@ -107,7 +112,7 @@ fn fixed_card<R>(ui: &mut Ui, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R 
         .inner
 }
 
-fn control_strip(ui: &mut Ui, state: &mut AppState) {
+fn control_strip(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
     let summary = selected_profile_summary(ui, state);
     // The LAN badge is one extra compact row under the routing summary.
     let mut height = STRIP_HEIGHT;
@@ -121,7 +126,7 @@ fn control_strip(ui: &mut Ui, state: &mut AppState) {
         ui.columns(3, |columns| {
             endpoint_column(&mut columns[0], state, &summary);
             session_column(&mut columns[1], state, &summary);
-            routing_column(&mut columns[2], state);
+            routing_column(&mut columns[2], state, secondary);
         });
     });
 }
@@ -396,7 +401,7 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
 // Row 1, column 3: routing mode
 // ---------------------------------------------------------------------------
 
-fn routing_column(ui: &mut Ui, state: &mut AppState) {
+fn routing_column(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
     ui.spacing_mut().item_spacing.y = COLUMN_SPACING;
     field_label(ui, "ROUTING MODE");
     let mut next_mode = state.mode;
@@ -505,31 +510,7 @@ fn routing_column(ui: &mut Ui, state: &mut AppState) {
         }
     }
 
-    if state.secondary_proxy_active {
-        let endpoint = format!("127.0.0.1:{}", state.secondary_proxy_port);
-        let label = if state.secondary_proxy_name.trim().is_empty() {
-            format!("2nd Proxy: Active · :{}", state.secondary_proxy_port)
-        } else {
-            format!(
-                "2nd Proxy: {} · :{}",
-                state.secondary_proxy_name, state.secondary_proxy_port
-            )
-        };
-        ui.add_space(2.0);
-        let response = ui.add(
-            egui::Button::new(RichText::new(label).monospace().size(9.5).color(GREEN))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::new(1.0, GREEN.gamma_multiply(0.45)))
-                .corner_radius(CornerRadius::same(6)),
-        );
-        if response
-            .on_hover_text("Click to copy the secondary proxy address")
-            .clicked()
-        {
-            ui.ctx().copy_text(endpoint);
-            state.notify(ToastKind::Success, "Secondary proxy address copied");
-        }
-    }
+    second_proxy_block(ui, state, secondary);
 
     if state.lan_sharing_active() {
         let addresses = detected_lan_addresses(ui);
@@ -554,6 +535,138 @@ fn routing_column(ui: &mut Ui, state: &mut AppState) {
                 ui.ctx().copy_text(endpoint);
                 state.notify(ToastKind::Success, "LAN proxy address copied");
             }
+        }
+    }
+}
+
+/// Always-visible secondary-proxy controls in the routing column: profile
+/// selector plus Start/Stop for the independent listener, mirroring the
+/// Routing page card. Changing the profile while the listener is active
+/// hot-restarts it on the new exit.
+fn second_proxy_block(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
+    let active = secondary.status().active;
+    let busy = secondary.is_busy();
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        field_label(ui, "2ND PROXY");
+        chip(
+            ui,
+            if active { "ACTIVE" } else { "STANDBY" },
+            if active { GREEN } else { FAINT },
+        );
+    });
+    ui.add_space(2.0);
+    let mut restart_with: Option<String> = None;
+    let mut toggle: Option<bool> = None;
+    ui.horizontal(|ui| {
+        let selected = secondary.effective_profile_id(state);
+        let label = selected
+            .as_deref()
+            .and_then(|id| {
+                state
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id.to_string() == id)
+            })
+            .map(|profile| profile.name.clone())
+            .unwrap_or_else(|| String::from("No profiles"));
+        let combo_width = (ui.available_width() - 66.0).max(90.0);
+        let mut next = selected.clone();
+        egui::ComboBox::from_id_salt("home_secondary_profile")
+            .width(combo_width)
+            .selected_text(label)
+            .truncate()
+            .show_ui(ui, |ui| {
+                for profile in &state.profiles {
+                    let id = profile.id.to_string();
+                    let text = format!("{}  ({})", profile.name, profile.protocol.label());
+                    if ui
+                        .selectable_label(next.as_deref() == Some(id.as_str()), text)
+                        .clicked()
+                    {
+                        next = Some(id);
+                    }
+                }
+            });
+        if next.is_some() && next != selected {
+            restart_with = next;
+        }
+        let toggle_label = if active { "Stop" } else { "Start" };
+        let toggle_response = ui
+            .add_enabled(
+                !busy && selected.is_some(),
+                egui::Button::new(
+                    RichText::new(toggle_label)
+                        .size(11.0)
+                        .strong()
+                        .color(if active { RED } else { Color32::WHITE }),
+                )
+                .fill(if active {
+                    RED.gamma_multiply(0.16)
+                } else {
+                    ACCENT
+                })
+                .stroke(Stroke::new(
+                    1.0,
+                    if active {
+                        RED.gamma_multiply(0.45)
+                    } else {
+                        ACCENT_BRIGHT
+                    },
+                ))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(vec2(54.0, 28.0)),
+            )
+            .on_hover_text(if active {
+                "Stop the secondary proxy listener"
+            } else {
+                "Start the secondary proxy on the selected profile"
+            });
+        if toggle_response.clicked() {
+            toggle = Some(active);
+        }
+        if busy {
+            ui.spinner();
+        }
+    });
+    if let Some(profile_id) = restart_with {
+        state.settings.secondary_profile_id = Some(profile_id.clone());
+        persist_settings(state);
+        if active {
+            secondary.spawn_start(profile_id, state.settings.secondary_proxy_port);
+        }
+    } else if let Some(was_active) = toggle {
+        if was_active {
+            secondary.spawn_stop();
+        } else if let Some(profile_id) = secondary.effective_profile_id(state) {
+            state.settings.secondary_profile_id = Some(profile_id.clone());
+            persist_settings(state);
+            secondary.spawn_start(profile_id, state.settings.secondary_proxy_port);
+        }
+    }
+    if active {
+        let endpoint = format!("127.0.0.1:{}", state.secondary_proxy_port);
+        let label = if state.secondary_proxy_name.trim().is_empty() {
+            format!("2nd Proxy: Active · :{}", state.secondary_proxy_port)
+        } else {
+            format!(
+                "2nd Proxy: {} · :{}",
+                state.secondary_proxy_name, state.secondary_proxy_port
+            )
+        };
+        ui.add_space(2.0);
+        let response = ui.add(
+            egui::Button::new(RichText::new(label).monospace().size(9.5).color(GREEN))
+                .fill(Color32::TRANSPARENT)
+                .stroke(Stroke::new(1.0, GREEN.gamma_multiply(0.45)))
+                .corner_radius(CornerRadius::same(6)),
+        );
+        if response
+            .on_hover_text("Click to copy the secondary proxy address")
+            .clicked()
+        {
+            ui.ctx().copy_text(endpoint);
+            state.notify(ToastKind::Success, "Secondary proxy address copied");
         }
     }
 }
@@ -1081,7 +1194,8 @@ mod tests {
                 .frame(Frame::NONE)
                 .show(ctx, |ui| {
                     rail = crate::ui::nav_rail(ui, &mut state, false);
-                    show(ui, &mut state);
+                    let mut secondary = SecondaryProxyUi::default();
+                    show(ui, &mut state, &mut secondary);
                     page = ui.min_rect();
                 });
         });

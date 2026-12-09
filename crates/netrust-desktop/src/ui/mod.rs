@@ -989,8 +989,10 @@ impl eframe::App for NetrustApp {
                     .show(ui, |ui| {
                         crate::updater::show_banner(ui, &mut self.update);
                         match self.state.page {
-                            Page::Home => dashboard::show(ui, &mut self.state),
-                            Page::Profiles => profiles::show(ui, &mut self.state),
+                            Page::Home => dashboard::show(ui, &mut self.state, &mut self.secondary),
+                            Page::Profiles => {
+                                profiles::show(ui, &mut self.state, &mut self.secondary)
+                            }
                             Page::FreeNodes => {
                                 free_nodes::show(ui, &mut self.state, &mut self.free_nodes)
                             }
