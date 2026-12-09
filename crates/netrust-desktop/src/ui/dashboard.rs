@@ -148,11 +148,19 @@ fn control_strip(
         let col3_w = (usable_w - col1_w - col2_w).max(180.0);
         let column_height = ui.available_height();
         ui.horizontal(|ui| {
+            // Exact gaps only: with the default 8 px item spacing the row
+            // would add 8 px on both sides of each `add_space(col_gap)`,
+            // inflating the two gaps by 32 px total and pushing the
+            // strip's right border past the LIVE TRAFFIC card. Zero it
+            // for this row; each column restores normal spacing inside
+            // its own allocation below.
+            ui.spacing_mut().item_spacing.x = 0.0;
             ui.allocate_ui_with_layout(
                 vec2(col1_w, column_height),
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_max_width(col1_w);
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     endpoint_column(ui, state, &summary, col1_w);
                 },
             );
@@ -162,6 +170,7 @@ fn control_strip(
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_max_width(col2_w);
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     session_column(ui, state, &summary, column_height);
                 },
             );
@@ -171,6 +180,7 @@ fn control_strip(
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_max_width(col3_w);
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     routing_column(ui, state, secondary, col3_w);
                 },
             );
@@ -550,13 +560,15 @@ fn routing_column(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryPr
     };
     ui.add_enabled_ui(can_switch, |ui| {
         ui.horizontal(|ui| {
-            // Two equal halves that account for the item gap, so the pair never
-            // spills one pixel past the column edge.
-            let spacing = ui.spacing().item_spacing.x;
-            let width = ((ui.available_width() - spacing) * 0.5).max(52.0);
+            // Two equal halves of the routing column, sized from the
+            // column budget itself (not remaining width), so the pair
+            // can never spill one pixel past col3_w.
+            let mode_btn_w = ((col_w - ui.spacing().item_spacing.x) * 0.5)
+                .floor()
+                .max(72.0);
             let proxy = mode_button(
                 ui,
-                width,
+                mode_btn_w,
                 icon_text(GLOBE, "Proxy"),
                 state.mode == ConnectionMode::Proxy,
             );
@@ -570,7 +582,7 @@ fn routing_column(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryPr
             }
             let tun = mode_button(
                 ui,
-                width,
+                mode_btn_w,
                 icon_text(SHIELD_CHECK, "TUN"),
                 state.mode == ConnectionMode::Tun,
             );
