@@ -565,10 +565,19 @@ impl NetRustEngine {
             if let Some(previous) = previous {
                 previous.stop();
             }
-            *self
+            let mut slot = self
                 .hotspot
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(runtime);
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // `stop_vpn` publishes the flag before it takes this lock, so a
+            // bridge that raced the stop can never be published after the host
+            // was told the tunnel is gone.
+            if self.stop_requested.load(Ordering::Acquire) {
+                drop(slot);
+                runtime.stop();
+                return Err(cancelled_startup());
+            }
+            *slot = Some(runtime);
             Ok(())
         }
         #[cfg(not(unix))]
