@@ -792,7 +792,7 @@ impl NetRustEngine {
         // Publish the request first: the Android service has already told the
         // user the tunnel is going away, and a dialing start must lose.
         self.stop_requested.store(true, Ordering::Release);
-        let session = {
+        let mut session = {
             // `lifecycle` is only ever held for the short session commit/take;
             // no tunnel dial, handshake, or relay runs under it.
             let _lifecycle = self
@@ -828,7 +828,7 @@ impl NetRustEngine {
         // run on a detached worker below.
         self.traffic.reset();
         self.host.on_stats(0, 0, String::from("disconnected"));
-        if let Some(mut session) = session.as_mut() {
+        if let Some(session) = session.as_mut() {
             // Signal the core engine, TUN bridge, and event pump before the
             // worker waits on any JoinHandle. This is the <10 ms cancellation
             // path, including while the engine is still dialing.
