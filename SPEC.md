@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that merges V2Nodes subscriptions and OpenKeys HTML crawls and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.40.2 release adds a lock-free native tunnel stop that signals the engine/TUN/event pump before any join, a 1.5-second Android JNI bound with a 2.5-second repository Disconnecting watchdog, and unconditional duplicate-stop state reset; the 0.41.0 release strips regional-indicator flags, pictographs, and broken leading bracket artifacts from node/profile display names, maps Cloudflare HTTP 520-526 origin failures to named diagnostics that fail free-node pings, persists a list of secondary-proxy launch apps in settings schema 8 (migrating the single `secondary_app_path`), and closes the remaining Android stop paths that could still block on a lock or join; the 0.41.1 release fixes right-edge horizontal clipping on Home and Free Nodes by bounding every selector and toolbar row to the available column width; the 0.41.2 release hard-clamps the Home dashboard to one shared page-width budget with explicit 31/26/43 column allocations and fixed-width ellipsized profile selectors; the 0.41.3 release aligns the Home control strip and LIVE TRAFFIC card to the exact same outer width with columns summing flush to the inner budget, fills the ENDPOINT column with a compact endpoint/gateway info block, and vertically centers the SESSION orb block; the 0.41.4 release removes a ~32 px right-edge overhang on the Home control strip caused by egui item spacing stacking on explicit column gaps; the 0.40.1 release added a full task/socket and memory lifecycle audit, Android session uptime on Home and Server Details, and a notification speed/teardown path that shares the service StateFlow; the 0.40.0-era selector and Secondary Proxy Outbound work adds the V2Nodes/OpenKeys/All Sources selector with per-source caches and hard deadlines, and the independent Secondary Proxy Outbound listener with a parallel-exit TUN bypass and app launcher; the 0.39.0 release adds the enabled OpenKeys multi-page crawler with source badges and toggles on both hosts and accepts non-standard VLESS ids; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
-| Spec version | 0.28 |
-| Application version | 0.41.4 |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that merges V2Nodes subscriptions and OpenKeys HTML crawls and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.40.2 release adds a lock-free native tunnel stop that signals the engine/TUN/event pump before any join, a 1.5-second Android JNI bound with a 2.5-second repository Disconnecting watchdog, and unconditional duplicate-stop state reset; the 0.41.0 release strips regional-indicator flags, pictographs, and broken leading bracket artifacts from node/profile display names, maps Cloudflare HTTP 520-526 origin failures to named diagnostics that fail free-node pings, persists a list of secondary-proxy launch apps in settings schema 8 (migrating the single `secondary_app_path`), and closes the remaining Android stop paths that could still block on a lock or join; the 0.41.1 release fixes right-edge horizontal clipping on Home and Free Nodes by bounding every selector and toolbar row to the available column width; the 0.41.2 release hard-clamps the Home dashboard to one shared page-width budget with explicit 31/26/43 column allocations and fixed-width ellipsized profile selectors; the 0.41.3 release aligns the Home control strip and LIVE TRAFFIC card to the exact same outer width with columns summing flush to the inner budget, fills the ENDPOINT column with a compact endpoint/gateway info block, and vertically centers the SESSION orb block; the 0.41.4 release removes a ~32 px right-edge overhang on the Home control strip caused by egui item spacing stacking on explicit column gaps; the 0.42.0 release adds bounded TCP keep-alive, a stale-while-revalidate DNS cache with a 25 ms primary/secondary resolver race, a 1380-byte TUN MTU with an MSS clamp, optional 256 KiB download sampling in Free Nodes and the Bulk Tester, and automatic loopback listener port fallback for WinNAT/address-in-use failures; the 0.40.1 release added a full task/socket and memory lifecycle audit, Android session uptime on Home and Server Details, and a notification speed/teardown path that shares the service StateFlow; the 0.40.0-era selector and Secondary Proxy Outbound work adds the V2Nodes/OpenKeys/All Sources selector with per-source caches and hard deadlines, and the independent Secondary Proxy Outbound listener with a parallel-exit TUN bypass and app launcher; the 0.39.0 release adds the enabled OpenKeys multi-page crawler with source badges and toggles on both hosts and accepts non-standard VLESS ids; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
+| Spec version | 0.29 |
+| Application version | 0.42.0 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -462,7 +462,7 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 - `NetRustVpnService` is a foreground `VpnService`. It builds `VpnService.Builder` with
   `10.0.0.2/32`, a `0.0.0.0/0` route (or a public-address complement on Android 12 and
   older while LAN sharing is on), the persisted primary/secondary DNS and MTU (defaults
-  `1.1.1.1`/`1.0.0.1`/1500), and `addDisallowedApplication(packageName)` so its own sockets
+  `1.1.1.1`/`1.0.0.1`/1380), and `addDisallowedApplication(packageName)` so its own sockets
   never enter the tunnel. Persisted bypass apps are added as additional disallowed packages.
   The selected MTU and resolver pair are passed to `startVpnWithLan`, so the `tun` device
   buffer, tun2proxy MTU, and Android interface agree. With LAN sharing on it passes
@@ -549,7 +549,7 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `v` + `BuildConfig.VERSION_NAME`, the `@net_rust` Telegram link (opened through
   an `ACTION_VIEW` intent), and the APK actions. Directly below **Check for Updates**, a
   successful check paints a green banner (`#163828` background, `#4ADE80` border/text)
-  reading `You are on the latest version (v0.41.4)`, or an amber banner (`#3A2E12`,
+  reading `You are on the latest version (v0.42.0)`, or an amber banner (`#3A2E12`,
   `#FACC15`) reading `Update available: v<new_version> — Please update to the latest
   release` with the changelog and **Update Now**; a failed check paints a red/amber error card
   with the reason. The card never renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
@@ -626,8 +626,8 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.41.4` (Android `versionCode = 4104`,
-`versionName = "0.41.4"`, with `buildConfig = true`) and expose only the project name
+Both applications report version `0.42.0` (Android `versionCode = 4200`,
+`versionName = "0.42.0"`, with `buildConfig = true`) and expose only the project name
 `NetRust`, that version, and the official Telegram channel
 `https://t.me/net_rust`. No repository URL is rendered in the desktop or
 Android UI, update dialog, error text, or user-visible log. The channel
@@ -1146,17 +1146,17 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
-  7. **About & Updates:** the project name `NetRust`, `Version v0.41.4` from
+  7. **About & Updates:** the project name `NetRust`, `Version v0.42.0` from
      `env!("CARGO_PKG_VERSION")`, the Telegram link `https://t.me/net_rust`, update status, release
      notes, download progress, and `Check for Updates` / `Update Now` /
      `Restart & Install` actions. A successful check paints a green
-     `You are on the latest version (v0.41.4)` banner; a newer release paints an amber
+     `You are on the latest version (v0.42.0)` banner; a newer release paints an amber
      `Update available: v<version> — Please update to the latest release` banner with the
      changelog and `Update Now`; a failed check paints a red error card with the reason.
      No GitHub or repository URL is rendered anywhere in this card.
 - The sidebar lists eight pages in this order: Home, Profiles, Free Nodes, Routing, Tools, Logs, Settings,
   Info. **Info** sits directly below Settings with the info glyph and renders the project name
-  `NetRust`, `v0.41.4` from `env!("CARGO_PKG_VERSION")`, the
+  `NetRust`, `v0.42.0` from `env!("CARGO_PKG_VERSION")`, the
   `https://t.me/net_rust` Telegram link, and the same green/yellow/red update banners and
   `Check for Updates` / `Update Now` / `Restart & Install` controls as the Settings card.
   No GitHub or repository URL appears on this page or anywhere in the UI.
@@ -1371,8 +1371,10 @@ It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hot
   half-close propagation. 64 KiB matches a full TCP window on high-BDP broadband, so a
   multi-hundred-Mbit relay is not split into 16 KiB userspace round trips; the 256-connection
   cap bounds worst-case buffering at 32 MiB. Set `TCP_NODELAY` on every accepted client and
-  every outbound TCP socket, including happy-eyeballs dial attempts. Enforce a 10 s client header timeout,
-  a 25 s connect deadline, and a 256-connection cap. Request and
+  every outbound TCP socket, including happy-eyeballs dial attempts. Apply a bounded TCP
+  keep-alive (75 s idle, 20 s interval) to accepted clients and outbound proxy sockets; an
+  unsupported keep-alive option is non-fatal but `TCP_NODELAY` remains required. Enforce a 10 s
+  client header timeout, a 25 s connect deadline, and a 256-connection cap. Request and
   reply heads are read in buffered chunks with a 16 KiB cap, never one byte per syscall. Only the
   request line must be UTF-8; header values are forwarded as opaque bytes (RFC 9110 obs-text), so
   a Latin-1 header never turns a valid request into `400`. Idle timeout and an active-connection
@@ -1396,10 +1398,14 @@ It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hot
   `EngineHandle::traffic_snapshot()` / FFI `trafficSnapshot()` so a host can poll totals without
   consuming every event; the desktop re-derives smoothed rates from monotonic deltas, and
   Android polls once per second with a `TrafficStats` fallback.
-- The listener must be restartable without changing the configured port; if the port is taken,
-  fail the start instead of silently choosing another port. Android keeps its VpnService
+- The listener must be restartable without changing the configured port when it is available.
+  If binding fails with `AddrInUse` or `PermissionDenied` (including Windows WinNAT/Hyper-V
+  excluded ranges, os error 10013), try up to 32 nearby high ports and then an OS-assigned
+  ephemeral port instead of failing the connection. The actual bound port is passed to the TUN
+  bridge, system-proxy setter, Android host, and status/log output; the configured port remains
+  the persisted setting. Unrelated bind errors still fail startup. Android keeps its VpnService
   listener on the loopback free-port probe unless LAN sharing is enabled, in which case it
-  binds the requested `lan_port` and fails the start if another app owns it.
+  binds the requested `lan_port` and falls back by the same rule.
 - Non-loopback binding is opt-in and authenticated only when both LAN credential fields are
   non-empty. A partial pair is rejected at the FFI/UI boundary instead of silently disabling
   auth. The listener logs the detected primary `<ip>:<port>` hint but never logs credentials.
@@ -1408,14 +1414,18 @@ It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hot
   and pays nothing:
   - **DNS interception.** A SOCKS5 CONNECT to the virtual DNS address (`198.18.0.1:53`) is
     answered in-process instead of opening a tunnel. tun2proxy relays every port-53 UDP flow as
-    DNS-over-TCP there, and `tun_dns.rs` either suppresses a record type or forwards the message
-    to the configured primary upstream resolver over DNS-over-TCP through the tunnel, retrying
-    the secondary resolver when the primary connection or exchange fails. Answers are real
-    records; the fake-IP mapping that made a pinned rule dial `198.18.0.0/15` is gone. Forwarded
-    answers are cached in-process in `dns_cache.rs` (`NOERROR` with answers, or `NXDOMAIN` for
-    30 s): the cache is keyed by normalized `(qname, qtype, qclass)`, stores at most 2048
-    entries with expired-first then LRU eviction, clamps record TTLs to 30–3600 s, replays the
-    raw packet with the incoming query's transaction ID, and is flushed when the route/TUN
+    DNS-over-TCP there, and `tun_dns.rs` either suppresses a record type or races the configured
+    primary and secondary upstream resolvers over DNS-over-TCP through the tunnel. The primary
+    starts immediately; the secondary starts after a 25 ms stagger; the fastest valid response
+    wins and the losing stream is discarded. Answers are real records; the fake-IP mapping that
+    made a pinned rule dial `198.18.0.0/15` is gone. Forwarded answers are cached in-process in
+    `dns_cache.rs` (`NOERROR` with answers, or `NXDOMAIN` for 30 s): the cache is keyed by
+    normalized `(qname, qtype, qclass)`, stores at most 2048 entries with expired-first then LRU
+    eviction, clamps record TTLs to 30–300 s, and replays the raw packet with the incoming query's
+    transaction ID. Entries are revalidated in the background up to 30 s before expiry; an expired
+    entry may be served for at most 30 s with answer TTLs rewritten to 1 s while a single-flight
+    refresh runs. Refresh tasks are bounded to eight, retry after 2 s, and carry a cache generation
+    so a stopped or switched session cannot be repopulated. The cache is flushed when the route/TUN
     session stops, the profile switches, or the engine shuts down.
   - **LAN authentication.** `RelayPolicy.auth` carries the optional credential pair; only
     non-loopback peers are challenged, so tun2proxy and the host browser stay zero-config.
@@ -1502,6 +1512,11 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
   use TLS, so a Shadowsocks profile with `security` other than `none` is rejected rather than
   silently downgraded. An unknown Shadowsocks method fails at connector build time with the
   adapter's own cipher error.
+- TLS handshakes reuse BoringSSL client sessions per SNI through the process-wide shared
+  `SSL_CTX`: up to 64 tickets are held in a FIFO, TLS 1.3 tickets are single-use, and a ticket
+  rejected by the peer invalidates the remaining tickets for that SNI. REALITY has no compatible
+  session-ticket path and continues with its own handshake. No second per-SNI store is permitted
+  because a ticket must be offered to the same `SSL_CTX` that minted it.
 - Every TCP dial resolves the name once, removes duplicate addresses, orders IPv4 before IPv6,
   and races the candidates happy-eyeballs style: the first attempt starts immediately, each
   next one 250 ms later, and raced attempts have a 4 s budget. The only candidate, or the
@@ -1605,9 +1620,11 @@ A password is never passed in argv or written to a log.
 - Linux uses `tun0` on `/dev/net/tun`; Windows uses a Wintun adapter named `netrust0` and requires
   `wintun.dll` next to the executable. The default tunnel layout is `198.19.255.1/32` with the
   on-link subnet `198.19.255.0/24` and virtual peer `198.19.255.2`; both platforms run the TUN
-  interface at MTU 1400 so an inner 1500-byte segment plus TLS/WebSocket framing still fits the
-  physical MTU (large responses were fragmented and closed early at 1500). The `/32` tunnel address keeps the connected
-  route narrow so the LAN bypasses still win.
+  interface at MTU 1380 so the outer TLS/WebSocket framing fits PPPoE, mobile-hotspot, and Wi-Fi
+  links. tun2proxy advertises an MSS clamp of `MTU - 40` for IPv4-only TUN and `MTU - 60` when
+  IPv6 is enabled, preventing the inner TCP stack from creating segments that fragment after
+  encapsulation. The `/32` tunnel address keeps the connected route narrow so the LAN bypasses
+  still win.
 
   The default is chosen from the RFC 2544 benchmarking range (`198.18.0.0/15`), which no real
   LAN uses, so the on-link subnet cannot collide with a home router on `10.0.0.0/24`,
@@ -1630,7 +1647,7 @@ A password is never passed in argv or written to a log.
   routes before killing its process group.
 - On Windows, resolve the exact Wintun interface index after the adapter is created by matching
   the `netrust0` adapter name, falling back to the assigned tunnel address. Set that
-  subinterface to MTU 1400, add the on-link subnet route, and point both IPv4 split defaults at
+  subinterface to MTU 1380, add the on-link subnet route, and point both IPv4 split defaults at
   the selected virtual peer gateway with metric 1 using `netsh interface ipv4 add route ...
   store=active`. Also add `224.0.0.0/4` through the physical gateway so mDNS/LLMNR
   never enters Wintun. On teardown, restore the Wintun DNS to DHCP, then delete the IPv4/IPv6
@@ -1816,6 +1833,11 @@ through the active VPN without root:
   CONNECT through `127.0.0.1:<local_socks_port>` and times the second `generate_204` exchange; it
   never builds a second connector or repeats the upstream handshake. Disconnected profiles build
   a probe-only connector whose handshake is excluded from the reported value.
+- **Optional throughput sampling.** Free Nodes and the Bulk Tester can opt into one 256 KiB
+  download from `http://speed.cloudflare.com/__down?bytes=262144` after a successful latency
+  probe. The body is read for at most 4 s, at least 32 KiB must arrive, and the result is
+  reported in KiB/s (`MB/s` above 1024). A blocked endpoint, non-200/206 response, short body,
+  timeout, or cancellation leaves the latency result intact and reports no speed.
 - **Probe instances are short-lived.** The probe connector's `shutdown()` closes its upstream
   session immediately after the single measurement, within a one-second cap.
 - **Probes are bounded and cancellable.** `Test All` and `Ping Group` run at most four probes
@@ -1990,16 +2012,20 @@ package installer.
   exposes the 16-hex identity for prepopulating saved state. The FFI mirrors
   both as `FreeNodeDetailsInfo`, `free_node_details(profile_json)`, and
   `free_node_id(profile_json)`.
-- **Benchmark.** `ping_free_nodes` resolves cached ids and runs a four-second
-  end-to-end probe through each node's actual proxy transport: an HTTP/1.1
-  `GET /generate_204` to `cp.cloudflare.com:80` that must return `204`. A node
-  that accepts raw TCP but resets or refuses the proxied stream is reported as
-  `None` instead of a false low ping. At most 25 worker threads run probes;
-  unknown ids return `None`. Shadowsocks resets/refusals carry a concise
-  cipher/password-or-expired-node diagnostic. The returned default order puts
-  VLESS and Trojan before VMess/other protocols and Shadowsocks last. Fetches
-  and pings are blocking and must run on a worker thread; the desktop page and
-  the Android host call them from dedicated threads/coroutines.
+- **Benchmark.** `ping_free_nodes` resolves cached ids and runs the same
+  two-phase steady-state RTT probe used by Profiles and the Bulk Tester through
+  each node's actual proxy transport: an HTTP/1.1 `GET /generate_204` to
+  `www.gstatic.com:80`, with the transport handshake excluded and the second
+  request on the kept-alive stream timed. A node that accepts raw TCP but
+  resets or refuses the proxied stream is reported as `None` instead of a false
+  low ping. At most 25 worker threads run probes; unknown ids return `None`.
+  Shadowsocks resets/refusals carry a concise cipher/password-or-expired-node
+  diagnostic. An opt-in 256 KiB sample from `speed.cloudflare.com` adds a
+  KiB/s result after the latency probe; a failed sample never clears the
+  latency. The returned default order puts VLESS and Trojan before VMess/other
+  protocols and Shadowsocks last. Fetches and pings are blocking and must run
+  on a worker thread; the desktop page and the Android host call them from
+  dedicated threads/coroutines.
 - **HTTP helper.** The internal `http` module reuses the Rustls/ring backend and
   system + webpki root store already linked for updates, follows at most six
   HTTPS redirects, decodes chunked bodies, enforces header/body limits, and
@@ -2222,7 +2248,7 @@ cargo test -p netrust-ffi
 
 The binary is `target/debug/netrust` or `target/release/netrust` (`netrust.exe` under the target
 triple directory on Windows). Windows release packaging copies
-`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.41.4-windows-x86_64/`
+`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.42.0-windows-x86_64/`
 next to `wintun.dll` and `SPEC.md`, then zips that directory.
 
 ### 11.3 CI gates

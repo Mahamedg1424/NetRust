@@ -567,8 +567,8 @@ impl NetrustApp {
             drained += 1;
             match event {
                 EngineEvent::Connecting => {}
-                EngineEvent::Connected => {
-                    self.state.mark_connected();
+                EngineEvent::Connected { local_port } => {
+                    self.state.mark_connected_on_port(local_port);
                     self.state.notify(ToastKind::Success, "Tunnel connected");
                     self.connected_trim_at = Some(Instant::now() + CONNECT_TRIM_DELAY);
                 }
@@ -1666,6 +1666,15 @@ pub fn protocol_color(protocol: Protocol) -> Color32 {
         Protocol::Shadowsocks => GREEN,
         Protocol::Ssh => AMBER,
         Protocol::Socks5 | Protocol::Http => CYAN,
+    }
+}
+
+/// Format a download sample in KiB/s for the compact node/table chips.
+pub(crate) fn speed_label(kbps: Option<u32>) -> String {
+    match kbps {
+        Some(value) if value >= 1024 => format!("{:.1} MB/s", value as f32 / 1024.0),
+        Some(value) => format!("{value} KB/s"),
+        None => String::from("-- KB/s"),
     }
 }
 

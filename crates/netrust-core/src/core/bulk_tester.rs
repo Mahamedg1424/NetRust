@@ -106,6 +106,8 @@ pub struct BulkEntry {
     /// Exit IP reported by the tunnel, or the entry IP when only the direct
     /// fallback answered.
     pub exit_ip: Option<IpAddr>,
+    /// Optional download sample in KiB/s after a successful latency probe.
+    pub download_kbps: Option<u32>,
 }
 
 impl BulkEntry {
@@ -128,6 +130,7 @@ impl BulkEntry {
             country_code: String::new(),
             country: String::new(),
             exit_ip: None,
+            download_kbps: None,
         }
     }
 }
@@ -263,6 +266,28 @@ pub fn sort_entries_by_ping(entries: &mut [BulkEntry]) {
             (None, None) => Ordering::Equal,
         },
     );
+}
+
+/// Sort working entries fastest-download-first; unmeasured entries follow.
+pub fn sort_entries_by_download(entries: &mut [BulkEntry]) {
+    entries.sort_by(|left, right| {
+        let left_speed = left
+            .status
+            .is_working()
+            .then_some(left.download_kbps)
+            .flatten();
+        let right_speed = right
+            .status
+            .is_working()
+            .then_some(right.download_kbps)
+            .flatten();
+        match (left_speed, right_speed) {
+            (Some(a), Some(b)) => b.cmp(&a),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        }
+    });
 }
 
 /// Drop dead entries and working entries slower than max_ping_ms.
@@ -404,6 +429,8 @@ impl Default for CountryInfo {
 pub struct BulkTestOptions {
     pub concurrency: usize,
     pub timeout: Duration,
+    /// Fetch one bounded download sample after a successful latency probe.
+    pub measure_download: bool,
 }
 
 impl Default for BulkTestOptions {
@@ -411,6 +438,7 @@ impl Default for BulkTestOptions {
         Self {
             concurrency: DEFAULT_PROBE_CONCURRENCY,
             timeout: DEFAULT_PROBE_TIMEOUT,
+            measure_download: false,
         }
     }
 }
@@ -444,6 +472,8 @@ pub enum BulkTestEvent {
         /// `None` for dead entries or when every lookup failed.
         country: Option<CountryInfo>,
         exit_ip: Option<IpAddr>,
+        /// Optional download sample in KiB/s.
+        download_kbps: Option<u32>,
     },
     Finished {
         cancelled: bool,
@@ -531,15 +561,17 @@ async fn run_bulk_test(
         let task_sender = sender.clone();
         let task_cancel = Arc::clone(&cancel);
         let timeout = options.timeout;
+        let measure_download = options.measure_download;
         tasks.spawn(async move {
             let work = async {
-                let status = probe_entry(&entry.profile, timeout).await;
+                let (status, download_kbps) =
+                    probe_entry(&entry.profile, timeout, measure_download).await;
                 let (country, exit_ip) = if status.is_working() {
                     lookup_exit_country(&entry.profile).await
                 } else {
                     (None, None)
                 };
-                (status, country, exit_ip)
+                (status, country, exit_ip, download_kbps)
             };
             // Cancellation drops the probe future itself, closing its TCP /
             // TLS / XHTTP sockets immediately instead of waiting for the
@@ -548,12 +580,13 @@ async fn run_bulk_test(
                 _ = wait_for_cancel(&task_cancel) => None,
                 outcome = work => Some(outcome),
             };
-            if let Some((status, country, exit_ip)) = outcome {
+            if let Some((status, country, exit_ip, download_kbps)) = outcome {
                 let _ = task_sender.send(BulkTestEvent::Result {
                     index,
                     status,
                     country,
                     exit_ip,
+                    download_kbps,
                 });
             }
             drop(permit);
@@ -584,16 +617,29 @@ async fn wait_for_cancel(cancel: &AtomicBool) {
 /// handshake or HTTP check is Dead immediately; there is deliberately no raw
 /// TCP/TLS fallback, because an open port says nothing about a working proxy
 /// and previously produced false-positive pings that later failed in Profiles.
-async fn probe_entry(profile: &Profile, timeout: Duration) -> ProbeStatus {
+async fn probe_entry(
+    profile: &Profile,
+    timeout: Duration,
+    measure_download: bool,
+) -> (ProbeStatus, Option<u32>) {
+    let budget = timeout
+        + if measure_download {
+            super::xray_engine::SPEED_PROBE_TIMEOUT
+        } else {
+            Duration::ZERO
+        };
     match tokio::time::timeout(
-        timeout,
-        super::xray_engine::probe_profile_latency(profile, None),
+        budget,
+        super::xray_engine::probe_profile_metrics(profile, None, measure_download),
     )
     .await
     {
-        Ok(Ok(milliseconds)) => ProbeStatus::Working(milliseconds),
-        Ok(Err(error)) => ProbeStatus::Dead(short_reason(&error)),
-        Err(_) => ProbeStatus::Dead(String::from("probe timed out")),
+        Ok(Ok(metrics)) => (
+            ProbeStatus::Working(metrics.latency_ms),
+            metrics.download_kbps,
+        ),
+        Ok(Err(error)) => (ProbeStatus::Dead(short_reason(&error)), None),
+        Err(_) => (ProbeStatus::Dead(String::from("probe timed out")), None),
     }
 }
 

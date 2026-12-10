@@ -892,7 +892,7 @@ data class RoutingPolicy(
 data class AppSettings(
     val primaryDns: String = SettingsStore.DEFAULT_DNS,
     val secondaryDns: String = SettingsStore.DEFAULT_DNS_SECONDARY,
-    val mtu: Int = 1500,
+    val mtu: Int = 1380,
     val bypassPackages: Set<String> = emptySet(),
     val logLevel: String = "info",
     val autoReconnect: Boolean = true,
@@ -950,7 +950,7 @@ object SettingsStore {
     private const val KEY_LAN_PASSWORD = "lan_password"
     const val DEFAULT_DNS = "1.1.1.1"
     const val DEFAULT_DNS_SECONDARY = "1.0.0.1"
-    const val DEFAULT_MTU = 1500
+    const val DEFAULT_MTU = 1380
     const val MIN_MTU = 1280
     const val MAX_MTU = 1500
     const val DEFAULT_LAN_PORT = 10808

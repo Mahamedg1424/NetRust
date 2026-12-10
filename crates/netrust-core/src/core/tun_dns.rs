@@ -18,14 +18,16 @@
 //!    and the browser reported as `ERR_CONNECTION_CLOSED`.
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-use crate::core::dns_cache::DnsCache;
+use crate::core::dns_cache::{CacheRefresh, DnsCache};
+use crate::core::socket_config;
 use crate::core::xray_engine::{BoxedStream, ConnectError, EventSender, OutboundConnector, Target};
 use crate::models::{CompiledRoutingPolicy, LogLevel, RouteAction};
 
@@ -40,8 +42,21 @@ const MAX_MESSAGE: usize = 65_535;
 /// Bound on one upstream exchange so a blackholed resolver never wedges a
 /// browser's lookup for the engine's whole lifetime.
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// Start the secondary resolver only after the primary has had this long to
+/// answer. Healthy primary resolvers almost always win before this fires.
+const DNS_RACE_STAGGER: Duration = Duration::from_millis(25);
+/// Bound on concurrent background stale refreshes across all sessions.
+const DNS_REFRESH_CONCURRENCY: usize = 8;
 /// Reads sound one framed message per syscall in the common case.
 const READ_CHUNK: usize = 4 * 1024;
+
+static DNS_REFRESH_LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn refresh_limiter() -> Arc<Semaphore> {
+    Arc::clone(
+        DNS_REFRESH_LIMITER.get_or_init(|| Arc::new(Semaphore::new(DNS_REFRESH_CONCURRENCY))),
+    )
+}
 
 /// The routing decisions the interceptor applies to DNS answers.
 #[derive(Clone, Debug)]
@@ -187,11 +202,11 @@ pub(crate) async fn serve_stream(
     connector: &Arc<dyn OutboundConnector>,
     events: &EventSender,
 ) -> Result<(), String> {
-    let _ = stream.set_nodelay(true);
+    socket_config::configure_tcp_best_effort(stream);
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = [0u8; READ_CHUNK];
-    let mut upstream: Option<BoxedStream> = None;
-    let mut upstream_fallback: Option<BoxedStream> = None;
+    let mut primary: Option<BoxedStream> = None;
+    let mut secondary: Option<BoxedStream> = None;
 
     loop {
         let Some(message) = read_frame(stream, &mut pending, &mut chunk)
@@ -224,39 +239,49 @@ pub(crate) async fn serve_stream(
             continue;
         }
         // A cache hit replays the raw upstream packet with this query's
-        // transaction ID written over the stored one.
-        if let Some(response) = intercept.cache.lookup_for_query(&message, Instant::now()) {
+        // transaction ID written over the stored one. A stale hit also
+        // starts one bounded background refresh.
+        if let Some(hit) = intercept.cache.lookup_for_query(&message, Instant::now()) {
+            if let Some(refresh) = hit.refresh {
+                spawn_cache_refresh(
+                    intercept.clone(),
+                    Arc::clone(connector),
+                    message.clone(),
+                    refresh,
+                );
+            }
             note(
                 events,
                 LogLevel::Debug,
-                format!(
-                    "Answered {} {} from the DNS cache.",
-                    question.name,
-                    record_label(question.query_type)
-                ),
+                if hit.stale {
+                    format!(
+                        "Answered {} {} from the stale DNS cache while refreshing.",
+                        question.name,
+                        record_label(question.query_type)
+                    )
+                } else {
+                    format!(
+                        "Answered {} {} from the DNS cache.",
+                        question.name,
+                        record_label(question.query_type)
+                    )
+                },
             );
-            write_frame(stream, &response).await?;
+            write_frame(stream, &hit.response).await?;
             continue;
         }
-        let mut forwarded = forward(&mut upstream, connector, intercept.upstream, &message).await;
-        if forwarded.is_err() && intercept.upstream_secondary != intercept.upstream {
-            note(
-                events,
-                LogLevel::Debug,
-                format!(
-                    "Primary DNS resolver {} failed; retrying with {}.",
-                    intercept.upstream, intercept.upstream_secondary
-                ),
-            );
-            forwarded = forward(
-                &mut upstream_fallback,
-                connector,
-                intercept.upstream_secondary,
-                &message,
-            )
-            .await;
-        }
-        match forwarded {
+
+        let race = race_resolvers(
+            primary.take(),
+            secondary.take(),
+            connector,
+            intercept,
+            &message,
+        )
+        .await;
+        primary = race.primary;
+        secondary = race.secondary;
+        match race.result {
             Ok(response) => {
                 // Cache only well-formed answers that match the question and
                 // carry a usable rcode/TTL; the first client gets the packet
@@ -283,55 +308,257 @@ pub(crate) async fn serve_stream(
     }
 }
 
-/// Forward one message to the upstream resolver over TCP through the tunnel.
+type ForwardOutcome = (Option<BoxedStream>, Result<Vec<u8>, String>);
+
+struct RaceResult {
+    primary: Option<BoxedStream>,
+    secondary: Option<BoxedStream>,
+    result: Result<Vec<u8>, String>,
+}
+
+/// Race the primary and secondary resolvers. The primary starts immediately;
+/// the secondary starts after [`DNS_RACE_STAGGER`]. The first usable response
+/// wins and the losing stream is dropped, because a cancelled DNS-over-TCP
+/// exchange leaves that stream mid-message and it cannot be reused safely.
+async fn race_resolvers(
+    primary: Option<BoxedStream>,
+    secondary: Option<BoxedStream>,
+    connector: &Arc<dyn OutboundConnector>,
+    intercept: &DnsIntercept,
+    message: &[u8],
+) -> RaceResult {
+    if intercept.upstream == intercept.upstream_secondary {
+        let (stream, result) = forward(primary, connector, intercept.upstream, message).await;
+        return RaceResult {
+            primary: stream,
+            secondary: None,
+            result,
+        };
+    }
+
+    let mut primary_future = Box::pin(forward(primary, connector, intercept.upstream, message));
+    let mut primary_done: Option<ForwardOutcome> = None;
+    tokio::select! {
+        outcome = &mut primary_future => {
+            let (stream, result) = outcome;
+            if let Ok(response) = &result
+                && valid_response(message, response)
+            {
+                return RaceResult {
+                    primary: stream,
+                    secondary: None,
+                    result: Ok(response.clone()),
+                };
+            }
+            primary_done = Some((stream, result));
+        }
+        _ = tokio::time::sleep(DNS_RACE_STAGGER) => {}
+    }
+
+    let mut secondary_future = Box::pin(forward(
+        secondary,
+        connector,
+        intercept.upstream_secondary,
+        message,
+    ));
+    let mut secondary_done: Option<ForwardOutcome> = None;
+    loop {
+        tokio::select! {
+            outcome = &mut primary_future, if primary_done.is_none() => {
+                let (stream, result) = outcome;
+                if let Ok(response) = &result
+                    && valid_response(message, response)
+                {
+                    return RaceResult {
+                        primary: stream,
+                        secondary: None,
+                        result: Ok(response.clone()),
+                    };
+                }
+                primary_done = Some((stream, result));
+            }
+            outcome = &mut secondary_future, if secondary_done.is_none() => {
+                let (stream, result) = outcome;
+                if let Ok(response) = &result
+                    && valid_response(message, response)
+                {
+                    return RaceResult {
+                        primary: None,
+                        secondary: stream,
+                        result: Ok(response.clone()),
+                    };
+                }
+                secondary_done = Some((stream, result));
+            }
+        }
+        if primary_done.is_some() && secondary_done.is_some() {
+            break;
+        }
+    }
+
+    let (primary_stream, primary_result) = primary_done
+        .take()
+        .unwrap_or_else(|| (None, Err(String::from("primary resolver did not answer"))));
+    let (secondary_stream, secondary_result) = secondary_done
+        .take()
+        .unwrap_or_else(|| (None, Err(String::from("secondary resolver did not answer"))));
+    // A completed exchange is only usable when it answers this exact query
+    // with a cacheable response. An invalid primary answer must never hide a
+    // valid secondary one, and neither may be replayed to the client.
+    let primary_result = primary_result.and_then(|response| {
+        if valid_response(message, &response) {
+            Ok(response)
+        } else {
+            Err(String::from(
+                "primary resolver returned an unusable response",
+            ))
+        }
+    });
+    let secondary_result = secondary_result.and_then(|response| {
+        if valid_response(message, &response) {
+            Ok(response)
+        } else {
+            Err(String::from(
+                "secondary resolver returned an unusable response",
+            ))
+        }
+    });
+    let result = match (primary_result, secondary_result) {
+        (Ok(response), _) => Ok(response),
+        (Err(_primary_error), Ok(response)) => Ok(response),
+        (Err(primary_error), Err(secondary_error)) => Err(format!(
+            "primary: {primary_error}; secondary: {secondary_error}"
+        )),
+    };
+    // Both sides were polled to completion; keep neither partial stream unless
+    // it produced the response above. A retry reconnects cleanly.
+    let _ = (primary_stream, secondary_stream);
+    RaceResult {
+        primary: None,
+        secondary: None,
+        result,
+    }
+}
+
+/// Forward one message to a resolver over a tunnel-owned DNS-over-TCP stream.
 ///
-/// The connection is kept across lookups: a page load issues a burst of
-/// queries and every new dial would pay a full protocol handshake. Any I/O
-/// failure drops it so the next query reconnects.
+/// The stream is returned on a clean response so the next query can reuse it;
+/// any I/O failure drops it and the next query reconnects. A cancelled race
+/// also drops its stream, which is why the caller must not reuse a losing side.
 async fn forward(
-    upstream: &mut Option<BoxedStream>,
+    upstream: Option<BoxedStream>,
     connector: &Arc<dyn OutboundConnector>,
     resolver: IpAddr,
     message: &[u8],
-) -> Result<Vec<u8>, String> {
-    if upstream.is_none() {
-        let target = Target::new(resolver.to_string(), DNS_PORT)
-            .map_err(|error| format!("invalid upstream resolver: {error}"))?;
-        let stream = timeout(UPSTREAM_TIMEOUT, connector.connect_service(&target))
-            .await
-            .map_err(|_| String::from("upstream resolver connect timed out"))?
-            .map_err(|error: ConnectError| error.message)?;
-        *upstream = Some(stream);
-    }
-    let stream = upstream
-        .as_mut()
-        .ok_or_else(|| String::from("upstream resolver connect was lost"))?;
+) -> (Option<BoxedStream>, Result<Vec<u8>, String>) {
+    let mut stream = match upstream {
+        Some(stream) => stream,
+        None => {
+            let target = match Target::new(resolver.to_string(), DNS_PORT) {
+                Ok(target) => target,
+                Err(error) => {
+                    return (None, Err(format!("invalid upstream resolver: {error}")));
+                }
+            };
+            match timeout(UPSTREAM_TIMEOUT, connector.connect_service(&target)).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(error)) => return (None, Err(error.message)),
+                Err(_) => {
+                    return (
+                        None,
+                        Err(String::from("upstream resolver connect timed out")),
+                    );
+                }
+            }
+        }
+    };
 
-    let framed = frame(message)?;
+    let framed = match frame(message) {
+        Ok(framed) => framed,
+        Err(error) => return (None, Err(error)),
+    };
     let exchange = async {
         stream.write_all(&framed).await?;
         stream.flush().await?;
         let mut pending = Vec::new();
         let mut chunk = [0u8; READ_CHUNK];
-        read_frame(stream, &mut pending, &mut chunk)
+        read_frame(&mut stream, &mut pending, &mut chunk)
             .await
             .map_err(std::io::Error::other)
     };
     match timeout(UPSTREAM_TIMEOUT, exchange).await {
-        Ok(Ok(Some(response))) => Ok(response),
-        Ok(Ok(None)) => {
-            *upstream = None;
-            Err(String::from("upstream resolver closed the connection"))
-        }
-        Ok(Err(error)) => {
-            *upstream = None;
-            Err(format!("upstream resolver exchange failed: {error}"))
-        }
-        Err(_) => {
-            *upstream = None;
-            Err(String::from("upstream resolver timed out"))
-        }
+        Ok(Ok(Some(response))) => (Some(stream), Ok(response)),
+        Ok(Ok(None)) => (
+            None,
+            Err(String::from("upstream resolver closed the connection")),
+        ),
+        Ok(Err(error)) => (
+            None,
+            Err(format!("upstream resolver exchange failed: {error}")),
+        ),
+        Err(_) => (None, Err(String::from("upstream resolver timed out"))),
     }
+}
+
+/// Start one bounded background revalidation. The cache token makes this
+/// single-flight and generation-safe; a stopped session rejects the result.
+fn spawn_cache_refresh(
+    intercept: DnsIntercept,
+    connector: Arc<dyn OutboundConnector>,
+    query: Vec<u8>,
+    refresh: CacheRefresh,
+) {
+    let Ok(permit) = refresh_limiter().try_acquire_owned() else {
+        intercept.cache.refresh_failed(refresh, Instant::now());
+        return;
+    };
+    tokio::spawn(async move {
+        let race = race_resolvers(None, None, &connector, &intercept, &query).await;
+        let now = Instant::now();
+        match race.result {
+            Ok(response) if valid_response(&query, &response) => {
+                // A valid NODATA answer is not cacheable but still proves the
+                // resolver path works; release the single-flight slot so the
+                // next stale hit can retry instead of staying marked in flight.
+                if !intercept
+                    .cache
+                    .store_refreshed(refresh.clone(), &query, &response, now)
+                {
+                    intercept.cache.refresh_failed(refresh, now);
+                }
+            }
+            Ok(_) => intercept.cache.refresh_failed(refresh, now),
+            Err(_) => intercept.cache.refresh_failed(refresh, now),
+        }
+        drop(permit);
+    });
+}
+
+/// Whether a response answers the query and is safe to cache/return.
+fn valid_response(query: &[u8], response: &[u8]) -> bool {
+    let (Some(query_question), Some(response_question)) =
+        (parse_question(query), parse_question(response))
+    else {
+        return false;
+    };
+    if query_question.name != response_question.name
+        || query_question.query_type != response_question.query_type
+        || query_question.query_class != response_question.query_class
+    {
+        return false;
+    }
+    if response.len() < 12 {
+        return false;
+    }
+    let flags = u16::from_be_bytes([response[2], response[3]]);
+    let is_response = flags & 0x8000 != 0;
+    let is_truncated = flags & 0x0200 != 0;
+    let rcode = flags & 0x000F;
+    let question_count = u16::from_be_bytes([response[4], response[5]]);
+    // NODATA (`NOERROR` with zero answers) is a valid DNS answer even though
+    // it has no TTL to cache. Accept it for the client; cache_response decides
+    // separately whether the packet is eligible for storage.
+    is_response && !is_truncated && question_count == 1 && matches!(rcode, 0 | 3)
 }
 
 fn frame(message: &[u8]) -> Result<Vec<u8>, String> {
@@ -531,15 +758,14 @@ mod tests {
         });
         let upstream_connector: std::sync::Arc<dyn OutboundConnector> = connector.clone();
 
-        let mut upstream_stream = None;
-        let response = forward(
-            &mut upstream_stream,
+        let (upstream_stream, response) = forward(
+            None,
             &upstream_connector,
             IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
             &request,
         )
-        .await
-        .expect("forwarded response");
+        .await;
+        let response = response.expect("forwarded response");
         assert_eq!(
             response, answer,
             "the AAAA record must reach the client untouched"

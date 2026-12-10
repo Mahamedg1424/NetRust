@@ -234,8 +234,10 @@ pub struct FreeNodeDetailsInfo {
 pub struct FreeNodePingInfo {
     /// Node id that was measured.
     pub id: String,
-    /// TCP connect latency, or `None` on timeout.
+    /// Steady-state tunnel RTT, or `None` on timeout.
     pub latency_ms: Option<u32>,
+    /// Optional download sample in KiB/s; `None` when not requested.
+    pub download_kbps: Option<u32>,
 }
 
 /// One user-managed fallback subscription source.
@@ -1080,6 +1082,7 @@ impl NetRustEngine {
             .map(|ping| FreeNodePingInfo {
                 id: ping.id,
                 latency_ms: ping.latency_ms,
+                download_kbps: ping.download_kbps,
             })
             .collect()
     }
@@ -1152,14 +1155,14 @@ impl NetRustEngine {
             });
         }
 
-        let local_port = if allow_lan {
+        let configured_port = if allow_lan {
             lan_port
         } else {
             free_loopback_port()?
         };
         let mut engine = EngineHandle::spawn_with_traffic(Arc::clone(&self.traffic));
         let network = NetworkOptions {
-            local_port,
+            local_port: configured_port,
             allow_lan,
             lan_auth,
             tun_dns: dns,
@@ -1175,10 +1178,11 @@ impl NetRustEngine {
                 message: String::from("the engine rejected the profile before dialing"),
             });
         }
-        let mut engine = match await_connected(engine, &self.host, &self.stop_requested) {
-            Ok(engine) => engine,
-            Err(error) => return Err(error),
-        };
+        let (mut engine, local_port) =
+            match await_connected(engine, &self.host, &self.stop_requested) {
+                Ok(connected) => connected,
+                Err(error) => return Err(error),
+            };
         let engine_stop = engine.stop_watch();
         if self.stop_requested.load(Ordering::Acquire) {
             engine.shutdown();
@@ -1358,7 +1362,7 @@ fn await_connected(
     mut engine: EngineHandle,
     host: &Arc<dyn AndroidVpnHost>,
     stop_requested: &AtomicBool,
-) -> Result<EngineHandle, FfiError> {
+) -> Result<(EngineHandle, u16), FfiError> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     loop {
         if stop_requested.load(Ordering::Acquire) {
@@ -1371,7 +1375,7 @@ fn await_connected(
         }
         while let Some(event) = engine.try_event() {
             match event {
-                EngineEvent::Connected => return Ok(engine),
+                EngineEvent::Connected { local_port } => return Ok((engine, local_port)),
                 EngineEvent::Failed(message) => {
                     engine.shutdown();
                     return Err(FfiError::Engine { message });
@@ -1423,7 +1427,7 @@ fn forward_event(
 ) {
     match event {
         EngineEvent::Connecting => host.on_stats(0, 0, String::from("connecting")),
-        EngineEvent::Connected => host.on_stats(0, 0, String::from("connected")),
+        EngineEvent::Connected { .. } => host.on_stats(0, 0, String::from("connected")),
         EngineEvent::Disconnected => host.on_stats(0, 0, String::from("disconnected")),
         EngineEvent::Log {
             level,

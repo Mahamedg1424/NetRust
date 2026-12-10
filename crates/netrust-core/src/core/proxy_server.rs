@@ -25,6 +25,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{interval, timeout};
 
+use crate::core::socket_config;
 use crate::core::tun_dns::{self, DnsIntercept};
 use crate::core::tun_sniff;
 use crate::core::xray_engine::{
@@ -227,7 +228,7 @@ async fn handle_client(
     traffic: Arc<TrafficCounters>,
     relay: Arc<RelayPolicy>,
 ) {
-    let _ = stream.set_nodelay(true);
+    socket_config::configure_tcp_best_effort(&stream);
     let mut first = [0u8; 1];
     let peeked = timeout(CLIENT_HEAD_TIMEOUT, stream.peek(&mut first)).await;
     match peeked {

@@ -20,8 +20,8 @@ use crate::ui::{
     CLIPBOARD_TEXT, COPY, CYAN, FAINT, FLAG_HEIGHT, FLAG_WIDTH, FOLDER, GLOBE, GREEN, INPUT,
     LIGHTNING, MAGNIFYING_GLASS, MUTED, RED, SHIELD_CHECK, TERMINAL, TERMINAL_WINDOW, TEXT, TRASH,
     WARNING, WRENCH, X, card, chip, field_label, icon_text, page_heading_with_icon,
-    paint_country_flag, persist_settings, secondary_button, text_input, tun_privilege_hint,
-    tun_privilege_label,
+    paint_country_flag, persist_settings, secondary_button, speed_label, text_input,
+    tun_privilege_hint, tun_privilege_label,
 };
 
 pub(crate) fn show(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
@@ -619,6 +619,7 @@ pub(crate) struct BulkToolsUi {
     input: String,
     show_input: bool,
     deduplicate: bool,
+    measure_download: bool,
     max_ping_ms: u32,
     group: String,
     entries: Vec<BulkEntry>,
@@ -646,6 +647,7 @@ impl Default for BulkToolsUi {
             input: String::new(),
             show_input: true,
             deduplicate: true,
+            measure_download: false,
             max_ping_ms: 300,
             group: String::from("Tested"),
             entries: Vec::new(),
@@ -741,6 +743,7 @@ impl BulkToolsUi {
             entry.country.clear();
             entry.profile.country_code = None;
             entry.exit_ip = None;
+            entry.download_kbps = None;
         }
         // Country resolution is part of each successful probe: parsed rows stay
         // blank until Test All resolves the exit node through the tunnel.
@@ -748,8 +751,13 @@ impl BulkToolsUi {
         self.working = 0;
         self.dead = 0;
         let total = self.entries.len();
-        let (handle, receiver) =
-            bulk_tester::spawn_bulk_test(self.entries.clone(), BulkTestOptions::default());
+        let (handle, receiver) = bulk_tester::spawn_bulk_test(
+            self.entries.clone(),
+            BulkTestOptions {
+                measure_download: self.measure_download,
+                ..BulkTestOptions::default()
+            },
+        );
         self.test_handle = Some(handle);
         self.test_events = Some(receiver);
         self.testing = true;
@@ -783,6 +791,7 @@ impl BulkToolsUi {
                         status,
                         country,
                         exit_ip,
+                        download_kbps,
                     }) => {
                         match &status {
                             ProbeStatus::Working(_) => {
@@ -802,6 +811,7 @@ impl BulkToolsUi {
                                 entry.profile.country_code = Some(country.code);
                             }
                             entry.exit_ip = exit_ip;
+                            entry.download_kbps = download_kbps;
                         }
                     }
                     Ok(BulkTestEvent::Finished { cancelled, error }) => {
@@ -846,6 +856,13 @@ impl BulkToolsUi {
         bulk_tester::sort_entries_by_ping(&mut self.entries);
         self.status = Some(String::from(
             "Sorted by ping: working servers first, dead and untested last.",
+        ));
+    }
+
+    fn sort_by_download(&mut self) {
+        bulk_tester::sort_entries_by_download(&mut self.entries);
+        self.status = Some(String::from(
+            "Sorted by download: working servers with a measured speed first.",
         ));
     }
 
@@ -1117,8 +1134,15 @@ fn bulk_tester_card(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
             {
                 bulk.start_test();
             }
+            if !bulk.testing {
+                ui.add(egui::Checkbox::new(&mut bulk.measure_download, "Speed"))
+                    .on_hover_text("Also download 256 KiB through each working node");
+            }
             if bulk_action(ui, "Sort by Ping", false, has_entries && !bulk.testing).clicked() {
                 bulk.sort_by_ping();
+            }
+            if bulk_action(ui, "Sort by Speed", false, has_entries && !bulk.testing).clicked() {
+                bulk.sort_by_download();
             }
             ui.label(RichText::new("Max Ping").size(10.5).color(MUTED));
             ui.add(
@@ -1256,7 +1280,7 @@ fn bulk_tester_card(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
                         bulk_header_cell(row, name_width, "NAME", false);
                         bulk_header_cell(row, BULK_COL_HOST, "HOST:PORT", false);
                         bulk_header_cell(row, BULK_COL_PROTO, "PROTO", false);
-                        bulk_header_cell(row, BULK_COL_PING, "PING", true);
+                        bulk_header_cell(row, BULK_COL_PING, "PING / SPEED", true);
                         bulk_header_cell(row, BULK_COL_REMOVE, "", false);
                     });
                     // show_rows needs a zero row gap so the virtual row offsets
@@ -1302,7 +1326,13 @@ fn bulk_tester_card(ui: &mut Ui, state: &mut AppState, bulk: &mut BulkToolsUi) {
                                         &entry.profile.protocol.label().to_ascii_uppercase(),
                                     );
                                     let (text, color) = ping_style(&entry.status);
-                                    let cell = bulk_ping_cell(row, BULK_COL_PING, &text, color);
+                                    let cell = bulk_ping_cell(
+                                        row,
+                                        BULK_COL_PING,
+                                        &text,
+                                        color,
+                                        entry.download_kbps,
+                                    );
                                     if let ProbeStatus::Dead(reason) = &entry.status {
                                         let _ = cell.on_hover_text(reason);
                                     }
@@ -1446,17 +1476,34 @@ fn bulk_header_cell(ui: &mut Ui, width: f32, label: &str, right_aligned: bool) {
     });
 }
 
-fn bulk_ping_cell(ui: &mut Ui, width: f32, text: &str, color: Color32) -> Response {
+fn bulk_ping_cell(
+    ui: &mut Ui,
+    width: f32,
+    text: &str,
+    color: Color32,
+    speed: Option<u32>,
+) -> Response {
     bulk_exact_cell(
         ui,
         width,
-        18.0,
-        Layout::right_to_left(Align::Center),
+        BULK_ROW_HEIGHT,
+        Layout::top_down(Align::Min),
         |ui| {
-            ui.add(
-                egui::Label::new(RichText::new(text).monospace().size(10.5).color(color))
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let response = ui.add(
+                egui::Label::new(RichText::new(text).monospace().size(10.0).color(color))
                     .truncate(),
-            )
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(speed_label(speed))
+                        .monospace()
+                        .size(9.0)
+                        .color(if speed.is_some() { CYAN } else { FAINT }),
+                )
+                .truncate(),
+            );
+            response
         },
     )
 }

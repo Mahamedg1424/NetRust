@@ -7,11 +7,18 @@
 //! browser sees.
 //!
 //! The cache is deliberately small and simple: one [`std::sync::Mutex`] around
-//! a map, a strict entry cap, expired-first eviction followed by least-recently
-//! used eviction, and raw packet replay with the transaction ID rewritten to
-//! the incoming query's ID (clients drop replies whose ID does not match).
-//! A session stop clears it; DNS answers are not shared across profiles or
-//! tunnels.
+//! a map, a strict entry cap, expired-first eviction followed by
+//! least-recently-used eviction, and raw packet replay with the transaction ID
+//! rewritten to the incoming query's ID (clients drop replies whose ID does not
+//! match). A session stop clears it; DNS answers are not shared across profiles
+//! or tunnels.
+//!
+//! Entries are revalidated in the background before they expire. If the
+//! resolver is temporarily slow, an expired entry may be served for a short
+//! stale window with its answer TTLs rewritten to one second, so clients retry
+//! promptly while the refresh is in flight. Every cache entry carries the
+//! generation it was created under; a refresh that finishes after the session
+//! was cleared is rejected.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -27,9 +34,15 @@ pub const DNS_CACHE_CAPACITY: usize = 2048;
 pub const DNS_CACHE_MIN_TTL: u32 = 30;
 /// Longest TTL a cached answer is allowed to keep, so a long-lived VPN session
 /// cannot pin a stale record for hours.
-pub const DNS_CACHE_MAX_TTL: u32 = 3600;
+pub const DNS_CACHE_MAX_TTL: u32 = 300;
 /// `NXDOMAIN` responses carry no useful record TTL; cache them briefly.
 pub const DNS_CACHE_NXDOMAIN_TTL: u32 = 30;
+/// How long before expiry a background revalidation starts.
+pub const DNS_CACHE_REFRESH_AHEAD: u32 = 30;
+/// How long an expired answer may still be served while a refresh is in flight.
+pub const DNS_CACHE_STALE_GRACE: u32 = 30;
+/// Delay before a failed refresh may be retried.
+pub const DNS_CACHE_REFRESH_RETRY: Duration = Duration::from_secs(2);
 /// Largest response kept in the cache. Combined with the entry cap this bounds
 /// the cache at roughly 8 MiB even if a resolver returns EDNS-sized packets;
 /// larger answers are relayed but not cached.
@@ -64,12 +77,35 @@ impl CacheKey {
 struct Entry {
     response: Vec<u8>,
     expires_at: Instant,
+    refresh_at: Instant,
+    stale_until: Instant,
     last_used: u64,
+    refreshing: bool,
+    refresh_retry_at: Instant,
 }
 
 struct State {
     entries: HashMap<CacheKey, Entry>,
     tick: u64,
+    generation: u64,
+}
+
+/// One cache result. `stale` means the answer is past its TTL but still inside
+/// [`DNS_CACHE_STALE_GRACE`]; `refresh` is set exactly once for a single-flight
+/// background revalidation.
+pub struct CacheHit {
+    pub response: Vec<u8>,
+    pub stale: bool,
+    pub refresh: Option<CacheRefresh>,
+}
+
+/// Token proving this caller owns the refresh for one cache key. It also
+/// carries the cache generation so a refresh cannot repopulate a stopped or
+/// switched session.
+#[derive(Clone, Debug)]
+pub struct CacheRefresh {
+    key: CacheKey,
+    generation: u64,
 }
 
 /// Thread-safe, strictly bounded TTL cache for raw DNS response packets.
@@ -98,6 +134,7 @@ impl DnsCache {
             state: Mutex::new(State {
                 entries: HashMap::new(),
                 tick: 0,
+                generation: 0,
             }),
         }
     }
@@ -123,11 +160,13 @@ impl DnsCache {
     }
 
     /// Drop every cached answer. Called when a VPN session stops or switches.
+    /// Bumping the generation also invalidates any refresh already in flight.
     pub fn clear(&self) {
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.generation = state.generation.wrapping_add(1);
         state.entries.clear();
         // A long-lived tunnel can grow this map past its typical size; release
         // the buckets at the session boundary instead of keeping them until the
@@ -138,20 +177,61 @@ impl DnsCache {
     /// Return a cached raw response for the given query, with the query's
     /// transaction ID written into the first two bytes.
     ///
-    /// Returns `None` for an unparsable query, a miss, or an expired entry.
-    pub fn lookup_for_query(&self, query: &[u8], now: Instant) -> Option<Vec<u8>> {
+    /// A fresh entry is returned as stored. An expired entry inside the stale
+    /// window is returned with its answer TTLs lowered to one second and a
+    /// refresh token. Beyond that window it is a miss. The caller must pass
+    /// the refresh token to [`Self::store_refreshed`] or
+    /// [`Self::refresh_failed`].
+    pub fn lookup_for_query(&self, query: &[u8], now: Instant) -> Option<CacheHit> {
         let question = parse_question(query)?;
         let key = CacheKey::from_question(&question);
-        let mut response = self.get(&key, now)?;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let generation = state.generation;
+        let (stale, refresh_needed, mut response) = {
+            let entry = state.entries.get_mut(&key)?;
+            if now >= entry.stale_until {
+                state.entries.remove(&key);
+                return None;
+            }
+            let stale = now >= entry.expires_at;
+            if stale && !rewrite_answer_ttls(&mut entry.response, 1) {
+                state.entries.remove(&key);
+                return None;
+            }
+            let refresh_needed =
+                now >= entry.refresh_at && !entry.refreshing && now >= entry.refresh_retry_at;
+            if refresh_needed {
+                entry.refreshing = true;
+            }
+            (stale, refresh_needed, entry.response.clone())
+        };
+        state.tick = state.tick.wrapping_add(1);
+        let tick = state.tick;
+        if let Some(entry) = state.entries.get_mut(&key) {
+            entry.last_used = tick;
+        }
+        let refresh = refresh_needed.then(|| CacheRefresh {
+            key: key.clone(),
+            generation,
+        });
+        drop(state);
         // Critical wire detail: the client validates the reply against the ID
         // it chose, while the cached packet still carries the original ID.
         if response.len() >= 2 && query.len() >= 2 {
             response[..2].copy_from_slice(&query[..2]);
         }
-        Some(response)
+        Some(CacheHit {
+            response,
+            stale,
+            refresh,
+        })
     }
 
-    /// Fetch an unexpired response, marking it recently used.
+    /// Fetch an unexpired response, marking it recently used. This is the
+    /// fresh-only primitive used by tests and callers that do not revalidate.
     pub fn get(&self, key: &CacheKey, now: Instant) -> Option<Vec<u8>> {
         let mut state = self
             .state
@@ -182,13 +262,24 @@ impl DnsCache {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::insert_locked(&mut state, self.capacity, key, response, ttl, now);
+    }
+
+    fn insert_locked(
+        state: &mut State,
+        capacity: usize,
+        key: CacheKey,
+        response: Vec<u8>,
+        ttl: Duration,
+        now: Instant,
+    ) {
         state.tick = state.tick.wrapping_add(1);
         let tick = state.tick;
         let replacing = state.entries.contains_key(&key);
-        if !replacing && state.entries.len() >= self.capacity {
+        if !replacing && state.entries.len() >= capacity {
             // Expired entries are always preferable victims.
             state.entries.retain(|_, entry| entry.expires_at > now);
-            while state.entries.len() >= self.capacity {
+            while state.entries.len() >= capacity {
                 let Some(victim) = state
                     .entries
                     .iter()
@@ -200,16 +291,26 @@ impl DnsCache {
                 state.entries.remove(&victim);
             }
         }
+        let expires_at = now
+            .checked_add(ttl)
+            .unwrap_or_else(|| now + Duration::from_secs(DNS_CACHE_MAX_TTL as u64));
+        let refresh_ahead = (ttl / 5)
+            .min(Duration::from_secs(u64::from(DNS_CACHE_REFRESH_AHEAD)))
+            .max(Duration::from_secs(1));
+        let refresh_at = expires_at.checked_sub(refresh_ahead).unwrap_or(now);
+        let stale_until = expires_at
+            .checked_add(Duration::from_secs(u64::from(DNS_CACHE_STALE_GRACE)))
+            .unwrap_or(expires_at);
         state.entries.insert(
             key,
             Entry {
                 response,
-                // `Instant + Duration` cannot overflow for the clamped TTL
-                // range this module accepts; keep the bound anyway.
-                expires_at: now
-                    .checked_add(ttl)
-                    .unwrap_or_else(|| now + Duration::from_secs(DNS_CACHE_MAX_TTL as u64)),
+                expires_at,
+                refresh_at,
+                stale_until,
                 last_used: tick,
+                refreshing: false,
+                refresh_retry_at: now,
             },
         );
     }
@@ -243,6 +344,106 @@ impl DnsCache {
         );
         true
     }
+
+    /// Store the result of a background refresh, unless the session that
+    /// started it has since been cleared or switched.
+    pub fn store_refreshed(
+        &self,
+        refresh: CacheRefresh,
+        query: &[u8],
+        response: &[u8],
+        now: Instant,
+    ) -> bool {
+        let (Some(query_question), Some(response_question)) =
+            (parse_question(query), parse_question(response))
+        else {
+            return false;
+        };
+        if !same_question(&query_question, &response_question) {
+            return false;
+        }
+        if response.len() > DNS_CACHE_MAX_RESPONSE {
+            return false;
+        }
+        let Some(ttl) = response_ttl(response) else {
+            return false;
+        };
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.generation != refresh.generation {
+            return false;
+        }
+        Self::insert_locked(
+            &mut state,
+            self.capacity,
+            refresh.key,
+            response.to_vec(),
+            ttl,
+            now,
+        );
+        true
+    }
+
+    /// Release a refresh slot after a failed background revalidation and
+    /// schedule a short retry.
+    pub fn refresh_failed(&self, refresh: CacheRefresh, now: Instant) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.generation != refresh.generation {
+            return;
+        }
+        if let Some(entry) = state.entries.get_mut(&refresh.key) {
+            entry.refreshing = false;
+            entry.refresh_retry_at = now + DNS_CACHE_REFRESH_RETRY;
+        }
+    }
+}
+
+/// Rewrite every answer TTL in a well-formed DNS response. Used only for a
+/// stale cache hit, where the client must be told to retry promptly instead of
+/// retaining the old packet for its original TTL.
+fn rewrite_answer_ttls(response: &mut [u8], ttl: u32) -> bool {
+    if response.len() < HEADER_LEN {
+        return false;
+    }
+    let flags = u16::from_be_bytes([response[2], response[3]]);
+    if flags & 0x8000 == 0 || flags & 0x0200 != 0 {
+        return false;
+    }
+    if u16::from_be_bytes([response[4], response[5]]) != 1 {
+        return false;
+    }
+    let answer_count = u16::from_be_bytes([response[6], response[7]]);
+    if answer_count == 0 {
+        return false;
+    }
+    let Some(question) = parse_question(response) else {
+        return false;
+    };
+    let mut offset = question.end;
+    for _ in 0..answer_count {
+        let Some(next) = skip_name(response, offset) else {
+            return false;
+        };
+        offset = next;
+        let Some(header) = response.get(offset..offset + 10) else {
+            return false;
+        };
+        let length = usize::from(u16::from_be_bytes([header[8], header[9]]));
+        let Some(record_end) = offset.checked_add(10 + length) else {
+            return false;
+        };
+        if record_end > response.len() {
+            return false;
+        }
+        response[offset + 4..offset + 8].copy_from_slice(&ttl.to_be_bytes());
+        offset = record_end;
+    }
+    true
 }
 
 fn same_question(left: &Question, right: &Question) -> bool {
@@ -389,8 +590,8 @@ mod tests {
         let hit = cache
             .lookup_for_query(&query("example.com", 1), now)
             .expect("cache hit");
-        assert_eq!(&hit[..2], &[0x12, 0x34]);
-        assert_eq!(&hit[2..], &cached[2..], "only the ID may change");
+        assert_eq!(&hit.response[..2], &[0x12, 0x34]);
+        assert_eq!(&hit.response[2..], &cached[2..], "only the ID may change");
     }
 
     #[test]
@@ -433,6 +634,73 @@ mod tests {
                 .is_none()
         );
         assert_eq!(cache.len(), 0, "the expired entry is purged on read");
+    }
+
+    #[test]
+    fn stale_hits_lower_ttls_and_allow_one_refresh() {
+        let cache = DnsCache::new(8);
+        let now = Instant::now();
+        let response = answer("stale.example", 1, 30, 7);
+        assert!(cache.cache_response(&query("stale.example", 1), &response, now));
+
+        let hit = cache
+            .lookup_for_query(&query("stale.example", 1), now + Duration::from_secs(31))
+            .expect("stale hit");
+        assert!(hit.stale);
+        assert!(hit.refresh.is_some());
+        // The answer starts with a 2-byte compression pointer, 2-byte type,
+        // 2-byte class, then the 4-byte TTL.
+        let ttl_offset = parse_question(&response).expect("question").end + 2 + 2 + 2;
+        assert_eq!(
+            &hit.response[ttl_offset..ttl_offset + 4],
+            &1u32.to_be_bytes()
+        );
+        assert!(
+            cache
+                .lookup_for_query(&query("stale.example", 1), now + Duration::from_secs(31))
+                .expect("second stale hit")
+                .refresh
+                .is_none(),
+            "a second lookup must not start a duplicate refresh"
+        );
+    }
+
+    #[test]
+    fn stale_hit_expires_after_the_grace_window() {
+        let cache = DnsCache::new(8);
+        let now = Instant::now();
+        assert!(cache.cache_response(
+            &query("gone.example", 1),
+            &answer("gone.example", 1, 30, 9),
+            now
+        ));
+        assert!(
+            cache
+                .lookup_for_query(&query("gone.example", 1), now + Duration::from_secs(61))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn refresh_token_is_rejected_after_clear() {
+        let cache = DnsCache::new(8);
+        let now = Instant::now();
+        assert!(cache.cache_response(
+            &query("refresh.example", 1),
+            &answer("refresh.example", 1, 30, 11),
+            now
+        ));
+        let refresh = cache
+            .lookup_for_query(&query("refresh.example", 1), now + Duration::from_secs(31))
+            .and_then(|hit| hit.refresh)
+            .expect("refresh token");
+        cache.clear();
+        assert!(!cache.store_refreshed(
+            refresh,
+            &query("refresh.example", 1),
+            &answer("refresh.example", 1, 30, 12),
+            now + Duration::from_secs(31)
+        ));
     }
 
     #[test]

@@ -444,7 +444,7 @@ fun SettingsScreen() {
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                    supportingText = { Text("${SettingsStore.MIN_MTU}–${SettingsStore.MAX_MTU}; default 1500", fontSize = 10.sp) },
+                    supportingText = { Text("${SettingsStore.MIN_MTU}–${SettingsStore.MAX_MTU}; default 1380", fontSize = 10.sp) },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }

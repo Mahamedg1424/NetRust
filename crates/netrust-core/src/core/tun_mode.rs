@@ -37,11 +37,11 @@ use crate::models::{LogLevel, Profile};
 
 /// MTU used by the TUN interface and tun2proxy's userspace IP stack.
 ///
-/// Both platforms use 1400: a 1500-byte inner segment plus the outer TLS and
-/// WebSocket framing exceeds a typical 1500-byte physical MTU, so large
-/// responses were fragmented (or dropped with PMTU blackholes) and the relay
-/// closed early with `ERR_CONNECTION_CLOSED`.
-pub const TUN_MTU: u16 = 1400;
+/// 1380 leaves room for the outer TCP/IP headers plus TLS and WebSocket
+/// framing on PPPoE, mobile-hotspot, and Wi-Fi links. The matching MSS clamp
+/// in [`tcp_mss_for`] keeps the inner TCP segments below the physical MTU even
+/// when the link is narrower than a full 1500-byte Ethernet frame.
+pub const TUN_MTU: u16 = 1380;
 /// One selectable address plan for the TUN device. `subnet` is the on-link
 /// route that makes the virtual peer gateway reachable, and `address`/`peer`
 /// both live inside it.
@@ -1988,7 +1988,7 @@ pub async fn start(
 /// share one switch: blocking IPv6 runs tun2proxy with IPv6 disabled (the split
 /// routes then act as a blackhole), while disabling the block keeps tun2proxy
 /// dual-stack so IPv6 flows reach the local listener.
-fn bridge_args(options: &TunOptions) -> Result<Args, String> {
+fn bridge_args(options: &TunOptions, mtu: u16) -> Result<Args, String> {
     // Always use the loopback listener, even when the public listener is bound
     // to 0.0.0.0 with LAN credentials. The mixed proxy exempts loopback from
     // authentication, so tun2proxy never needs the LAN username/password.
@@ -2001,6 +2001,10 @@ fn bridge_args(options: &TunOptions) -> Result<Args, String> {
         udp_timeout: 120,
         ..Args::default()
     };
+    // Advertise an MSS that leaves room for the IP/TCP headers on the inner
+    // stack. IPv6 needs 60 bytes, IPv4 40; use the larger allowance whenever
+    // dual-stack TUN is enabled so neither family can fragment.
+    args.tcp_mss = Some(tcp_mss_for(mtu, options.block_ipv6));
     // Port-53 UDP that reaches the TUN is converted into one TCP stream to
     // `DNS_ADDRESS:53`, which is exactly the local SOCKS5 listener. The engine
     // answers those queries itself (`tun_dns`), so policy-based A/AAAA
@@ -2018,6 +2022,15 @@ fn bridge_args(options: &TunOptions) -> Result<Args, String> {
     Ok(args)
 }
 
+/// MSS advertised to the kernel-side TCP stack for one TUN MTU.
+///
+/// IPv4 uses a 40-byte IP+TCP header allowance. When IPv6 is enabled the
+/// 60-byte IPv6+TCP allowance wins, because the same SYN-ACK value is used for
+/// both families and the smaller segment is safe for either.
+fn tcp_mss_for(mtu: u16, block_ipv6: bool) -> u16 {
+    mtu.saturating_sub(if block_ipv6 { 40 } else { 60 })
+}
+
 async fn run_bridge(
     device: tun::AsyncDevice,
     mtu: u16,
@@ -2027,7 +2040,7 @@ async fn run_bridge(
     device_fd: Option<std::fs::File>,
 ) -> Result<TunRuntime, String> {
     let proxy_url = format!("socks5://127.0.0.1:{}", options.socks_port);
-    let args = bridge_args(&options)?;
+    let args = bridge_args(&options, mtu)?;
     emit(
         &logs,
         LogLevel::Info,
@@ -3721,8 +3734,9 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
             block_ipv6: false,
             ..TunOptions::default()
         };
-        let args = bridge_args(&forwarding).expect("forwarding bridge args");
+        let args = bridge_args(&forwarding, TUN_MTU).expect("forwarding bridge args");
         assert!(args.ipv6_enabled, "tun2proxy must keep IPv6 flows");
+        assert_eq!(args.tcp_mss, Some(1320));
         assert_eq!(args.dns_addr, IpAddr::V4(DNS_ADDRESS));
         assert_eq!(args.tun.as_deref(), Some(TUN_NAME));
         assert!(!args.setup, "netrust owns every route edit");
@@ -3732,11 +3746,19 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
             block_ipv6: true,
             ..TunOptions::default()
         };
-        let args = bridge_args(&blocking).expect("blocking bridge args");
+        let args = bridge_args(&blocking, TUN_MTU).expect("blocking bridge args");
+        assert_eq!(args.tcp_mss, Some(1340));
         assert!(
             !args.ipv6_enabled,
             "leak blocking relies on tun2proxy dropping IPv6 and AAAA answers"
         );
+    }
+
+    #[test]
+    fn mss_clamp_accounts_for_the_largest_inner_header() {
+        assert_eq!(tcp_mss_for(1380, true), 1340);
+        assert_eq!(tcp_mss_for(1380, false), 1320);
+        assert_eq!(tcp_mss_for(1280, false), 1220);
     }
 
     #[test]

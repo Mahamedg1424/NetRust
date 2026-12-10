@@ -2,7 +2,7 @@
 
 **Cross-platform Rust proxy and VPN client: one protocol engine, a native egui desktop app for Windows and Linux, and a Kotlin / Jetpack Compose Android app.**
 
-![Version](https://img.shields.io/badge/version-v0.41.4-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-v0.42.0-2ea44f?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android-3b82f6?style=flat-square)
 ![Core](https://img.shields.io/badge/core-Rust-EA580C?style=flat-square)
 ![Android UI](https://img.shields.io/badge/Android%20UI-Kotlin%20%2F%20Jetpack%20Compose-7F52FF?style=flat-square)
@@ -35,15 +35,16 @@ The client can run in three modes:
 - **System-wide L3 TUN** through `tun2proxy`, with a privileged sudo worker on Linux (unless the process already runs as root) and an elevated process on Windows.
 - **Mixed local proxy** serving SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests from one listener.
 - **IPv4-first Happy Eyeballs dialing:** resolve once, deduplicate, order IPv4 before IPv6, and stagger attempts by 250 ms. Raced attempts use a 4 s budget; the only candidate or final fallback gets 12 s, so blocked CDN edges fail over quickly without cutting off single-IP servers.
-- **High-throughput relay:** 64 KiB `copy_bidirectional_with_sizes` buffers per direction and `TCP_NODELAY` on accepted clients and every outbound TCP socket.
+- **High-throughput relay:** 64 KiB `copy_bidirectional_with_sizes` buffers per direction, `TCP_NODELAY`, and a bounded 75 s/20 s TCP keep-alive on accepted clients and outbound proxy sockets.
 - **Ordered routing rules** for domains and IPs with `proxy`, `direct`, and `block` actions, optional IPv4/IPv6 pinning, and policy-filtered DNS answers.
 - **Secondary Proxy Outbound (parallel dual exit):** an independent `127.0.0.1:10809` SOCKS5/HTTP listener with its own profile, remote DNS through that exit, a physical bypass route and source bind during TUN, and a one-click app launcher that injects proxy environment variables and Chromium/Electron proxy flags.
 - **Lifecycle and memory audit:** every engine listener, TUN bridge, probe batch, secondary listener, and Android service task is shut down through its own generation/cancellation guard; logs, DNS answers, traffic history, node caches, latency rows, and UI result maps have fixed caps. Android clears credentials after teardown and never joins a native stop on the main thread.
 - **Permanent Disconnecting fix:** `stop_vpn` now signals the core engine, TUN bridge, and event pump before any blocking join and returns immediately; blocking cleanup runs on a detached worker. Android bounds the JNI call to 1.5 s, closes the TUN descriptor first, and arms a 2.5 s repository watchdog that removes the notification and forces `Disconnected` even if the service was killed or the stop intent was dropped.
 - **TLS SNI and HTTP Host sniffing** so domain rules still match connections that arrive as raw IP destinations in TUN mode.
 - **Real-time log stream** with bounded retention and 5-second duplicate suppression for repeated proxy errors.
-- **Latency probing** with a two-phase steady-state RTT measurement.
-- **Free Nodes directory:** starts on **V2Nodes** with a strict 10-second deadline so the first rows appear in one to three seconds, offers a **V2Nodes / OpenKeys / All Sources** selector, and keeps a separate in-memory cache per source so switching is instant until **Refresh**. OpenKeys crawls up to three pages each for VLESS, Trojan, and Outline, keeps only online keys, fetches at most 45 details with 15 workers under a 12-second deadline, and is toggled in Sources. Results merge and deduplicate by protocol/endpoint/credential, infer country, and benchmark end-to-end HTTP 204 latency with 25 workers and a four-second timeout. Every node opens a full Server Details inspector with a source badge and share URI. Legacy 404 feeds are removed automatically, and non-standard VLESS ids such as `N` are accepted.
+- **Latency probing** with a two-phase steady-state RTT measurement, plus an optional 256 KiB download sample so Free Nodes and the Bulk Tester can rank by real throughput.
+- **Free Nodes directory:** starts on **V2Nodes** with a strict 10-second deadline so the first rows appear in one to three seconds, offers a **V2Nodes / OpenKeys / All Sources** selector, and keeps a separate in-memory cache per source so switching is instant until **Refresh**. OpenKeys crawls up to three pages each for VLESS, Trojan, and Outline, keeps only online keys, fetches at most 45 details with 15 workers under a 12-second deadline, and is toggled in Sources. Results merge and deduplicate by protocol/endpoint/credential, infer country, and benchmark steady-state tunnel RTT with 25 workers (3.5 s handshake plus 2.5 s RTT budget per node); an optional 256 KiB download sample adds `KB/s` / `MB/s` ranking. Every node opens a full Server Details inspector with a source badge and share URI. Legacy 404 feeds are removed automatically, and non-standard VLESS ids such as `N` are accepted.
+- **Automatic listener fallback:** a configured loopback/LAN port blocked by WinNAT (Windows os error 10013) or already in use falls back to nearby high ports and then an OS ephemeral port; the actual port is passed to TUN, system proxy, Android, and status output. Listeners stay loopback-only unless LAN sharing is explicitly enabled.
 - **LAN / hotspot sharing:** the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5 and HTTP Basic auth.
 - **Shadowsocks URI import:** SIP002 and legacy Base64 forms, standard/URL-safe and padded/unpadded alphabets, percent-encoded padding, Outline links, and the supported AEAD/2022 cipher set; unknown ciphers are rejected instead of falling back.
 - **Profile import and export:** URI paste, batch import, Android Base64 subscription decoding, and desktop QR export.
@@ -107,7 +108,7 @@ The workspace is Rust 2024, pinned to Rust 1.95 or newer, with three members. Ve
 | **Linux** | x86-64, X11 or Wayland desktop libraries. TUN mode uses a sudo worker unless the process already runs as root. | `netrust-<version>-desktop-linux-x86_64.zip` from GitHub Releases. |
 | **Android** | Android 8.0+ (API 26), arm64-v8a or x86_64. Android 11+ for the Shizuku hotspot bridge. | `netrust-<version>-android-arm64.apk` from GitHub Releases. |
 
-Current release: **NetRust 0.41.4**, Android `versionCode = 4104`, spec version **0.28**.
+Current release: **NetRust 0.42.0**, Android `versionCode = 4200`, spec version **0.29**.
 
 ## Installation and First Run
 
@@ -181,7 +182,7 @@ The binary is `target\release\netrust.exe`. Windows TUN resolves `wintun.dll` ne
 New-Item -ItemType Directory -Force staging | Out-Null
 Copy-Item target\release\netrust.exe staging\
 Copy-Item release_builds\wintun.dll staging\
-$version = "0.41.4"
+$version = "0.42.0"
 Compress-Archive -Path staging\* -DestinationPath "netrust-$version-desktop-windows-x86_64.zip" -Force
 ```
 
@@ -248,8 +249,8 @@ Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `AND
 
 | Component | Value |
 |---|---|
-| NetRust application and workspace | 0.41.4 |
-| Android `versionCode` / `versionName` | 4104 / `0.41.4` |
-| Spec version | 0.28 |
+| NetRust application and workspace | 0.42.0 |
+| Android `versionCode` / `versionName` | 4200 / `0.42.0` |
+| Spec version | 0.29 |
 | Rust edition / minimum toolchain | 2024 / 1.95 |
 | Android min / target SDK | 26 / 35 |

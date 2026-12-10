@@ -3893,7 +3893,19 @@ impl AppState {
     }
 
     pub fn mark_connected(&mut self) {
+        let local_port = self
+            .running_local_port
+            .unwrap_or_else(|| self.settings.effective_listener_port());
+        self.mark_connected_on_port(local_port);
+    }
+
+    /// Mark the route connected and record the listener port that actually
+    /// bound. The configured port may have been unavailable (WinNAT excluded
+    /// range or an address in use), so the system-proxy setter and probes must
+    /// consume this value rather than the settings port.
+    pub fn mark_connected_on_port(&mut self, local_port: u16) {
         self.status = ConnectionStatus::Connected;
+        self.running_local_port = Some(local_port);
         self.stop_resume = None;
         if let Some(id) = self.running_profile_id {
             self.settings.last_connected_profile_id = Some(id);

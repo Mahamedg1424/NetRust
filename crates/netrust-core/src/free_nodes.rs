@@ -152,8 +152,12 @@ pub struct FreeNodeCountry {
 pub struct FreeNodePing {
     /// Node id that was measured.
     pub id: String,
-    /// Measured TCP connect time; `None` when the node is unknown or timed out.
+    /// Measured steady-state tunnel RTT; `None` when the node is unknown or
+    /// timed out.
     pub latency_ms: Option<u32>,
+    /// Optional download sample in KiB/s. `None` when speed measurement was
+    /// disabled or the endpoint failed.
+    pub download_kbps: Option<u32>,
 }
 
 /// Every displayable field of one free-node profile.
@@ -1271,9 +1275,21 @@ fn cached_country_nodes(code: &str, filter: FreeNodeSourceFilter) -> Vec<FreeNod
 ///
 /// Each probe sends an HTTP 204 request through the node's real proxy
 /// transport, so an expired node that accepts TCP but cannot forward traffic
-/// reports `None`. Work is bounded to 25 worker threads and a four-second
-/// timeout per node. Unknown ids are returned with `None`.
+/// reports `None`. Work is bounded to 25 worker threads, with a 3.5-second
+/// handshake budget and a 2.5-second RTT budget per node. Unknown ids are
+/// returned with `None`.
 pub fn ping_free_nodes(node_ids: Vec<String>) -> Vec<FreeNodePing> {
+    ping_free_nodes_with_speed(node_ids, false)
+}
+
+/// Measure Free Nodes latency and, optionally, one small download sample.
+///
+/// The latency path uses the same warm-up + timed RTT as Profiles and the Bulk
+/// Tester; the speed sample is opt-in because it consumes extra mobile data.
+pub fn ping_free_nodes_with_speed(
+    node_ids: Vec<String>,
+    measure_download: bool,
+) -> Vec<FreeNodePing> {
     if node_ids.is_empty() {
         return Vec::new();
     }
@@ -1305,8 +1321,11 @@ pub fn ping_free_nodes(node_ids: Vec<String>) -> Vec<FreeNodePing> {
                 let Some((id, profile)) = next else {
                     break;
                 };
-                let latency = match crate::core::xray_engine::probe_proxy_profile(&profile) {
-                    Ok(latency) => Some(latency),
+                let metrics = match crate::core::xray_engine::probe_proxy_profile_metrics(
+                    &profile,
+                    measure_download,
+                ) {
+                    Ok(metrics) => Some(metrics),
                     Err(error) => {
                         // Cloudflare origin failures (520-526) and Shadowsocks
                         // rejections are worth a stderr diagnostic; every other
@@ -1320,7 +1339,10 @@ pub fn ping_free_nodes(node_ids: Vec<String>) -> Vec<FreeNodePing> {
                 results
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .insert(id, latency);
+                    .insert(
+                        id,
+                        metrics.map(|metrics| (metrics.latency_ms, metrics.download_kbps)),
+                    );
             }
         }));
     }
@@ -1330,9 +1352,13 @@ pub fn ping_free_nodes(node_ids: Vec<String>) -> Vec<FreeNodePing> {
     let results = results.lock().unwrap_or_else(|error| error.into_inner());
     node_ids
         .into_iter()
-        .map(|id| FreeNodePing {
-            latency_ms: results.get(&id).copied().flatten(),
-            id,
+        .map(|id| {
+            let sample = results.get(&id).copied().flatten();
+            FreeNodePing {
+                latency_ms: sample.map(|(latency, _)| latency),
+                download_kbps: sample.and_then(|(_, speed)| speed),
+                id,
+            }
         })
         .collect()
 }

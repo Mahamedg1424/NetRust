@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use base64::Engine as _;
 use meow_common::{MeowError, Metadata, Network, ProxyAdapter, ProxyPacketConn};
-use meow_proxy::dialer::{DirectDialer, TcpDialer, UdpTarget};
+use meow_proxy::dialer::{TcpDialer, UdpTarget};
 use meow_proxy::mux::MuxOptions;
 use meow_proxy::shadowsocks_adapter::ShadowsocksAdapter;
 use meow_proxy::transport_chain::TransportChain;
@@ -44,6 +44,7 @@ use crate::core::dns_cache::{DNS_CACHE_CAPACITY, DnsCache};
 use crate::core::host_checker;
 use crate::core::outbound_iface;
 use crate::core::proxy_server;
+use crate::core::socket_config;
 use crate::core::socket_protect;
 use crate::core::ssh_tunnel;
 use crate::core::tun_mode;
@@ -54,16 +55,6 @@ use crate::models::{
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-/// End-to-end Free Nodes probe: a tiny HTTP 204 exchange through the node's
-/// real proxy transport, not a raw TCP handshake.
-const FREE_NODE_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-const FREE_NODE_PROBE_HOST: &str = "cp.cloudflare.com";
-const FREE_NODE_PROBE_REQUEST: &[u8] = b"GET /generate_204 HTTP/1.1
-Host: cp.cloudflare.com
-Connection: close
-User-Agent: NetRust-probe
-
-";
 /// Per-address budget for one TCP attempt. A blocked or throttled CDN edge
 /// falls over to the next A record instead of consuming the caller's 20-25 s
 /// timeout.
@@ -98,6 +89,16 @@ const MAX_DELAY_HEAD: usize = 16 * 1024;
 /// Largest warm-up response body drained so the timed request starts on a
 /// clean HTTP/1.1 connection.
 const MAX_DELAY_BODY: usize = 64 * 1024;
+/// Optional download-throughput probe target: a small Cloudflare speed-test
+/// response over plain HTTP, so no new TLS stack or certificate policy is
+/// introduced for a measurement.
+const SPEED_PROBE_HOST: &str = "speed.cloudflare.com";
+const SPEED_PROBE_PORT: u16 = 80;
+const SPEED_PROBE_PATH: &str = "/__down?bytes=262144";
+const SPEED_PROBE_BYTES: usize = 256 * 1024;
+const SPEED_PROBE_MAX_BYTES: usize = 512 * 1024;
+const SPEED_PROBE_MIN_BYTES: usize = 32 * 1024;
+pub(crate) const SPEED_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 /// Reply head cap for the HTTP CONNECT outbound. It bounds the accumulated
 /// header bytes against a broken or hostile proxy.
 const MAX_HTTP_REPLY_HEAD: usize = 16 * 1024;
@@ -410,7 +411,10 @@ pub trait OutboundConnector: Send + Sync {
 #[derive(Clone, Debug)]
 pub enum EngineEvent {
     Connecting,
-    Connected,
+    Connected {
+        /// Actual mixed-listener port after any automatic fallback.
+        local_port: u16,
+    },
     Disconnected,
     Log {
         level: LogLevel,
@@ -682,6 +686,7 @@ struct PreparedRoute {
     dns_cache: Arc<DnsCache>,
     traffic: Arc<TrafficCounters>,
     listener: tokio::net::TcpListener,
+    local_port: u16,
     shutdown: tokio::sync::watch::Sender<bool>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     tun: Option<tun_mode::TunSession>,
@@ -955,6 +960,73 @@ pub async fn probe_profile_latency_with_log(
     real_delay(profile, via_listener, log).await
 }
 
+/// Latency plus the optional download sample returned by one probe run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeMetrics {
+    pub latency_ms: u32,
+    /// Measured download speed in KiB/s; `None` when the optional probe was
+    /// disabled or the endpoint was unavailable.
+    pub download_kbps: Option<u32>,
+}
+
+/// Measure latency and, when requested, a small download sample through the
+/// same probe path. A speed failure never invalidates the latency result.
+pub async fn probe_profile_metrics(
+    profile: &Profile,
+    via_listener: Option<u16>,
+    measure_download: bool,
+) -> Result<ProbeMetrics, String> {
+    if let Some(port) = via_listener {
+        let latency_ms = measure_listener_rtt(port).await?;
+        let download_kbps = if measure_download {
+            measure_listener_download(port).await.ok()
+        } else {
+            None
+        };
+        return Ok(ProbeMetrics {
+            latency_ms,
+            download_kbps,
+        });
+    }
+
+    let connector =
+        build_connector_with(profile, None, Arc::new(TrafficCounters::default()), None)?;
+    let result: Result<ProbeMetrics, String> = async {
+        let latency_ms = measure_tunnel_rtt(
+            connector.as_ref(),
+            DELAY_HANDSHAKE_TIMEOUT,
+            DELAY_RTT_TIMEOUT,
+        )
+        .await?;
+        let download_kbps = if measure_download {
+            measure_tunnel_download(connector.as_ref()).await.ok()
+        } else {
+            None
+        };
+        Ok(ProbeMetrics {
+            latency_ms,
+            download_kbps,
+        })
+    }
+    .await;
+    let _ = timeout(DELAY_SHUTDOWN_TIMEOUT, connector.shutdown()).await;
+    result.map_err(|message| map_cloudflare_error(message.as_str()))
+}
+
+/// Synchronous Free Nodes entry point for a probe run with an optional speed
+/// sample. Kept separate from [`probe_profile_metrics`] because the desktop
+/// worker owns the runtime boundary.
+pub fn probe_proxy_profile_metrics(
+    profile: &Profile,
+    measure_download: bool,
+) -> Result<ProbeMetrics, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("could not start the probe runtime: {error}"))?;
+    runtime.block_on(probe_profile_metrics(profile, None, measure_download))
+}
+
 /// Fetch one HTTP resource through a profile's real outbound tunnel.
 ///
 /// The bulk tester uses this for its exit-country lookup: multi-hop bridges
@@ -1056,24 +1128,36 @@ async fn measure_tunnel_rtt(
 
 /// Measure RTT through the already-open loopback listener of the active route.
 async fn measure_listener_rtt(port: u16) -> Result<u32, String> {
-    let mut stream = timeout(DELAY_HANDSHAKE_TIMEOUT, open_loopback_probe(port))
-        .await
-        .map_err(|_| String::from("active listener handshake timed out after 3.5 seconds"))??;
+    let mut stream = timeout(
+        DELAY_HANDSHAKE_TIMEOUT,
+        open_loopback_probe(port, LATENCY_PROBE_HOST, LATENCY_PROBE_PORT),
+    )
+    .await
+    .map_err(|_| String::from("active listener handshake timed out after 3.5 seconds"))??;
     timed_probe_rtt(&mut stream, DELAY_RTT_TIMEOUT).await
+}
+
+/// Measure the optional download sample through the already-open listener.
+async fn measure_listener_download(port: u16) -> Result<u32, String> {
+    let mut stream = timeout(
+        DELAY_HANDSHAKE_TIMEOUT,
+        open_loopback_probe(port, SPEED_PROBE_HOST, SPEED_PROBE_PORT),
+    )
+    .await
+    .map_err(|_| String::from("active listener speed probe timed out"))??;
+    measure_http_download(&mut stream).await
 }
 
 /// Dial the loopback proxy and CONNECT to the probe target. The tunnel is
 /// already up; this only builds one proxied stream and is never timed.
-async fn open_loopback_probe(port: u16) -> Result<TcpStream, String> {
+async fn open_loopback_probe(port: u16, host: &str, target_port: u16) -> Result<TcpStream, String> {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port))
         .await
         .map_err(|error| {
             format!("active listener is not reachable on 127.0.0.1:{port}: {error}")
         })?;
-    stream
-        .set_nodelay(true)
-        .map_err(|error| format!("TCP_NODELAY failed: {error}"))?;
-    let authority = format!("{LATENCY_PROBE_HOST}:{LATENCY_PROBE_PORT}");
+    socket_config::configure_tcp_best_effort(&stream);
+    let authority = format!("{host}:{target_port}");
     let request = format!(
         "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n\r\n"
     );
@@ -1096,6 +1180,129 @@ async fn open_loopback_probe(port: u16) -> Result<TcpStream, String> {
         ));
     }
     Ok(stream)
+}
+
+/// Open a fresh tunnel stream to the optional speed endpoint and measure one
+/// bounded body. The connector's protocol handshake is setup and is excluded
+/// from the reported throughput.
+async fn measure_tunnel_download(connector: &dyn OutboundConnector) -> Result<u32, String> {
+    let target = Target::new(SPEED_PROBE_HOST, SPEED_PROBE_PORT)
+        .map_err(|error| format!("invalid speed endpoint: {error}"))?;
+    let mut stream = timeout(DELAY_HANDSHAKE_TIMEOUT, connector.connect(&target))
+        .await
+        .map_err(|_| String::from("speed probe handshake timed out"))?
+        .map_err(|error| format!("speed probe handshake failed: {error}"))?;
+    measure_http_download(&mut stream).await
+}
+
+/// Measure one bounded HTTP body through an established probe stream.
+///
+/// The response head is excluded from the timing; any body bytes that arrived
+/// with the head are counted, because they are already part of the transfer.
+async fn measure_http_download<S>(stream: &mut S) -> Result<u32, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let deadline = Instant::now() + SPEED_PROBE_TIMEOUT;
+    let request = format!(
+        "GET {SPEED_PROBE_PATH} HTTP/1.1\r\nHost: {SPEED_PROBE_HOST}\r\nUser-Agent: netrust/{}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    timeout(
+        probe_budget(deadline, "download request write")?,
+        stream.write_all(request.as_bytes()),
+    )
+    .await
+    .map_err(|_| String::from("download request write timed out"))?
+    .map_err(|error| format!("download request write failed: {error}"))?;
+    timeout(
+        probe_budget(deadline, "download request flush")?,
+        stream.flush(),
+    )
+    .await
+    .map_err(|_| String::from("download request flush timed out"))?
+    .map_err(|error| format!("download request flush failed: {error}"))?;
+
+    let (head, mut body) = timeout(
+        probe_budget(deadline, "download response headers")?,
+        read_speed_head(stream),
+    )
+    .await
+    .map_err(|_| String::from("download response headers timed out"))??;
+    let response = parse_probe_response(&head)?;
+    if !matches!(response.status, 200 | 206) {
+        return Err(format!(
+            "download endpoint answered HTTP {}",
+            response.status
+        ));
+    }
+    if response.chunked {
+        return Err(String::from(
+            "download endpoint used an unsupported chunked body",
+        ));
+    }
+    let limit = response
+        .content_length
+        .unwrap_or(SPEED_PROBE_BYTES)
+        .min(SPEED_PROBE_MAX_BYTES);
+    if limit < SPEED_PROBE_MIN_BYTES {
+        return Err(String::from("download response body is too small"));
+    }
+    if body.len() > limit {
+        body.truncate(limit);
+    }
+    let mut bytes = body.len();
+    let mut chunk = [0u8; 8 * 1024];
+    let started = Instant::now();
+    while bytes < limit {
+        let budget = probe_budget(deadline, "download body")?;
+        let read = timeout(budget, stream.read(&mut chunk))
+            .await
+            .map_err(|_| String::from("download body timed out"))?
+            .map_err(|error| format!("download body read failed: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        bytes += read;
+    }
+    if bytes < SPEED_PROBE_MIN_BYTES {
+        return Err(String::from("download body ended before a usable sample"));
+    }
+    let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+    let kbps = (bytes as u64 * 1000 / elapsed_ms / 1024).min(u32::MAX as u64) as u32;
+    if kbps == 0 {
+        return Err(String::from("download sample was too short to measure"));
+    }
+    Ok(kbps)
+}
+
+/// Read a response head while preserving any body bytes read past the
+/// terminator. `read_probe_head` intentionally discards those for the RTT path;
+/// throughput needs them because the body is the measurement.
+async fn read_speed_head<S>(stream: &mut S) -> Result<(Vec<u8>, Vec<u8>), String>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut data = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|error| format!("download response read failed: {error}"))?;
+        if read == 0 {
+            return Err(String::from("download endpoint closed before headers"));
+        }
+        data.extend_from_slice(&chunk[..read]);
+        if let Some(position) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+            let end = position + 4;
+            let body = data.split_off(end);
+            return Ok((data, body));
+        }
+        if data.len() >= MAX_DELAY_HEAD {
+            return Err(String::from("download response headers exceeded 16 KiB"));
+        }
+    }
 }
 
 /// Time two `generate_204` exchanges on an established stream: the first warms
@@ -1442,6 +1649,7 @@ async fn run_engine(
                             dns_cache,
                             traffic,
                             listener,
+                            local_port,
                             shutdown,
                             shutdown_rx,
                             tun,
@@ -1466,7 +1674,7 @@ async fn run_engine(
                             tun,
                             dns_cache,
                         });
-                        let _ = events.send(EngineEvent::Connected);
+                        let _ = events.send(EngineEvent::Connected { local_port });
                     }
                     Err(PrepareError::SudoAuth) => {
                         let _ = events.send(EngineEvent::SudoAuthFailed);
@@ -1552,6 +1760,7 @@ async fn prepare_route(
     events: &EventSender,
 ) -> Result<PreparedRoute, PrepareError> {
     let original_summary = profile.summary();
+    let mut network = network;
     // A previous TUN session may have pinned upstream sockets to a NIC that is
     // no longer correct. Only the TUN branch below installs a new index.
     outbound_iface::clear_pin();
@@ -1764,13 +1973,32 @@ async fn prepare_route(
         );
     }
 
-    let local_port = network.local_port;
+    let requested_port = network.local_port;
     let bind_address = if network.allow_lan {
         Ipv4Addr::UNSPECIFIED
     } else {
         Ipv4Addr::LOCALHOST
     };
-    let listener = bind_mixed_listener(bind_address, local_port)?;
+    let bound = bind_mixed_listener(bind_address, requested_port)?;
+    let local_port = bound.port;
+    if let Some(requested) = bound.fallback_from {
+        log(
+            events,
+            LogLevel::Warn,
+            "PROXY",
+            format!(
+                "Configured listener {bind_address}:{requested} was unavailable ({}); using {bind_address}:{local_port} instead.",
+                bound
+                    .fallback_error
+                    .as_deref()
+                    .unwrap_or("the address could not be bound")
+            ),
+        );
+    }
+    // The TUN bridge, Android host, system-proxy setter, and status UI all
+    // consume the actual port, never the configured port that failed.
+    network.local_port = local_port;
+    let listener = bound.listener;
     if network.allow_lan {
         let addresses = crate::core::lan::detect_lan_ipv4_addresses();
         let hint = addresses
@@ -1940,11 +2168,23 @@ async fn prepare_route(
         dns_cache,
         traffic,
         listener,
+        local_port,
         shutdown,
         shutdown_rx,
         tun,
         tun_failure,
     })
+}
+
+/// How many nearby ports to try before letting the OS choose an ephemeral
+/// port. The fallback is intentionally bounded, not an unbounded port scan.
+const LISTENER_FALLBACK_ATTEMPTS: u16 = 32;
+
+struct BoundMixedListener {
+    listener: tokio::net::TcpListener,
+    port: u16,
+    fallback_from: Option<u16>,
+    fallback_error: Option<String>,
 }
 
 /// Bind the mixed SOCKS5/HTTP listener with address reuse enabled.
@@ -1953,34 +2193,118 @@ async fn prepare_route(
 /// starts a replacement. The old listener can still be in TIME_WAIT on the
 /// same port, so SO_REUSEADDR must be set before bind; otherwise the
 /// replacement fails with EADDRINUSE and the UI stays on "Connecting".
+///
+/// A Windows host with Hyper-V/WinNAT excluded port ranges can reject the
+/// configured port with `PermissionDenied` (WSAEACCES, os error 10013), and a
+/// stale or unrelated process can own it with `AddrInUse`. Those two errors
+/// are recoverable: try nearby ports and finally let the OS choose an
+/// ephemeral port. Every other bind failure still aborts startup, and the
+/// listener remains loopback-only unless LAN sharing was explicitly enabled.
 fn bind_mixed_listener(
     bind_address: Ipv4Addr,
     local_port: u16,
-) -> Result<tokio::net::TcpListener, String> {
+) -> Result<BoundMixedListener, String> {
+    if local_port == 0 {
+        let listener = bind_mixed_listener_once(bind_address, 0)
+            .map_err(|error| format!("cannot bind {bind_address}:0: {error}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|error| format!("cannot read the bound {bind_address}:0 address: {error}"))?
+            .port();
+        return Ok(BoundMixedListener {
+            listener,
+            port,
+            fallback_from: None,
+            fallback_error: None,
+        });
+    }
+
+    let first_error = match bind_mixed_listener_once(bind_address, local_port) {
+        Ok(listener) => {
+            return Ok(BoundMixedListener {
+                listener,
+                port: local_port,
+                fallback_from: None,
+                fallback_error: None,
+            });
+        }
+        Err(error) if fallback_eligible(&error) => error,
+        Err(error) => {
+            return Err(format!("cannot bind {bind_address}:{local_port}: {error}"));
+        }
+    };
+
+    let mut last_error = first_error.to_string();
+    for offset in 1..=LISTENER_FALLBACK_ATTEMPTS {
+        let Some(candidate) = local_port.checked_add(offset) else {
+            break;
+        };
+        if candidate == 0 {
+            continue;
+        }
+        match bind_mixed_listener_once(bind_address, candidate) {
+            Ok(listener) => {
+                return Ok(BoundMixedListener {
+                    listener,
+                    port: candidate,
+                    fallback_from: Some(local_port),
+                    fallback_error: Some(first_error.to_string()),
+                });
+            }
+            Err(error) if fallback_eligible(&error) => {
+                last_error = error.to_string();
+            }
+            Err(error) => {
+                last_error = error.to_string();
+                break;
+            }
+        }
+    }
+
+    match bind_mixed_listener_once(bind_address, 0) {
+        Ok(listener) => {
+            let port = listener
+                .local_addr()
+                .map_err(|error| {
+                    format!("cannot read the ephemeral {bind_address} listener address: {error}")
+                })?
+                .port();
+            Ok(BoundMixedListener {
+                listener,
+                port,
+                fallback_from: Some(local_port),
+                fallback_error: Some(first_error.to_string()),
+            })
+        }
+        Err(error) => Err(format!(
+            "cannot bind {bind_address}:{local_port}: {first_error}; no fallback port was available ({last_error}; ephemeral: {error})"
+        )),
+    }
+}
+
+fn fallback_eligible(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+    )
+}
+
+fn bind_mixed_listener_once(
+    bind_address: Ipv4Addr,
+    local_port: u16,
+) -> io::Result<tokio::net::TcpListener> {
     let address = std::net::SocketAddr::from((bind_address, local_port));
     let socket = socket2::Socket::new(
         socket2::Domain::IPV4,
         socket2::Type::STREAM,
         Some(socket2::Protocol::TCP),
-    )
-    .map_err(|error| {
-        format!("cannot create the listener socket for {bind_address}:{local_port}: {error}")
-    })?;
-    socket.set_reuse_address(true).map_err(|error| {
-        format!("cannot enable address reuse on {bind_address}:{local_port}: {error}")
-    })?;
-    socket.set_nonblocking(true).map_err(|error| {
-        format!("cannot make {bind_address}:{local_port} non-blocking: {error}")
-    })?;
-    socket
-        .bind(&address.into())
-        .map_err(|error| format!("cannot bind {bind_address}:{local_port}: {error}"))?;
-    socket
-        .listen(1024)
-        .map_err(|error| format!("cannot listen on {bind_address}:{local_port}: {error}"))?;
+    )?;
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(1024)?;
     let listener: std::net::TcpListener = socket.into();
     tokio::net::TcpListener::from_std(listener)
-        .map_err(|error| format!("cannot register {bind_address}:{local_port}: {error}"))
 }
 
 fn log(events: &EventSender, level: LogLevel, target: &'static str, message: impl Into<String>) {
@@ -2036,65 +2360,10 @@ fn build_connector_with(
     }
 }
 
-/// Probe a node through its actual proxy transport with a 4-second HTTP 204
-/// request. Raw TCP connectivity is not enough for stateless protocols: an
-/// expired Shadowsocks node can accept TCP and still reset every proxied
-/// stream, so only an end-to-end response proves that the node forwards data.
+/// Probe a node through its actual proxy transport using the same two-phase
+/// latency measurement as Profiles and the Bulk Tester.
 pub fn probe_proxy_profile(profile: &Profile) -> Result<u32, String> {
-    let connector =
-        build_connector_with(profile, None, Arc::new(TrafficCounters::default()), None)?;
-    let started = Instant::now();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("could not start the latency probe runtime: {error}"))?;
-    runtime.block_on(async {
-        let exchange = async {
-            let target = Target {
-                host: String::from(FREE_NODE_PROBE_HOST),
-                port: 80,
-            };
-            let mut stream = connector
-                .connect(&target)
-                .await
-                .map_err(|error| probe_failure(profile, error.to_string()))?;
-            stream
-                .write_all(FREE_NODE_PROBE_REQUEST)
-                .await
-                .map_err(|error| probe_failure(profile, error.to_string()))?;
-            let mut response = [0u8; 128];
-            let read = stream
-                .read(&mut response)
-                .await
-                .map_err(|error| probe_failure(profile, error.to_string()))?;
-            let response = String::from_utf8_lossy(&response[..read]);
-            let status = response.lines().next().unwrap_or_default();
-            let status_code = status
-                .split_whitespace()
-                .nth(1)
-                .and_then(|value| value.parse::<u16>().ok());
-            if status.starts_with("HTTP/1.1 204") || status.starts_with("HTTP/1.0 204") {
-                Ok(())
-            } else if let Some(code) = status_code.filter(|code| (520..=526).contains(code)) {
-                // A Cloudflare origin failure answering the tunneled probe is
-                // a dead node with a named cause, never a latency sample.
-                Err(probe_failure(
-                    profile,
-                    cloudflare_diagnostic(code)
-                        .unwrap_or_else(|| format!("unexpected HTTP probe response: {status}")),
-                ))
-            } else {
-                Err(probe_failure(
-                    profile,
-                    format!("unexpected HTTP probe response: {status}"),
-                ))
-            }
-        };
-        timeout(FREE_NODE_PROBE_TIMEOUT, exchange)
-            .await
-            .map_err(|_| String::from("probe timed out after 4s"))??;
-        Ok(started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32)
-    })
+    probe_proxy_profile_metrics(profile, false).map(|metrics| metrics.latency_ms)
 }
 
 /// Named diagnostic for a Cloudflare origin-failure status (520-526). These
@@ -2176,18 +2445,6 @@ fn probe_failure_message(label: &str, message: String) -> String {
         format!(
             "Shadowsocks server rejected or closed the stream — cipher/password mismatch or expired node: {message}"
         )
-    } else {
-        message
-    }
-}
-
-fn probe_failure(profile: &Profile, message: String) -> String {
-    let mapped = map_cloudflare_error(&message);
-    if mapped != message {
-        return mapped;
-    }
-    if profile.protocol == Protocol::Shadowsocks {
-        probe_failure_message("Shadowsocks", message)
     } else {
         message
     }
@@ -2449,14 +2706,13 @@ fn mux_options_for(profile: &Profile) -> Option<MuxOptions> {
     })
 }
 
-/// Direct dialer, or the physical-interface dialer while TUN mode is active.
+/// Physical-interface dialer while TUN mode is active, otherwise the same
+/// dialer without a bind so every transport socket still gets the shared
+/// `TCP_NODELAY`/keepalive policy and the mobile socket-protection hook.
 fn dialer_for(bind_ip: Option<Ipv4Addr>) -> Arc<dyn TcpDialer> {
     match bind_ip {
         Some(address) => Arc::new(PhysicalDialer::new(address)),
-        // A mobile host has no physical bind to supply, but every transport
-        // socket still must be protected before it can route.
-        None if socket_protect::protection_enabled() => Arc::new(PhysicalDialer::guarded()),
-        None => Arc::new(DirectDialer),
+        None => Arc::new(PhysicalDialer::unbound()),
     }
 }
 
@@ -2905,8 +3161,8 @@ fn xhttp_uses_http1(profile: &Profile) -> bool {
 /// interface address. Without the bind, Windows may source a tunnel socket
 /// from Wintun even though the server bypass route itself is correct.
 ///
-/// A `guarded` instance carries no bind and only enforces the
-/// [`SocketProtector`] hook: a mobile host uses it so meow-transport sockets
+/// An `unbound` instance carries no bind; it still applies the shared socket
+/// options and the mobile [`SocketProtector`] hook, so meow-transport sockets
 /// are protected before `connect` instead of following the VPN route back into
 /// the TUN.
 struct PhysicalDialer {
@@ -2920,7 +3176,7 @@ impl PhysicalDialer {
         }
     }
 
-    fn guarded() -> Self {
+    fn unbound() -> Self {
         Self { local_ip: None }
     }
 
@@ -3234,6 +3490,7 @@ async fn connect_address(address: SocketAddr, bind_ip: Option<Ipv4Addr>) -> io::
     }
     let stream = socket.connect(address).await?;
     stream.set_nodelay(true)?;
+    socket_config::configure_tcp_best_effort(&stream);
     Ok(stream)
 }
 
@@ -3327,7 +3584,7 @@ async fn direct_connect(
         )
     })?
     .map_err(|error| ConnectError::new("direct connect", error.to_string()))?;
-    let _ = stream.set_nodelay(true);
+    socket_config::configure_tcp_best_effort(&stream);
     Ok(Box::new(stream))
 }
 
@@ -4863,6 +5120,21 @@ mod tests {
             }
         });
         (address, received, task)
+    }
+
+    #[tokio::test]
+    async fn listener_falls_back_when_the_configured_port_is_occupied() {
+        let occupied =
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("occupy a loopback port");
+        let requested = occupied.local_addr().expect("occupied address").port();
+        let bound = bind_mixed_listener(Ipv4Addr::LOCALHOST, requested)
+            .expect("a nearby port must be available");
+        assert_eq!(bound.fallback_from, Some(requested));
+        assert_ne!(bound.port, requested);
+        assert_eq!(
+            bound.listener.local_addr().expect("bound address").port(),
+            bound.port
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

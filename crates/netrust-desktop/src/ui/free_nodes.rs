@@ -13,7 +13,7 @@ use eframe::egui::{
 use crate::free_nodes::{
     FREE_NODES_GROUP, FreeNode, FreeNodeDetails, FreeNodePing, FreeNodeSource,
     FreeNodeSourceFilter, clear_free_node_cache, default_free_node_sources, fetch_free_nodes,
-    free_node_countries, free_node_id, get_free_node_sources, ping_free_nodes,
+    free_node_countries, free_node_id, get_free_node_sources, ping_free_nodes_with_speed,
     save_free_node_sources,
 };
 use crate::models::{
@@ -23,7 +23,7 @@ use crate::ui::{
     ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, BORDER, CARD, CARD_ALT, CHART_LINE, CYAN, FAINT,
     FLAG_HEIGHT, FLAG_WIDTH, GLOBE, GREEN, INPUT, MUTED, PLUS, RED, TEXT, TRASH, chip, field_label,
     icon_text, page_heading_with_icon, paint_country_flag, primary_button, search_input,
-    secondary_button,
+    secondary_button, speed_label,
 };
 
 const NODE_ROW_HEIGHT: f32 = 88.0;
@@ -111,6 +111,7 @@ impl TransportFilter {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortMode {
     FastestPing,
+    FastestDownload,
     Protocol,
     Country,
     Default,
@@ -120,6 +121,7 @@ impl SortMode {
     fn label(self) -> &'static str {
         match self {
             Self::FastestPing => "Fastest Ping",
+            Self::FastestDownload => "Fastest Speed",
             Self::Protocol => "Protocol",
             Self::Country => "Country",
             Self::Default => "Default",
@@ -133,12 +135,14 @@ pub struct FreeNodesUi {
     nodes: Vec<FreeNode>,
     cache: HashMap<String, Vec<FreeNode>>,
     latencies: HashMap<String, u32>,
+    downloads: HashMap<String, u32>,
     country: String,
     source_filter: FreeNodeSourceFilter,
     protocol: ProtocolFilter,
     transport: TransportFilter,
     sort: SortMode,
     search: String,
+    speed_test: bool,
     loading: bool,
     started: bool,
     error: Option<String>,
@@ -172,12 +176,14 @@ impl Default for FreeNodesUi {
             nodes: Vec::new(),
             cache: HashMap::new(),
             latencies: HashMap::new(),
+            downloads: HashMap::new(),
             country: String::from(ALL_COUNTRIES),
             source_filter: FreeNodeSourceFilter::V2Nodes,
             protocol: ProtocolFilter::All,
             transport: TransportFilter::All,
             sort: SortMode::Default,
             search: String::new(),
+            speed_test: false,
             loading: false,
             started: false,
             error: None,
@@ -329,6 +335,11 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                 if ping_button.clicked() && !this.ping_running {
                     ping = true;
                 }
+                ui.add_enabled(
+                    !this.ping_running,
+                    egui::Checkbox::new(&mut this.speed_test, "Speed"),
+                )
+                .on_hover_text("Also measure a 256 KiB download from each visible node");
                 if this.ping_running {
                     ui.spinner();
                 }
@@ -379,6 +390,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                     .show_ui(ui, |ui| {
                         for mode in [
                             SortMode::FastestPing,
+                            SortMode::FastestDownload,
                             SortMode::Protocol,
                             SortMode::Country,
                             SortMode::Default,
@@ -455,7 +467,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                     let index = visible[offset];
                     let node = this.nodes[index].clone();
                     let saved = this.saved_node_ids.contains(&node.id);
-                    if let Some(action) = node_card(ui, &node, saved) {
+                    let speed = this.downloads.get(&node.id).copied();
+                    if let Some(action) = node_card(ui, &node, saved, speed) {
                         match action {
                             NodeAction::Details => {
                                 this.details = Some(node.clone());
@@ -590,7 +603,10 @@ impl FreeNodesUi {
                     self.ping_running = false;
                     for ping in results {
                         if let Some(latency) = ping.latency_ms {
-                            self.remember_latency(ping.id, latency);
+                            self.remember_latency(ping.id.clone(), latency);
+                        }
+                        if let Some(speed) = ping.download_kbps {
+                            self.remember_download(ping.id, speed);
                         }
                     }
                     self.apply_latencies();
@@ -652,9 +668,11 @@ impl FreeNodesUi {
             return;
         }
         self.ping_running = true;
+        self.downloads.clear();
+        let measure_download = self.speed_test;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(ping_free_nodes(ids));
+            let _ = tx.send(ping_free_nodes_with_speed(ids, measure_download));
         });
         self.ping_rx = Some(rx);
         ctx.request_repaint();
@@ -677,6 +695,13 @@ impl FreeNodesUi {
             self.latencies.clear();
         }
         self.latencies.insert(id, latency);
+    }
+
+    fn remember_download(&mut self, id: String, speed: u32) {
+        if self.downloads.len() >= 20_000 && !self.downloads.contains_key(&id) {
+            self.downloads.clear();
+        }
+        self.downloads.insert(id, speed);
     }
 
     fn apply_latencies(&mut self) {
@@ -709,6 +734,25 @@ impl FreeNodesUi {
                     .latency_ms
                     .unwrap_or(u32::MAX)
                     .cmp(&self.nodes[*right].latency_ms.unwrap_or(u32::MAX))
+                    .then_with(|| {
+                        self.nodes[*left]
+                            .profile
+                            .name
+                            .cmp(&self.nodes[*right].profile.name)
+                    })
+            }),
+            SortMode::FastestDownload => indices.sort_by(|left, right| {
+                self.downloads
+                    .get(&self.nodes[*right].id)
+                    .copied()
+                    .unwrap_or(0)
+                    .cmp(
+                        &self
+                            .downloads
+                            .get(&self.nodes[*left].id)
+                            .copied()
+                            .unwrap_or(0),
+                    )
                     .then_with(|| {
                         self.nodes[*left]
                             .profile
@@ -1064,10 +1108,12 @@ impl FreeNodesUi {
             return;
         }
         self.details_ping_running = true;
+        self.downloads.remove(node_id);
         let node_id = node_id.to_owned();
+        let measure_download = self.speed_test;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(ping_free_nodes(vec![node_id]));
+            let _ = tx.send(ping_free_nodes_with_speed(vec![node_id], measure_download));
         });
         self.details_ping_rx = Some(rx);
         ctx.request_repaint();
@@ -1082,7 +1128,10 @@ impl FreeNodesUi {
                     for ping in results {
                         if let Some(latency) = ping.latency_ms {
                             self.latencies.insert(ping.id.clone(), latency);
-                            measured = Some((ping.id, latency));
+                            measured = Some((ping.id.clone(), latency));
+                        }
+                        if let Some(speed) = ping.download_kbps {
+                            self.remember_download(ping.id, speed);
                         }
                     }
                     self.apply_latencies();
@@ -1112,6 +1161,7 @@ pub fn show_details_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
         return;
     };
     let details = FreeNodeDetails::from_profile(&node.profile);
+    let speed = this.downloads.get(&node.id).copied();
     let saved = this.saved_node_ids.contains(&node.id);
     let ping_running = this.details_ping_running;
     let mut close = false;
@@ -1165,6 +1215,7 @@ pub fn show_details_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
                         close = true;
                     }
                     latency_chip(ui, node.latency_ms);
+                    speed_chip(ui, speed);
                 });
             });
             ui.add_space(10.0);
@@ -1272,7 +1323,7 @@ pub fn show_details_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
     }
 }
 
-fn node_card(ui: &mut Ui, node: &FreeNode, saved: bool) -> Option<NodeAction> {
+fn node_card(ui: &mut Ui, node: &FreeNode, saved: bool, speed: Option<u32>) -> Option<NodeAction> {
     let mut action = None;
     Frame::new()
         .fill(CARD)
@@ -1318,6 +1369,7 @@ fn node_card(ui: &mut Ui, node: &FreeNode, saved: bool) -> Option<NodeAction> {
                 chip(ui, node.source_name.as_str(), source_color);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     latency_chip(ui, node.latency_ms);
+                    speed_chip(ui, speed);
                 });
             });
             ui.add_space(4.0);
@@ -1399,6 +1451,16 @@ fn latency_text(latency: Option<u32>) -> String {
         Some(value) => format!("{value} ms"),
         None => String::from("-- ms"),
     }
+}
+
+fn speed_chip(ui: &mut Ui, speed: Option<u32>) {
+    let color = match speed {
+        Some(value) if value >= 4096 => GREEN,
+        Some(value) if value >= 128 => CYAN,
+        Some(_) => AMBER,
+        None => MUTED,
+    };
+    chip(ui, &speed_label(speed), color);
 }
 
 fn protocol_label(protocol: Protocol) -> &'static str {

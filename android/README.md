@@ -42,7 +42,7 @@ JNA fail at the first engine call with a `dlopen failed` `UnsatisfiedLinkError`.
   `VpnService.protect(fd)` while the VPN is established.
 - Profiles and routing rules are stored as JSON in SharedPreferences. The raw
   profile JSON contains credentials and is never logged.
-- Settings persists the DNS resolver, MTU (1280–1500), per-app bypass list,
+- Settings persists the DNS resolver, MTU (1280–1500, default 1380), per-app bypass list,
   log level, and auto-reconnect. The service applies DNS/MTU/bypass to the
   `VpnService.Builder` and passes the MTU to Rust so the interface and TUN
   buffers agree.
