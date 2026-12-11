@@ -12,9 +12,9 @@ use eframe::egui::{
 
 use crate::free_nodes::{
     FREE_NODES_GROUP, FreeNode, FreeNodeDetails, FreeNodePing, FreeNodeSource,
-    FreeNodeSourceFilter, clear_free_node_cache, default_free_node_sources, fetch_free_nodes,
-    free_node_countries, free_node_id, get_free_node_sources, ping_free_nodes_with_speed,
-    save_free_node_sources,
+    clear_free_node_cache, default_free_node_sources, fetch_free_node_catalog, free_node_countries,
+    free_node_id, free_node_source_label, get_free_node_sources, normalize_free_node_sources,
+    ping_free_nodes_with_speed, save_free_node_sources,
 };
 use crate::models::{
     AppState, ConnectionStatus, LogLevel, Protocol, Security, ToastKind, Transport,
@@ -29,6 +29,7 @@ use crate::ui::{
 const NODE_ROW_HEIGHT: f32 = 88.0;
 const NODE_CARD_HEIGHT: f32 = 78.0;
 const ALL_COUNTRIES: &str = "ALL";
+const MAX_FREE_NODE_SOURCES: usize = 64;
 
 struct FetchResult {
     key: String,
@@ -75,36 +76,103 @@ impl ProtocolFilter {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum TransportFilter {
+enum SecurityFilter {
     All,
-    Ws,
-    Grpc,
-    Tcp,
-    Tls,
     Reality,
 }
 
-impl TransportFilter {
+impl SecurityFilter {
     fn label(self) -> &'static str {
         match self {
-            Self::All => "All transports",
-            Self::Ws => "WS",
-            Self::Grpc => "gRPC",
-            Self::Tcp => "TCP",
-            Self::Tls => "TLS",
-            Self::Reality => "Reality",
+            Self::All => "All Security",
+            Self::Reality => "Reality only",
         }
     }
 
     fn matches(self, profile: &crate::models::Profile) -> bool {
         match self {
             Self::All => true,
-            Self::Ws => profile.transport == Transport::Ws,
-            Self::Grpc => profile.transport == Transport::Grpc,
-            Self::Tcp => profile.transport == Transport::Tcp,
-            Self::Tls => profile.security == Security::Tls,
             Self::Reality => profile.security == Security::Reality,
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TransportFilter {
+    All,
+    RealityTcp,
+    RealityGrpc,
+    TlsTcp,
+    TlsWs,
+    TlsGrpc,
+    TlsXhttp,
+    TcpPlain,
+    WsPlain,
+    Other,
+}
+
+impl TransportFilter {
+    const ALL: [Self; 10] = [
+        Self::All,
+        Self::RealityTcp,
+        Self::RealityGrpc,
+        Self::TlsTcp,
+        Self::TlsWs,
+        Self::TlsGrpc,
+        Self::TlsXhttp,
+        Self::TcpPlain,
+        Self::WsPlain,
+        Self::Other,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All Transports",
+            Self::RealityTcp => "Reality + TCP",
+            Self::RealityGrpc => "Reality + gRPC",
+            Self::TlsTcp => "TLS + TCP",
+            Self::TlsWs => "TLS + WS",
+            Self::TlsGrpc => "TLS + gRPC",
+            Self::TlsXhttp => "TLS + XHTTP",
+            Self::TcpPlain => "TCP (Plain)",
+            Self::WsPlain => "WS (Plain)",
+            Self::Other => "Other",
+        }
+    }
+
+    fn matches(self, profile: &crate::models::Profile) -> bool {
+        if self == Self::All {
+            return true;
+        }
+        if self == Self::Other {
+            return !Self::is_compound(profile);
+        }
+        let reality = profile.security == Security::Reality;
+        let tls = profile.security == Security::Tls;
+        let transport = profile.transport;
+        match self {
+            Self::RealityTcp => reality && transport == Transport::Tcp,
+            Self::RealityGrpc => reality && transport == Transport::Grpc,
+            Self::TlsTcp => tls && transport == Transport::Tcp,
+            Self::TlsWs => tls && transport == Transport::Ws,
+            Self::TlsGrpc => tls && transport == Transport::Grpc,
+            Self::TlsXhttp => tls && transport == Transport::Xhttp,
+            Self::TcpPlain => profile.security == Security::None && transport == Transport::Tcp,
+            Self::WsPlain => profile.security == Security::None && transport == Transport::Ws,
+            Self::All | Self::Other => false,
+        }
+    }
+
+    fn is_compound(profile: &crate::models::Profile) -> bool {
+        matches!(
+            (profile.security, profile.transport),
+            (Security::Reality, Transport::Tcp | Transport::Grpc)
+                | (
+                    Security::Tls,
+                    Transport::Tcp | Transport::Ws | Transport::Grpc | Transport::Xhttp,
+                )
+                | (Security::None, Transport::Tcp | Transport::Ws)
+        )
     }
 }
 
@@ -137,8 +205,9 @@ pub struct FreeNodesUi {
     latencies: HashMap<String, u32>,
     downloads: HashMap<String, u32>,
     country: String,
-    source_filter: FreeNodeSourceFilter,
+    selected_sources: HashSet<String>,
     protocol: ProtocolFilter,
+    security: SecurityFilter,
     transport: TransportFilter,
     sort: SortMode,
     search: String,
@@ -178,8 +247,9 @@ impl Default for FreeNodesUi {
             latencies: HashMap::new(),
             downloads: HashMap::new(),
             country: String::from(ALL_COUNTRIES),
-            source_filter: FreeNodeSourceFilter::V2Nodes,
+            selected_sources: HashSet::new(),
             protocol: ProtocolFilter::All,
+            security: SecurityFilter::All,
             transport: TransportFilter::All,
             sort: SortMode::Default,
             search: String::new(),
@@ -226,6 +296,9 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
         let key = this.cache_key(ALL_COUNTRIES);
         this.start_fetch(ui.ctx(), key);
     }
+    if !this.sources_loaded && this.sources_rx.is_none() {
+        this.load_sources(ui.ctx());
+    }
 
     if !this.saved_ids_ready {
         this.saved_ids_ready = true;
@@ -250,7 +323,6 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
     let mut connect_fastest = false;
     let mut open_sources = false;
     let mut country_change = None;
-    let mut source_change = None;
 
     Frame::new()
         .fill(CARD)
@@ -304,24 +376,99 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                         }
                     });
                 ui.add_space(8.0);
+                let source_summary = this.source_summary();
                 ComboBox::from_id_salt("free_nodes_source_filter")
-                    .width(110.0)
-                    .selected_text(this.source_filter.label())
+                    .width(156.0)
+                    .height(340.0)
+                    .selected_text(source_summary)
                     .truncate()
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show_ui(ui, |ui| {
-                        for filter in [
-                            FreeNodeSourceFilter::V2Nodes,
-                            FreeNodeSourceFilter::OpenKeys,
-                            FreeNodeSourceFilter::All,
-                        ] {
-                            if ui
-                                .selectable_label(this.source_filter == filter, filter.label())
-                                .clicked()
-                                && this.source_filter != filter
-                            {
-                                source_change = Some(filter);
+                        ui.set_min_width(320.0);
+                        ui.set_max_width(368.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if secondary_button(ui, "All Sources").clicked() {
+                                this.select_all_sources();
                             }
+                            let custom = this.custom_source_names();
+                            let custom_button = egui::Button::new(
+                                RichText::new("Custom Only").size(12.5).color(TEXT),
+                            )
+                            .fill(CARD_ALT)
+                            .stroke(Stroke::new(1.0, BORDER))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .min_size(vec2(0.0, 34.0));
+                            if ui
+                                .add_enabled(!custom.is_empty(), custom_button)
+                                .on_disabled_hover_text("No custom sources have been added")
+                                .clicked()
+                            {
+                                this.selected_sources = custom.into_iter().collect();
+                            }
+                            if secondary_button(ui, "Clear").clicked() {
+                                this.select_all_sources();
+                            }
+                        });
+                        ui.separator();
+                        let sources = this.sources.clone();
+                        let counts: Vec<usize> = {
+                            let mut by_source: HashMap<&str, usize> = HashMap::new();
+                            for node in &this.nodes {
+                                *by_source.entry(node.source_name.as_str()).or_default() += 1;
+                            }
+                            sources
+                                .iter()
+                                .map(|source| {
+                                    by_source.get(source.name.as_str()).copied().unwrap_or(0)
+                                })
+                                .collect()
+                        };
+                        let mut toggled = None;
+                        if sources.is_empty() {
+                            ui.label(RichText::new("Loading sources...").size(11.5).color(MUTED));
                         }
+                        for (index, source) in sources.iter().enumerate() {
+                            let count = counts[index];
+                            let mut checked = if this.selected_sources.is_empty() {
+                                source.enabled
+                            } else {
+                                this.selected_sources.contains(&source.name)
+                            };
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        source.enabled,
+                                        egui::Checkbox::new(&mut checked, ""),
+                                    )
+                                    .changed()
+                                {
+                                    toggled = Some(source.name.clone());
+                                }
+                                let color = if source.enabled { TEXT } else { FAINT };
+                                let text = if source.enabled {
+                                    format!("{}  ({count})", source.name)
+                                } else {
+                                    format!("{}  (off)", source.name)
+                                };
+                                ui.add(
+                                    egui::Label::new(RichText::new(text).size(12.0).color(color))
+                                        .truncate(),
+                                )
+                                .on_hover_text(format!("{} — {}", source.name, source.url));
+                            });
+                        }
+                        if let Some(name) = toggled {
+                            this.toggle_source(&name);
+                        }
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!(
+                                "{} feeds · empty selection means All Sources",
+                                sources.len()
+                            ))
+                            .size(10.5)
+                            .color(FAINT),
+                        );
                     });
                 ui.add_space(8.0);
                 if secondary_button(ui, icon_text(ARROW_CLOCKWISE, "Refresh")).clicked() {
@@ -368,19 +515,21 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                 }
                 ui.add_space(6.0);
                 ComboBox::from_id_salt("free_nodes_transport")
-                    .width(115.0)
+                    .width(138.0)
                     .selected_text(this.transport.label())
                     .truncate()
                     .show_ui(ui, |ui| {
-                        for filter in [
-                            TransportFilter::All,
-                            TransportFilter::Ws,
-                            TransportFilter::Grpc,
-                            TransportFilter::Tcp,
-                            TransportFilter::Tls,
-                            TransportFilter::Reality,
-                        ] {
+                        for filter in TransportFilter::ALL {
                             ui.selectable_value(&mut this.transport, filter, filter.label());
+                        }
+                    });
+                ComboBox::from_id_salt("free_nodes_security")
+                    .width(116.0)
+                    .selected_text(this.security.label())
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for filter in [SecurityFilter::All, SecurityFilter::Reality] {
+                            ui.selectable_value(&mut this.security, filter, filter.label());
                         }
                     });
                 ComboBox::from_id_salt("free_nodes_sort")
@@ -414,9 +563,6 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
 
     if let Some(code) = country_change {
         this.select_country(ui.ctx(), code);
-    }
-    if let Some(filter) = source_change {
-        this.select_source(ui.ctx(), filter);
     }
 
     if let Some(error) = &this.error {
@@ -511,53 +657,116 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
 
 impl FreeNodesUi {
     fn country_text(&self) -> String {
+        let count = self.country_node_count();
         if self.country == ALL_COUNTRIES {
-            format!("All Countries  ({})", self.nodes.len())
+            format!("All Countries  ({count})")
         } else {
             format!(
-                "{}  ({})",
+                "{}  ({count})",
                 crate::free_nodes::free_node_country_name(&self.country),
-                self.nodes.len()
             )
         }
     }
 
-    fn cache_key(&self, country: &str) -> String {
-        format!("{}:{country}", self.source_filter.as_str())
+    fn country_node_count(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter(|node| {
+                (self.country == ALL_COUNTRIES || node.country_code == self.country)
+                    && (self.selected_sources.is_empty()
+                        || self.selected_sources.contains(&node.source_name))
+            })
+            .count()
+    }
+
+    fn cache_key(&self, _country: &str) -> String {
+        String::from("catalog")
     }
 
     fn select_country(&mut self, ctx: &egui::Context, key: String) {
         self.country = key;
-        let cache_key = self.cache_key(&self.country);
-        if self.loading {
-            self.queued_key = Some(cache_key);
-            return;
-        }
-        if let Some(nodes) = self.cache.get(&cache_key) {
-            self.nodes = nodes.clone();
-            self.error = None;
-            self.apply_latencies();
-        } else {
+        if self.cache.is_empty() && !self.loading && self.fetch_rx.is_none() {
+            let cache_key = self.cache_key(&self.country.clone());
             self.start_fetch(ctx, cache_key);
         }
     }
 
-    fn select_source(&mut self, ctx: &egui::Context, filter: FreeNodeSourceFilter) {
-        if self.source_filter == filter {
-            return;
+    fn all_enabled_source_names(&self) -> Vec<String> {
+        self.sources
+            .iter()
+            .filter(|source| source.enabled)
+            .map(|source| source.name.clone())
+            .collect()
+    }
+
+    fn select_all_sources(&mut self) {
+        self.selected_sources.clear();
+    }
+
+    fn custom_source_names(&self) -> Vec<String> {
+        let curated = default_free_node_sources();
+        self.sources
+            .iter()
+            .filter(|source| source.enabled)
+            .filter(|source| {
+                !curated
+                    .iter()
+                    .any(|built_in| built_in.url.eq_ignore_ascii_case(&source.url))
+            })
+            .map(|source| source.name.clone())
+            .collect()
+    }
+
+    fn is_custom_source_name(&self, name: &str) -> bool {
+        let Some(source) = self
+            .sources
+            .iter()
+            .find(|source| source.name.as_str() == name)
+        else {
+            return false;
+        };
+        !default_free_node_sources()
+            .iter()
+            .any(|built_in| built_in.url.eq_ignore_ascii_case(&source.url))
+    }
+
+    fn source_summary(&self) -> String {
+        if self.selected_sources.is_empty() {
+            return String::from("All Sources");
         }
-        self.source_filter = filter;
-        let cache_key = self.cache_key(&self.country);
-        if self.loading {
-            self.queued_key = Some(cache_key);
-            return;
+        let count = self.selected_sources.len();
+        if self
+            .selected_sources
+            .iter()
+            .all(|name| self.is_custom_source_name(name))
+        {
+            return format!("Custom ({count})");
         }
-        if let Some(nodes) = self.cache.get(&cache_key) {
-            self.nodes = nodes.clone();
-            self.error = None;
-            self.apply_latencies();
+        if count == 1 {
+            String::from("1 Source selected")
         } else {
-            self.start_fetch(ctx, cache_key);
+            format!("{count} Sources selected")
+        }
+    }
+
+    fn toggle_source(&mut self, name: &str) {
+        let all_enabled = self.all_enabled_source_names();
+        if self.selected_sources.is_empty() {
+            self.selected_sources = all_enabled
+                .into_iter()
+                .filter(|candidate| candidate.as_str() != name)
+                .collect();
+            return;
+        }
+        if self.selected_sources.remove(name) {
+            return;
+        }
+        self.selected_sources.insert(name.to_owned());
+        if all_enabled
+            .iter()
+            .all(|candidate| self.selected_sources.contains(candidate))
+        {
+            self.selected_sources.clear();
         }
     }
 
@@ -632,23 +841,19 @@ impl FreeNodesUi {
     }
 
     fn start_fetch(&mut self, ctx: &egui::Context, key: String) {
+        // A queued fetch must observe source edits made while an earlier fetch
+        // was in flight, so never let the engine catalog cache satisfy it.
+        clear_free_node_cache();
         if self.loading {
             self.queued_key = Some(key);
             return;
         }
-        let (filter, country) = key.split_once(':').unwrap_or(("v2nodes", ALL_COUNTRIES));
-        let filter = FreeNodeSourceFilter::parse(filter).unwrap_or_default();
-        let country = if country == ALL_COUNTRIES {
-            None
-        } else {
-            Some(country.to_owned())
-        };
         self.loading = true;
         self.error = None;
         self.pending_key = key.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let nodes = fetch_free_nodes(country, filter.as_str());
+            let nodes = fetch_free_node_catalog(None);
             let _ = tx.send(FetchResult { key, nodes });
         });
         self.fetch_rx = Some(rx);
@@ -679,9 +884,8 @@ impl FreeNodesUi {
     }
 
     fn remember_cache(&mut self, key: String, nodes: Vec<FreeNode>) {
-        // Three source variants across every live V2Nodes country can exceed
-        // the useful working set. Drop the old buckets instead of retaining one
-        // list per country for the entire app lifetime.
+        // Keep the cache bounded if a future selector adds more result
+        // buckets; the catalog path normally stores one merged list.
         if self.cache.len() >= 512 && !self.cache.contains_key(&key) {
             self.cache.clear();
         }
@@ -717,7 +921,11 @@ impl FreeNodesUi {
             .iter()
             .enumerate()
             .filter(|(_, node)| {
-                self.protocol.matches(node.profile.protocol)
+                (self.country == ALL_COUNTRIES || node.country_code == self.country)
+                    && (self.selected_sources.is_empty()
+                        || self.selected_sources.contains(&node.source_name))
+                    && self.protocol.matches(node.profile.protocol)
+                    && self.security.matches(&node.profile)
                     && self.transport.matches(&node.profile)
                     && (needle.is_empty()
                         || node.profile.name.to_ascii_lowercase().contains(&needle)
@@ -827,6 +1035,15 @@ impl FreeNodesUi {
         }
     }
 
+    fn prune_selected_sources(&mut self) {
+        let names: HashSet<String> = self
+            .sources
+            .iter()
+            .map(|source| source.name.clone())
+            .collect();
+        self.selected_sources.retain(|name| names.contains(name));
+    }
+
     fn load_sources(&mut self, ctx: &egui::Context) {
         if self.sources_rx.is_some() {
             return;
@@ -847,15 +1064,23 @@ impl FreeNodesUi {
                     self.sources_draft = sources;
                     self.sources_loaded = true;
                     self.sources_error = None;
+                    self.prune_selected_sources();
                 }
                 Ok(Err(error)) => {
-                    self.sources_error = Some(error);
+                    self.sources = default_free_node_sources();
+                    self.sources_draft = self.sources.clone();
                     self.sources_loaded = true;
+                    self.sources_error = Some(error);
+                    self.prune_selected_sources();
                 }
                 Err(TryRecvError::Empty) => self.sources_rx = Some(rx),
                 Err(TryRecvError::Disconnected) => {
+                    self.sources = default_free_node_sources();
+                    self.sources_draft = self.sources.clone();
+                    self.sources_loaded = true;
                     self.sources_error =
                         Some(String::from("the source loader stopped unexpectedly"));
+                    self.prune_selected_sources();
                 }
             }
         }
@@ -867,6 +1092,11 @@ impl FreeNodesUi {
                         self.sources_draft = saved;
                         self.sources_open = false;
                         self.sources_error = None;
+                        self.prune_selected_sources();
+                        clear_free_node_cache();
+                        self.cache.clear();
+                        self.nodes.clear();
+                        self.started = false;
                         state.notify(ToastKind::Success, "Free node sources saved");
                     }
                     Err(error) => self.sources_error = Some(error),
@@ -905,7 +1135,7 @@ pub fn show_sources_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
             );
             ui.label(
                 RichText::new(
-                    "V2Nodes is the primary source and always resolves its own country feeds. OpenKeys is the built-in HTML crawler listed below; turn it off to skip it. The HTTPS feeds are fallbacks.",
+                    "25 curated GitHub URI feeds are built in. Add one or more HTTPS feeds below; labels come from GitHub owner/repo paths unless you name a single URL. Disabled feeds are skipped on Refresh.",
                 )
                 .size(11.5)
                 .color(MUTED),
@@ -918,7 +1148,7 @@ pub fn show_sources_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new("Built-in: V2Nodes (always enabled) · OpenKeys (toggle below)")
+                        RichText::new("Built-in: 25 curated feeds · custom HTTPS feeds supported")
                             .size(11.5)
                             .color(CYAN),
                     );
@@ -963,40 +1193,88 @@ pub fn show_sources_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
             }
 
             ui.add_space(6.0);
-            field_label(ui, "ADD A CUSTOM SOURCE (HTTPS)");
+            field_label(ui, "ADD CUSTOM HTTPS SOURCES");
             ui.horizontal(|ui| {
                 ui.add_sized(
-                    vec2(170.0, 30.0),
+                    vec2(160.0, 52.0),
                     egui::TextEdit::singleline(&mut this.new_source_name)
-                        .hint_text("Name")
+                        .hint_text("Name (optional)")
                         .margin(Margin::symmetric(8, 6)),
                 );
                 ui.add_sized(
-                    vec2(300.0, 30.0),
-                    egui::TextEdit::singleline(&mut this.new_source_url)
-                        .hint_text("https://example.com/feed.txt")
+                    vec2(310.0, 52.0),
+                    egui::TextEdit::multiline(&mut this.new_source_url)
+                        .hint_text("https://example.com/feed.txt\nhttps://example.com/other.txt")
+                        .desired_rows(2)
                         .margin(Margin::symmetric(8, 6)),
                 );
                 if secondary_button(ui, "Add").clicked() {
-                    let url = this.new_source_url.trim().to_owned();
-                    if url.starts_with("https://") {
-                        this.sources_draft.push(FreeNodeSource {
-                            name: if this.new_source_name.trim().is_empty() {
-                                String::from("Custom source")
-                            } else {
-                                this.new_source_name.trim().to_owned()
-                            },
-                            url,
-                            enabled: true,
-                        });
-                        this.new_source_name.clear();
-                        this.new_source_url.clear();
-                    } else {
+                    let urls: Vec<String> = this
+                        .new_source_url
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    if urls.is_empty() {
                         this.sources_error =
-                            Some(String::from("A custom source URL must start with https://"));
+                            Some(String::from("Paste at least one HTTPS feed URL"));
+                    } else if let Some(invalid) =
+                        urls.iter().find(|url| !url.starts_with("https://"))
+                    {
+                        this.sources_error = Some(format!(
+                            "Every custom source URL must start with https:// (got {invalid})"
+                        ));
+                    } else {
+                        let existing: HashSet<String> = this
+                            .sources_draft
+                            .iter()
+                            .map(|source| source.url.to_ascii_lowercase())
+                            .collect();
+                        let mut fresh = Vec::new();
+                        let mut seen = HashSet::new();
+                        for url in urls {
+                            let key = url.to_ascii_lowercase();
+                            if !existing.contains(&key) && seen.insert(key) {
+                                fresh.push(url);
+                            }
+                        }
+                        if fresh.is_empty() {
+                            this.sources_error =
+                                Some(String::from("Those feed URLs are already in the list"));
+                        } else if this.sources_draft.len() + fresh.len() > MAX_FREE_NODE_SOURCES {
+                            this.sources_error = Some(format!(
+                                "At most {MAX_FREE_NODE_SOURCES} free-node sources are supported"
+                            ));
+                        } else {
+                            let single = fresh.len() == 1;
+                            let custom_name = this.new_source_name.trim().to_owned();
+                            for url in fresh {
+                                let name = if single && !custom_name.is_empty() {
+                                    custom_name.clone()
+                                } else {
+                                    free_node_source_label(&url)
+                                };
+                                this.sources_draft.push(FreeNodeSource {
+                                    name,
+                                    url,
+                                    enabled: true,
+                                });
+                            }
+                            this.new_source_name.clear();
+                            this.new_source_url.clear();
+                            this.sources_error = None;
+                        }
                     }
                 }
             });
+            ui.label(
+                RichText::new(
+                    "Paste multiple URLs one per line. Multiple URLs are auto-labeled; a custom name applies only when adding one URL.",
+                )
+                .size(10.5)
+                .color(FAINT),
+            );
 
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -1006,23 +1284,18 @@ pub fn show_sources_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if primary_button(ui, "Save").clicked() {
-                        if this
-                            .sources_draft
-                            .iter()
-                            .all(|source| source.url.starts_with("https://"))
-                        {
-                            let saved = this.sources_draft.clone();
-                            let payload = saved.clone();
-                            let (tx, rx) = mpsc::channel();
-                            std::thread::spawn(move || {
-                                let result = save_free_node_sources(payload.clone());
-                                let _ = tx.send((payload, result));
-                            });
-                            this.save_rx = Some(rx);
-                            this.sources_error = None;
-                        } else {
-                            this.sources_error =
-                                Some(String::from("Every source URL must start with https://"));
+                        match normalize_free_node_sources(this.sources_draft.clone()) {
+                            Ok(saved) => {
+                                let payload = saved.clone();
+                                let (tx, rx) = mpsc::channel();
+                                std::thread::spawn(move || {
+                                    let result = save_free_node_sources(payload.clone());
+                                    let _ = tx.send((payload, result));
+                                });
+                                this.save_rx = Some(rx);
+                                this.sources_error = None;
+                            }
+                            Err(error) => this.sources_error = Some(error),
                         }
                     }
                     if secondary_button(ui, "Cancel").clicked() {
@@ -1358,7 +1631,9 @@ fn node_card(ui: &mut Ui, node: &FreeNode, saved: bool, speed: Option<u32>) -> O
                 ui.add_space(4.0);
                 chip(ui, protocol_label(node.profile.protocol), ACCENT_BRIGHT);
                 chip(ui, node.profile.transport.display(), CYAN);
-                if node.profile.security != Security::None {
+                if node.profile.security == Security::Reality {
+                    chip(ui, "REALITY", ACCENT_BRIGHT);
+                } else if node.profile.security != Security::None {
                     chip(ui, node.profile.security.display(), AMBER);
                 }
                 let source_color = if node.source_name == "OpenKeys" {
@@ -1366,7 +1641,7 @@ fn node_card(ui: &mut Ui, node: &FreeNode, saved: bool, speed: Option<u32>) -> O
                 } else {
                     MUTED
                 };
-                chip(ui, node.source_name.as_str(), source_color);
+                source_chip(ui, node.source_name.as_str(), source_color);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     latency_chip(ui, node.latency_ms);
                     speed_chip(ui, speed);
@@ -1434,6 +1709,19 @@ fn small_button(ui: &mut Ui, label: &str, color: Color32) -> egui::Response {
             .corner_radius(egui::CornerRadius::same(6))
             .min_size(vec2(64.0, 26.0)),
     )
+}
+
+fn source_chip(ui: &mut Ui, text: &str, color: Color32) {
+    Frame::new()
+        .fill(color.gamma_multiply(0.10))
+        .stroke(Stroke::new(1.0, color.gamma_multiply(0.25)))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.set_max_width(150.0);
+            ui.add(egui::Label::new(RichText::new(text).size(10.0).color(color)).truncate())
+                .on_hover_text(text);
+        });
 }
 
 fn latency_chip(ui: &mut Ui, latency: Option<u32>) {

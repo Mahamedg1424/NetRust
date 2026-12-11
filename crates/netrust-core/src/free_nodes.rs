@@ -1,14 +1,11 @@
 //! Free Nodes directory: multi-country subscription resolution and local
 //! latency benchmarking.
 //!
-//! The primary source is V2Nodes, whose homepage exposes a short-lived
-//! subscription key. The global feed and per-country feeds both require that
-//! key, so the key is resolved lazily and cached for ten minutes. The built-in
-//! OpenKeys source is crawled from its public HTML directory. The persisted
-//! fallback-feed list is retained for source-editor compatibility, but the
-//! `v2nodes`/`openkeys`/`all` selector fetches only the two built-ins so its
-//! hard deadlines stay predictable. Fetches and pings are blocking and belong
-//! on a worker thread; the desktop page and the Android host call them that way.
+//! The desktop catalog is a curated set of raw HTTPS subscription feeds. The
+//! legacy V2Nodes (short-lived key) and OpenKeys (HTML directory) fetchers stay
+//! available through the `v2nodes`/`openkeys`/`all` selector used by Android
+//! and older hosts. Fetches and pings are blocking and belong on a worker
+//! thread; the desktop page and the Android host call them that way.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -43,7 +40,9 @@ const OPENKEYS_MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 const V2NODES_DEADLINE: Duration = Duration::from_secs(10);
 const V2NODES_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const ALL_SOURCE_DEADLINE: Duration = Duration::from_secs(12);
-const SOURCES_SCHEMA_VERSION: u32 = 2;
+const CATALOG_DEADLINE: Duration = Duration::from_secs(30);
+const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const SOURCES_SCHEMA_VERSION: u32 = 3;
 const MAX_FEED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SOURCES: usize = 64;
 const MAX_SOURCE_NAME: usize = 80;
@@ -58,6 +57,45 @@ const LEGACY_SOURCE_URLS: &[&str] = &[
     "https://raw.githubusercontent.com/barry-far/V2ray-Configs/main/All_Configs_Sub.txt",
     "https://raw.githubusercontent.com/Epodonios/v2ray-configs/main/All_Configs_Sub.txt",
     "https://raw.githubusercontent.com/mfuu/v2ray/master/v2ray.txt",
+];
+
+/// Sources that older releases shipped as built-ins. They are replaced by the
+/// curated catalog on migration, while user-added feeds remain untouched.
+const RETIRED_SOURCE_URLS: &[&str] = &[
+    "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
+    "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/Eternity.txt",
+    "https://openkeys.net/",
+];
+
+/// Curated, high-yield raw URI subscription feeds. Names are generated from
+/// each GitHub owner/repo path so no hand-maintained label can drift from the
+/// URL.
+pub const CURATED_FREE_NODE_SOURCE_URLS: &[&str] = &[
+    "https://raw.githubusercontent.com/miladtahanian/V2RayCFGDumper/refs/heads/main/sub.txt",
+    "https://raw.githubusercontent.com/sakha1370/OpenRay/main/output/all_valid_proxies.txt",
+    "https://raw.githubusercontent.com/wuqb2i4f/xray-config-toolkit/main/output/base64/mix-uri",
+    "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/refs/heads/main/all_configs.txt",
+    "https://raw.githubusercontent.com/barry-far/V2ray-config/main/All_Configs_Sub.txt",
+    "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/refs/heads/main/subscriptions/v2ray/all_sub.txt",
+    "https://raw.githubusercontent.com/Surfboardv2ray/TGParse/main/splitted/mixed",
+    "https://raw.githubusercontent.com/10ium/free-config/refs/heads/main/HighSpeed.txt",
+    "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/verified/configs.txt",
+    "https://raw.githubusercontent.com/sinavm/SVM/main/docs/subscriptions/alive-stable",
+    "https://raw.githubusercontent.com/MahanKenway/Pusheen-V2Ray/main/subscriptions/reachable-fast.txt",
+    "https://raw.githubusercontent.com/noahclanman/free-xray-gcp/main/output/fast/configs.txt",
+    "https://raw.githubusercontent.com/10ium/V2Hub3/refs/heads/main/Split/Normal/reality",
+    "https://raw.githubusercontent.com/Mosifree/-FREE2CONFIG/refs/heads/main/Reality",
+    "https://raw.githubusercontent.com/10Dream/sub-mod/main/sub/split/reality.txt",
+    "https://raw.githubusercontent.com/noahclanman/free-xray-gcp/main/output/transports/reality.txt",
+    "https://raw.githubusercontent.com/noahclanman/free-xray-gcp/main/output/transports/tcp_reality.txt",
+    "https://raw.githubusercontent.com/sakha1370/OpenRay/main/output/kind/vless.txt",
+    "https://raw.githubusercontent.com/barry-far/V2ray-config/main/Splitted-By-Protocol/vless.txt",
+    "https://raw.githubusercontent.com/noahclanman/free-xray-gcp/main/output/transports/ws_tls.txt",
+    "https://raw.githubusercontent.com/10Dream/sub-mod/main/sub/split/tcp.txt",
+    "https://raw.githubusercontent.com/10Dream/sub-mod/main/sub/split/grpc.txt",
+    "https://raw.githubusercontent.com/barry-far/V2ray-config/main/Splitted-By-Protocol/vmess.txt",
+    "https://raw.githubusercontent.com/barry-far/V2Ray-Config/main/Splitted-By-Protocol/trojan.txt",
+    "https://raw.githubusercontent.com/barry-far/V2ray-config/main/Splitted-By-Protocol/ss.txt",
 ];
 
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -77,7 +115,7 @@ pub struct FreeNode {
     pub country_code: String,
     /// Display name for the exit country.
     pub country_name: String,
-    /// Feed that supplied the node (`V2Nodes`, `OpenKeys`, or a fallback source name).
+    /// Display name of the subscription feed or legacy source that supplied the node.
     pub source_name: String,
     /// Last locally measured TCP latency in milliseconds.
     pub latency_ms: Option<u32>,
@@ -363,6 +401,7 @@ static V2NODES_HOME_CACHE: OnceLock<Mutex<Option<V2NodesHome>>> = OnceLock::new(
 static NODE_CACHE: OnceLock<Mutex<HashMap<String, FreeNode>>> = OnceLock::new();
 static V2NODES_SOURCE_CACHE: OnceLock<Mutex<HashMap<String, Vec<FreeNode>>>> = OnceLock::new();
 static OPENKEYS_SOURCE_CACHE: OnceLock<Mutex<HashMap<String, Vec<FreeNode>>>> = OnceLock::new();
+static CATALOG_CACHE: OnceLock<Mutex<Option<Vec<FreeNode>>>> = OnceLock::new();
 
 /// Countries currently listed by the V2Nodes homepage, unioned with countries
 /// that already supplied at least one cached node. The global bucket is added
@@ -419,29 +458,70 @@ fn static_country_name(code: &str) -> Option<&'static str> {
         .map(|(_, name)| *name)
 }
 
-/// Persisted fallback feed list retained for schema compatibility.
+/// Clean, human-readable label for a subscription URL.
+///
+/// GitHub feeds use `owner/repo` plus the final path segment. The extra
+/// segment keeps feeds from the same repository distinguishable (for example
+/// `noahclanman/free-xray-gcp · reality.txt` and
+/// `noahclanman/free-xray-gcp · tcp_reality.txt`). Non-GitHub URLs fall back
+/// to the host and last path segment.
+pub fn free_node_source_label(url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return String::from("Custom source");
+    };
+    let host = parsed.host_str().unwrap_or("custom source");
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|segments| segments.filter(|segment| !segment.is_empty()).collect())
+        .unwrap_or_default();
+    let label = if matches!(
+        host,
+        "raw.githubusercontent.com" | "github.com" | "www.github.com"
+    ) && segments.len() >= 2
+    {
+        let owner = segments[0];
+        let repo = segments[1];
+        let rest = if segments.get(2).copied() == Some("refs")
+            && segments.get(3).copied() == Some("heads")
+        {
+            &segments[5.min(segments.len())..]
+        } else if matches!(segments.get(2).copied(), Some("main" | "master")) {
+            &segments[3..]
+        } else {
+            &segments[2..]
+        };
+        match rest.last() {
+            Some(tail) => format!("{owner}/{repo} · {tail}"),
+            None => format!("{owner}/{repo}"),
+        }
+    } else {
+        match segments.last() {
+            Some(tail) => format!("{host} · {tail}"),
+            None => host.to_owned(),
+        }
+    };
+    truncate_source_label(&label)
+}
+
+fn truncate_source_label(label: &str) -> String {
+    if label.chars().count() <= MAX_SOURCE_NAME {
+        return label.to_owned();
+    }
+    let mut truncated: String = label.chars().take(MAX_SOURCE_NAME - 1).collect();
+    truncated.push('…');
+    truncated
+}
+
+/// The built-in curated feed list. Every entry is enabled by default.
 pub fn default_free_node_sources() -> Vec<FreeNodeSource> {
-    vec![
-        FreeNodeSource {
-            name: String::from("Barry V2ray Configs"),
-            url: String::from(
-                "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
-            ),
+    CURATED_FREE_NODE_SOURCE_URLS
+        .iter()
+        .map(|url| FreeNodeSource {
+            name: free_node_source_label(url),
+            url: String::from(*url),
             enabled: true,
-        },
-        FreeNodeSource {
-            name: String::from("Mahdibland Eternity"),
-            url: String::from(
-                "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/Eternity.txt",
-            ),
-            enabled: true,
-        },
-        FreeNodeSource {
-            name: String::from(OPENKEYS_NAME),
-            url: String::from(OPENKEYS_HOME),
-            enabled: true,
-        },
-    ]
+        })
+        .collect()
 }
 
 /// True for the built-in OpenKeys crawler source. It is enabled and disabled
@@ -451,47 +531,37 @@ fn is_openkeys_source(source: &FreeNodeSource) -> bool {
     url == OPENKEYS_HOME.trim_end_matches('/') || url.starts_with(OPENKEYS_HOME)
 }
 
-fn built_in_openkeys_source() -> FreeNodeSource {
-    FreeNodeSource {
-        name: String::from(OPENKEYS_NAME),
-        url: String::from(OPENKEYS_HOME),
-        enabled: true,
-    }
-}
-
 fn migrate_legacy_sources(sources: Vec<FreeNodeSource>) -> Vec<FreeNodeSource> {
-    let mut removed_legacy = false;
-    let mut kept: Vec<FreeNodeSource> = sources
-        .into_iter()
-        .filter(|source| {
-            let legacy = LEGACY_SOURCE_URLS
-                .iter()
-                .any(|url| source.url.trim() == *url);
-            removed_legacy |= legacy;
-            !legacy
-        })
-        .collect();
-    if removed_legacy {
-        let mut merged = default_free_node_sources();
-        for source in kept {
-            if !merged.iter().any(|candidate| candidate.url == source.url) {
-                merged.push(source);
-            }
+    let mut merged = default_free_node_sources();
+    for source in sources {
+        if is_retired_source_url(&source.url) {
+            continue;
         }
-        return merged;
+        if merged
+            .iter()
+            .any(|candidate| candidate.url.eq_ignore_ascii_case(&source.url))
+        {
+            continue;
+        }
+        merged.push(source);
     }
-    if !kept.iter().any(is_openkeys_source) {
-        kept.push(built_in_openkeys_source());
-    }
-    kept
+    merged
 }
 
-/// Path of the persisted fallback-source list.
+fn is_retired_source_url(url: &str) -> bool {
+    let url = url.trim();
+    LEGACY_SOURCE_URLS
+        .iter()
+        .chain(RETIRED_SOURCE_URLS.iter())
+        .any(|retired| url.eq_ignore_ascii_case(retired))
+}
+
+/// Path of the persisted free-node source list.
 pub fn free_node_sources_path() -> Result<PathBuf, String> {
     Ok(storage::config_dir()?.join("free_node_sources.json"))
 }
 
-/// Load the persisted fallback sources, or the built-in defaults on first run.
+/// Load the persisted sources, or the curated defaults on first run.
 pub fn get_free_node_sources() -> Result<Vec<FreeNodeSource>, String> {
     let path = free_node_sources_path()?;
     let metadata = match std::fs::metadata(&path) {
@@ -524,7 +594,17 @@ pub fn get_free_node_sources() -> Result<Vec<FreeNodeSource>, String> {
     normalize_sources(sources)
 }
 
-/// Persist the fallback source list atomically.
+/// Validate, deduplicate, and uniquify a source list without writing it.
+///
+/// Hosts call this before persisting so the names they show match the names
+/// the fetch path will use.
+pub fn normalize_free_node_sources(
+    sources: Vec<FreeNodeSource>,
+) -> Result<Vec<FreeNodeSource>, String> {
+    normalize_sources(sources)
+}
+
+/// Persist the source list atomically.
 pub fn save_free_node_sources(sources: Vec<FreeNodeSource>) -> Result<(), String> {
     let sources = normalize_sources(sources)?;
     let document = SourcesDocument {
@@ -651,6 +731,101 @@ pub fn fetch_free_nodes(
     Ok(nodes)
 }
 
+/// Fetch every enabled raw feed in the curated/custom catalog.
+///
+/// The desktop page uses this path so the source multi-select can filter the
+/// complete result set locally, with exact per-source counts. V2Nodes and
+/// OpenKeys are deliberately excluded here: they remain reachable through
+/// [`fetch_free_nodes`] for Android and older hosts, but their crawler
+/// deadlines would compete with the 25 curated feeds. An optional country
+/// code filters the merged catalog without refetching the feeds.
+pub fn fetch_free_node_catalog(country_code: Option<String>) -> Result<Vec<FreeNode>, String> {
+    let requested = country_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .map(|code| code.to_ascii_uppercase())
+        .filter(|code| code != "ALL" && code != "UN");
+
+    if let Some(nodes) = cached_catalog_nodes() {
+        return Ok(filter_catalog_nodes(nodes, requested.as_deref()));
+    }
+
+    let sources = get_free_node_sources().unwrap_or_else(|_| default_free_node_sources());
+    let jobs: Vec<FeedJob> = sources
+        .into_iter()
+        .filter(|source| source.enabled)
+        .filter(|source| !is_openkeys_source(source) && !is_v2nodes_source(source))
+        .map(|source| FeedJob {
+            source_name: source.name,
+            url: source.url,
+            forced: None,
+        })
+        .collect();
+    if jobs.is_empty() {
+        return Err(String::from(
+            "no subscription feeds are enabled in Free Node Sources",
+        ));
+    }
+
+    let user_agent = format!("NetRust/{}", env!("CARGO_PKG_VERSION"));
+    let mut nodes = Vec::new();
+    let mut errors = Vec::new();
+    collect_jobs_until(
+        jobs,
+        &user_agent,
+        CATALOG_REQUEST_TIMEOUT,
+        Instant::now() + CATALOG_DEADLINE,
+        &mut nodes,
+        &mut errors,
+    );
+
+    let mut nodes = deduplicate(nodes);
+    if nodes.is_empty() {
+        return Err(if errors.is_empty() {
+            String::from("no free nodes are available from the subscription feeds")
+        } else {
+            format!("no free nodes could be loaded: {}", errors.join("; "))
+        });
+    }
+    nodes.sort_by_key(|node| protocol_priority(node.profile.protocol));
+    cache_nodes(&nodes);
+    {
+        let mut cache = CATALOG_CACHE
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *cache = Some(nodes.clone());
+    }
+    Ok(filter_catalog_nodes(nodes, requested.as_deref()))
+}
+
+fn cached_catalog_nodes() -> Option<Vec<FreeNode>> {
+    CATALOG_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+fn filter_catalog_nodes(nodes: Vec<FreeNode>, country: Option<&str>) -> Vec<FreeNode> {
+    match country {
+        Some(code) => nodes
+            .into_iter()
+            .filter(|node| node.country_code.as_str() == code)
+            .collect(),
+        None => nodes,
+    }
+}
+
+fn is_v2nodes_source(source: &FreeNodeSource) -> bool {
+    source
+        .url
+        .trim()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case(V2NODES_HOME.trim_end_matches('/'))
+}
+
 /// Drop every source cache so the next fetch performs a real Refresh.
 pub fn clear_free_node_cache() {
     for cache in [
@@ -666,6 +841,11 @@ pub fn clear_free_node_cache() {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
+    CATALOG_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
     V2NODES_HOME_CACHE
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -674,11 +854,16 @@ pub fn clear_free_node_cache() {
 }
 
 fn openkeys_source_enabled() -> bool {
-    get_free_node_sources()
-        .unwrap_or_else(|_| default_free_node_sources())
-        .into_iter()
-        .filter(|source| source.enabled)
-        .any(|source| is_openkeys_source(&source))
+    let sources = get_free_node_sources().unwrap_or_else(|_| default_free_node_sources());
+    // OpenKeys is no longer part of the curated desktop catalog. Keep it
+    // enabled for the legacy selector when no explicit OpenKeys entry exists,
+    // so Android's `openkeys` filter continues to work.
+    if !sources.iter().any(is_openkeys_source) {
+        return true;
+    }
+    sources
+        .iter()
+        .any(|source| source.enabled && is_openkeys_source(source))
 }
 
 fn source_cache(filter: FreeNodeSourceFilter) -> &'static Mutex<HashMap<String, Vec<FreeNode>>> {
@@ -1519,20 +1704,37 @@ fn normalize_sources(sources: Vec<FreeNodeSource>) -> Result<Vec<FreeNodeSource>
         if !url.starts_with("https://") {
             return Err(String::from("free-node source URLs must use HTTPS"));
         }
-        if !seen.insert(url.to_owned()) {
+        if !seen.insert(url.to_ascii_lowercase()) {
             continue;
         }
+        let base = if name.is_empty() {
+            "Custom source"
+        } else {
+            name
+        };
         normalized.push(FreeNodeSource {
-            name: if name.is_empty() {
-                String::from("Custom source")
-            } else {
-                name.to_owned()
-            },
+            name: unique_source_name(&normalized, base),
             url: url.to_owned(),
             enabled: source.enabled,
         });
     }
     Ok(normalized)
+}
+
+fn unique_source_name(existing: &[FreeNodeSource], base: &str) -> String {
+    if !existing.iter().any(|source| source.name == base) {
+        return base.to_owned();
+    }
+    for suffix_index in 2..1000 {
+        let suffix = format!(" ({suffix_index})");
+        let max_base = MAX_SOURCE_NAME.saturating_sub(suffix.chars().count());
+        let shortened: String = base.chars().take(max_base).collect();
+        let candidate = format!("{shortened}{suffix}");
+        if !existing.iter().any(|source| source.name == candidate) {
+            return candidate;
+        }
+    }
+    String::from("Custom source")
 }
 
 fn parse_payload(
@@ -1863,21 +2065,67 @@ mod tests {
     }
 
     #[test]
-    fn default_sources_are_enabled_https_and_not_legacy() {
+    fn default_sources_are_the_twenty_five_curated_enabled_feeds() {
         let sources = default_free_node_sources();
-        assert_eq!(sources.len(), 3);
+        assert_eq!(sources.len(), 25);
+        assert_eq!(sources.len(), CURATED_FREE_NODE_SOURCE_URLS.len());
         assert!(sources.iter().all(|source| source.enabled));
         assert!(
             sources
                 .iter()
                 .all(|source| source.url.starts_with("https://"))
         );
-        assert!(
-            sources
-                .iter()
-                .all(|source| !LEGACY_SOURCE_URLS.contains(&source.url.as_str()))
+        assert!(sources.iter().all(|source| {
+            !LEGACY_SOURCE_URLS.contains(&source.url.as_str())
+                && !RETIRED_SOURCE_URLS.contains(&source.url.as_str())
+        }));
+        assert!(!sources.iter().any(is_openkeys_source));
+        let names: HashSet<&str> = sources.iter().map(|source| source.name.as_str()).collect();
+        assert_eq!(names.len(), sources.len());
+    }
+
+    #[test]
+    fn source_labels_come_from_github_owner_and_repo_paths() {
+        assert_eq!(
+            free_node_source_label(
+                "https://raw.githubusercontent.com/noahclanman/free-xray-gcp/main/output/transports/reality.txt"
+            ),
+            "noahclanman/free-xray-gcp · reality.txt"
         );
-        assert!(sources.iter().any(is_openkeys_source));
+        assert_eq!(
+            free_node_source_label(
+                "https://raw.githubusercontent.com/10ium/V2Hub3/refs/heads/main/Split/Normal/reality"
+            ),
+            "10ium/V2Hub3 · reality"
+        );
+        assert_eq!(
+            free_node_source_label("https://example.com/feed.txt"),
+            "example.com · feed.txt"
+        );
+    }
+
+    #[test]
+    fn normalizes_duplicate_names_and_urls_for_the_source_selector() {
+        let duplicate_name = FreeNodeSource {
+            name: String::from("same"),
+            url: String::from("https://example.com/a.txt"),
+            enabled: true,
+        };
+        let duplicate_url = FreeNodeSource {
+            name: String::from("other"),
+            url: String::from("https://example.com/a.txt"),
+            enabled: true,
+        };
+        let same_name = FreeNodeSource {
+            name: String::from("same"),
+            url: String::from("https://example.com/b.txt"),
+            enabled: true,
+        };
+        let normalized =
+            normalize_sources(vec![duplicate_name, duplicate_url, same_name]).expect("valid");
+        assert_eq!(normalized.len(), 2);
+        assert_eq!(normalized[0].name, "same");
+        assert_eq!(normalized[1].name, "same (2)");
     }
 
     #[test]
@@ -1892,24 +2140,28 @@ mod tests {
             url: String::from("https://example.com/feed.txt"),
             enabled: true,
         };
-        let migrated = migrate_legacy_sources(vec![legacy.clone(), custom]);
-        assert_eq!(migrated.len(), 4);
+        let migrated = migrate_legacy_sources(vec![legacy, custom]);
+        assert_eq!(migrated.len(), 26);
         assert!(migrated.iter().any(|source| source.name == "custom"));
-        assert!(migrated.iter().any(is_openkeys_source));
-        assert_eq!(migrate_legacy_sources(vec![legacy]).len(), 3);
+        assert!(!migrated.iter().any(is_openkeys_source));
+        assert_eq!(migrate_legacy_sources(Vec::new()).len(), 25);
     }
 
     #[test]
-    fn appends_openkeys_to_an_existing_saved_source_list() {
+    fn migrates_retired_defaults_and_keeps_custom_entries() {
+        let retired = FreeNodeSource {
+            name: String::from("Mahdibland Eternity"),
+            url: String::from(RETIRED_SOURCE_URLS[1]),
+            enabled: true,
+        };
         let custom = FreeNodeSource {
             name: String::from("custom"),
             url: String::from("https://example.com/feed.txt"),
             enabled: false,
         };
-        let migrated = migrate_legacy_sources(vec![custom.clone()]);
-        assert_eq!(migrated.len(), 2);
-        assert_eq!(migrated[0], custom);
-        assert!(migrated.iter().any(is_openkeys_source));
+        let migrated = migrate_legacy_sources(vec![retired, custom.clone()]);
+        assert_eq!(migrated.len(), 26);
+        assert_eq!(migrated.last(), Some(&custom));
     }
 
     #[test]
