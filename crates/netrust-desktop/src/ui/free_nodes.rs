@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Color32, ComboBox, Frame, Id, Layout, Margin, RichText, ScrollArea, Sense, Stroke,
@@ -17,7 +17,7 @@ use eframe::egui::{
 use crate::free_nodes::{
     FREE_NODES_GROUP, FreeNode, FreeNodeCatalogCache, FreeNodeDetails, FreeNodeFetchProgress,
     FreeNodePing, FreeNodeSource, clear_free_node_cache, clear_free_node_catalog_cache,
-    default_free_node_sources, fetch_free_node_catalog_selected_with_progress, free_node_countries,
+    default_free_node_sources, fetch_free_node_catalog_selected_with_control, free_node_countries,
     free_node_country_catalog, free_node_id, free_node_source_label, get_free_node_sources,
     is_curated_free_node_source_url, load_free_node_catalog_cache, normalize_free_node_sources,
     ping_free_nodes_streaming, ping_free_nodes_with_speed, save_free_node_sources,
@@ -241,6 +241,8 @@ pub struct FreeNodesUi {
     fetch_rx: Option<Receiver<FetchResult>>,
     fetch_progress_rx: Option<Receiver<FreeNodeFetchProgress>>,
     fetch_progress: Option<FreeNodeFetchProgress>,
+    fetch_abort: Arc<AtomicBool>,
+    fetch_started: Option<Instant>,
     pending_key: String,
     queued_key: Option<String>,
     ping_rx: Option<Receiver<FreeNodePing>>,
@@ -299,6 +301,8 @@ impl Default for FreeNodesUi {
             fetch_rx: None,
             fetch_progress_rx: None,
             fetch_progress: None,
+            fetch_abort: Arc::new(AtomicBool::new(false)),
+            fetch_started: None,
             pending_key: String::new(),
             queued_key: None,
             ping_rx: None,
@@ -640,6 +644,22 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                 }
                 if this.loading {
                     ui.spinner();
+                    let elapsed = this
+                        .fetch_started
+                        .map(|started| started.elapsed().as_secs_f32())
+                        .unwrap_or(0.0);
+                    let message = if let Some(progress) = &this.fetch_progress {
+                        format!(
+                            "Fetching {} / {} feeds · {} nodes · {:.1}s / 10s max",
+                            progress.completed, progress.total, progress.unique_nodes, elapsed
+                        )
+                    } else {
+                        format!("Fetching feeds · 0 nodes · {elapsed:.1}s / 10s max")
+                    };
+                    ui.label(RichText::new(message).size(11.0).color(MUTED));
+                    if secondary_button(ui, "Stop").clicked() {
+                        this.fetch_abort.store(true, Ordering::Relaxed);
+                    }
                 }
                 let ping_button = secondary_button(ui, icon_text(CHART_LINE, "Ping"))
                     .on_hover_text("Ping all visible nodes");
@@ -784,13 +804,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
             ui.spinner();
             let message = if this.cache_loading {
                 String::from("Loading cached nodes...")
-            } else if let Some(progress) = &this.fetch_progress {
-                format!(
-                    "Fetching feeds {} / {} · {} unique nodes",
-                    progress.completed, progress.total, progress.unique_nodes
-                )
             } else {
-                String::from("Fetching subscriptions...")
+                String::from("Loading free nodes...")
             };
             ui.label(RichText::new(message).size(12.0).color(MUTED));
         });
@@ -1024,6 +1039,7 @@ impl FreeNodesUi {
                     self.loading = false;
                     self.fetch_progress = None;
                     self.fetch_progress_rx = None;
+                    self.fetch_started = None;
                     let current_key = self.cache_key(&self.country.clone());
                     let mut fetched_ok = false;
                     if result.key == self.pending_key || result.key == current_key {
@@ -1059,6 +1075,7 @@ impl FreeNodesUi {
                     self.loading = false;
                     self.fetch_progress = None;
                     self.fetch_progress_rx = None;
+                    self.fetch_started = None;
                     if let Some(next) = self.queued_key.take() {
                         self.start_fetch(ctx, next);
                     }
@@ -1142,14 +1159,18 @@ impl FreeNodesUi {
         self.loading = true;
         self.error = None;
         self.fetch_progress = None;
+        self.fetch_abort.store(false, Ordering::SeqCst);
+        self.fetch_started = Some(Instant::now());
         self.pending_key = key.clone();
         let (tx, rx) = mpsc::channel();
         let (progress_tx, progress_rx) = mpsc::channel();
+        let abort = Arc::clone(&self.fetch_abort);
         std::thread::spawn(move || {
-            let nodes = fetch_free_node_catalog_selected_with_progress(
+            let nodes = fetch_free_node_catalog_selected_with_control(
                 None,
                 selected_sources,
                 Some(progress_tx),
+                Some(abort),
             );
             let _ = tx.send(FetchResult { key, nodes });
         });

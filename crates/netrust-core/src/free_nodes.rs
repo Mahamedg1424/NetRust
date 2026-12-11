@@ -18,10 +18,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use futures::StreamExt;
+use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::models::{Profile, Protocol, Security, Transport};
+use crate::models::{
+    Profile, Protocol, Security, Transport, normalize_vless_flow, normalize_xhttp_mode,
+};
 use crate::{http, parser, storage};
 
 /// Profile group used when a free node is saved or connected.
@@ -44,12 +48,14 @@ const OPENKEYS_MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 const V2NODES_DEADLINE: Duration = Duration::from_secs(10);
 const V2NODES_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const ALL_SOURCE_DEADLINE: Duration = Duration::from_secs(12);
-const CATALOG_DEADLINE: Duration = Duration::from_secs(75);
-const CATALOG_CONNECT_TIMEOUT: Duration = Duration::from_millis(2_500);
-const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
-const CATALOG_FETCH_WORKERS: usize = 36;
-const CATALOG_MAX_FEED_BYTES: usize = 524_288;
-const CATALOG_MAX_NODES_PER_SOURCE: usize = 250;
+const CATALOG_FETCH_BUDGET: Duration = Duration::from_millis(9_500);
+const CATALOG_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_200);
+const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_millis(2_200);
+const CATALOG_FETCH_CONCURRENCY: usize = 128;
+const CATALOG_MAX_FEED_BYTES: usize = 393_216;
+const CATALOG_MAX_NODES_PER_SOURCE: usize = 200;
+const CATALOG_POOL_IDLE_PER_HOST: usize = 64;
+const CATALOG_ABORT_POLL: Duration = Duration::from_millis(25);
 const CACHE_SCHEMA_VERSION: u32 = 2;
 const MAX_CATALOG_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const SOURCES_SCHEMA_VERSION: u32 = 4;
@@ -124,8 +130,8 @@ const BROWSER_LANGUAGE: &str = "en-US,en;q=0.9";
 /// One downloadable free node ready for the desktop or Android directory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FreeNode {
-    /// Stable opaque identifier derived from the protocol, endpoint, and
-    /// credential. Never contains the credential itself.
+    /// Stable opaque identifier derived from every technical profile field;
+    /// only the display name is excluded. Never contains the credential itself.
     pub id: String,
     /// Parsed profile. Its `id` is zero until the host saves it.
     pub profile: Profile,
@@ -165,6 +171,9 @@ pub struct FreeNodeCatalogCache {
     /// every enabled source.
     #[serde(default)]
     pub selected_sources: Vec<String>,
+    /// Last `ETag` seen for each feed URL, used for conditional refreshes.
+    #[serde(default)]
+    pub etags: HashMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -711,6 +720,7 @@ pub fn load_free_node_catalog_cache() -> Result<Option<FreeNodeCatalogCache>, St
         }
         node.source_ids.sort();
         node.source_ids.dedup();
+        node.id = node_id(&node.profile);
         if node.liveness_score == 0 {
             node.liveness_score = heuristic_liveness_score(
                 &node.profile,
@@ -741,6 +751,7 @@ fn save_free_node_catalog_cache(
     nodes: &[FreeNode],
     source_counts: &HashMap<String, usize>,
     selected_sources: &[String],
+    etags: &HashMap<String, String>,
 ) -> Result<(), String> {
     let fetched_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -753,6 +764,7 @@ fn save_free_node_catalog_cache(
             nodes: nodes.to_vec(),
             source_counts: source_counts.clone(),
             selected_sources: selected_sources.to_vec(),
+            etags: etags.clone(),
         },
     };
     storage::write_private_json_compact(&free_node_catalog_cache_path()?, &document)
@@ -981,6 +993,22 @@ pub fn fetch_free_node_catalog_selected_with_progress(
     selected_sources: Vec<String>,
     progress: Option<Sender<FreeNodeFetchProgress>>,
 ) -> Result<Vec<FreeNode>, String> {
+    fetch_free_node_catalog_selected_with_control(country_code, selected_sources, progress, None)
+}
+
+/// Catalog fetch with live progress and an optional cancellation flag.
+///
+/// The whole network phase is capped at 9.5 seconds so deduplication and the
+/// cache write fit inside the 10-second Refresh budget. Requests run on one
+/// shared HTTP/2 client with 128-way concurrency; each feed is capped at
+/// 384 KiB and 200 parsed nodes. A Stop click sets `abort`, which cancels the
+/// remaining queued and in-flight requests and returns the partial catalog.
+pub fn fetch_free_node_catalog_selected_with_control(
+    country_code: Option<String>,
+    selected_sources: Vec<String>,
+    progress: Option<Sender<FreeNodeFetchProgress>>,
+    abort: Option<Arc<AtomicBool>>,
+) -> Result<Vec<FreeNode>, String> {
     let requested = country_code
         .as_deref()
         .map(str::trim)
@@ -994,15 +1022,15 @@ pub fn fetch_free_node_catalog_selected_with_progress(
         .filter(|name| !name.is_empty())
         .collect();
     let sources = get_free_node_sources().unwrap_or_else(|_| default_free_node_sources());
-    let jobs: Vec<FeedJob> = sources
-        .into_iter()
+    let mut jobs: Vec<AsyncFeedJob> = sources
+        .iter()
         .filter(|source| source.enabled)
         .filter(|source| selected.is_empty() || selected.contains(&source.name))
         .filter(|source| !is_openkeys_source(source) && !is_v2nodes_source(source))
-        .map(|source| FeedJob {
-            source_name: source.name,
-            url: source.url,
-            forced: None,
+        .map(|source| AsyncFeedJob {
+            source_name: source.name.clone(),
+            url: source.url.clone(),
+            cached_nodes: None,
         })
         .collect();
     if jobs.is_empty() {
@@ -1013,25 +1041,76 @@ pub fn fetch_free_node_catalog_selected_with_progress(
         });
     }
 
-    let user_agent = format!("NetRust/{}", env!("CARGO_PKG_VERSION"));
+    let cached = load_free_node_catalog_cache().unwrap_or(None);
+    let cached_by_url = cached_nodes_by_url(&sources, cached.as_ref());
+    let mut etags = cached
+        .as_ref()
+        .map(|cache| cache.etags.clone())
+        .unwrap_or_default();
+    for job in &mut jobs {
+        if let Some(nodes) = cached_by_url.get(&job.url)
+            && !nodes.is_empty()
+        {
+            job.cached_nodes = Some(nodes.clone());
+        }
+    }
+    jobs.sort_by(|left, right| {
+        feed_priority(&left.source_name, &left.url)
+            .cmp(&feed_priority(&right.source_name, &right.url))
+            .then_with(|| left.url.cmp(&right.url))
+    });
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("could not start the feed runtime: {error}"))?;
+    let client = runtime.block_on(async {
+        reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(CATALOG_POOL_IDLE_PER_HOST)
+            .tcp_nodelay(true)
+            .connect_timeout(CATALOG_CONNECT_TIMEOUT)
+            .timeout(CATALOG_REQUEST_TIMEOUT)
+            .user_agent(format!("NetRust/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|error| format!("could not build the feed HTTP client: {error}"))
+    })?;
+
+    let shared = Arc::new(Mutex::new(Vec::<AsyncFeedOutcome>::new()));
+    let request_etags = etags.clone();
+    runtime.block_on(async {
+        let network = async {
+            tokio::select! {
+                _ = run_catalog_fetch(client, jobs, request_etags, Arc::clone(&shared), progress) => {}
+                _ = wait_for_abort(abort) => {}
+            }
+        };
+        let _ = tokio::time::timeout(CATALOG_FETCH_BUDGET, network).await;
+    });
+
+    let outcomes = std::mem::take(&mut *shared.lock().unwrap_or_else(|error| error.into_inner()));
     let mut nodes = Vec::new();
     let mut errors = Vec::new();
-    collect_jobs_until_with(
-        jobs,
-        &user_agent,
-        FeedFetchOptions {
-            connect_timeout: CATALOG_CONNECT_TIMEOUT,
-            request_timeout: CATALOG_REQUEST_TIMEOUT,
-            workers: CATALOG_FETCH_WORKERS,
-            max_bytes: CATALOG_MAX_FEED_BYTES,
-            max_nodes: CATALOG_MAX_NODES_PER_SOURCE,
-            truncate: true,
-        },
-        Instant::now() + CATALOG_DEADLINE,
-        &mut nodes,
-        &mut errors,
-        progress.as_ref(),
-    );
+    for outcome in outcomes {
+        let AsyncFeedOutcome {
+            source_name,
+            url,
+            nodes: result,
+            etag,
+        } = outcome;
+        if let Some(etag) = etag {
+            etags.insert(url, etag);
+        }
+        match result {
+            Ok(mut parsed) => {
+                if parsed.is_empty() {
+                    errors.push(format!("{source_name} returned no usable nodes"));
+                }
+                nodes.append(&mut parsed);
+            }
+            Err(error) => errors.push(format!("{source_name}: {error}")),
+        }
+    }
 
     let mut nodes = deduplicate(nodes);
     if nodes.is_empty() {
@@ -1046,8 +1125,223 @@ pub fn fetch_free_node_catalog_selected_with_progress(
     let mut selected_list: Vec<String> = selected.iter().cloned().collect();
     selected_list.sort();
     cache_nodes(&nodes);
-    let _ = save_free_node_catalog_cache(&nodes, &counts, &selected_list);
+    let _ = save_free_node_catalog_cache(&nodes, &counts, &selected_list, &etags);
     Ok(filter_catalog_nodes(nodes, requested.as_deref()))
+}
+
+struct AsyncFeedJob {
+    source_name: String,
+    url: String,
+    cached_nodes: Option<Vec<FreeNode>>,
+}
+
+struct AsyncFeedOutcome {
+    source_name: String,
+    url: String,
+    nodes: Result<Vec<FreeNode>, String>,
+    etag: Option<String>,
+}
+
+async fn run_catalog_fetch(
+    client: reqwest::Client,
+    jobs: Vec<AsyncFeedJob>,
+    etags: HashMap<String, String>,
+    shared: Arc<Mutex<Vec<AsyncFeedOutcome>>>,
+    progress: Option<Sender<FreeNodeFetchProgress>>,
+) {
+    let total = jobs.len();
+    if let Some(progress) = &progress {
+        let _ = progress.send(FreeNodeFetchProgress {
+            completed: 0,
+            total,
+            unique_nodes: 0,
+        });
+    }
+    let mut stream = futures::stream::iter(jobs.into_iter().map(|job| {
+        let client = client.clone();
+        let etag = etags.get(&job.url).cloned();
+        fetch_catalog_feed(client, job, etag)
+    }))
+    .buffer_unordered(CATALOG_FETCH_CONCURRENCY);
+    let mut completed = 0usize;
+    let mut unique = HashSet::new();
+    while let Some(outcome) = stream.next().await {
+        completed += 1;
+        if let Ok(nodes) = &outcome.nodes {
+            for node in nodes {
+                unique.insert(identity_digest(&node.profile));
+            }
+        }
+        if let Some(progress) = &progress {
+            let _ = progress.send(FreeNodeFetchProgress {
+                completed,
+                total,
+                unique_nodes: unique.len(),
+            });
+        }
+        shared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(outcome);
+    }
+}
+
+async fn fetch_catalog_feed(
+    client: reqwest::Client,
+    job: AsyncFeedJob,
+    previous_etag: Option<String>,
+) -> AsyncFeedOutcome {
+    let AsyncFeedJob {
+        source_name,
+        url,
+        cached_nodes,
+    } = job;
+    let mut request = client
+        .get(&url)
+        .header(reqwest::header::ACCEPT, "text/plain,text/html,*/*");
+    if let (Some(etag), Some(_)) = (previous_etag.as_deref(), cached_nodes.as_ref()) {
+        request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+    }
+    let mut response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            return AsyncFeedOutcome {
+                source_name,
+                url,
+                nodes: Err(error.without_url().to_string()),
+                etag: None,
+            };
+        }
+    };
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_MODIFIED {
+        let nodes = cached_nodes.unwrap_or_default();
+        let result = if nodes.is_empty() {
+            Err(String::from("server returned 304 without cached nodes"))
+        } else {
+            Ok(nodes)
+        };
+        return AsyncFeedOutcome {
+            source_name,
+            url,
+            nodes: result,
+            etag: previous_etag,
+        };
+    }
+    if !status.is_success() {
+        return AsyncFeedOutcome {
+            source_name,
+            url,
+            nodes: Err(format!("feed server returned HTTP {status}")),
+            etag: None,
+        };
+    }
+    let etag = response
+        .headers()
+        .get(reqwest::header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+        .or(previous_etag);
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = CATALOG_MAX_FEED_BYTES.saturating_sub(body.len());
+                if chunk.len() > remaining {
+                    body.extend_from_slice(&chunk.as_ref()[..remaining]);
+                    break;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(error) => {
+                return AsyncFeedOutcome {
+                    source_name,
+                    url,
+                    nodes: Err(error.without_url().to_string()),
+                    etag,
+                };
+            }
+        }
+    }
+    let text = feed_body_text(&body);
+    let mut nodes = Vec::new();
+    parse_payload_limited(
+        &text,
+        &source_name,
+        None,
+        &mut nodes,
+        CATALOG_MAX_NODES_PER_SOURCE,
+    );
+    let result = if nodes.is_empty() {
+        Err(String::from("returned no usable nodes"))
+    } else {
+        Ok(nodes)
+    };
+    AsyncFeedOutcome {
+        source_name,
+        url,
+        nodes: result,
+        etag,
+    }
+}
+
+fn feed_body_text(bytes: &[u8]) -> String {
+    let truncated = bytes.len() >= CATALOG_MAX_FEED_BYTES;
+    let text = String::from_utf8_lossy(bytes);
+    if truncated && let Some(end) = text.rfind('\n') {
+        return text[..end].to_owned();
+    }
+    text.into_owned()
+}
+
+fn feed_priority(source_name: &str, url: &str) -> (u8, String) {
+    let custom = !is_curated_free_node_source_url(url);
+    let lower = source_name.to_ascii_lowercase();
+    let high_signal = is_verified_source(source_name) || lower.contains("reality");
+    let rank = if custom {
+        0
+    } else if high_signal {
+        1
+    } else {
+        2
+    };
+    (rank, lower)
+}
+
+fn cached_nodes_by_url(
+    sources: &[FreeNodeSource],
+    cache: Option<&FreeNodeCatalogCache>,
+) -> HashMap<String, Vec<FreeNode>> {
+    let Some(cache) = cache else {
+        return HashMap::new();
+    };
+    let by_name: HashMap<&str, &str> = sources
+        .iter()
+        .map(|source| (source.name.as_str(), source.url.as_str()))
+        .collect();
+    let mut by_url: HashMap<String, Vec<FreeNode>> = HashMap::new();
+    for node in &cache.nodes {
+        for source_id in source_ids_for(node) {
+            if let Some(url) = by_name.get(source_id.as_str()) {
+                by_url
+                    .entry((*url).to_owned())
+                    .or_default()
+                    .push(node.clone());
+            }
+        }
+    }
+    by_url
+}
+
+async fn wait_for_abort(abort: Option<Arc<AtomicBool>>) {
+    let Some(flag) = abort else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    while !flag.load(Ordering::Relaxed) {
+        tokio::time::sleep(CATALOG_ABORT_POLL).await;
+    }
 }
 
 fn filter_catalog_nodes(nodes: Vec<FreeNode>, country: Option<&str>) -> Vec<FreeNode> {
@@ -2228,6 +2522,13 @@ fn deduplicate(nodes: Vec<FreeNode>) -> Vec<FreeNode> {
     for node in nodes {
         let digest = identity_digest(&node.profile);
         if let Some(&index) = seen.get(&digest) {
+            if display_name_quality(&node.profile.name, &node.profile.address)
+                > display_name_quality(&out[index].profile.name, &out[index].profile.address)
+            {
+                out[index].profile.name = node.profile.name.clone();
+                out[index].country_code = node.country_code.clone();
+                out[index].country_name = node.country_name.clone();
+            }
             for source_id in source_ids_for(&node) {
                 source_sets[index].insert(source_id);
             }
@@ -2376,28 +2677,133 @@ fn is_bogon_ip(address: IpAddr) -> bool {
 
 fn identity_digest(profile: &Profile) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update(protocol_key(profile.protocol).as_bytes());
-    hasher.update([0]);
-    hasher.update(profile.address.as_bytes());
-    hasher.update([0]);
-    let mut port = profile.port;
-    let mut digits = [0u8; 5];
-    let mut offset = digits.len();
-    loop {
-        offset -= 1;
-        digits[offset] = b'0' + (port % 10) as u8;
-        port /= 10;
-        if port == 0 {
-            break;
-        }
-    }
-    hasher.update(&digits[offset..]);
-    hasher.update([0]);
-    hasher.update(profile.credential.as_bytes());
+    hash_identity_field(&mut hasher, protocol_key(profile.protocol));
+    hash_identity_field(
+        &mut hasher,
+        profile.address.trim().to_ascii_lowercase().as_str(),
+    );
+    hasher.update(profile.port.to_le_bytes());
+    hash_identity_field(&mut hasher, profile.credential.trim());
+    hash_identity_field(&mut hasher, profile.security.label());
+    hash_identity_field(&mut hasher, profile.transport.label());
+    hash_identity_field(
+        &mut hasher,
+        profile.host.trim().to_ascii_lowercase().as_str(),
+    );
+    hash_identity_field(&mut hasher, canonical_identity_path(&profile.path).as_str());
+    hash_identity_field(
+        &mut hasher,
+        profile.sni.trim().to_ascii_lowercase().as_str(),
+    );
+    hash_identity_field(
+        &mut hasher,
+        profile.fingerprint.trim().to_ascii_lowercase().as_str(),
+    );
+    hash_identity_field(&mut hasher, canonical_identity_alpn(&profile.alpn).as_str());
+    hash_identity_field(&mut hasher, normalize_vless_flow(&profile.flow).as_str());
+    hash_identity_field(&mut hasher, profile.reality_public_key.trim());
+    hash_identity_field(
+        &mut hasher,
+        profile
+            .reality_short_id
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+    );
+    hash_identity_field(
+        &mut hasher,
+        canonical_identity_path(&profile.reality_spider_x).as_str(),
+    );
+    hash_identity_field(&mut hasher, profile.custom_payload.trim());
+    hash_identity_field(
+        &mut hasher,
+        profile.grpc_mode.trim().to_ascii_lowercase().as_str(),
+    );
+    hash_identity_field(
+        &mut hasher,
+        profile.grpc_authority.trim().to_ascii_lowercase().as_str(),
+    );
+    hash_identity_field(
+        &mut hasher,
+        normalize_xhttp_mode(profile.xhttp_mode.as_deref().unwrap_or("")).as_str(),
+    );
+    hash_identity_field(
+        &mut hasher,
+        canonical_identity_json(profile.xhttp_extra.as_deref().unwrap_or("")).as_str(),
+    );
+    hash_identity_field(&mut hasher, profile.username.trim());
+    hash_identity_field(&mut hasher, profile.ssh_username.trim());
+    hash_identity_field(&mut hasher, profile.ssh_password.trim());
+    hash_identity_field(&mut hasher, profile.ssh_private_key_path.trim());
+    hash_identity_field(&mut hasher, profile.ssh_key_passphrase.trim());
+    hasher.update([u8::from(profile.allow_insecure)]);
+    hasher.update([u8::from(profile.mux_enabled)]);
+    hasher.update(profile.mux_concurrency.to_le_bytes());
     let digest = hasher.finalize();
     let mut bytes = [0u8; 32];
     bytes.copy_from_slice(&digest);
     bytes
+}
+
+fn hash_identity_field(hasher: &mut Sha256, value: &str) {
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
+fn canonical_identity_path(raw: &str) -> String {
+    let mut decoded = raw.trim().to_owned();
+    for _ in 0..2 {
+        let next = percent_decode_str(&decoded)
+            .decode_utf8_lossy()
+            .into_owned();
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+    let decoded = decoded.trim();
+    if decoded.is_empty() {
+        String::new()
+    } else if decoded.starts_with('/') {
+        decoded.to_owned()
+    } else {
+        format!("/{decoded}")
+    }
+}
+
+fn canonical_identity_alpn(raw: &str) -> String {
+    let mut values: Vec<String> = raw
+        .split(',')
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .collect();
+    values.sort();
+    values.dedup();
+    values.join(",")
+}
+
+fn canonical_identity_json(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    serde_json::from_str::<serde_json::Value>(raw)
+        .map(|value| value.to_string())
+        .unwrap_or_else(|_| raw.to_owned())
+}
+
+fn display_name_quality(name: &str, address: &str) -> usize {
+    let name = name.trim();
+    if name.is_empty() {
+        return 0;
+    }
+    if name.eq_ignore_ascii_case(address.trim()) {
+        return 1;
+    }
+    1 + name
+        .chars()
+        .filter(|character| character.is_alphanumeric())
+        .count()
 }
 
 fn identity_key(profile: &Profile) -> String {
@@ -2697,6 +3103,29 @@ mod tests {
         let counts = source_counts(&unique);
         assert_eq!(counts.get("feed-a"), Some(&1));
         assert_eq!(counts.get("feed-b"), Some(&1));
+    }
+
+    #[test]
+    fn exact_technical_identity_ignores_only_name_and_path_encoding() {
+        let mut nodes = Vec::new();
+        parse_payload(
+            r#"vless://id@example.com:443?security=tls&type=ws&path=%2Fvless&fp=chrome#A
+vless://id@example.com:443?security=tls&type=ws&path=/vless&fp=chrome#Much Cleaner Name
+vless://id@example.com:443?security=tls&type=ws&path=/vless#No fingerprint
+vless://id@1.2.3.4:443?security=tls&type=ws&path=/vless&fp=chrome#IP host"#,
+            "feed",
+            None,
+            &mut nodes,
+        );
+        let unique = deduplicate(nodes);
+        assert_eq!(unique.len(), 3);
+        let domain = unique
+            .iter()
+            .find(|node| {
+                node.profile.address == "example.com" && !node.profile.fingerprint.is_empty()
+            })
+            .expect("domain fingerprint row");
+        assert_eq!(domain.profile.name, "Much Cleaner Name");
     }
 
     #[test]

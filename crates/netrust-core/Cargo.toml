@@ -12,6 +12,7 @@ name = "netrust_core"
 [dependencies]
 async-trait = "0.1"
 base64 = { workspace = true }
+futures = { workspace = true }
 meow-common = "0.30"
 meow-proxy = { version = "0.30", default-features = false, features = [
     "vless",
@@ -30,6 +31,7 @@ meow-transport = { version = "0.30", default-features = false, features = [
     "xhttp",
 ] }
 percent-encoding = "2.3"
+reqwest = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = [
     "ring",
     "std",
