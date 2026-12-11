@@ -28,7 +28,7 @@ use tokio::time::timeout;
 
 use crate::core::dns_cache::{CacheRefresh, DnsCache};
 use crate::core::socket_config;
-use crate::core::xray_engine::{BoxedStream, ConnectError, EventSender, OutboundConnector, Target};
+use crate::core::xray_engine::{BoxedStream, EventSender, OutboundConnector, Target};
 use crate::models::{CompiledRoutingPolicy, LogLevel, RouteAction};
 
 /// UDP/TCP port every forwarded DNS message uses.

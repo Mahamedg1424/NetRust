@@ -2518,7 +2518,7 @@ fn deduplicate(nodes: Vec<FreeNode>) -> Vec<FreeNode> {
         .collect();
     let mut seen: HashMap<[u8; 32], usize> = HashMap::new();
     let mut source_sets: Vec<HashSet<String>> = Vec::new();
-    let mut out = Vec::with_capacity(nodes.len());
+    let mut out: Vec<FreeNode> = Vec::with_capacity(nodes.len());
     for node in nodes {
         let digest = identity_digest(&node.profile);
         if let Some(&index) = seen.get(&digest) {
