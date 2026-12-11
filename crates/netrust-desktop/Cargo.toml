@@ -11,7 +11,7 @@ name = "netrust"
 path = "src/main.rs"
 
 [dependencies]
-netrust-core = { path = "../netrust-core", version = "0.43.2" }
+netrust-core = { path = "../netrust-core", version = "0.43.3" }
 base64 = { workspace = true }
 serde_json = { workspace = true }
 # Matrix-only QR encoder for the profile export modal: the matrix is painted

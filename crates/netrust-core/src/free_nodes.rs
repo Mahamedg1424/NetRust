@@ -21,7 +21,7 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::models::{Profile, Protocol, Transport};
+use crate::models::{Profile, Protocol, Security, Transport};
 use crate::{http, parser, storage};
 
 /// Profile group used when a free node is saved or connected.
@@ -44,17 +44,17 @@ const OPENKEYS_MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 const V2NODES_DEADLINE: Duration = Duration::from_secs(10);
 const V2NODES_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const ALL_SOURCE_DEADLINE: Duration = Duration::from_secs(12);
-const CATALOG_DEADLINE: Duration = Duration::from_secs(2);
-const CATALOG_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-const CATALOG_FETCH_WORKERS: usize = 10;
-const CATALOG_MAX_FEED_BYTES: usize = 1_572_864;
-const CATALOG_MAX_NODES_PER_SOURCE: usize = 350;
+const CATALOG_DEADLINE: Duration = Duration::from_secs(75);
+const CATALOG_CONNECT_TIMEOUT: Duration = Duration::from_millis(2_500);
+const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+const CATALOG_FETCH_WORKERS: usize = 36;
+const CATALOG_MAX_FEED_BYTES: usize = 524_288;
+const CATALOG_MAX_NODES_PER_SOURCE: usize = 250;
 const CACHE_SCHEMA_VERSION: u32 = 2;
 const MAX_CATALOG_CACHE_BYTES: usize = 16 * 1024 * 1024;
-const SOURCES_SCHEMA_VERSION: u32 = 3;
+const SOURCES_SCHEMA_VERSION: u32 = 4;
 const MAX_FEED_BYTES: usize = 8 * 1024 * 1024;
-const MAX_SOURCES: usize = 64;
+const MAX_SOURCES: usize = 1_024;
 const MAX_SOURCE_NAME: usize = 80;
 const MAX_SOURCE_URL: usize = 2048;
 const PING_CONCURRENCY: usize = 48;
@@ -79,34 +79,42 @@ const RETIRED_SOURCE_URLS: &[&str] = &[
 
 /// Curated, high-yield raw URI subscription feeds. Names are generated from
 /// each GitHub owner/repo path so no hand-maintained label can drift from the
-/// URL.
-pub const CURATED_FREE_NODE_SOURCE_URLS: &[&str] = &[
-    "https://raw.githubusercontent.com/miladtahanian/V2RayCFGDumper/refs/heads/main/sub.txt",
-    "https://raw.githubusercontent.com/sakha1370/OpenRay/main/output/all_valid_proxies.txt",
-    "https://raw.githubusercontent.com/wuqb2i4f/xray-config-toolkit/main/output/base64/mix-uri",
-    "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/refs/heads/main/all_configs.txt",
-    "https://raw.githubusercontent.com/barry-far/V2ray-config/main/All_Configs_Sub.txt",
-    "https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/refs/heads/main/subscriptions/v2ray/all_sub.txt",
-    "https://raw.githubusercontent.com/Surfboardv2ray/TGParse/main/splitted/mixed",
-    "https://raw.githubusercontent.com/10ium/free-config/refs/heads/main/HighSpeed.txt",
-    "https://raw.githubusercontent.com/0xRadikal/Free-v2ray-Configs/main/verified/configs.txt",
-    "https://raw.githubusercontent.com/sinavm/SVM/main/docs/subscriptions/alive-stable",
-    "https://raw.githubusercontent.com/MahanKenway/Pusheen-V2Ray/main/subscriptions/reachable-fast.txt",
-    "https://raw.githubusercontent.com/noahclanman/free-xray-gcp/main/output/fast/configs.txt",
-    "https://raw.githubusercontent.com/10ium/V2Hub3/refs/heads/main/Split/Normal/reality",
-    "https://raw.githubusercontent.com/Mosifree/-FREE2CONFIG/refs/heads/main/Reality",
-    "https://raw.githubusercontent.com/10Dream/sub-mod/main/sub/split/reality.txt",
-    "https://raw.githubusercontent.com/noahclanman/free-xray-gcp/main/output/transports/reality.txt",
-    "https://raw.githubusercontent.com/noahclanman/free-xray-gcp/main/output/transports/tcp_reality.txt",
-    "https://raw.githubusercontent.com/sakha1370/OpenRay/main/output/kind/vless.txt",
-    "https://raw.githubusercontent.com/barry-far/V2ray-config/main/Splitted-By-Protocol/vless.txt",
-    "https://raw.githubusercontent.com/noahclanman/free-xray-gcp/main/output/transports/ws_tls.txt",
-    "https://raw.githubusercontent.com/10Dream/sub-mod/main/sub/split/tcp.txt",
-    "https://raw.githubusercontent.com/10Dream/sub-mod/main/sub/split/grpc.txt",
-    "https://raw.githubusercontent.com/barry-far/V2ray-config/main/Splitted-By-Protocol/vmess.txt",
-    "https://raw.githubusercontent.com/barry-far/V2Ray-Config/main/Splitted-By-Protocol/trojan.txt",
-    "https://raw.githubusercontent.com/barry-far/V2ray-config/main/Splitted-By-Protocol/ss.txt",
-];
+/// URL. The checked-in list is embedded so release builds never depend on an
+/// extra resource file at runtime.
+const CURATED_FREE_NODE_SOURCE_URLS_TEXT: &str = include_str!("free_nodes_feeds.txt");
+
+/// The complete curated URI feed catalog, deduplicated by canonical URL with
+/// fragments stripped. Kept as a function so the large list can be generated
+/// from the checked-in asset without a runtime resource lookup.
+pub fn curated_free_node_source_urls() -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut urls = Vec::new();
+    for line in CURATED_FREE_NODE_SOURCE_URLS_TEXT.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let canonical = canonical_source_url(line);
+        if !canonical.is_empty() && seen.insert(canonical) {
+            urls.push(line.to_owned());
+        }
+    }
+    urls
+}
+
+/// O(1) membership test for a URL that ships in the curated catalog. The set
+/// is built once per process because the UI asks on every frame whether a
+/// source is custom.
+pub fn is_curated_free_node_source_url(url: &str) -> bool {
+    static CURATED_URLS: OnceLock<HashSet<String>> = OnceLock::new();
+    let curated = CURATED_URLS.get_or_init(|| {
+        curated_free_node_source_urls()
+            .into_iter()
+            .map(|url| canonical_source_url(&url).to_ascii_lowercase())
+            .collect()
+    });
+    curated.contains(&canonical_source_url(url).to_ascii_lowercase())
+}
 
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const BROWSER_ACCEPT: &str =
@@ -127,6 +135,14 @@ pub struct FreeNode {
     pub country_name: String,
     /// Display name of the subscription feed or legacy source that supplied the node.
     pub source_name: String,
+    /// Stable primary source identifier. The curated catalog uses the unique
+    /// source display name so older selected-source files remain compatible.
+    #[serde(default)]
+    pub source_id: String,
+    /// Every independent source that supplied this exact profile. A duplicate
+    /// in a second feed appends its id here instead of being discarded.
+    #[serde(default)]
+    pub source_ids: Vec<String>,
     /// Heuristic 0..=100 probability that this node works, computed while the
     /// catalog is deduplicated. A zero value can also mean an older cache.
     #[serde(default)]
@@ -156,6 +172,17 @@ struct FreeNodeCacheDocument {
     schema_version: u32,
     #[serde(flatten)]
     cache: FreeNodeCatalogCache,
+}
+
+/// Live progress for a catalog refresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreeNodeFetchProgress {
+    /// Feeds that returned a payload or an error.
+    pub completed: usize,
+    /// Enabled (or explicitly selected) feeds in this run.
+    pub total: usize,
+    /// Unique protocol/endpoint/credential identities seen so far.
+    pub unique_nodes: usize,
 }
 
 /// Which built-in Free Nodes source(s) a fetch should read.
@@ -571,14 +598,15 @@ fn truncate_source_label(label: &str) -> String {
 
 /// The built-in curated feed list. Every entry is enabled by default.
 pub fn default_free_node_sources() -> Vec<FreeNodeSource> {
-    CURATED_FREE_NODE_SOURCE_URLS
-        .iter()
+    let sources = curated_free_node_source_urls()
+        .into_iter()
         .map(|url| FreeNodeSource {
-            name: free_node_source_label(url),
-            url: String::from(*url),
+            name: free_node_source_label(&url),
+            url,
             enabled: true,
         })
-        .collect()
+        .collect();
+    normalize_sources(sources).unwrap_or_default()
 }
 
 /// True for the built-in OpenKeys crawler source. It is enabled and disabled
@@ -601,6 +629,27 @@ fn migrate_legacy_sources(sources: Vec<FreeNodeSource>) -> Vec<FreeNodeSource> {
             continue;
         }
         merged.push(source);
+    }
+    merged
+}
+
+/// Expand a schema-3 list that shipped with the 25-feed catalog into the full
+/// curated catalog. Existing feeds keep their enabled/disabled choice; custom
+/// entries are appended unchanged and new curated feeds start enabled.
+fn expand_curated_sources(saved: Vec<FreeNodeSource>) -> Vec<FreeNodeSource> {
+    let mut merged = default_free_node_sources();
+    for source in saved {
+        if is_retired_source_url(&source.url) {
+            continue;
+        }
+        if let Some(existing) = merged
+            .iter_mut()
+            .find(|candidate| candidate.url.eq_ignore_ascii_case(&source.url))
+        {
+            existing.enabled = source.enabled;
+        } else {
+            merged.push(source);
+        }
     }
     merged
 }
@@ -646,6 +695,22 @@ pub fn load_free_node_catalog_cache() -> Result<Option<FreeNodeCatalogCache>, St
     }
     let mut cache = document.cache;
     for node in &mut cache.nodes {
+        let primary = if node.source_id.trim().is_empty() {
+            node.source_name.clone()
+        } else {
+            node.source_id.clone()
+        };
+        if node.source_id.trim().is_empty() {
+            node.source_id = primary.clone();
+        }
+        if node.source_ids.is_empty() {
+            node.source_ids.push(primary.clone());
+        }
+        if !node.source_ids.iter().any(|id| id == &primary) {
+            node.source_ids.push(primary);
+        }
+        node.source_ids.sort();
+        node.source_ids.dedup();
         if node.liveness_score == 0 {
             node.liveness_score = heuristic_liveness_score(
                 &node.profile,
@@ -696,7 +761,13 @@ fn save_free_node_catalog_cache(
 fn source_counts(nodes: &[FreeNode]) -> HashMap<String, usize> {
     let mut counts = HashMap::new();
     for node in nodes {
-        *counts.entry(node.source_name.clone()).or_default() += 1;
+        if node.source_ids.is_empty() {
+            *counts.entry(node.source_name.clone()).or_default() += 1;
+            continue;
+        }
+        for source_id in &node.source_ids {
+            *counts.entry(source_id.clone()).or_default() += 1;
+        }
     }
     counts
 }
@@ -731,10 +802,10 @@ pub fn get_free_node_sources() -> Result<Vec<FreeNodeSource>, String> {
             document.schema_version
         ));
     }
-    let sources = if document.schema_version < SOURCES_SCHEMA_VERSION {
-        migrate_legacy_sources(document.sources)
-    } else {
-        document.sources
+    let sources = match document.schema_version {
+        0..=2 => migrate_legacy_sources(document.sources),
+        3 => expand_curated_sources(document.sources),
+        _ => document.sources,
     };
     normalize_sources(sources)
 }
@@ -891,13 +962,24 @@ pub fn fetch_free_node_catalog(country_code: Option<String>) -> Result<Vec<FreeN
 /// complete result set locally, with exact per-source counts. V2Nodes and
 /// OpenKeys are deliberately excluded here: they remain reachable through
 /// [`fetch_free_nodes`] for Android and older hosts, but their crawler
-/// deadlines would compete with the 25 curated feeds. A non-empty
+/// deadlines would compete with the curated feed catalog. A non-empty
 /// `selected_sources` downloads only those display names. An optional country
 /// code filters the merged catalog without refetching the feeds. A successful
 /// fetch writes `free_nodes_cache.json` for the next zero-network open.
 pub fn fetch_free_node_catalog_selected(
     country_code: Option<String>,
     selected_sources: Vec<String>,
+) -> Result<Vec<FreeNode>, String> {
+    fetch_free_node_catalog_selected_with_progress(country_code, selected_sources, None)
+}
+
+/// Catalog fetch variant that streams `Fetching feeds X / Y` progress to a
+/// host worker. The final result and cache write are identical to
+/// [`fetch_free_node_catalog_selected`].
+pub fn fetch_free_node_catalog_selected_with_progress(
+    country_code: Option<String>,
+    selected_sources: Vec<String>,
+    progress: Option<Sender<FreeNodeFetchProgress>>,
 ) -> Result<Vec<FreeNode>, String> {
     let requested = country_code
         .as_deref()
@@ -948,6 +1030,7 @@ pub fn fetch_free_node_catalog_selected(
         Instant::now() + CATALOG_DEADLINE,
         &mut nodes,
         &mut errors,
+        progress.as_ref(),
     );
 
     let mut nodes = deduplicate(nodes);
@@ -1344,6 +1427,8 @@ fn fetch_openkeys_details_until(
                     country_code: country_code.to_owned(),
                     country_name: country_name.to_owned(),
                     source_name: String::from(OPENKEYS_NAME),
+                    source_id: String::from(OPENKEYS_NAME),
+                    source_ids: vec![String::from(OPENKEYS_NAME)],
                     liveness_score: 0,
                     latency_ms: None,
                 })));
@@ -1544,6 +1629,7 @@ fn collect_jobs_until(
         deadline,
         collected,
         errors,
+        None,
     );
 }
 
@@ -1554,11 +1640,21 @@ fn collect_jobs_until_with(
     deadline: Instant,
     collected: &mut Vec<FreeNode>,
     errors: &mut Vec<String>,
+    progress: Option<&Sender<FreeNodeFetchProgress>>,
 ) {
     if jobs.is_empty() {
         return;
     }
     let count = jobs.len();
+    if let Some(progress) = progress {
+        let _ = progress.send(FreeNodeFetchProgress {
+            completed: 0,
+            total: count,
+            unique_nodes: 0,
+        });
+    }
+    let mut completed = 0usize;
+    let mut unique = HashSet::new();
     let queue = Arc::new(Mutex::new(jobs.into_iter()));
     let (tx, rx) = std::sync::mpsc::channel();
     let workers = options.workers.min(count).max(1);
@@ -1611,18 +1707,16 @@ fn collect_jobs_until_with(
     }
     drop(tx);
 
-    let mut results = Vec::with_capacity(count);
     for _ in 0..count {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
-        match rx.recv_timeout(remaining) {
-            Ok(result) => results.push(result),
+        let result = match rx.recv_timeout(remaining) {
+            Ok(result) => result,
             Err(_) => break,
-        }
-    }
-    for result in results {
+        };
+        completed += 1;
         match result.payload {
             Ok(payload) => {
                 let mut parsed = Vec::new();
@@ -1643,9 +1737,19 @@ fn collect_jobs_until_with(
                 if parsed.is_empty() {
                     errors.push(format!("{} returned no usable nodes", result.source_name));
                 }
+                for node in &parsed {
+                    unique.insert(identity_digest(&node.profile));
+                }
                 collected.extend(parsed);
             }
             Err(error) => errors.push(format!("{}: {error}", result.source_name)),
+        }
+        if let Some(progress) = progress {
+            let _ = progress.send(FreeNodeFetchProgress {
+                completed,
+                total: count,
+                unique_nodes: unique.len(),
+            });
         }
     }
 }
@@ -1945,6 +2049,12 @@ fn extract_v2nodes_key(html: &str) -> Option<String> {
     None
 }
 
+fn canonical_source_url(url: &str) -> String {
+    let url = url.trim();
+    let url = url.split_once('#').map(|(base, _)| base).unwrap_or(url);
+    url.trim_end_matches('/').to_owned()
+}
+
 fn normalize_sources(sources: Vec<FreeNodeSource>) -> Result<Vec<FreeNodeSource>, String> {
     if sources.len() > MAX_SOURCES {
         return Err(format!(
@@ -1968,7 +2078,7 @@ fn normalize_sources(sources: Vec<FreeNodeSource>) -> Result<Vec<FreeNodeSource>
         if !url.starts_with("https://") {
             return Err(String::from("free-node source URLs must use HTTPS"));
         }
-        if !seen.insert(url.to_ascii_lowercase()) {
+        if !seen.insert(canonical_source_url(url)) {
             continue;
         }
         let base = if name.is_empty() {
@@ -2065,6 +2175,8 @@ fn parse_payload_limited(
             country_code,
             country_name,
             source_name: source_name.to_owned(),
+            source_id: source_name.to_owned(),
+            source_ids: vec![source_name.to_owned()],
             liveness_score: 0,
             latency_ms: None,
         });
@@ -2116,10 +2228,12 @@ fn deduplicate(nodes: Vec<FreeNode>) -> Vec<FreeNode> {
     for node in nodes {
         let digest = identity_digest(&node.profile);
         if let Some(&index) = seen.get(&digest) {
-            source_sets[index].insert(node.source_name);
+            for source_id in source_ids_for(&node) {
+                source_sets[index].insert(source_id);
+            }
         } else {
             seen.insert(digest, out.len());
-            source_sets.push(HashSet::from([node.source_name.clone()]));
+            source_sets.push(source_ids_for(&node).into_iter().collect());
             out.push(node);
         }
     }
@@ -2131,6 +2245,12 @@ fn deduplicate(nodes: Vec<FreeNode>) -> Vec<FreeNode> {
             .any(|source| !curated_sources.contains(source));
         node.liveness_score =
             heuristic_liveness_score(&node.profile, sources.len(), verified, custom);
+        node.source_ids = sources.iter().cloned().collect();
+        node.source_ids.sort();
+        node.source_ids.dedup();
+        if node.source_id.trim().is_empty() {
+            node.source_id = node.source_name.clone();
+        }
     }
     out.sort_by(|left, right| {
         left.country_name
@@ -2141,6 +2261,17 @@ fn deduplicate(nodes: Vec<FreeNode>) -> Vec<FreeNode> {
             .then_with(|| left.profile.name.cmp(&right.profile.name))
     });
     out
+}
+
+fn source_ids_for(node: &FreeNode) -> Vec<String> {
+    let mut ids: Vec<String> = node.source_ids.clone();
+    if !node.source_id.trim().is_empty() && !ids.iter().any(|id| id == &node.source_id) {
+        ids.push(node.source_id.clone());
+    }
+    if !node.source_name.trim().is_empty() && !ids.iter().any(|id| id == &node.source_name) {
+        ids.push(node.source_name.clone());
+    }
+    ids
 }
 
 fn is_verified_source(source: &str) -> bool {
@@ -2546,6 +2677,29 @@ mod tests {
     }
 
     #[test]
+    fn deduplicated_nodes_keep_every_contributing_source() {
+        let mut combined = Vec::new();
+        parse_payload(
+            "vless://id@example.com:443#Alpha",
+            "feed-a",
+            None,
+            &mut combined,
+        );
+        parse_payload(
+            "vless://id@example.com:443#Beta",
+            "feed-b",
+            None,
+            &mut combined,
+        );
+        let unique = deduplicate(combined);
+        assert_eq!(unique.len(), 1);
+        assert_eq!(unique[0].source_ids, vec!["feed-a", "feed-b"]);
+        let counts = source_counts(&unique);
+        assert_eq!(counts.get("feed-a"), Some(&1));
+        assert_eq!(counts.get("feed-b"), Some(&1));
+    }
+
+    #[test]
     fn strips_flag_emoji_and_separators_from_remarks() {
         assert_eq!(clean_remark("🇫🇷 Paris"), "Paris");
         assert_eq!(clean_remark("🇺🇸 | Los Angeles"), "Los Angeles");
@@ -2620,10 +2774,10 @@ mod tests {
     }
 
     #[test]
-    fn default_sources_are_the_twenty_five_curated_enabled_feeds() {
+    fn default_sources_are_the_curated_enabled_feeds() {
         let sources = default_free_node_sources();
-        assert_eq!(sources.len(), 25);
-        assert_eq!(sources.len(), CURATED_FREE_NODE_SOURCE_URLS.len());
+        assert!(sources.len() >= 555, "expected at least 555 feeds");
+        assert_eq!(sources.len(), curated_free_node_source_urls().len());
         assert!(sources.iter().all(|source| source.enabled));
         assert!(
             sources
@@ -2696,10 +2850,13 @@ mod tests {
             enabled: true,
         };
         let migrated = migrate_legacy_sources(vec![legacy, custom]);
-        assert_eq!(migrated.len(), 26);
+        assert_eq!(migrated.len(), default_free_node_sources().len() + 1);
         assert!(migrated.iter().any(|source| source.name == "custom"));
         assert!(!migrated.iter().any(is_openkeys_source));
-        assert_eq!(migrate_legacy_sources(Vec::new()).len(), 25);
+        assert_eq!(
+            migrate_legacy_sources(Vec::new()).len(),
+            default_free_node_sources().len()
+        );
     }
 
     #[test]
@@ -2715,8 +2872,27 @@ mod tests {
             enabled: false,
         };
         let migrated = migrate_legacy_sources(vec![retired, custom.clone()]);
-        assert_eq!(migrated.len(), 26);
+        assert_eq!(migrated.len(), default_free_node_sources().len() + 1);
         assert_eq!(migrated.last(), Some(&custom));
+    }
+
+    #[test]
+    fn expands_the_schema_three_catalog_and_keeps_custom_entries() {
+        let curated = default_free_node_sources();
+        let disabled = FreeNodeSource {
+            name: curated[0].name.clone(),
+            url: curated[0].url.clone(),
+            enabled: false,
+        };
+        let custom = FreeNodeSource {
+            name: String::from("custom"),
+            url: String::from("https://example.com/feed.txt"),
+            enabled: true,
+        };
+        let expanded = expand_curated_sources(vec![disabled, custom.clone()]);
+        assert_eq!(expanded.len(), curated.len() + 1);
+        assert!(!expanded[0].enabled);
+        assert_eq!(expanded.last(), Some(&custom));
     }
 
     #[test]

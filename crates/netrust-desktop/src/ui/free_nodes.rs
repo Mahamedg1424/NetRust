@@ -15,12 +15,12 @@ use eframe::egui::{
 };
 
 use crate::free_nodes::{
-    FREE_NODES_GROUP, FreeNode, FreeNodeCatalogCache, FreeNodeDetails, FreeNodePing,
-    FreeNodeSource, clear_free_node_cache, clear_free_node_catalog_cache,
-    default_free_node_sources, fetch_free_node_catalog_selected, free_node_countries,
+    FREE_NODES_GROUP, FreeNode, FreeNodeCatalogCache, FreeNodeDetails, FreeNodeFetchProgress,
+    FreeNodePing, FreeNodeSource, clear_free_node_cache, clear_free_node_catalog_cache,
+    default_free_node_sources, fetch_free_node_catalog_selected_with_progress, free_node_countries,
     free_node_country_catalog, free_node_id, free_node_source_label, get_free_node_sources,
-    load_free_node_catalog_cache, normalize_free_node_sources, ping_free_nodes_streaming,
-    ping_free_nodes_with_speed, save_free_node_sources,
+    is_curated_free_node_source_url, load_free_node_catalog_cache, normalize_free_node_sources,
+    ping_free_nodes_streaming, ping_free_nodes_with_speed, save_free_node_sources,
 };
 use crate::models::{
     AppState, ConnectionStatus, LogLevel, Protocol, Security, ToastKind, Transport,
@@ -33,9 +33,10 @@ use crate::ui::{
 };
 
 const NODE_ROW_HEIGHT: f32 = 88.0;
+const SOURCE_ROW_HEIGHT: f32 = 24.0;
 const NODE_CARD_HEIGHT: f32 = 78.0;
 const ALL_COUNTRIES: &str = "ALL";
-const MAX_FREE_NODE_SOURCES: usize = 64;
+const MAX_FREE_NODE_SOURCES: usize = 1_024;
 const AUTO_PROBE_LIMIT: usize = 48;
 
 struct FetchResult {
@@ -238,6 +239,8 @@ pub struct FreeNodesUi {
     data_revision: u64,
     filter_cache: FilterCache,
     fetch_rx: Option<Receiver<FetchResult>>,
+    fetch_progress_rx: Option<Receiver<FreeNodeFetchProgress>>,
+    fetch_progress: Option<FreeNodeFetchProgress>,
     pending_key: String,
     queued_key: Option<String>,
     ping_rx: Option<Receiver<FreeNodePing>>,
@@ -249,6 +252,7 @@ pub struct FreeNodesUi {
     ping_stopping: bool,
     connect_after_ping: bool,
     sources: Vec<FreeNodeSource>,
+    source_search: String,
     sources_loaded: bool,
     sources_open: bool,
     sources_draft: Vec<FreeNodeSource>,
@@ -293,6 +297,8 @@ impl Default for FreeNodesUi {
             data_revision: 0,
             filter_cache: FilterCache::default(),
             fetch_rx: None,
+            fetch_progress_rx: None,
+            fetch_progress: None,
             pending_key: String::new(),
             queued_key: None,
             ping_rx: None,
@@ -304,6 +310,7 @@ impl Default for FreeNodesUi {
             ping_stopping: false,
             connect_after_ping: false,
             sources: Vec::new(),
+            source_search: String::new(),
             sources_loaded: false,
             sources_open: false,
             sources_draft: Vec::new(),
@@ -508,52 +515,111 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                             }
                         });
                         ui.separator();
+                        let search_width = ui.available_width();
+                        ui.allocate_ui_with_layout(
+                            vec2(search_width, 32.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                search_input(ui, &mut this.source_search, "Search sources...");
+                            },
+                        );
+                        ui.add_space(4.0);
                         let sources = this.sources.clone();
-                        let counts: Vec<usize> = {
-                            let mut by_source: HashMap<&str, usize> = HashMap::new();
-                            for node in &this.nodes {
+                        let mut by_source: HashMap<&str, usize> = HashMap::new();
+                        for node in &this.nodes {
+                            if node.source_ids.is_empty() {
                                 *by_source.entry(node.source_name.as_str()).or_default() += 1;
+                            } else {
+                                for source_id in &node.source_ids {
+                                    *by_source.entry(source_id.as_str()).or_default() += 1;
+                                }
                             }
-                            sources
-                                .iter()
-                                .map(|source| {
-                                    by_source.get(source.name.as_str()).copied().unwrap_or(0)
-                                })
-                                .collect()
-                        };
+                        }
+                        let counts: Vec<usize> = sources
+                            .iter()
+                            .map(|source| by_source.get(source.name.as_str()).copied().unwrap_or(0))
+                            .collect();
+                        let custom_names: HashSet<String> =
+                            this.custom_source_names().into_iter().collect();
+                        let needle = this.source_search.trim().to_ascii_lowercase();
+                        let mut ordered: Vec<usize> = sources
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, source)| {
+                                needle.is_empty()
+                                    || source.name.to_ascii_lowercase().contains(&needle)
+                                    || source.url.to_ascii_lowercase().contains(&needle)
+                            })
+                            .map(|(index, _)| index)
+                            .collect();
+                        ordered.sort_by(|left, right| {
+                            let left_active = counts[*left] > 0;
+                            let right_active = counts[*right] > 0;
+                            let left_custom = custom_names.contains(&sources[*left].name);
+                            let right_custom = custom_names.contains(&sources[*right].name);
+                            right_custom
+                                .cmp(&left_custom)
+                                .then_with(|| right_active.cmp(&left_active))
+                                .then_with(|| counts[*right].cmp(&counts[*left]))
+                                .then_with(|| sources[*left].name.cmp(&sources[*right].name))
+                        });
                         let mut toggled = None;
                         if sources.is_empty() {
                             ui.label(RichText::new("Loading sources...").size(11.5).color(MUTED));
-                        }
-                        for (index, source) in sources.iter().enumerate() {
-                            let count = counts[index];
-                            let mut checked = if this.selected_sources.is_empty() {
-                                source.enabled
-                            } else {
-                                this.selected_sources.contains(&source.name)
-                            };
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add_enabled(
-                                        source.enabled,
-                                        egui::Checkbox::new(&mut checked, ""),
-                                    )
-                                    .changed()
-                                {
-                                    toggled = Some(source.name.clone());
-                                }
-                                let color = if source.enabled { TEXT } else { FAINT };
-                                let text = if source.enabled {
-                                    format!("{}  ({count})", source.name)
-                                } else {
-                                    format!("{}  (off)", source.name)
-                                };
-                                ui.add(
-                                    egui::Label::new(RichText::new(text).size(12.0).color(color))
-                                        .truncate(),
-                                )
-                                .on_hover_text(format!("{} — {}", source.name, source.url));
-                            });
+                        } else if ordered.is_empty() {
+                            ui.label(
+                                RichText::new("No sources match this search.")
+                                    .size(11.5)
+                                    .color(MUTED),
+                            );
+                        } else {
+                            ScrollArea::vertical()
+                                .id_salt("free_nodes_sources_list")
+                                .auto_shrink([false, false])
+                                .max_height(320.0)
+                                .show_rows(ui, SOURCE_ROW_HEIGHT, ordered.len(), |ui, range| {
+                                    for offset in range {
+                                        let index = ordered[offset];
+                                        let source = &sources[index];
+                                        let count = counts[index];
+                                        let mut checked = if this.selected_sources.is_empty() {
+                                            source.enabled
+                                        } else {
+                                            this.selected_sources.contains(&source.name)
+                                        };
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    source.enabled,
+                                                    egui::Checkbox::new(&mut checked, ""),
+                                                )
+                                                .changed()
+                                            {
+                                                toggled = Some(source.name.clone());
+                                            }
+                                            let color = if !source.enabled || count == 0 {
+                                                FAINT
+                                            } else {
+                                                TEXT
+                                            };
+                                            let text = if source.enabled {
+                                                format!("{}  ({count})", source.name)
+                                            } else {
+                                                format!("{}  (off)", source.name)
+                                            };
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(text).size(12.0).color(color),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(format!(
+                                                "{} — {}",
+                                                source.name, source.url
+                                            ));
+                                        });
+                                    }
+                                });
                         }
                         if let Some(name) = toggled {
                             this.toggle_source(&name);
@@ -717,9 +783,14 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
         ui.horizontal(|ui| {
             ui.spinner();
             let message = if this.cache_loading {
-                "Loading cached nodes..."
+                String::from("Loading cached nodes...")
+            } else if let Some(progress) = &this.fetch_progress {
+                format!(
+                    "Fetching feeds {} / {} · {} unique nodes",
+                    progress.completed, progress.total, progress.unique_nodes
+                )
             } else {
-                "Fetching subscriptions..."
+                String::from("Fetching subscriptions...")
             };
             ui.label(RichText::new(message).size(12.0).color(MUTED));
         });
@@ -838,15 +909,10 @@ impl FreeNodesUi {
     }
 
     fn custom_source_names(&self) -> Vec<String> {
-        let curated = default_free_node_sources();
         self.sources
             .iter()
             .filter(|source| source.enabled)
-            .filter(|source| {
-                !curated
-                    .iter()
-                    .any(|built_in| built_in.url.eq_ignore_ascii_case(&source.url))
-            })
+            .filter(|source| !is_curated_free_node_source_url(&source.url))
             .map(|source| source.name.clone())
             .collect()
     }
@@ -859,9 +925,7 @@ impl FreeNodesUi {
         else {
             return false;
         };
-        !default_free_node_sources()
-            .iter()
-            .any(|built_in| built_in.url.eq_ignore_ascii_case(&source.url))
+        !is_curated_free_node_source_url(&source.url)
     }
 
     fn source_summary(&self) -> String {
@@ -942,10 +1006,24 @@ impl FreeNodesUi {
                 }
             }
         }
+        if let Some(rx) = self.fetch_progress_rx.take() {
+            loop {
+                match rx.try_recv() {
+                    Ok(progress) => self.fetch_progress = Some(progress),
+                    Err(TryRecvError::Empty) => {
+                        self.fetch_progress_rx = Some(rx);
+                        break;
+                    }
+                    Err(TryRecvError::Disconnected) => break,
+                }
+            }
+        }
         if let Some(rx) = self.fetch_rx.take() {
             match rx.try_recv() {
                 Ok(result) => {
                     self.loading = false;
+                    self.fetch_progress = None;
+                    self.fetch_progress_rx = None;
                     let current_key = self.cache_key(&self.country.clone());
                     let mut fetched_ok = false;
                     if result.key == self.pending_key || result.key == current_key {
@@ -979,6 +1057,8 @@ impl FreeNodesUi {
                 Err(TryRecvError::Empty) => self.fetch_rx = Some(rx),
                 Err(TryRecvError::Disconnected) => {
                     self.loading = false;
+                    self.fetch_progress = None;
+                    self.fetch_progress_rx = None;
                     if let Some(next) = self.queued_key.take() {
                         self.start_fetch(ctx, next);
                     }
@@ -1061,13 +1141,20 @@ impl FreeNodesUi {
         let selected_sources: Vec<String> = self.selected_sources.iter().cloned().collect();
         self.loading = true;
         self.error = None;
+        self.fetch_progress = None;
         self.pending_key = key.clone();
         let (tx, rx) = mpsc::channel();
+        let (progress_tx, progress_rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let nodes = fetch_free_node_catalog_selected(None, selected_sources);
+            let nodes = fetch_free_node_catalog_selected_with_progress(
+                None,
+                selected_sources,
+                Some(progress_tx),
+            );
             let _ = tx.send(FetchResult { key, nodes });
         });
         self.fetch_rx = Some(rx);
+        self.fetch_progress_rx = Some(progress_rx);
         ctx.request_repaint();
     }
 
@@ -1215,7 +1302,11 @@ impl FreeNodesUi {
     fn matches_active_filters(&self, node: &FreeNode, needle: &str) -> bool {
         (!self.hide_dead || !self.dead_ids.contains(&node.id))
             && (self.selected_sources.is_empty()
-                || self.selected_sources.contains(&node.source_name))
+                || self.selected_sources.contains(&node.source_name)
+                || node
+                    .source_ids
+                    .iter()
+                    .any(|source_id| self.selected_sources.contains(source_id)))
             && self.protocol.matches(node.profile.protocol)
             && self.security.matches(&node.profile)
             && self.transport.matches(&node.profile)
@@ -1498,7 +1589,7 @@ pub fn show_sources_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
             );
             ui.label(
                 RichText::new(
-                    "25 curated GitHub URI feeds are built in. Add one or more HTTPS feeds below; labels come from GitHub owner/repo paths unless you name a single URL. Disabled feeds are skipped on Refresh.",
+                    "The curated GitHub URI feed catalog is built in. Add one or more HTTPS feeds below; labels come from GitHub owner/repo paths unless you name a single URL. Disabled feeds are skipped on Refresh.",
                 )
                 .size(11.5)
                 .color(MUTED),
@@ -1510,11 +1601,15 @@ pub fn show_sources_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
                 .corner_radius(egui::CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("Built-in: 25 curated feeds · custom HTTPS feeds supported")
-                            .size(11.5)
-                            .color(CYAN),
-                    );
+                    let built_in = if this.sources.is_empty() {
+                        String::from("Loading curated feeds...")
+                    } else {
+                        format!(
+                            "{} sources · built-in catalog plus custom HTTPS feeds",
+                            this.sources.len()
+                        )
+                    };
+                    ui.label(RichText::new(built_in).size(11.5).color(CYAN));
                 });
             ui.add_space(8.0);
 
