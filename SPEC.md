@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that merges 25 curated subscription feeds plus legacy V2Nodes/OpenKeys sources and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, and a two-phase steady-state RTT test; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.40.2 release adds a lock-free native tunnel stop that signals the engine/TUN/event pump before any join, a 1.5-second Android JNI bound with a 2.5-second repository Disconnecting watchdog, and unconditional duplicate-stop state reset; the 0.41.0 release strips regional-indicator flags, pictographs, and broken leading bracket artifacts from node/profile display names, maps Cloudflare HTTP 520-526 origin failures to named diagnostics that fail free-node pings, persists a list of secondary-proxy launch apps in settings schema 8 (migrating the single `secondary_app_path`), and closes the remaining Android stop paths that could still block on a lock or join; the 0.41.1 release fixes right-edge horizontal clipping on Home and Free Nodes by bounding every selector and toolbar row to the available column width; the 0.41.2 release hard-clamps the Home dashboard to one shared page-width budget with explicit 31/26/43 column allocations and fixed-width ellipsized profile selectors; the 0.41.3 release aligns the Home control strip and LIVE TRAFFIC card to the exact same outer width with columns summing flush to the inner budget, fills the ENDPOINT column with a compact endpoint/gateway info block, and vertically centers the SESSION orb block; the 0.41.4 release removes a ~32 px right-edge overhang on the Home control strip caused by egui item spacing stacking on explicit column gaps; the 0.42.0 release adds bounded TCP keep-alive, a stale-while-revalidate DNS cache with a 25 ms primary/secondary resolver race, a 1380-byte TUN MTU with an MSS clamp, optional 256 KiB download sampling in Free Nodes and the Bulk Tester, and automatic loopback listener port fallback for WinNAT/address-in-use failures; the 0.43.1 release adds an instant disk snapshot for Free Nodes, bounds catalog fetches to 10 concurrent 5-second requests with 1.5 MiB bodies and 350 nodes per source, memoizes filtered/sorted rows behind a filter fingerprint, and refetches only selected sources; the 0.43.0 release replaces the desktop source list with 25 curated GitHub URI feeds, adds a multi-select source filter with quick actions and per-source counts, and adds a separate Reality-only selector plus compound Reality/TLS transport filters with a distinct REALITY badge; the 0.40.1 release added a full task/socket and memory lifecycle audit, Android session uptime on Home and Server Details, and a notification speed/teardown path that shares the service StateFlow; the 0.40.0-era selector and Secondary Proxy Outbound work adds the V2Nodes/OpenKeys/All Sources selector with per-source caches and hard deadlines, and the independent Secondary Proxy Outbound listener with a parallel-exit TUN bypass and app launcher; the 0.39.0 release adds the enabled OpenKeys multi-page crawler with source badges and toggles on both hosts and accepts non-standard VLESS ids; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that merges 25 curated subscription feeds plus legacy V2Nodes/OpenKeys sources and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, a two-phase steady-state RTT test for Profiles/Bulk, and a 2.5-second fail-fast Free Nodes Alive Check; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.40.2 release adds a lock-free native tunnel stop that signals the engine/TUN/event pump before any join, a 1.5-second Android JNI bound with a 2.5-second repository Disconnecting watchdog, and unconditional duplicate-stop state reset; the 0.41.0 release strips regional-indicator flags, pictographs, and broken leading bracket artifacts from node/profile display names, maps Cloudflare HTTP 520-526 origin failures to named diagnostics that fail free-node pings, persists a list of secondary-proxy launch apps in settings schema 8 (migrating the single `secondary_app_path`), and closes the remaining Android stop paths that could still block on a lock or join; the 0.41.1 release fixes right-edge horizontal clipping on Home and Free Nodes by bounding every selector and toolbar row to the available column width; the 0.41.2 release hard-clamps the Home dashboard to one shared page-width budget with explicit 31/26/43 column allocations and fixed-width ellipsized profile selectors; the 0.41.3 release aligns the Home control strip and LIVE TRAFFIC card to the exact same outer width with columns summing flush to the inner budget, fills the ENDPOINT column with a compact endpoint/gateway info block, and vertically centers the SESSION orb block; the 0.41.4 release removes a ~32 px right-edge overhang on the Home control strip caused by egui item spacing stacking on explicit column gaps; the 0.42.0 release adds bounded TCP keep-alive, a stale-while-revalidate DNS cache with a 25 ms primary/secondary resolver race, a 1380-byte TUN MTU with an MSS clamp, optional 256 KiB download sampling in Free Nodes and the Bulk Tester, and automatic loopback listener port fallback for WinNAT/address-in-use failures; the 0.43.2 release adds a 2.5-second two-stage fail-fast Alive Check with 48 concurrent streaming/cancellable probes, Recommended heuristic liveness ranking with Hide Dead and automatic top-48 probing, and availability-aware country pickers with disabled zero-count entries and automatic empty-country fallback; the 0.43.1 release adds an instant disk snapshot for Free Nodes, bounds catalog fetches to 10 concurrent 5-second requests with 1.5 MiB bodies and 350 nodes per source, memoizes filtered/sorted rows behind a filter fingerprint, and refetches only selected sources; the 0.43.0 release replaces the desktop source list with 25 curated GitHub URI feeds, adds a multi-select source filter with quick actions and per-source counts, and adds a separate Reality-only selector plus compound Reality/TLS transport filters with a distinct REALITY badge; the 0.40.1 release added a full task/socket and memory lifecycle audit, Android session uptime on Home and Server Details, and a notification speed/teardown path that shares the service StateFlow; the 0.40.0-era selector and Secondary Proxy Outbound work adds the V2Nodes/OpenKeys/All Sources selector with per-source caches and hard deadlines, and the independent Secondary Proxy Outbound listener with a parallel-exit TUN bypass and app launcher; the 0.39.0 release adds the enabled OpenKeys multi-page crawler with source badges and toggles on both hosts and accepts non-standard VLESS ids; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers. |
 | Spec version | 0.29 |
-| Application version | 0.43.1 |
+| Application version | 0.43.2 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -549,7 +549,7 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `v` + `BuildConfig.VERSION_NAME`, the `@net_rust` Telegram link (opened through
   an `ACTION_VIEW` intent), and the APK actions. Directly below **Check for Updates**, a
   successful check paints a green banner (`#163828` background, `#4ADE80` border/text)
-  reading `You are on the latest version (v0.43.1)`, or an amber banner (`#3A2E12`,
+  reading `You are on the latest version (v0.43.2)`, or an amber banner (`#3A2E12`,
   `#FACC15`) reading `Update available: v<new_version> — Please update to the latest
   release` with the changelog and **Update Now**; a failed check paints a red/amber error card
   with the reason. The card never renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
@@ -626,8 +626,8 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.43.1` (Android `versionCode = 4301`,
-`versionName = "0.43.1"`, with `buildConfig = true`) and expose only the project name
+Both applications report version `0.43.2` (Android `versionCode = 4302`,
+`versionName = "0.43.2"`, with `buildConfig = true`) and expose only the project name
 `NetRust`, that version, and the official Telegram channel
 `https://t.me/net_rust`. No repository URL is rendered in the desktop or
 Android UI, update dialog, error text, or user-visible log. The channel
@@ -780,8 +780,8 @@ deltas, and sanitized log lines.
 
 Persisted JSON has a `schema_version` and is stored as four files in the platform config
 directory: `free_node_sources.json` (schema 3: the 25 curated feeds plus custom entries),
-`free_nodes_cache.json` (schema 1: last deduplicated catalog, per-source counts, selected-source
-set, and Unix fetch timestamp), `profiles.json` (profiles with their credentials; schema 2 adds
+`free_nodes_cache.json` (schema 2: last deduplicated catalog with liveness scores, per-source
+counts, selected-source set, and Unix fetch timestamp), `profiles.json` (profiles with their credentials; schema 2 adds
 persisted credentials and schema 1 still loads with empty credentials) and `settings.json` (schema 8,
 holding `save_sudo_password`, the optional plaintext sudo password,
 `auto_set_system_proxy`, `local_socks_port`, `allow_lan`, `lan_port`, optional
@@ -1148,17 +1148,17 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
-  7. **About & Updates:** the project name `NetRust`, `Version v0.43.1` from
+  7. **About & Updates:** the project name `NetRust`, `Version v0.43.2` from
      `env!("CARGO_PKG_VERSION")`, the Telegram link `https://t.me/net_rust`, update status, release
      notes, download progress, and `Check for Updates` / `Update Now` /
      `Restart & Install` actions. A successful check paints a green
-     `You are on the latest version (v0.43.1)` banner; a newer release paints an amber
+     `You are on the latest version (v0.43.2)` banner; a newer release paints an amber
      `Update available: v<version> — Please update to the latest release` banner with the
      changelog and `Update Now`; a failed check paints a red error card with the reason.
      No GitHub or repository URL is rendered anywhere in this card.
 - The sidebar lists eight pages in this order: Home, Profiles, Free Nodes, Routing, Tools, Logs, Settings,
   Info. **Info** sits directly below Settings with the info glyph and renders the project name
-  `NetRust`, `v0.43.1` from `env!("CARGO_PKG_VERSION")`, the
+  `NetRust`, `v0.43.2` from `env!("CARGO_PKG_VERSION")`, the
   `https://t.me/net_rust` Telegram link, and the same green/yellow/red update banners and
   `Check for Updates` / `Update Now` / `Restart & Install` controls as the Settings card.
   No GitHub or repository URL appears on this page or anywhere in the UI.
@@ -1215,15 +1215,16 @@ of trapping the UI.
 The Free Nodes page sits directly below Profiles in the rail. Its top bar holds a country
 selector (vector flag, English name, current node count), a multi-select source popup
 (**All Sources** by default; empty selection means every enabled source), **Refresh**,
-**Ping Visible**, **Connect Fastest**, and **Sources**. The source popup provides the quick
+**Ping**, **Connect Fastest**, **Hide Dead**, and **Sources**. The source popup provides the quick
 actions **All Sources**, **Custom Only**, and **Clear**, lists every built-in and custom source
 with its current node count, and truncates long labels. Its summary renders `All Sources`,
 `Custom (3)`, or `N Sources selected`. The filter bar holds protocol pills
 (All/VLESS/VMess/Trojan/Shadowsocks), a separate security selector
 (All Security/Reality only), a compound transport selector
 (All Transports, Reality + TCP, Reality + gRPC, TLS + TCP, TLS + WS, TLS + gRPC, TLS + XHTTP,
-TCP (Plain), WS (Plain), Other), a sort selector (Fastest Ping/Protocol/Country/Default), and a
-search field over the name, host, port, and country. Both toolbar rows use
+TCP (Plain), WS (Plain), Other), a sort selector
+(Recommended/Lowest Ping/Fastest Speed/Protocol/Country), and a search field over the name,
+host, port, and country. Both toolbar rows use
 `horizontal_wrapped` inside the card width, so at the minimum 1000x700 window controls wrap
 instead of widening the central panel.
 
@@ -1234,16 +1235,27 @@ feed (or only the selected source names) from `free_node_sources.json` with 10 c
 workers, a 3-second connect timeout, a 5-second read timeout, a 2-second batch deadline, a
 1.5 MiB body cap cut at the last complete newline, and at most 350 parsed nodes per source.
 Rows keep the source display name, deduplicate with compact protocol/endpoint/credential
-digests, and write the deduplicated catalog, per-source counts, selected-source set, and Unix
-fetch timestamp back to `free_nodes_cache.json` atomically. **Refresh** clears the UI and engine
+digests, and write the deduplicated catalog, per-source counts, selected-source set, heuristic
+liveness scores, and Unix fetch timestamp back to `free_nodes_cache.json` atomically. **Refresh** clears the UI and engine
 caches and re-fetches all enabled feeds when the selection is empty, or only the selected
 sources otherwise. Country selection, source set, protocol, security, transport, search, and
 sort are applied through one memoized `Vec<usize>` plus a country-count map keyed by a filter
-fingerprint (nodes/data revision, search, filters, country, selected sources, and sort); the
-list renders through `ScrollArea::show_rows`, so only visible cards are laid out.
+fingerprint (nodes/data revision, search, filters, country, selected sources, hide-dead, and
+sort); the list renders through `ScrollArea::show_rows`, so only visible cards are laid out.
 `free_node_countries()` returns the live V2Nodes country set unioned with every country
-represented in the node cache; the page adds `All Countries`. The core node cache is bounded at
-20,000 rows.
+represented in the node cache, and `free_node_country_catalog()` provides the full ISO set
+supported by inference; the page adds `All Countries`. The country popover computes counts
+with every filter except country, sorts non-zero countries by count descending, and
+renders zero-count countries below a divider as dimmed, disabled rows. Changing any filter or
+source set that drops the selected country to zero resets the page to `All Countries`. The core
+node cache is bounded at 20,000 rows.
+
+An Alive Check probes up to 48 nodes concurrently through 48 tokio tasks behind a
+`Semaphore::new(48)`, streams each Alive/Dead result into the live `Tested X / Y · Z Alive`
+row, and offers **Stop** backed by an `AtomicBool` cancel flag. A fresh successful catalog
+fetch automatically checks the top 48 heuristic scores; cache-only opens never start network
+work. Confirmed Dead nodes render `Dead`, sink below untested/alive rows, and are removed by
+**Hide Dead**. The normal path never downloads the optional 256 KiB speed sample.
 
 `fetch_free_nodes(country, source_filter)` remains the Android/legacy selector API and accepts
 `v2nodes`, `openkeys`, or `all` (empty defaults to V2Nodes). V2Nodes uses a strict 10-second
@@ -1969,9 +1981,9 @@ package installer.
   display name, so the desktop multi-select can filter locally and show exact per-source counts.
   V2Nodes and OpenKeys entries are excluded from this path.
 - **Disk snapshot.** `load_free_node_catalog_cache()` reads `free_nodes_cache.json` from the
-  platform config directory without any network wait; the desktop paints it on open. The cache
-  document contains a schema version, Unix fetch timestamp, deduplicated nodes, post-dedup
-  per-source counts, and the selected-source set. The catalog fetch path writes it atomically
+  platform config directory without any network wait; the desktop paints it on open. The schema
+  2 document contains a schema version, Unix fetch timestamp, deduplicated nodes (including
+  their liveness score), post-dedup per-source counts, and the selected-source set. The catalog fetch path writes it atomically
   after a successful fetch (best effort; a cache write failure never fails the fetch), and
   `clear_free_node_catalog_cache()` removes it when sources are saved. Cache files over 16 MiB,
   malformed JSON, and newer schemas fail open to a network fetch. Loading a snapshot also
@@ -2050,20 +2062,35 @@ package installer.
   exposes the 16-hex identity for prepopulating saved state. The FFI mirrors
   both as `FreeNodeDetailsInfo`, `free_node_details(profile_json)`, and
   `free_node_id(profile_json)`.
-- **Benchmark.** `ping_free_nodes` resolves cached ids and runs the same
-  two-phase steady-state RTT probe used by Profiles and the Bulk Tester through
-  each node's actual proxy transport: an HTTP/1.1 `GET /generate_204` to
-  `www.gstatic.com:80`, with the transport handshake excluded and the second
-  request on the kept-alive stream timed. A node that accepts raw TCP but
-  resets or refuses the proxied stream is reported as `None` instead of a false
-  low ping. At most 25 worker threads run probes; unknown ids return `None`.
-  Shadowsocks resets/refusals carry a concise cipher/password-or-expired-node
-  diagnostic. An opt-in 256 KiB sample from `speed.cloudflare.com` adds a
-  KiB/s result after the latency probe; a failed sample never clears the
-  latency. The returned default order puts VLESS and Trojan before VMess/other
-  protocols and Shadowsocks last. Fetches and pings are blocking and must run
-  on a worker thread; the desktop page and the Android host call them from
-  dedicated threads/coroutines.
+- **Liveness score and ranking.** `deduplicate()` tracks the independent feed
+  names that supplied each protocol/address/port/credential digest and assigns a
+  0..=100 `liveness_score`: multi-feed consensus, verified fast-feed names
+  (`verified/configs.txt`, `reachable-fast.txt`, `alive-stable`,
+  `HighSpeed.txt`, `fast/configs.txt`, `all_valid_proxies.txt`), custom-source
+  participation, non-bogon endpoints, CDN ports (443, 8443, 2053, 2083, 2087,
+  2096), valid SNI, and complete VLESS Reality, VLESS TLS+WS, or Trojan TLS
+  configurations all contribute. `Recommended (Likely Working)` is the default
+  desktop sort: confirmed Alive nodes come first by lowest latency, unknown
+  nodes follow by score, and confirmed Dead nodes sink to the bottom. **Hide
+  Dead** removes failed nodes from the list and from country counts. After a
+  fresh catalog fetch the UI automatically probes the top 48 scores in the
+  background.
+- **Fail-fast benchmark.** `ping_free_nodes` resolves cached ids and uses a
+  two-stage liveness probe through each node's actual proxy transport. Stage
+  one opens the endpoint TCP socket with `TCP_NODELAY` and a 1.5-second connect
+  budget; stage two performs the proxy handshake plus a single HTTP/1.1
+  `GET /generate_204` to `www.gstatic.com:80` within the remaining 2.5-second
+  total, with no warm-up request. A node that accepts raw TCP but resets or
+  refuses the proxied stream is reported as Dead (`latency_ms = None`). The
+  desktop passes an `AtomicBool` cancel flag and consumes streamed results;
+  `ping_free_nodes_streaming` runs up to 48 tokio tasks behind
+  `Semaphore::new(48)`, sends each result immediately, and stops in-flight
+  futures on the UI **Stop** button. Unknown ids return `None`. Shadowsocks
+  resets/refusals carry a concise cipher/password-or-expired-node diagnostic.
+  An opt-in 256 KiB sample from `speed.cloudflare.com` runs after a successful
+  latency check and never clears the latency; normal Ping and auto-probes pass
+  `false`. Fetches and pings remain blocking for host workers; the desktop page
+  and the Android host call them from dedicated threads/coroutines.
 - **HTTP helper.** The internal `http` module reuses the Rustls/ring backend and
   system + webpki root store already linked for updates, follows at most six
   HTTPS redirects, decodes chunked bodies, enforces header/body limits, and
@@ -2286,7 +2313,7 @@ cargo test -p netrust-ffi
 
 The binary is `target/debug/netrust` or `target/release/netrust` (`netrust.exe` under the target
 triple directory on Windows). Windows release packaging copies
-`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.43.1-windows-x86_64/`
+`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.43.2-windows-x86_64/`
 next to `wintun.dll` and `SPEC.md`, then zips that directory.
 
 ### 11.3 CI gates

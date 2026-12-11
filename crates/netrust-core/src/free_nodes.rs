@@ -9,7 +9,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -47,14 +50,14 @@ const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CATALOG_FETCH_WORKERS: usize = 10;
 const CATALOG_MAX_FEED_BYTES: usize = 1_572_864;
 const CATALOG_MAX_NODES_PER_SOURCE: usize = 350;
-const CACHE_SCHEMA_VERSION: u32 = 1;
+const CACHE_SCHEMA_VERSION: u32 = 2;
 const MAX_CATALOG_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const SOURCES_SCHEMA_VERSION: u32 = 3;
 const MAX_FEED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SOURCES: usize = 64;
 const MAX_SOURCE_NAME: usize = 80;
 const MAX_SOURCE_URL: usize = 2048;
-const PING_WORKERS: usize = 25;
+const PING_CONCURRENCY: usize = 48;
 const FETCH_WORKERS: usize = 8;
 const NODE_CACHE_LIMIT: usize = 20_000;
 
@@ -124,6 +127,10 @@ pub struct FreeNode {
     pub country_name: String,
     /// Display name of the subscription feed or legacy source that supplied the node.
     pub source_name: String,
+    /// Heuristic 0..=100 probability that this node works, computed while the
+    /// catalog is deduplicated. A zero value can also mean an older cache.
+    #[serde(default)]
+    pub liveness_score: u8,
     /// Last locally measured TCP latency in milliseconds.
     pub latency_ms: Option<u32>,
 }
@@ -432,6 +439,27 @@ static NODE_CACHE: OnceLock<Mutex<HashMap<String, FreeNode>>> = OnceLock::new();
 static V2NODES_SOURCE_CACHE: OnceLock<Mutex<HashMap<String, Vec<FreeNode>>>> = OnceLock::new();
 static OPENKEYS_SOURCE_CACHE: OnceLock<Mutex<HashMap<String, Vec<FreeNode>>>> = OnceLock::new();
 
+/// Every ISO country supported by remark and hostname inference.
+///
+/// The desktop country popover unions this catalog with [`free_node_countries`]
+/// so a country with zero matching nodes still appears, dimmed and disabled,
+/// instead of disappearing from the selector.
+pub fn free_node_country_catalog() -> Vec<FreeNodeCountry> {
+    let mut countries: Vec<FreeNodeCountry> = COUNTRIES
+        .iter()
+        .map(|(code, name)| FreeNodeCountry {
+            code: (*code).to_owned(),
+            name: (*name).to_owned(),
+        })
+        .collect();
+    countries.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.code.cmp(&right.code))
+    });
+    countries
+}
+
 /// Countries currently listed by the V2Nodes homepage, unioned with countries
 /// that already supplied at least one cached node. The global bucket is added
 /// by the host UI, not here.
@@ -617,6 +645,16 @@ pub fn load_free_node_catalog_cache() -> Result<Option<FreeNodeCatalogCache>, St
         return Ok(None);
     }
     let mut cache = document.cache;
+    for node in &mut cache.nodes {
+        if node.liveness_score == 0 {
+            node.liveness_score = heuristic_liveness_score(
+                &node.profile,
+                1,
+                is_verified_source(&node.source_name),
+                false,
+            );
+        }
+    }
     if cache.source_counts.is_empty() {
         cache.source_counts = source_counts(&cache.nodes);
     }
@@ -1293,7 +1331,8 @@ fn fetch_openkeys_details_until(
                     )));
                     continue;
                 }
-                let (country_code, country_name) = infer_country(&link.title);
+                let (country_code, country_name) =
+                    infer_country_with_address(&link.title, &profile.address);
                 let mut profile = profile;
                 profile.name = clean_remark(&link.title);
                 if profile.name.trim().is_empty() {
@@ -1305,6 +1344,7 @@ fn fetch_openkeys_details_until(
                     country_code: country_code.to_owned(),
                     country_name: country_name.to_owned(),
                     source_name: String::from(OPENKEYS_NAME),
+                    liveness_score: 0,
                     latency_ms: None,
                 })));
             }
@@ -1626,96 +1666,150 @@ fn cached_country_nodes(code: &str, filter: FreeNodeSourceFilter) -> Vec<FreeNod
         .collect()
 }
 
-/// Measure end-to-end latency for the requested nodes from this host.
+/// Measure a node's liveness with the fast fail-fast path.
 ///
-/// Each probe sends an HTTP 204 request through the node's real proxy
-/// transport, so an expired node that accepts TCP but cannot forward traffic
-/// reports `None`. Work is bounded to 25 worker threads, with a 3.5-second
-/// handshake budget and a 2.5-second RTT budget per node. Unknown ids are
-/// returned with `None`.
+/// Stage one opens the endpoint TCP socket with `TCP_NODELAY` and a 1.5-second
+/// cap. Stage two performs one proxy handshake and one `generate_204` exchange
+/// inside the remaining 2.5-second budget. Dead hosts therefore fail fast
+/// instead of waiting through a TLS handshake and a two-sample RTT loop.
 pub fn ping_free_nodes(node_ids: Vec<String>) -> Vec<FreeNodePing> {
     ping_free_nodes_with_speed(node_ids, false)
 }
 
-/// Measure Free Nodes latency and, optionally, one small download sample.
+/// Measure Free Nodes liveness and, optionally, one opt-in download sample.
 ///
-/// The latency path uses the same warm-up + timed RTT as Profiles and the Bulk
-/// Tester; the speed sample is opt-in because it consumes extra mobile data.
+/// `measure_download` is the explicit Speed-test checkbox; normal Ping and
+/// Alive Check calls pass `false`, so they never transfer the 256 KiB sample.
 pub fn ping_free_nodes_with_speed(
     node_ids: Vec<String>,
     measure_download: bool,
 ) -> Vec<FreeNodePing> {
-    if node_ids.is_empty() {
-        return Vec::new();
+    let requested = node_ids.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    ping_free_nodes_streaming(
+        node_ids,
+        measure_download,
+        Arc::new(AtomicBool::new(false)),
+        tx,
+    );
+    let mut results = HashMap::new();
+    for ping in rx {
+        results.insert(ping.id.clone(), ping);
     }
-    let targets: Vec<(String, Profile)> = {
+    requested
+        .into_iter()
+        .map(|id| {
+            results.remove(&id).unwrap_or(FreeNodePing {
+                id,
+                latency_ms: None,
+                download_kbps: None,
+            })
+        })
+        .collect()
+}
+
+/// Run up to 48 fail-fast probes concurrently and stream each result as soon
+/// as it finishes.
+///
+/// The caller owns a cancellation flag; setting it makes parked and in-flight
+/// probe futures stop within one 25 ms watchdog tick. Unknown ids are reported
+/// immediately with `latency_ms = None`.
+pub fn ping_free_nodes_streaming(
+    node_ids: Vec<String>,
+    measure_download: bool,
+    cancel: Arc<AtomicBool>,
+    results: Sender<FreeNodePing>,
+) {
+    if node_ids.is_empty() {
+        return;
+    }
+    let mut targets: Vec<(String, Profile)> = Vec::new();
+    {
         let cache = node_cache()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        node_ids
-            .iter()
-            .filter_map(|id| cache.get(id).map(|node| (id.clone(), node.profile.clone())))
-            .collect()
-    };
-    let queue = Arc::new(Mutex::new(targets));
-    let results = Arc::new(Mutex::new(HashMap::new()));
-    let workers = PING_WORKERS.min({
-        let queue = queue.lock().unwrap_or_else(|error| error.into_inner());
-        queue.len()
-    });
-    let mut handles = Vec::with_capacity(workers);
-    for _ in 0..workers {
-        let queue = Arc::clone(&queue);
-        let results = Arc::clone(&results);
-        handles.push(std::thread::spawn(move || {
-            loop {
-                let next = {
-                    let mut queue = queue.lock().unwrap_or_else(|error| error.into_inner());
-                    queue.pop()
-                };
-                let Some((id, profile)) = next else {
-                    break;
-                };
-                let metrics = match crate::core::xray_engine::probe_proxy_profile_metrics(
-                    &profile,
-                    measure_download,
-                ) {
-                    Ok(metrics) => Some(metrics),
-                    Err(error) => {
-                        // Cloudflare origin failures (520-526) and Shadowsocks
-                        // rejections are worth a stderr diagnostic; every other
-                        // probe failure still counts as no latency.
-                        if error.starts_with("Shadowsocks") || error.contains("Cloudflare 52") {
-                            eprintln!("[FREE_NODES] node {id}: {error}");
-                        }
-                        None
-                    }
-                };
-                results
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .insert(
+        for id in node_ids {
+            match cache.get(&id) {
+                Some(node) => targets.push((id, node.profile.clone())),
+                None => {
+                    let _ = results.send(FreeNodePing {
                         id,
-                        metrics.map(|metrics| (metrics.latency_ms, metrics.download_kbps)),
-                    );
+                        latency_ms: None,
+                        download_kbps: None,
+                    });
+                }
             }
-        }));
+        }
     }
-    for handle in handles {
-        let _ = handle.join();
+    if targets.is_empty() {
+        return;
     }
-    let results = results.lock().unwrap_or_else(|error| error.into_inner());
-    node_ids
-        .into_iter()
-        .map(|id| {
-            let sample = results.get(&id).copied().flatten();
-            FreeNodePing {
-                latency_ms: sample.map(|(latency, _)| latency),
-                download_kbps: sample.and_then(|(_, speed)| speed),
-                id,
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(_) => {
+            for (id, _) in targets {
+                let _ = results.send(FreeNodePing {
+                    id,
+                    latency_ms: None,
+                    download_kbps: None,
+                });
             }
-        })
-        .collect()
+            return;
+        }
+    };
+
+    runtime.block_on(async move {
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(PING_CONCURRENCY));
+        let mut handles = Vec::with_capacity(targets.len());
+        for (id, profile) in targets {
+            let semaphore = Arc::clone(&semaphore);
+            let cancel = Arc::clone(&cancel);
+            let results = results.clone();
+            handles.push(tokio::spawn(async move {
+                let Ok(_permit) = semaphore.acquire_owned().await else {
+                    return;
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let outcome = tokio::select! {
+                    _ = wait_for_probe_cancel(Arc::clone(&cancel)) => None,
+                    outcome = crate::core::xray_engine::probe_proxy_profile_fail_fast(
+                        &profile,
+                        measure_download,
+                    ) => Some(outcome),
+                };
+                let Some(outcome) = outcome else {
+                    return;
+                };
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                let (latency_ms, download_kbps) = match outcome {
+                    Ok(metrics) => (Some(metrics.latency_ms), metrics.download_kbps),
+                    Err(_) => (None, None),
+                };
+                let _ = results.send(FreeNodePing {
+                    id,
+                    latency_ms,
+                    download_kbps,
+                });
+            }));
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+    });
+}
+
+async fn wait_for_probe_cancel(cancel: Arc<AtomicBool>) {
+    while !cancel.load(Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 }
 
 fn node_cache() -> &'static Mutex<HashMap<String, FreeNode>> {
@@ -1956,7 +2050,7 @@ fn parse_payload_limited(
         let (country_code, country_name) = match forced_country {
             Some((code, name)) => (code.to_owned(), name.to_owned()),
             None => {
-                let (code, name) = infer_country(&profile.name);
+                let (code, name) = infer_country_with_address(&profile.name, &profile.address);
                 (code.to_owned(), name.to_owned())
             }
         };
@@ -1971,6 +2065,7 @@ fn parse_payload_limited(
             country_code,
             country_name,
             source_name: source_name.to_owned(),
+            liveness_score: 0,
             latency_ms: None,
         });
     }
@@ -2011,12 +2106,31 @@ fn protocol_priority(protocol: Protocol) -> u8 {
 }
 
 fn deduplicate(nodes: Vec<FreeNode>) -> Vec<FreeNode> {
-    let mut seen: HashSet<[u8; 32]> = HashSet::new();
+    let curated_sources: HashSet<String> = default_free_node_sources()
+        .into_iter()
+        .map(|source| source.name)
+        .collect();
+    let mut seen: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut source_sets: Vec<HashSet<String>> = Vec::new();
     let mut out = Vec::with_capacity(nodes.len());
     for node in nodes {
-        if seen.insert(identity_digest(&node.profile)) {
+        let digest = identity_digest(&node.profile);
+        if let Some(&index) = seen.get(&digest) {
+            source_sets[index].insert(node.source_name);
+        } else {
+            seen.insert(digest, out.len());
+            source_sets.push(HashSet::from([node.source_name.clone()]));
             out.push(node);
         }
+    }
+    for (index, node) in out.iter_mut().enumerate() {
+        let sources = &source_sets[index];
+        let verified = sources.iter().any(|source| is_verified_source(source));
+        let custom = sources
+            .iter()
+            .any(|source| !curated_sources.contains(source));
+        node.liveness_score =
+            heuristic_liveness_score(&node.profile, sources.len(), verified, custom);
     }
     out.sort_by(|left, right| {
         left.country_name
@@ -2027,6 +2141,106 @@ fn deduplicate(nodes: Vec<FreeNode>) -> Vec<FreeNode> {
             .then_with(|| left.profile.name.cmp(&right.profile.name))
     });
     out
+}
+
+fn is_verified_source(source: &str) -> bool {
+    const QUALITY_FEED_HINTS: &[&str] = &[
+        "verified/configs.txt",
+        "reachable-fast.txt",
+        "alive-stable",
+        "highspeed.txt",
+        "fast/configs.txt",
+        "all_valid_proxies.txt",
+    ];
+    let source = source.to_ascii_lowercase();
+    QUALITY_FEED_HINTS.iter().any(|hint| source.contains(hint))
+}
+
+fn heuristic_liveness_score(
+    profile: &Profile,
+    consensus: usize,
+    verified_source: bool,
+    custom_source: bool,
+) -> u8 {
+    let mut score: i32 = 30;
+    if consensus >= 2 {
+        score += 18 + (consensus.min(5) as i32 - 2) * 3;
+    }
+    if verified_source {
+        score += 12;
+    }
+    if custom_source && !verified_source {
+        score += 6;
+    }
+    if !profile.credential.trim().is_empty() {
+        score += 4;
+    }
+    if endpoint_is_bogon(&profile.address) {
+        score -= 30;
+    } else {
+        score += 8;
+    }
+    if matches!(profile.port, 443 | 2053 | 2083 | 2087 | 2096 | 8443) {
+        score += 7;
+    }
+    if has_valid_sni(profile) {
+        score += 5;
+    }
+    score += match (profile.protocol, profile.security, profile.transport) {
+        (Protocol::Vless, Security::Reality, _)
+            if !profile.reality_public_key.trim().is_empty() && has_valid_sni(profile) =>
+        {
+            18
+        }
+        (Protocol::Vless, Security::Tls, Transport::Ws) if has_valid_sni(profile) => 15,
+        (Protocol::Trojan, Security::Tls, _) if has_valid_sni(profile) => 14,
+        _ => 0,
+    };
+    score.clamp(0, 100) as u8
+}
+
+fn has_valid_sni(profile: &Profile) -> bool {
+    let sni = profile.sni.trim();
+    !sni.is_empty() && sni.parse::<IpAddr>().is_err() && !endpoint_is_bogon(sni)
+}
+
+fn endpoint_is_bogon(address: &str) -> bool {
+    let address = address.trim();
+    let address = address
+        .strip_prefix('[')
+        .and_then(|rest| rest.split(']').next())
+        .unwrap_or(address);
+    address.parse::<IpAddr>().map(is_bogon_ip).unwrap_or(false)
+}
+
+fn is_bogon_ip(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            let octets = address.octets();
+            address.is_private()
+                || address.is_loopback()
+                || address.is_link_local()
+                || address.is_unspecified()
+                || address.is_multicast()
+                || octets == [255, 255, 255, 255]
+                || octets[0] == 0
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+                || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+                || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+        }
+        IpAddr::V6(address) => {
+            if let Some(mapped) = address.to_ipv4_mapped() {
+                return is_bogon_ip(IpAddr::V4(mapped));
+            }
+            let first = address.segments()[0];
+            address.is_loopback()
+                || address.is_unspecified()
+                || address.is_multicast()
+                || first & 0xfe00 == 0xfc00
+                || first & 0xffc0 == 0xfe80
+        }
+    }
 }
 
 fn identity_digest(profile: &Profile) -> [u8; 32] {
@@ -2128,6 +2342,106 @@ fn infer_country(name: &str) -> (&'static str, &'static str) {
     ("UN", "Global")
 }
 
+/// Prefer the remark's flag/name/tag, then fall back to hostname/TLD hints.
+fn infer_country_with_address(name: &str, address: &str) -> (&'static str, &'static str) {
+    let (code, country) = infer_country(name);
+    if code != "UN" {
+        return (code, country);
+    }
+    infer_country_from_host(address).unwrap_or(("UN", "Global"))
+}
+
+fn country_from_token(token: &str) -> Option<(&'static str, &'static str)> {
+    let token = token.trim().to_ascii_uppercase();
+    if token.is_empty() {
+        return None;
+    }
+    let code = ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == token.as_str())
+        .map(|(_, code)| *code)
+        .unwrap_or(token.as_str());
+    COUNTRIES
+        .iter()
+        .find(|(candidate, _)| *candidate == code)
+        .copied()
+}
+
+/// Endpoint hints are deliberately conservative: a last-label ccTLD or a
+/// country code directly embedded in a hostname label (`de-node`, `us1`). A
+/// bare two-letter label such as `in.example.com` is not enough because it is
+/// too often an English word rather than a country tag.
+fn infer_country_from_host(address: &str) -> Option<(&'static str, &'static str)> {
+    let mut host = address.trim();
+    if host.starts_with('[') {
+        host = host.strip_prefix('[')?.split(']').next()?;
+    } else if let Some((candidate, port)) = host.rsplit_once(':')
+        && !port.is_empty()
+        && port.chars().all(|character| character.is_ascii_digit())
+    {
+        host = candidate;
+    }
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let labels: Vec<&str> = host.split('.').filter(|label| !label.is_empty()).collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    let tld = labels.last().copied()?;
+    if !GENERIC_COUNTRY_TLDS.contains(&tld)
+        && let Some(country) = country_from_token(tld)
+    {
+        return Some(country);
+    }
+    let role_words = [
+        "cdn", "edge", "exit", "gateway", "host", "node", "proxy", "relay", "server", "vps",
+    ];
+    for label in labels.iter().take(labels.len() - 1) {
+        let parts: Vec<&str> = label
+            .split(['-', '_'])
+            .filter(|part| !part.is_empty())
+            .collect();
+        for (index, part) in parts.iter().enumerate() {
+            let part = *part;
+            let (code, explicit) = if part.len() == 2 && part.is_ascii() {
+                (part, false)
+            } else if part.len() > 2
+                && part.is_ascii()
+                && part[..2].chars().all(|c| c.is_ascii_alphabetic())
+                && part[2..].chars().all(|c| c.is_ascii_digit())
+            {
+                (&part[..2], true)
+            } else {
+                continue;
+            };
+            let adjacent_role = index
+                .checked_sub(1)
+                .and_then(|index| parts.get(index))
+                .is_some_and(|candidate| role_words.contains(candidate))
+                || parts
+                    .get(index + 1)
+                    .is_some_and(|candidate| role_words.contains(candidate));
+            if !explicit && !adjacent_role && AMBIGUOUS_HOST_CODES.contains(&code) {
+                continue;
+            }
+            if let Some(country) = country_from_token(code) {
+                return Some(country);
+            }
+        }
+    }
+    None
+}
+
+/// ccTLDs that are routinely used as generic brand domains and therefore make
+/// poor country evidence. The remark's explicit country name/flag still wins.
+const GENERIC_COUNTRY_TLDS: &[&str] = &["ai", "cc", "co", "fm", "io", "me", "tv", "ws"];
+const AMBIGUOUS_HOST_CODES: &[&str] = &[
+    "AM", "AT", "BE", "DO", "GD", "IN", "IS", "IT", "LA", "ME", "MS", "MY", "NO", "SH", "SO", "TO",
+    "VC",
+];
+
 fn flag_country_code(text: &str) -> Option<String> {
     let mut indicators = Vec::new();
     for character in text.chars() {
@@ -2183,6 +2497,38 @@ mod tests {
             ("GB", "United Kingdom")
         );
         assert_eq!(infer_country("random node"), ("UN", "Global"));
+    }
+
+    #[test]
+    fn infers_country_from_endpoint_hints_when_the_remark_is_unlabeled() {
+        assert_eq!(
+            infer_country_with_address("random node", "de.example.com"),
+            ("DE", "Germany")
+        );
+        assert_eq!(
+            infer_country_with_address("random node", "edge-us1.example.com"),
+            ("US", "United States")
+        );
+        assert_eq!(
+            infer_country_with_address("random node", "in.example.com"),
+            ("UN", "Global")
+        );
+        assert_eq!(
+            infer_country_with_address("🇫🇷 Paris", "de.example.com"),
+            ("FR", "France")
+        );
+    }
+
+    #[test]
+    fn heuristic_score_rewards_consensus_and_verified_quality() {
+        let profile = parser::parse_uri(
+            "vless://id@example.com:443?security=tls&type=ws&sni=example.com#Node",
+        )
+        .expect("valid profile");
+        let baseline = heuristic_liveness_score(&profile, 1, false, false);
+        let boosted = heuristic_liveness_score(&profile, 3, true, false);
+        assert!(boosted > baseline);
+        assert!(boosted <= 100);
     }
 
     #[test]

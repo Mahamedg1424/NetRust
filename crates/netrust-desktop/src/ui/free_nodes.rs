@@ -4,6 +4,8 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -15,9 +17,10 @@ use eframe::egui::{
 use crate::free_nodes::{
     FREE_NODES_GROUP, FreeNode, FreeNodeCatalogCache, FreeNodeDetails, FreeNodePing,
     FreeNodeSource, clear_free_node_cache, clear_free_node_catalog_cache,
-    default_free_node_sources, fetch_free_node_catalog_selected, free_node_countries, free_node_id,
-    free_node_source_label, get_free_node_sources, load_free_node_catalog_cache,
-    normalize_free_node_sources, ping_free_nodes_with_speed, save_free_node_sources,
+    default_free_node_sources, fetch_free_node_catalog_selected, free_node_countries,
+    free_node_country_catalog, free_node_id, free_node_source_label, get_free_node_sources,
+    load_free_node_catalog_cache, normalize_free_node_sources, ping_free_nodes_streaming,
+    ping_free_nodes_with_speed, save_free_node_sources,
 };
 use crate::models::{
     AppState, ConnectionStatus, LogLevel, Protocol, Security, ToastKind, Transport,
@@ -33,6 +36,7 @@ const NODE_ROW_HEIGHT: f32 = 88.0;
 const NODE_CARD_HEIGHT: f32 = 78.0;
 const ALL_COUNTRIES: &str = "ALL";
 const MAX_FREE_NODE_SOURCES: usize = 64;
+const AUTO_PROBE_LIMIT: usize = 48;
 
 struct FetchResult {
     key: String,
@@ -181,21 +185,21 @@ impl TransportFilter {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SortMode {
+    Recommended,
     FastestPing,
     FastestDownload,
     Protocol,
     Country,
-    Default,
 }
 
 impl SortMode {
     fn label(self) -> &'static str {
         match self {
-            Self::FastestPing => "Fastest Ping",
+            Self::Recommended => "Recommended",
+            Self::FastestPing => "Lowest Ping",
             Self::FastestDownload => "Fastest Speed",
             Self::Protocol => "Protocol",
             Self::Country => "Country",
-            Self::Default => "Default",
         }
     }
 }
@@ -222,6 +226,8 @@ pub struct FreeNodesUi {
     sort: SortMode,
     search: String,
     speed_test: bool,
+    hide_dead: bool,
+    dead_ids: HashSet<String>,
     loading: bool,
     cache_loading: bool,
     cache_checked: bool,
@@ -234,8 +240,13 @@ pub struct FreeNodesUi {
     fetch_rx: Option<Receiver<FetchResult>>,
     pending_key: String,
     queued_key: Option<String>,
-    ping_rx: Option<Receiver<Vec<FreeNodePing>>>,
+    ping_rx: Option<Receiver<FreeNodePing>>,
+    ping_cancel: Arc<AtomicBool>,
+    ping_total: usize,
+    ping_done: usize,
+    ping_alive: usize,
     ping_running: bool,
+    ping_stopping: bool,
     connect_after_ping: bool,
     sources: Vec<FreeNodeSource>,
     sources_loaded: bool,
@@ -267,9 +278,11 @@ impl Default for FreeNodesUi {
             protocol: ProtocolFilter::All,
             security: SecurityFilter::All,
             transport: TransportFilter::All,
-            sort: SortMode::Default,
+            sort: SortMode::Recommended,
             search: String::new(),
             speed_test: false,
+            hide_dead: false,
+            dead_ids: HashSet::new(),
             loading: false,
             cache_loading: false,
             cache_checked: false,
@@ -283,7 +296,12 @@ impl Default for FreeNodesUi {
             pending_key: String::new(),
             queued_key: None,
             ping_rx: None,
+            ping_cancel: Arc::new(AtomicBool::new(false)),
+            ping_total: 0,
+            ping_done: 0,
+            ping_alive: 0,
             ping_running: false,
+            ping_stopping: false,
             connect_after_ping: false,
             sources: Vec::new(),
             sources_loaded: false,
@@ -340,6 +358,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
             .map(free_node_id)
             .collect();
     }
+    this.ensure_filter_cache();
 
     page_heading_with_icon(
         ui,
@@ -383,26 +402,74 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                 }
                 ui.add_space(2.0);
                 ComboBox::from_id_salt("free_nodes_country")
-                    .width(190.0)
+                    .width(210.0)
+                    .height(360.0)
                     .selected_text(this.country_text())
                     .truncate()
                     .show_ui(ui, |ui| {
+                        let all_count = this
+                            .filter_cache
+                            .country_counts
+                            .get(ALL_COUNTRIES)
+                            .copied()
+                            .unwrap_or(0);
                         if ui
                             .selectable_label(
                                 this.country == ALL_COUNTRIES,
-                                format!("All Countries  ({})", this.nodes.len()),
+                                format!("All Countries  ({all_count})"),
                             )
                             .clicked()
                         {
                             country_change = Some(String::from(ALL_COUNTRIES));
                         }
-                        for country in free_node_countries() {
-                            let label = format!("{}  {}", country.code, country.name);
-                            if ui
-                                .selectable_label(this.country == country.code, label)
-                                .clicked()
-                            {
-                                country_change = Some(country.code);
+                        let mut known: HashMap<String, String> = free_node_country_catalog()
+                            .into_iter()
+                            .chain(free_node_countries())
+                            .map(|country| (country.code, country.name))
+                            .collect();
+                        for node in &this.nodes {
+                            if node.country_code != "UN" {
+                                known
+                                    .entry(node.country_code.clone())
+                                    .or_insert_with(|| node.country_name.clone());
+                            }
+                        }
+                        let mut countries: Vec<(String, String, usize)> = known
+                            .into_iter()
+                            .map(|(code, name)| {
+                                let count = this
+                                    .filter_cache
+                                    .country_counts
+                                    .get(&code)
+                                    .copied()
+                                    .unwrap_or(0);
+                                (code, name, count)
+                            })
+                            .collect();
+                        countries.sort_by(|left, right| {
+                            right
+                                .2
+                                .cmp(&left.2)
+                                .then_with(|| left.1.cmp(&right.1))
+                                .then_with(|| left.0.cmp(&right.0))
+                        });
+                        let mut divider_shown = false;
+                        for (code, name, count) in countries {
+                            if count == 0 {
+                                if !divider_shown {
+                                    ui.separator();
+                                    divider_shown = true;
+                                }
+                                country_menu_row(ui, &code, &name, count, false, false);
+                            } else if country_menu_row(
+                                ui,
+                                &code,
+                                &name,
+                                count,
+                                this.country == code,
+                                true,
+                            ) {
+                                country_change = Some(code);
                             }
                         }
                     });
@@ -518,6 +585,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                     egui::Checkbox::new(&mut this.speed_test, "Speed"),
                 )
                 .on_hover_text("Also measure a 256 KiB download from each visible node");
+                ui.add(egui::Checkbox::new(&mut this.hide_dead, "Hide Dead"))
+                    .on_hover_text("Hide nodes that failed the last Alive Check");
                 if this.ping_running {
                     ui.spinner();
                 }
@@ -564,16 +633,16 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                         }
                     });
                 ComboBox::from_id_salt("free_nodes_sort")
-                    .width(95.0)
+                    .width(124.0)
                     .selected_text(this.sort.label())
                     .truncate()
                     .show_ui(ui, |ui| {
                         for mode in [
+                            SortMode::Recommended,
                             SortMode::FastestPing,
                             SortMode::FastestDownload,
                             SortMode::Protocol,
                             SortMode::Country,
-                            SortMode::Default,
                         ] {
                             ui.selectable_value(&mut this.sort, mode, mode.label());
                         }
@@ -595,6 +664,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
     if let Some(code) = country_change {
         this.select_country(ui.ctx(), code);
     }
+    this.ensure_country_valid();
 
     if let Some(error) = &this.error {
         ui.add_space(8.0);
@@ -606,6 +676,39 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
             .show(ui, |ui| {
                 ui.label(RichText::new(error.as_str()).size(12.0).color(RED));
             });
+    }
+
+    let mut stop_ping = false;
+    if this.ping_running || this.ping_done > 0 {
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if this.ping_running {
+                ui.spinner();
+            }
+            let tested = this.ping_done.min(this.ping_total);
+            let status = format!(
+                "Tested {tested} / {} · {} Alive",
+                this.ping_total, this.ping_alive
+            );
+            let prefix = if this.ping_stopping {
+                "Stopping · "
+            } else if this.ping_running {
+                ""
+            } else {
+                "Alive check · "
+            };
+            ui.label(
+                RichText::new(format!("{prefix}{status}"))
+                    .size(11.5)
+                    .color(MUTED),
+            );
+            if this.ping_running && secondary_button(ui, "Stop").clicked() {
+                stop_ping = true;
+            }
+        });
+    }
+    if stop_ping {
+        this.stop_ping();
     }
 
     let visible = this.filtered_indices();
@@ -646,7 +749,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                     let node = this.nodes[index].clone();
                     let saved = this.saved_node_ids.contains(&node.id);
                     let speed = this.downloads.get(&node.id).copied();
-                    if let Some(action) = node_card(ui, &node, saved, speed) {
+                    let dead = this.dead_ids.contains(&node.id);
+                    if let Some(action) = node_card(ui, &node, saved, speed, dead) {
                         match action {
                             NodeAction::Details => {
                                 this.details = Some(node.clone());
@@ -843,6 +947,7 @@ impl FreeNodesUi {
                 Ok(result) => {
                     self.loading = false;
                     let current_key = self.cache_key(&self.country.clone());
+                    let mut fetched_ok = false;
                     if result.key == self.pending_key || result.key == current_key {
                         match result.nodes {
                             Ok(nodes) => {
@@ -850,7 +955,9 @@ impl FreeNodesUi {
                                 self.remember_cache(result.key.clone(), nodes.clone());
                                 self.nodes = nodes;
                                 self.nodes_revision = self.nodes_revision.saturating_add(1);
+                                self.dead_ids.clear();
                                 self.apply_latencies();
+                                fetched_ok = true;
                             }
                             Err(error) => {
                                 self.error = Some(error);
@@ -861,8 +968,12 @@ impl FreeNodesUi {
                             }
                         }
                     }
+                    let had_queued = self.queued_key.is_some();
                     if let Some(next) = self.queued_key.take() {
                         self.start_fetch(ctx, next);
+                    }
+                    if fetched_ok && !had_queued {
+                        self.auto_probe_top(ctx);
                     }
                 }
                 Err(TryRecvError::Empty) => self.fetch_rx = Some(rx),
@@ -876,28 +987,44 @@ impl FreeNodesUi {
         }
 
         if let Some(rx) = self.ping_rx.take() {
-            match rx.try_recv() {
-                Ok(results) => {
-                    self.ping_running = false;
-                    for ping in results {
+            let mut changed = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(ping) => {
+                        self.ping_done = self.ping_done.saturating_add(1);
                         if let Some(latency) = ping.latency_ms {
+                            self.ping_alive = self.ping_alive.saturating_add(1);
                             self.remember_latency(ping.id.clone(), latency);
+                        } else {
+                            self.remember_dead(ping.id.clone());
                         }
                         if let Some(speed) = ping.download_kbps {
                             self.remember_download(ping.id, speed);
                         }
+                        changed = true;
                     }
-                    self.apply_latencies();
-                    if self.connect_after_ping {
-                        self.connect_after_ping = false;
-                        if let Some(index) = self.fastest_filtered_index() {
-                            let node = self.nodes[index].clone();
-                            connect_node(state, &node);
+                    Err(TryRecvError::Empty) => {
+                        self.ping_rx = Some(rx);
+                        break;
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        self.ping_running = false;
+                        self.ping_stopping = false;
+                        self.ping_cancel.store(false, Ordering::Relaxed);
+                        changed = true;
+                        if self.connect_after_ping {
+                            self.connect_after_ping = false;
+                            if let Some(index) = self.fastest_filtered_index() {
+                                let node = self.nodes[index].clone();
+                                connect_node(state, &node);
+                            }
                         }
+                        break;
                     }
                 }
-                Err(TryRecvError::Empty) => self.ping_rx = Some(rx),
-                Err(TryRecvError::Disconnected) => self.ping_running = false,
+            }
+            if changed {
+                self.apply_latencies();
             }
         }
 
@@ -953,19 +1080,69 @@ impl FreeNodesUi {
             .into_iter()
             .map(|index| self.nodes[index].id.clone())
             .collect();
-        if ids.is_empty() {
+        let measure_download = self.speed_test;
+        self.start_ping_ids(ctx, ids, measure_download);
+    }
+
+    fn start_ping_ids(&mut self, ctx: &egui::Context, ids: Vec<String>, measure_download: bool) {
+        if self.ping_running || ids.is_empty() {
             return;
         }
-        self.ping_running = true;
         self.downloads.clear();
+        for id in &ids {
+            self.dead_ids.remove(id);
+            self.latencies.remove(id);
+        }
         self.data_revision = self.data_revision.saturating_add(1);
-        let measure_download = self.speed_test;
+        self.apply_latencies();
+        self.ping_cancel = Arc::new(AtomicBool::new(false));
+        self.ping_total = ids.len();
+        self.ping_done = 0;
+        self.ping_alive = 0;
+        self.ping_stopping = false;
+        self.ping_running = true;
+        let cancel = Arc::clone(&self.ping_cancel);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(ping_free_nodes_with_speed(ids, measure_download));
+            ping_free_nodes_streaming(ids, measure_download, cancel, tx);
         });
         self.ping_rx = Some(rx);
         ctx.request_repaint();
+    }
+
+    /// Probe the top heuristic candidates immediately after a feed fetch, so
+    /// working low-latency nodes float to the top without a manual Ping.
+    fn auto_probe_top(&mut self, ctx: &egui::Context) {
+        if self.ping_running || self.nodes.is_empty() {
+            return;
+        }
+        let mut indices: Vec<usize> = (0..self.nodes.len()).collect();
+        indices.sort_by(|left, right| {
+            self.nodes[*right]
+                .liveness_score
+                .cmp(&self.nodes[*left].liveness_score)
+                .then_with(|| {
+                    self.nodes[*left]
+                        .profile
+                        .name
+                        .cmp(&self.nodes[*right].profile.name)
+                })
+        });
+        indices.truncate(AUTO_PROBE_LIMIT);
+        let ids: Vec<String> = indices
+            .into_iter()
+            .map(|index| self.nodes[index].id.clone())
+            .collect();
+        self.start_ping_ids(ctx, ids, false);
+    }
+
+    fn stop_ping(&mut self) {
+        if !self.ping_running {
+            return;
+        }
+        self.ping_stopping = true;
+        self.connect_after_ping = false;
+        self.ping_cancel.store(true, Ordering::Relaxed);
     }
 
     fn remember_cache(&mut self, key: String, nodes: Vec<FreeNode>) {
@@ -983,8 +1160,17 @@ impl FreeNodesUi {
         if self.latencies.len() >= 20_000 && !self.latencies.contains_key(&id) {
             self.latencies.clear();
         }
-        self.latencies.insert(id, latency);
+        self.latencies.insert(id.clone(), latency);
+        self.dead_ids.remove(&id);
         self.data_revision = self.data_revision.saturating_add(1);
+    }
+
+    fn remember_dead(&mut self, id: String) {
+        let inserted = self.dead_ids.insert(id.clone());
+        let removed = self.latencies.remove(&id).is_some();
+        if inserted || removed {
+            self.data_revision = self.data_revision.saturating_add(1);
+        }
     }
 
     fn remember_download(&mut self, id: String, speed: u32) {
@@ -997,7 +1183,11 @@ impl FreeNodesUi {
 
     fn apply_latencies(&mut self) {
         for node in &mut self.nodes {
-            node.latency_ms = self.latencies.get(&node.id).copied();
+            node.latency_ms = if self.dead_ids.contains(&node.id) {
+                None
+            } else {
+                self.latencies.get(&node.id).copied()
+            };
         }
     }
 
@@ -1011,6 +1201,7 @@ impl FreeNodesUi {
         self.transport.hash(&mut hasher);
         self.country.hash(&mut hasher);
         self.sort.hash(&mut hasher);
+        self.hide_dead.hash(&mut hasher);
         let mut source_hash = 0u64;
         for name in &self.selected_sources {
             let mut source_hasher = DefaultHasher::new();
@@ -1021,48 +1212,72 @@ impl FreeNodesUi {
         hasher.finish()
     }
 
+    fn matches_active_filters(&self, node: &FreeNode, needle: &str) -> bool {
+        (!self.hide_dead || !self.dead_ids.contains(&node.id))
+            && (self.selected_sources.is_empty()
+                || self.selected_sources.contains(&node.source_name))
+            && self.protocol.matches(node.profile.protocol)
+            && self.security.matches(&node.profile)
+            && self.transport.matches(&node.profile)
+            && (needle.is_empty()
+                || node.profile.name.to_ascii_lowercase().contains(needle)
+                || node.profile.address.to_ascii_lowercase().contains(needle)
+                || node.profile.port.to_string().contains(needle)
+                || node.country_name.to_ascii_lowercase().contains(needle))
+    }
+
     fn ensure_filter_cache(&mut self) {
         let fingerprint = self.filter_fingerprint();
         if self.filter_cache.fingerprint == Some(fingerprint) {
             return;
         }
+        let needle = self.search.trim().to_ascii_lowercase();
         let mut country_counts: HashMap<String, usize> = HashMap::new();
         let mut all_count = 0usize;
         for node in &self.nodes {
-            if !self.selected_sources.is_empty()
-                && !self.selected_sources.contains(&node.source_name)
-            {
-                continue;
+            if self.matches_active_filters(node, &needle) {
+                *country_counts.entry(node.country_code.clone()).or_default() += 1;
+                all_count += 1;
             }
-            *country_counts.entry(node.country_code.clone()).or_default() += 1;
-            all_count += 1;
         }
         country_counts.insert(String::from(ALL_COUNTRIES), all_count);
 
-        let needle = self.search.trim().to_ascii_lowercase();
         let mut indices: Vec<usize> = self
             .nodes
             .iter()
             .enumerate()
             .filter(|(_, node)| {
                 (self.country == ALL_COUNTRIES || node.country_code == self.country)
-                    && (self.selected_sources.is_empty()
-                        || self.selected_sources.contains(&node.source_name))
-                    && self.protocol.matches(node.profile.protocol)
-                    && self.security.matches(&node.profile)
-                    && self.transport.matches(&node.profile)
-                    && (needle.is_empty()
-                        || node.profile.name.to_ascii_lowercase().contains(&needle)
-                        || node.profile.address.to_ascii_lowercase().contains(&needle)
-                        || node.profile.port.to_string().contains(&needle)
-                        || node.country_name.to_ascii_lowercase().contains(&needle))
+                    && self.matches_active_filters(node, &needle)
             })
             .map(|(index, _)| index)
             .collect();
-        match self.sort {
-            SortMode::Default => {}
-            SortMode::FastestPing => indices.sort_by(|left, right| {
-                self.nodes[*left]
+        indices.sort_by(|left, right| {
+            let left_dead = self.dead_ids.contains(&self.nodes[*left].id);
+            let right_dead = self.dead_ids.contains(&self.nodes[*right].id);
+            left_dead.cmp(&right_dead).then_with(|| match self.sort {
+                SortMode::Recommended => self.nodes[*right]
+                    .latency_ms
+                    .is_some()
+                    .cmp(&self.nodes[*left].latency_ms.is_some())
+                    .then_with(|| {
+                        self.nodes[*left]
+                            .latency_ms
+                            .unwrap_or(u32::MAX)
+                            .cmp(&self.nodes[*right].latency_ms.unwrap_or(u32::MAX))
+                    })
+                    .then_with(|| {
+                        self.nodes[*right]
+                            .liveness_score
+                            .cmp(&self.nodes[*left].liveness_score)
+                    })
+                    .then_with(|| {
+                        self.nodes[*left]
+                            .profile
+                            .name
+                            .cmp(&self.nodes[*right].profile.name)
+                    }),
+                SortMode::FastestPing => self.nodes[*left]
                     .latency_ms
                     .unwrap_or(u32::MAX)
                     .cmp(&self.nodes[*right].latency_ms.unwrap_or(u32::MAX))
@@ -1071,10 +1286,9 @@ impl FreeNodesUi {
                             .profile
                             .name
                             .cmp(&self.nodes[*right].profile.name)
-                    })
-            }),
-            SortMode::FastestDownload => indices.sort_by(|left, right| {
-                self.downloads
+                    }),
+                SortMode::FastestDownload => self
+                    .downloads
                     .get(&self.nodes[*right].id)
                     .copied()
                     .unwrap_or(0)
@@ -1090,10 +1304,8 @@ impl FreeNodesUi {
                             .profile
                             .name
                             .cmp(&self.nodes[*right].profile.name)
-                    })
-            }),
-            SortMode::Protocol => indices.sort_by(|left, right| {
-                self.nodes[*left]
+                    }),
+                SortMode::Protocol => self.nodes[*left]
                     .profile
                     .protocol
                     .label()
@@ -1103,10 +1315,8 @@ impl FreeNodesUi {
                             .profile
                             .name
                             .cmp(&self.nodes[*right].profile.name)
-                    })
-            }),
-            SortMode::Country => indices.sort_by(|left, right| {
-                self.nodes[*left]
+                    }),
+                SortMode::Country => self.nodes[*left]
                     .country_name
                     .cmp(&self.nodes[*right].country_name)
                     .then_with(|| {
@@ -1114,14 +1324,30 @@ impl FreeNodesUi {
                             .profile
                             .name
                             .cmp(&self.nodes[*right].profile.name)
-                    })
-            }),
-        }
+                    }),
+            })
+        });
         self.filter_cache = FilterCache {
             fingerprint: Some(fingerprint),
             indices,
             country_counts,
         };
+    }
+
+    fn ensure_country_valid(&mut self) {
+        if self.country == ALL_COUNTRIES {
+            return;
+        }
+        self.ensure_filter_cache();
+        let count = self
+            .filter_cache
+            .country_counts
+            .get(self.country.as_str())
+            .copied()
+            .unwrap_or(0);
+        if count == 0 {
+            self.country = String::from(ALL_COUNTRIES);
+        }
     }
 
     fn filtered_indices(&mut self) -> Vec<usize> {
@@ -1539,6 +1765,8 @@ impl FreeNodesUi {
                         if let Some(latency) = ping.latency_ms {
                             self.remember_latency(ping.id.clone(), latency);
                             measured = Some((ping.id.clone(), latency));
+                        } else {
+                            self.remember_dead(ping.id.clone());
                         }
                         if let Some(speed) = ping.download_kbps {
                             self.remember_download(ping.id, speed);
@@ -1573,6 +1801,7 @@ pub fn show_details_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
     let details = FreeNodeDetails::from_profile(&node.profile);
     let speed = this.downloads.get(&node.id).copied();
     let saved = this.saved_node_ids.contains(&node.id);
+    let dead = this.dead_ids.contains(&node.id);
     let ping_running = this.details_ping_running;
     let mut close = false;
     let mut copy_uri = false;
@@ -1624,7 +1853,7 @@ pub fn show_details_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
                     if secondary_button(ui, "Close").clicked() {
                         close = true;
                     }
-                    latency_chip(ui, node.latency_ms);
+                    latency_chip(ui, node.latency_ms, dead);
                     speed_chip(ui, speed);
                 });
             });
@@ -1733,7 +1962,44 @@ pub fn show_details_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
     }
 }
 
-fn node_card(ui: &mut Ui, node: &FreeNode, saved: bool, speed: Option<u32>) -> Option<NodeAction> {
+fn country_menu_row(
+    ui: &mut Ui,
+    code: &str,
+    name: &str,
+    count: usize,
+    selected: bool,
+    enabled: bool,
+) -> bool {
+    ui.scope(|ui| {
+        if !enabled {
+            ui.set_opacity(0.45);
+        }
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(18.0, 14.0), Sense::hover());
+            paint_country_flag(ui, rect, code);
+            let text = format!("{name} ({count})");
+            if enabled {
+                ui.selectable_label(selected, text).clicked()
+            } else {
+                ui.add_enabled(
+                    false,
+                    egui::Button::selectable(false, RichText::new(text).size(11.5).color(FAINT)),
+                )
+                .clicked()
+            }
+        })
+        .inner
+    })
+    .inner
+}
+
+fn node_card(
+    ui: &mut Ui,
+    node: &FreeNode,
+    saved: bool,
+    speed: Option<u32>,
+    dead: bool,
+) -> Option<NodeAction> {
     let mut action = None;
     Frame::new()
         .fill(CARD)
@@ -1780,7 +2046,7 @@ fn node_card(ui: &mut Ui, node: &FreeNode, saved: bool, speed: Option<u32>) -> O
                 };
                 source_chip(ui, node.source_name.as_str(), source_color);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    latency_chip(ui, node.latency_ms);
+                    latency_chip(ui, node.latency_ms, dead);
                     speed_chip(ui, speed);
                 });
             });
@@ -1861,7 +2127,11 @@ fn source_chip(ui: &mut Ui, text: &str, color: Color32) {
         });
 }
 
-fn latency_chip(ui: &mut Ui, latency: Option<u32>) {
+fn latency_chip(ui: &mut Ui, latency: Option<u32>, dead: bool) {
+    if dead {
+        chip(ui, "Dead", RED);
+        return;
+    }
     let color = match latency {
         Some(value) if value < 120 => GREEN,
         Some(value) if value <= 250 => AMBER,

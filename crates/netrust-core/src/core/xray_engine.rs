@@ -82,6 +82,10 @@ const LATENCY_PROBE_PATH: &str = "/generate_204";
 const DELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(3_500);
 /// Upper bound for the warm-up plus the timed request/response exchange.
 const DELAY_RTT_TIMEOUT: Duration = Duration::from_millis(2_500);
+/// Fast liveness probe: TCP reachability gets 1.5 s and the whole check,
+/// including the single proxy exchange, is capped at 2.5 s.
+const ALIVE_TCP_TIMEOUT: Duration = Duration::from_millis(1_500);
+const ALIVE_PROBE_TOTAL: Duration = Duration::from_millis(2_500);
 /// Upper bound for an explicit connector shutdown after a measurement, so a
 /// probe instance can never linger.
 const DELAY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -1025,6 +1029,100 @@ pub fn probe_proxy_profile_metrics(
         .build()
         .map_err(|error| format!("could not start the probe runtime: {error}"))?;
     runtime.block_on(probe_profile_metrics(profile, None, measure_download))
+}
+
+/// Fast two-stage Free Nodes liveness probe.
+///
+/// The endpoint TCP socket is checked with `TCP_NODELAY` and a 1.5-second
+/// cap; a blackholed host fails before TLS. The proxy handshake and one
+/// `generate_204` exchange then share the remaining budget of the 2.5-second
+/// total, so a host that accepts TCP but cannot proxy traffic is marked dead
+/// quickly. This deliberately has no warm-up sample and no download unless the
+/// caller explicitly asks for the opt-in Speed test.
+pub async fn probe_proxy_profile_fail_fast(
+    profile: &Profile,
+    measure_download: bool,
+) -> Result<ProbeMetrics, String> {
+    if profile.address.trim().is_empty() {
+        return Err(String::from("profile address is empty"));
+    }
+    if profile.port == 0 {
+        return Err(String::from("profile port is zero"));
+    }
+    let total_started = Instant::now();
+    ensure_tcp_reachable(profile).await?;
+
+    let deadline = total_started + ALIVE_PROBE_TOTAL;
+    let connector =
+        build_connector_with(profile, None, Arc::new(TrafficCounters::default()), None)?;
+    let result: Result<ProbeMetrics, String> = async {
+        let target = Target::new(LATENCY_PROBE_HOST, LATENCY_PROBE_PORT)
+            .map_err(|error| error.to_string())?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(String::from(
+                "liveness budget expired after TCP reachability",
+            ));
+        }
+        let mut stream = timeout(remaining, connector.connect(&target))
+            .await
+            .map_err(|_| String::from("proxy handshake exceeded the 2.5-second liveness budget"))?
+            .map_err(|error| format!("proxy handshake failed: {error}"))?;
+        let exchange_started = Instant::now();
+        probe_exchange(&mut stream, false, deadline).await?;
+        Ok(ProbeMetrics {
+            latency_ms: elapsed_ms(exchange_started),
+            download_kbps: None,
+        })
+    }
+    .await;
+    let download_kbps = if measure_download && result.is_ok() {
+        measure_tunnel_download(connector.as_ref()).await.ok()
+    } else {
+        None
+    };
+    let _ = timeout(DELAY_SHUTDOWN_TIMEOUT, connector.shutdown()).await;
+    match result {
+        Ok(mut metrics) => {
+            metrics.download_kbps = download_kbps;
+            Ok(metrics)
+        }
+        Err(error) => Err(map_cloudflare_error(error.as_str())),
+    }
+}
+
+/// Stage one of the fast liveness probe: protect (on Android), bind, and dial
+/// the endpoint with `TCP_NODELAY` inside the 1.5-second budget.
+async fn ensure_tcp_reachable(profile: &Profile) -> Result<(), String> {
+    let deadline = Instant::now() + ALIVE_TCP_TIMEOUT;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let addresses = timeout(remaining, async {
+        tokio::net::lookup_host((profile.address.as_str(), profile.port))
+            .await
+            .map(|addresses| addresses.collect::<Vec<_>>())
+    })
+    .await
+    .map_err(|_| String::from("TCP reachability timed out after 1.5 seconds"))?
+    .map_err(|error| format!("TCP reachability resolution failed: {error}"))?;
+    let mut last_error = None;
+    for address in addresses {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match timeout(remaining, connect_address(address, None)).await {
+            Ok(Ok(stream)) => {
+                drop(stream);
+                return Ok(());
+            }
+            Ok(Err(error)) => last_error = Some(error.to_string()),
+            Err(_) => last_error = Some(String::from("connect timed out")),
+        }
+    }
+    Err(format!(
+        "TCP reachability failed: {}",
+        last_error.unwrap_or_else(|| String::from("no resolved address"))
+    ))
 }
 
 /// Fetch one HTTP resource through a profile's real outbound tunnel.
