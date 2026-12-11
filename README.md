@@ -2,7 +2,7 @@
 
 **Cross-platform Rust proxy and VPN client: one protocol engine, a native egui desktop app for Windows and Linux, and a Kotlin / Jetpack Compose Android app.**
 
-![Version](https://img.shields.io/badge/version-v0.43.0-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-v0.43.1-2ea44f?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android-3b82f6?style=flat-square)
 ![Core](https://img.shields.io/badge/core-Rust-EA580C?style=flat-square)
 ![Android UI](https://img.shields.io/badge/Android%20UI-Kotlin%20%2F%20Jetpack%20Compose-7F52FF?style=flat-square)
@@ -43,7 +43,7 @@ The client can run in three modes:
 - **TLS SNI and HTTP Host sniffing** so domain rules still match connections that arrive as raw IP destinations in TUN mode.
 - **Real-time log stream** with bounded retention and 5-second duplicate suppression for repeated proxy errors.
 - **Latency probing** with a two-phase steady-state RTT measurement, plus an optional 256 KiB download sample so Free Nodes and the Bulk Tester can rank by real throughput.
-- **Free Nodes directory:** ships 25 curated HTTPS GitHub subscription feeds, fetched in parallel with a 15-second request timeout and a 30-second overall deadline. The desktop source filter is multi-select: empty selection means **All Sources**, quick actions provide **All Sources**, **Custom Only**, and **Clear**, every source row shows its node count, and a custom feed can be pasted as one or more newline-separated HTTPS URLs with labels generated from GitHub owner/repo paths. Results deduplicate by protocol/endpoint/credential, infer country, and benchmark steady-state tunnel RTT with 25 workers (3.5 s handshake plus 2.5 s RTT budget per node); an optional 256 KiB download sample adds `KB/s` / `MB/s` ranking. The toolbar offers compound **Reality + TCP/gRPC** and **TLS + TCP/WS/gRPC/XHTTP** transports, plain TCP/WS, Other, and a separate Reality-only filter with a distinct REALITY badge. Every node opens a full Server Details inspector with a truncated source badge and share URI. Legacy 404 and retired default feeds are removed automatically, and non-standard VLESS ids such as `N` are accepted.
+- **Free Nodes directory:** paints the last deduplicated snapshot from `free_nodes_cache.json` immediately and only starts network work when no snapshot exists or **Refresh** is pressed. The 25 curated HTTPS GitHub feeds (plus custom entries) fetch with 10 concurrent workers, a 3-second connect timeout, a 5-second read timeout, a 2-second batch deadline, a 1.5 MiB response cap cut at the last complete line, and 350 parsed nodes per source. The desktop source filter is multi-select: empty selection means **All Sources**, quick actions provide **All Sources**, **Custom Only**, and **Clear**, every source row shows its node count, a custom feed can be pasted as one or more newline-separated HTTPS URLs with labels generated from GitHub owner/repo paths, and **Refresh** downloads only the selected sources. Filtered/sorted row indices and country counts are memoized behind a filter fingerprint; cards render through virtualized `show_rows`. Results deduplicate with compact protocol/endpoint/credential digests, infer country, and benchmark steady-state tunnel RTT with 25 workers (3.5 s handshake plus 2.5 s RTT budget per node); an optional 256 KiB download sample adds `KB/s` / `MB/s` ranking. The toolbar offers compound **Reality + TCP/gRPC** and **TLS + TCP/WS/gRPC/XHTTP** transports, plain TCP/WS, Other, and a separate Reality-only filter with a distinct REALITY badge. Every node opens a full Server Details inspector with a truncated source badge and share URI. Legacy 404 and retired default feeds are removed automatically, and non-standard VLESS ids such as `N` are accepted.
 - **Automatic listener fallback:** a configured loopback/LAN port blocked by WinNAT (Windows os error 10013) or already in use falls back to nearby high ports and then an OS ephemeral port; the actual port is passed to TUN, system proxy, Android, and status output. Listeners stay loopback-only unless LAN sharing is explicitly enabled.
 - **LAN / hotspot sharing:** the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5 and HTTP Basic auth.
 - **Shadowsocks URI import:** SIP002 and legacy Base64 forms, standard/URL-safe and padded/unpadded alphabets, percent-encoded padding, Outline links, and the supported AEAD/2022 cipher set; unknown ciphers are rejected instead of falling back.
@@ -108,7 +108,7 @@ The workspace is Rust 2024, pinned to Rust 1.95 or newer, with three members. Ve
 | **Linux** | x86-64, X11 or Wayland desktop libraries. TUN mode uses a sudo worker unless the process already runs as root. | `netrust-<version>-desktop-linux-x86_64.zip` from GitHub Releases. |
 | **Android** | Android 8.0+ (API 26), arm64-v8a or x86_64. Android 11+ for the Shizuku hotspot bridge. | `netrust-<version>-android-arm64.apk` from GitHub Releases. |
 
-Current release: **NetRust 0.43.0**, Android `versionCode = 4300`, spec version **0.29**.
+Current release: **NetRust 0.43.1**, Android `versionCode = 4301`, spec version **0.29**.
 
 ## Installation and First Run
 
@@ -182,7 +182,7 @@ The binary is `target\release\netrust.exe`. Windows TUN resolves `wintun.dll` ne
 New-Item -ItemType Directory -Force staging | Out-Null
 Copy-Item target\release\netrust.exe staging\
 Copy-Item release_builds\wintun.dll staging\
-$version = "0.43.0"
+$version = "0.43.1"
 Compress-Archive -Path staging\* -DestinationPath "netrust-$version-desktop-windows-x86_64.zip" -Force
 ```
 
@@ -232,7 +232,7 @@ Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `AND
 
 ## Configuration and Security
 
-- Profiles and settings are stored as JSON in the platform user configuration directory. Free Nodes sources live in `free_node_sources.json` and are written atomically with user-only permissions; schema 1 and schema 2 are migrated on load by removing legacy 404 and retired default entries and adding the 25 curated feeds while preserving custom feeds; schema 3 preserves deliberate removals. `settings.json` schema 7 adds the secondary proxy enable flag, profile id, port, and launcher path. Set `NETRUST_CONFIG_DIR` to isolate a test instance.
+- Profiles and settings are stored as JSON in the platform user configuration directory. Free Nodes sources live in `free_node_sources.json`; the last deduplicated catalog, per-source counts, selected source set, and Unix fetch timestamp live in `free_nodes_cache.json`. Both are written atomically with user-only permissions; schema 1 and schema 2 are migrated on load by removing legacy 404 and retired default entries and adding the 25 curated feeds while preserving custom feeds; schema 3 preserves deliberate removals. `settings.json` schema 7 adds the secondary proxy enable flag, profile id, port, and launcher path. Set `NETRUST_CONFIG_DIR` to isolate a test instance.
 - Writes are atomic and schema handling is fail-closed. Unix configuration files are user-only.
 - The mixed listener binds loopback by default. Binding `0.0.0.0:<lan_port>` is opt-in and should use the optional SOCKS5 / HTTP Basic auth on untrusted networks.
 - TUN mode changes OS routes and requires privileges. NetRust removes its routes on shutdown, but route tests belong in a disposable VM, never on a primary network.
@@ -249,8 +249,8 @@ Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `AND
 
 | Component | Value |
 |---|---|
-| NetRust application and workspace | 0.43.0 |
-| Android `versionCode` / `versionName` | 4300 / `0.43.0` |
+| NetRust application and workspace | 0.43.1 |
+| Android `versionCode` / `versionName` | 4301 / `0.43.1` |
 | Spec version | 0.29 |
 | Rust edition / minimum toolchain | 2024 / 1.95 |
 | Android min / target SDK | 26 / 35 |

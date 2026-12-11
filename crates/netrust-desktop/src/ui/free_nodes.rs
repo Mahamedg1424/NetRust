@@ -1,7 +1,9 @@
 //! Free Nodes browser: country subscriptions, filters, local latency, and
 //! one-tap save/connect.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -11,10 +13,11 @@ use eframe::egui::{
 };
 
 use crate::free_nodes::{
-    FREE_NODES_GROUP, FreeNode, FreeNodeDetails, FreeNodePing, FreeNodeSource,
-    clear_free_node_cache, default_free_node_sources, fetch_free_node_catalog, free_node_countries,
-    free_node_id, free_node_source_label, get_free_node_sources, normalize_free_node_sources,
-    ping_free_nodes_with_speed, save_free_node_sources,
+    FREE_NODES_GROUP, FreeNode, FreeNodeCatalogCache, FreeNodeDetails, FreeNodePing,
+    FreeNodeSource, clear_free_node_cache, clear_free_node_catalog_cache,
+    default_free_node_sources, fetch_free_node_catalog_selected, free_node_countries, free_node_id,
+    free_node_source_label, get_free_node_sources, load_free_node_catalog_cache,
+    normalize_free_node_sources, ping_free_nodes_with_speed, save_free_node_sources,
 };
 use crate::models::{
     AppState, ConnectionStatus, LogLevel, Protocol, Security, ToastKind, Transport,
@@ -36,7 +39,7 @@ struct FetchResult {
     nodes: Result<Vec<FreeNode>, String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ProtocolFilter {
     All,
     Vless,
@@ -75,7 +78,7 @@ impl ProtocolFilter {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SecurityFilter {
     All,
     Reality,
@@ -97,7 +100,7 @@ impl SecurityFilter {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum TransportFilter {
     All,
     RealityTcp,
@@ -176,7 +179,7 @@ impl TransportFilter {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SortMode {
     FastestPing,
     FastestDownload,
@@ -197,6 +200,13 @@ impl SortMode {
     }
 }
 
+#[derive(Default)]
+struct FilterCache {
+    fingerprint: Option<u64>,
+    indices: Vec<usize>,
+    country_counts: HashMap<String, usize>,
+}
+
 /// Local page state: caches, filters, background workers, and the Sources
 /// modal draft. Nothing here blocks the UI thread.
 pub struct FreeNodesUi {
@@ -213,8 +223,14 @@ pub struct FreeNodesUi {
     search: String,
     speed_test: bool,
     loading: bool,
+    cache_loading: bool,
+    cache_checked: bool,
     started: bool,
     error: Option<String>,
+    cache_rx: Option<Receiver<Result<Option<FreeNodeCatalogCache>, String>>>,
+    nodes_revision: u64,
+    data_revision: u64,
+    filter_cache: FilterCache,
     fetch_rx: Option<Receiver<FetchResult>>,
     pending_key: String,
     queued_key: Option<String>,
@@ -255,8 +271,14 @@ impl Default for FreeNodesUi {
             search: String::new(),
             speed_test: false,
             loading: false,
+            cache_loading: false,
+            cache_checked: false,
             started: false,
             error: None,
+            cache_rx: None,
+            nodes_revision: 0,
+            data_revision: 0,
+            filter_cache: FilterCache::default(),
             fetch_rx: None,
             pending_key: String::new(),
             queued_key: None,
@@ -291,8 +313,17 @@ enum NodeAction {
 
 pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
     this.poll(ui.ctx(), state);
-    if !this.started && this.fetch_rx.is_none() && !this.loading {
-        this.started = true;
+    if !this.cache_checked && this.cache_rx.is_none() {
+        this.cache_checked = true;
+        this.start_cache_load(ui.ctx());
+    }
+    if !this.started
+        && this.cache_checked
+        && this.cache_rx.is_none()
+        && !this.cache_loading
+        && this.fetch_rx.is_none()
+        && !this.loading
+    {
         let key = this.cache_key(ALL_COUNTRIES);
         this.start_fetch(ui.ctx(), key);
     }
@@ -579,14 +610,15 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
 
     let visible = this.filtered_indices();
     ui.add_space(8.0);
-    if this.loading && this.nodes.is_empty() {
+    if (this.loading || this.cache_loading) && this.nodes.is_empty() {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(
-                RichText::new("Resolving subscriptions...")
-                    .size(12.0)
-                    .color(MUTED),
-            );
+            let message = if this.cache_loading {
+                "Loading cached nodes..."
+            } else {
+                "Fetching subscriptions..."
+            };
+            ui.label(RichText::new(message).size(12.0).color(MUTED));
         });
     } else if visible.is_empty() {
         ui.add_space(24.0);
@@ -633,7 +665,6 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
 
     if refresh {
         clear_free_node_cache();
-        this.cache.clear();
         let key = this.cache_key(&this.country.clone());
         this.start_fetch(ui.ctx(), key);
     }
@@ -649,14 +680,14 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
             this.load_sources(ui.ctx());
         }
     }
-    if this.loading || this.ping_running {
+    if this.loading || this.cache_loading || this.ping_running {
         ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
     show_details_modal(ui.ctx(), state, this);
 }
 
 impl FreeNodesUi {
-    fn country_text(&self) -> String {
+    fn country_text(&mut self) -> String {
         let count = self.country_node_count();
         if self.country == ALL_COUNTRIES {
             format!("All Countries  ({count})")
@@ -668,15 +699,13 @@ impl FreeNodesUi {
         }
     }
 
-    fn country_node_count(&self) -> usize {
-        self.nodes
-            .iter()
-            .filter(|node| {
-                (self.country == ALL_COUNTRIES || node.country_code == self.country)
-                    && (self.selected_sources.is_empty()
-                        || self.selected_sources.contains(&node.source_name))
-            })
-            .count()
+    fn country_node_count(&mut self) -> usize {
+        self.ensure_filter_cache();
+        self.filter_cache
+            .country_counts
+            .get(self.country.as_str())
+            .copied()
+            .unwrap_or(0)
     }
 
     fn cache_key(&self, _country: &str) -> String {
@@ -685,7 +714,8 @@ impl FreeNodesUi {
 
     fn select_country(&mut self, ctx: &egui::Context, key: String) {
         self.country = key;
-        if self.cache.is_empty() && !self.loading && self.fetch_rx.is_none() {
+        if self.cache.is_empty() && !self.loading && !self.cache_loading && self.fetch_rx.is_none()
+        {
             let cache_key = self.cache_key(&self.country.clone());
             self.start_fetch(ctx, cache_key);
         }
@@ -771,6 +801,43 @@ impl FreeNodesUi {
     }
 
     fn poll(&mut self, ctx: &egui::Context, state: &mut AppState) {
+        if let Some(rx) = self.cache_rx.take() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.cache_loading = false;
+                    if !self.loading && self.fetch_rx.is_none() {
+                        match result {
+                            Ok(Some(cache)) => {
+                                self.started = true;
+                                self.error = None;
+                                self.selected_sources =
+                                    cache.selected_sources.into_iter().collect();
+                                if self.sources_loaded {
+                                    self.prune_selected_sources();
+                                }
+                                self.nodes = cache.nodes;
+                                self.nodes_revision = self.nodes_revision.saturating_add(1);
+                                let key = self.cache_key(&self.country.clone());
+                                self.cache.insert(key, self.nodes.clone());
+                                self.apply_latencies();
+                            }
+                            Ok(None) | Err(_) => {
+                                let key = self.cache_key(&self.country.clone());
+                                self.start_fetch(ctx, key);
+                            }
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => self.cache_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {
+                    self.cache_loading = false;
+                    if !self.loading && self.fetch_rx.is_none() {
+                        let key = self.cache_key(&self.country.clone());
+                        self.start_fetch(ctx, key);
+                    }
+                }
+            }
+        }
         if let Some(rx) = self.fetch_rx.take() {
             match rx.try_recv() {
                 Ok(result) => {
@@ -782,12 +849,14 @@ impl FreeNodesUi {
                                 self.error = None;
                                 self.remember_cache(result.key.clone(), nodes.clone());
                                 self.nodes = nodes;
+                                self.nodes_revision = self.nodes_revision.saturating_add(1);
                                 self.apply_latencies();
                             }
                             Err(error) => {
                                 self.error = Some(error);
                                 self.nodes =
                                     self.cache.get(&result.key).cloned().unwrap_or_default();
+                                self.nodes_revision = self.nodes_revision.saturating_add(1);
                                 self.apply_latencies();
                             }
                         }
@@ -840,20 +909,35 @@ impl FreeNodesUi {
         }
     }
 
+    fn start_cache_load(&mut self, ctx: &egui::Context) {
+        if self.cache_rx.is_some() {
+            return;
+        }
+        self.cache_loading = true;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(load_free_node_catalog_cache());
+        });
+        self.cache_rx = Some(rx);
+        ctx.request_repaint();
+    }
+
     fn start_fetch(&mut self, ctx: &egui::Context, key: String) {
         // A queued fetch must observe source edits made while an earlier fetch
-        // was in flight, so never let the engine catalog cache satisfy it.
+        // was in flight, so never let a previous result satisfy it.
         clear_free_node_cache();
+        self.started = true;
         if self.loading {
             self.queued_key = Some(key);
             return;
         }
+        let selected_sources: Vec<String> = self.selected_sources.iter().cloned().collect();
         self.loading = true;
         self.error = None;
         self.pending_key = key.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let nodes = fetch_free_node_catalog(None);
+            let nodes = fetch_free_node_catalog_selected(None, selected_sources);
             let _ = tx.send(FetchResult { key, nodes });
         });
         self.fetch_rx = Some(rx);
@@ -874,6 +958,7 @@ impl FreeNodesUi {
         }
         self.ping_running = true;
         self.downloads.clear();
+        self.data_revision = self.data_revision.saturating_add(1);
         let measure_download = self.speed_test;
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
@@ -899,6 +984,7 @@ impl FreeNodesUi {
             self.latencies.clear();
         }
         self.latencies.insert(id, latency);
+        self.data_revision = self.data_revision.saturating_add(1);
     }
 
     fn remember_download(&mut self, id: String, speed: u32) {
@@ -906,6 +992,7 @@ impl FreeNodesUi {
             self.downloads.clear();
         }
         self.downloads.insert(id, speed);
+        self.data_revision = self.data_revision.saturating_add(1);
     }
 
     fn apply_latencies(&mut self) {
@@ -914,7 +1001,44 @@ impl FreeNodesUi {
         }
     }
 
-    fn filtered_indices(&self) -> Vec<usize> {
+    fn filter_fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.nodes_revision.hash(&mut hasher);
+        self.data_revision.hash(&mut hasher);
+        self.search.hash(&mut hasher);
+        self.protocol.hash(&mut hasher);
+        self.security.hash(&mut hasher);
+        self.transport.hash(&mut hasher);
+        self.country.hash(&mut hasher);
+        self.sort.hash(&mut hasher);
+        let mut source_hash = 0u64;
+        for name in &self.selected_sources {
+            let mut source_hasher = DefaultHasher::new();
+            name.hash(&mut source_hasher);
+            source_hash ^= source_hasher.finish();
+        }
+        source_hash.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn ensure_filter_cache(&mut self) {
+        let fingerprint = self.filter_fingerprint();
+        if self.filter_cache.fingerprint == Some(fingerprint) {
+            return;
+        }
+        let mut country_counts: HashMap<String, usize> = HashMap::new();
+        let mut all_count = 0usize;
+        for node in &self.nodes {
+            if !self.selected_sources.is_empty()
+                && !self.selected_sources.contains(&node.source_name)
+            {
+                continue;
+            }
+            *country_counts.entry(node.country_code.clone()).or_default() += 1;
+            all_count += 1;
+        }
+        country_counts.insert(String::from(ALL_COUNTRIES), all_count);
+
         let needle = self.search.trim().to_ascii_lowercase();
         let mut indices: Vec<usize> = self
             .nodes
@@ -993,10 +1117,19 @@ impl FreeNodesUi {
                     })
             }),
         }
-        indices
+        self.filter_cache = FilterCache {
+            fingerprint: Some(fingerprint),
+            indices,
+            country_counts,
+        };
     }
 
-    fn fastest_filtered_index(&self) -> Option<usize> {
+    fn filtered_indices(&mut self) -> Vec<usize> {
+        self.ensure_filter_cache();
+        self.filter_cache.indices.clone()
+    }
+
+    fn fastest_filtered_index(&mut self) -> Option<usize> {
         self.filtered_indices()
             .into_iter()
             .filter(|index| self.nodes[*index].latency_ms.is_some())
@@ -1094,8 +1227,12 @@ impl FreeNodesUi {
                         self.sources_error = None;
                         self.prune_selected_sources();
                         clear_free_node_cache();
+                        let _ = clear_free_node_catalog_cache();
+                        self.cache_rx = None;
+                        self.cache_loading = false;
                         self.cache.clear();
                         self.nodes.clear();
+                        self.nodes_revision = self.nodes_revision.saturating_add(1);
                         self.started = false;
                         state.notify(ToastKind::Success, "Free node sources saved");
                     }
@@ -1400,7 +1537,7 @@ impl FreeNodesUi {
                     let mut measured = None;
                     for ping in results {
                         if let Some(latency) = ping.latency_ms {
-                            self.latencies.insert(ping.id.clone(), latency);
+                            self.remember_latency(ping.id.clone(), latency);
                             measured = Some((ping.id.clone(), latency));
                         }
                         if let Some(speed) = ping.download_kbps {

@@ -8,9 +8,10 @@
 //! thread; the desktop page and the Android host call them that way.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -40,8 +41,14 @@ const OPENKEYS_MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
 const V2NODES_DEADLINE: Duration = Duration::from_secs(10);
 const V2NODES_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 const ALL_SOURCE_DEADLINE: Duration = Duration::from_secs(12);
-const CATALOG_DEADLINE: Duration = Duration::from_secs(30);
-const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const CATALOG_DEADLINE: Duration = Duration::from_secs(2);
+const CATALOG_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const CATALOG_FETCH_WORKERS: usize = 10;
+const CATALOG_MAX_FEED_BYTES: usize = 1_572_864;
+const CATALOG_MAX_NODES_PER_SOURCE: usize = 350;
+const CACHE_SCHEMA_VERSION: u32 = 1;
+const MAX_CATALOG_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const SOURCES_SCHEMA_VERSION: u32 = 3;
 const MAX_FEED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SOURCES: usize = 64;
@@ -119,6 +126,29 @@ pub struct FreeNode {
     pub source_name: String,
     /// Last locally measured TCP latency in milliseconds.
     pub latency_ms: Option<u32>,
+}
+
+/// Last successful desktop catalog, persisted so the page can paint before any
+/// network request starts.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FreeNodeCatalogCache {
+    /// Unix timestamp in seconds for the fetch that produced this snapshot.
+    pub fetched_at: u64,
+    /// Deduplicated nodes in display order.
+    pub nodes: Vec<FreeNode>,
+    /// Node count after deduplication, keyed by source display name.
+    pub source_counts: HashMap<String, usize>,
+    /// Sources selected for the fetch that produced this snapshot. Empty means
+    /// every enabled source.
+    #[serde(default)]
+    pub selected_sources: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FreeNodeCacheDocument {
+    schema_version: u32,
+    #[serde(flatten)]
+    cache: FreeNodeCatalogCache,
 }
 
 /// Which built-in Free Nodes source(s) a fetch should read.
@@ -401,7 +431,6 @@ static V2NODES_HOME_CACHE: OnceLock<Mutex<Option<V2NodesHome>>> = OnceLock::new(
 static NODE_CACHE: OnceLock<Mutex<HashMap<String, FreeNode>>> = OnceLock::new();
 static V2NODES_SOURCE_CACHE: OnceLock<Mutex<HashMap<String, Vec<FreeNode>>>> = OnceLock::new();
 static OPENKEYS_SOURCE_CACHE: OnceLock<Mutex<HashMap<String, Vec<FreeNode>>>> = OnceLock::new();
-static CATALOG_CACHE: OnceLock<Mutex<Option<Vec<FreeNode>>>> = OnceLock::new();
 
 /// Countries currently listed by the V2Nodes homepage, unioned with countries
 /// that already supplied at least one cached node. The global bucket is added
@@ -554,6 +583,84 @@ fn is_retired_source_url(url: &str) -> bool {
         .iter()
         .chain(RETIRED_SOURCE_URLS.iter())
         .any(|retired| url.eq_ignore_ascii_case(retired))
+}
+
+/// Path of the lightweight desktop catalog snapshot.
+pub fn free_node_catalog_cache_path() -> Result<PathBuf, String> {
+    Ok(storage::config_dir()?.join("free_nodes_cache.json"))
+}
+
+/// Load the last desktop catalog snapshot and repopulate the process node
+/// cache. A missing or corrupt cache is not fatal: callers treat it as a cache
+/// miss and fetch normally.
+pub fn load_free_node_catalog_cache() -> Result<Option<FreeNodeCatalogCache>, String> {
+    let path = free_node_catalog_cache_path()?;
+    let metadata = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Could not inspect {}: {error}", path.display())),
+    };
+    if metadata.len() > MAX_CATALOG_CACHE_BYTES as u64 {
+        return Err(String::from("free_nodes_cache.json is larger than 16 MiB"));
+    }
+    let bytes = std::fs::read(&path)
+        .map_err(|error| format!("Could not read {}: {error}", path.display()))?;
+    let document: FreeNodeCacheDocument = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Invalid free_nodes_cache.json: {error}"))?;
+    if document.schema_version > CACHE_SCHEMA_VERSION {
+        return Err(format!(
+            "free_nodes_cache.json schema {} is newer than supported schema {CACHE_SCHEMA_VERSION}",
+            document.schema_version
+        ));
+    }
+    if document.cache.nodes.is_empty() {
+        return Ok(None);
+    }
+    let mut cache = document.cache;
+    if cache.source_counts.is_empty() {
+        cache.source_counts = source_counts(&cache.nodes);
+    }
+    cache_nodes(&cache.nodes);
+    Ok(Some(cache))
+}
+
+/// Remove the desktop snapshot, used when the source list changes.
+pub fn clear_free_node_catalog_cache() -> Result<(), String> {
+    let path = free_node_catalog_cache_path()?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("Could not remove {}: {error}", path.display())),
+    }
+}
+
+fn save_free_node_catalog_cache(
+    nodes: &[FreeNode],
+    source_counts: &HashMap<String, usize>,
+    selected_sources: &[String],
+) -> Result<(), String> {
+    let fetched_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    let document = FreeNodeCacheDocument {
+        schema_version: CACHE_SCHEMA_VERSION,
+        cache: FreeNodeCatalogCache {
+            fetched_at,
+            nodes: nodes.to_vec(),
+            source_counts: source_counts.clone(),
+            selected_sources: selected_sources.to_vec(),
+        },
+    };
+    storage::write_private_json_compact(&free_node_catalog_cache_path()?, &document)
+}
+
+fn source_counts(nodes: &[FreeNode]) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    for node in nodes {
+        *counts.entry(node.source_name.clone()).or_default() += 1;
+    }
+    counts
 }
 
 /// Path of the persisted free-node source list.
@@ -733,13 +840,27 @@ pub fn fetch_free_nodes(
 
 /// Fetch every enabled raw feed in the curated/custom catalog.
 ///
+/// This is the compatibility entry point with an empty selection. The desktop
+/// page uses [`fetch_free_node_catalog_selected`] when its multi-select is
+/// non-empty.
+pub fn fetch_free_node_catalog(country_code: Option<String>) -> Result<Vec<FreeNode>, String> {
+    fetch_free_node_catalog_selected(country_code, Vec::new())
+}
+
+/// Fetch every enabled raw feed, or only the named display sources.
+///
 /// The desktop page uses this path so the source multi-select can filter the
 /// complete result set locally, with exact per-source counts. V2Nodes and
 /// OpenKeys are deliberately excluded here: they remain reachable through
 /// [`fetch_free_nodes`] for Android and older hosts, but their crawler
-/// deadlines would compete with the 25 curated feeds. An optional country
-/// code filters the merged catalog without refetching the feeds.
-pub fn fetch_free_node_catalog(country_code: Option<String>) -> Result<Vec<FreeNode>, String> {
+/// deadlines would compete with the 25 curated feeds. A non-empty
+/// `selected_sources` downloads only those display names. An optional country
+/// code filters the merged catalog without refetching the feeds. A successful
+/// fetch writes `free_nodes_cache.json` for the next zero-network open.
+pub fn fetch_free_node_catalog_selected(
+    country_code: Option<String>,
+    selected_sources: Vec<String>,
+) -> Result<Vec<FreeNode>, String> {
     let requested = country_code
         .as_deref()
         .map(str::trim)
@@ -747,14 +868,16 @@ pub fn fetch_free_node_catalog(country_code: Option<String>) -> Result<Vec<FreeN
         .map(|code| code.to_ascii_uppercase())
         .filter(|code| code != "ALL" && code != "UN");
 
-    if let Some(nodes) = cached_catalog_nodes() {
-        return Ok(filter_catalog_nodes(nodes, requested.as_deref()));
-    }
-
+    let selected: HashSet<String> = selected_sources
+        .into_iter()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .collect();
     let sources = get_free_node_sources().unwrap_or_else(|_| default_free_node_sources());
     let jobs: Vec<FeedJob> = sources
         .into_iter()
         .filter(|source| source.enabled)
+        .filter(|source| selected.is_empty() || selected.contains(&source.name))
         .filter(|source| !is_openkeys_source(source) && !is_v2nodes_source(source))
         .map(|source| FeedJob {
             source_name: source.name,
@@ -763,18 +886,27 @@ pub fn fetch_free_node_catalog(country_code: Option<String>) -> Result<Vec<FreeN
         })
         .collect();
     if jobs.is_empty() {
-        return Err(String::from(
-            "no subscription feeds are enabled in Free Node Sources",
-        ));
+        return Err(if selected.is_empty() {
+            String::from("no subscription feeds are enabled in Free Node Sources")
+        } else {
+            String::from("none of the selected subscription feeds are enabled")
+        });
     }
 
     let user_agent = format!("NetRust/{}", env!("CARGO_PKG_VERSION"));
     let mut nodes = Vec::new();
     let mut errors = Vec::new();
-    collect_jobs_until(
+    collect_jobs_until_with(
         jobs,
         &user_agent,
-        CATALOG_REQUEST_TIMEOUT,
+        FeedFetchOptions {
+            connect_timeout: CATALOG_CONNECT_TIMEOUT,
+            request_timeout: CATALOG_REQUEST_TIMEOUT,
+            workers: CATALOG_FETCH_WORKERS,
+            max_bytes: CATALOG_MAX_FEED_BYTES,
+            max_nodes: CATALOG_MAX_NODES_PER_SOURCE,
+            truncate: true,
+        },
         Instant::now() + CATALOG_DEADLINE,
         &mut nodes,
         &mut errors,
@@ -789,23 +921,12 @@ pub fn fetch_free_node_catalog(country_code: Option<String>) -> Result<Vec<FreeN
         });
     }
     nodes.sort_by_key(|node| protocol_priority(node.profile.protocol));
+    let counts = source_counts(&nodes);
+    let mut selected_list: Vec<String> = selected.iter().cloned().collect();
+    selected_list.sort();
     cache_nodes(&nodes);
-    {
-        let mut cache = CATALOG_CACHE
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        *cache = Some(nodes.clone());
-    }
+    let _ = save_free_node_catalog_cache(&nodes, &counts, &selected_list);
     Ok(filter_catalog_nodes(nodes, requested.as_deref()))
-}
-
-fn cached_catalog_nodes() -> Option<Vec<FreeNode>> {
-    CATALOG_CACHE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clone()
 }
 
 fn filter_catalog_nodes(nodes: Vec<FreeNode>, country: Option<&str>) -> Vec<FreeNode> {
@@ -841,11 +962,6 @@ pub fn clear_free_node_cache() {
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
-    CATALOG_CACHE
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take();
     V2NODES_HOME_CACHE
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -1356,10 +1472,45 @@ fn decode_html_entities(text: &str) -> String {
     output
 }
 
+#[derive(Clone, Copy)]
+struct FeedFetchOptions {
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    workers: usize,
+    max_bytes: usize,
+    max_nodes: usize,
+    truncate: bool,
+}
+
 fn collect_jobs_until(
     jobs: Vec<FeedJob>,
     user_agent: &str,
     request_timeout: Duration,
+    deadline: Instant,
+    collected: &mut Vec<FreeNode>,
+    errors: &mut Vec<String>,
+) {
+    collect_jobs_until_with(
+        jobs,
+        user_agent,
+        FeedFetchOptions {
+            connect_timeout: request_timeout,
+            request_timeout,
+            workers: FETCH_WORKERS,
+            max_bytes: MAX_FEED_BYTES,
+            max_nodes: usize::MAX,
+            truncate: false,
+        },
+        deadline,
+        collected,
+        errors,
+    );
+}
+
+fn collect_jobs_until_with(
+    jobs: Vec<FeedJob>,
+    user_agent: &str,
+    options: FeedFetchOptions,
     deadline: Instant,
     collected: &mut Vec<FreeNode>,
     errors: &mut Vec<String>,
@@ -1370,7 +1521,7 @@ fn collect_jobs_until(
     let count = jobs.len();
     let queue = Arc::new(Mutex::new(jobs.into_iter()));
     let (tx, rx) = std::sync::mpsc::channel();
-    let workers = FETCH_WORKERS.min(count);
+    let workers = options.workers.min(count).max(1);
     for _ in 0..workers {
         let queue = Arc::clone(&queue);
         let tx = tx.clone();
@@ -1388,15 +1539,28 @@ fn collect_jobs_until(
                 if remaining.is_zero() {
                     break;
                 }
-                let timeout = request_timeout.min(remaining);
-                let payload = http::get_text_with_timeout(
-                    &job.url,
-                    &user_agent,
-                    "text/plain,text/html,*/*",
-                    None,
-                    MAX_FEED_BYTES,
-                    timeout,
-                );
+                let read_timeout = options.request_timeout.min(remaining);
+                let connect_timeout = options.connect_timeout.min(remaining);
+                let payload = if options.truncate {
+                    http::get_text_prefix_with_timeout(
+                        &job.url,
+                        &user_agent,
+                        "text/plain,text/html,*/*",
+                        None,
+                        options.max_bytes,
+                        connect_timeout,
+                        read_timeout,
+                    )
+                } else {
+                    http::get_text_with_timeout(
+                        &job.url,
+                        &user_agent,
+                        "text/plain,text/html,*/*",
+                        None,
+                        options.max_bytes,
+                        read_timeout,
+                    )
+                };
                 let _ = tx.send(FeedPayload {
                     source_name: job.source_name,
                     forced: job.forced,
@@ -1426,7 +1590,13 @@ fn collect_jobs_until(
                     .forced
                     .as_ref()
                     .map(|(code, name)| (code.as_str(), name.as_str()));
-                parse_payload(&payload, &result.source_name, forced, &mut parsed);
+                parse_payload_limited(
+                    &payload,
+                    &result.source_name,
+                    forced,
+                    &mut parsed,
+                    options.max_nodes,
+                );
                 if let Some((code, _)) = forced {
                     parsed.retain(|node| node.country_code == code);
                 }
@@ -1743,8 +1913,25 @@ fn parse_payload(
     forced_country: Option<(&str, &str)>,
     out: &mut Vec<FreeNode>,
 ) {
+    parse_payload_limited(payload, source_name, forced_country, out, usize::MAX);
+}
+
+fn parse_payload_limited(
+    payload: &str,
+    source_name: &str,
+    forced_country: Option<(&str, &str)>,
+    out: &mut Vec<FreeNode>,
+    limit: usize,
+) {
+    let max_len = out.len().saturating_add(limit);
+    if out.len() >= max_len {
+        return;
+    }
     let decoded = decode_payload(payload);
     for line in decoded.lines() {
+        if out.len() >= max_len {
+            break;
+        }
         let line = line.trim().trim_start_matches('\u{feff}');
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
@@ -1824,10 +2011,10 @@ fn protocol_priority(protocol: Protocol) -> u8 {
 }
 
 fn deduplicate(nodes: Vec<FreeNode>) -> Vec<FreeNode> {
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<[u8; 32]> = HashSet::new();
     let mut out = Vec::with_capacity(nodes.len());
     for node in nodes {
-        if seen.insert(identity_key(&node.profile)) {
+        if seen.insert(identity_digest(&node.profile)) {
             out.push(node);
         }
     }
@@ -1842,16 +2029,38 @@ fn deduplicate(nodes: Vec<FreeNode>) -> Vec<FreeNode> {
     out
 }
 
-fn identity_key(profile: &Profile) -> String {
+fn identity_digest(profile: &Profile) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(protocol_key(profile.protocol).as_bytes());
     hasher.update([0]);
     hasher.update(profile.address.as_bytes());
     hasher.update([0]);
-    hasher.update(profile.port.to_string().as_bytes());
+    let mut port = profile.port;
+    let mut digits = [0u8; 5];
+    let mut offset = digits.len();
+    loop {
+        offset -= 1;
+        digits[offset] = b'0' + (port % 10) as u8;
+        port /= 10;
+        if port == 0 {
+            break;
+        }
+    }
+    hasher.update(&digits[offset..]);
     hasher.update([0]);
     hasher.update(profile.credential.as_bytes());
-    format!("{:x}", hasher.finalize())
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(&digest);
+    bytes
+}
+
+fn identity_key(profile: &Profile) -> String {
+    let mut output = String::with_capacity(64);
+    for byte in identity_digest(profile) {
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
 }
 
 /// Stable identifier for a profile, shared with the desktop saved-state cache

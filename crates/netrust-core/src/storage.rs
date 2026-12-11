@@ -565,6 +565,23 @@ fn save_profiles_to(path: &Path, profiles: &[Profile]) -> Result<(), String> {
 /// temporary-file, sync, and rename discipline as profiles and settings while
 /// keeping their own schema.
 pub(crate) fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(value)
+        .map_err(|error| format!("Could not encode {}: {error}", path.display()))?;
+    write_private_json_bytes(path, &bytes)
+}
+
+/// Compact variant for replaceable snapshots such as the Free Nodes cache,
+/// where indentation would waste disk space and load time.
+pub(crate) fn write_private_json_compact<T: Serialize>(
+    path: &Path,
+    value: &T,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(value)
+        .map_err(|error| format!("Could not encode {}: {error}", path.display()))?;
+    write_private_json_bytes(path, &bytes)
+}
+
+fn write_private_json_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
@@ -572,8 +589,6 @@ pub(crate) fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result
         .map_err(|error| format!("Could not create {}: {error}", parent.display()))?;
     restrict_directory(parent);
 
-    let bytes = serde_json::to_vec_pretty(value)
-        .map_err(|error| format!("Could not encode {}: {error}", path.display()))?;
     let tmp = temporary_path(path);
     let result = (|| {
         let mut options = OpenOptions::new();
@@ -586,7 +601,7 @@ pub(crate) fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result
         let mut file = options
             .open(&tmp)
             .map_err(|error| format!("Could not create {}: {error}", tmp.display()))?;
-        file.write_all(&bytes)
+        file.write_all(bytes)
             .map_err(|error| format!("Could not write {}: {error}", tmp.display()))?;
         file.sync_all()
             .map_err(|error| format!("Could not sync {}: {error}", tmp.display()))?;

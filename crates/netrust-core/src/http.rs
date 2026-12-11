@@ -43,6 +43,33 @@ pub(crate) fn get_text_with_timeout(
             connect: timeout,
             io: timeout,
         },
+        false,
+        0,
+    )
+}
+
+/// Fetch an HTTPS URL with independent connect/read deadlines and keep at
+/// most `max_bytes` of the body, cutting at the last complete line.
+pub(crate) fn get_text_prefix_with_timeout(
+    url: &str,
+    user_agent: &str,
+    accept: &str,
+    accept_language: Option<&str>,
+    max_bytes: usize,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<String, String> {
+    get_text_inner(
+        url,
+        user_agent,
+        accept,
+        accept_language,
+        max_bytes,
+        Timeouts {
+            connect: connect_timeout,
+            io: read_timeout,
+        },
+        true,
         0,
     )
 }
@@ -54,6 +81,7 @@ fn get_text_inner(
     accept_language: Option<&str>,
     max_bytes: usize,
     timeouts: Timeouts,
+    truncate: bool,
     redirects: u8,
 ) -> Result<String, String> {
     if redirects > MAX_REDIRECTS {
@@ -158,6 +186,7 @@ fn get_text_inner(
             accept_language,
             max_bytes,
             timeouts,
+            truncate,
             redirects + 1,
         );
     }
@@ -169,9 +198,9 @@ fn get_text_inner(
     let chain = std::io::Cursor::new(pending).chain(stream);
     let mut reader = BufReader::new(chain);
     let body = if chunked {
-        read_chunked(&mut reader, max_bytes)?
+        read_chunked(&mut reader, max_bytes, truncate)?
     } else {
-        read_limited(&mut reader, content_length, max_bytes)?
+        read_limited(&mut reader, content_length, max_bytes, truncate)?
     };
     Ok(String::from_utf8_lossy(&body).into_owned())
 }
@@ -180,9 +209,15 @@ fn read_limited(
     reader: &mut impl Read,
     content_length: Option<u64>,
     max_bytes: usize,
+    truncate: bool,
 ) -> Result<Vec<u8>, String> {
     let expected = content_length.unwrap_or(u64::MAX);
-    let limit = expected.min(max_bytes as u64);
+    let hard_limit = if truncate {
+        max_bytes.saturating_add(1)
+    } else {
+        max_bytes
+    };
+    let limit = expected.min(hard_limit as u64);
     let mut out = Vec::new();
     let mut buffer = [0u8; 8192];
     loop {
@@ -199,13 +234,25 @@ fn read_limited(
         }
         out.extend_from_slice(&buffer[..read]);
     }
+    if truncate {
+        return Ok(truncate_feed_body(out, max_bytes));
+    }
     if out.len() as u64 == limit && expected > limit {
         return Err(String::from("feed is larger than the accepted limit"));
     }
     Ok(out)
 }
 
-fn read_chunked(reader: &mut BufReader<impl Read>, max_bytes: usize) -> Result<Vec<u8>, String> {
+fn read_chunked(
+    reader: &mut BufReader<impl Read>,
+    max_bytes: usize,
+    truncate: bool,
+) -> Result<Vec<u8>, String> {
+    let hard_limit = if truncate {
+        max_bytes.saturating_add(1)
+    } else {
+        max_bytes
+    };
     let mut out = Vec::new();
     loop {
         let mut line = String::new();
@@ -224,7 +271,16 @@ fn read_chunked(reader: &mut BufReader<impl Read>, max_bytes: usize) -> Result<V
         if size == 0 {
             break;
         }
-        if out.len().saturating_add(size) > max_bytes {
+        if out.len().saturating_add(size) > hard_limit {
+            if truncate {
+                let take = hard_limit.saturating_sub(out.len()).min(size);
+                let start = out.len();
+                out.resize(start + take, 0);
+                reader
+                    .read_exact(&mut out[start..])
+                    .map_err(|error| format!("could not read the feed chunk: {error}"))?;
+                break;
+            }
             return Err(String::from("feed is larger than the accepted limit"));
         }
         let start = out.len();
@@ -237,7 +293,22 @@ fn read_chunked(reader: &mut BufReader<impl Read>, max_bytes: usize) -> Result<V
             .read_exact(&mut terminator)
             .map_err(|error| format!("could not read the feed chunk terminator: {error}"))?;
     }
+    if truncate {
+        return Ok(truncate_feed_body(out, max_bytes));
+    }
     Ok(out)
+}
+
+fn truncate_feed_body(mut body: Vec<u8>, max_bytes: usize) -> Vec<u8> {
+    if body.len() <= max_bytes {
+        return body;
+    }
+    body.truncate(max_bytes);
+    match body.iter().rposition(|byte| *byte == b'\n') {
+        Some(index) => body.truncate(index),
+        None => body.clear(),
+    }
+    body
 }
 
 fn connect_tls(
