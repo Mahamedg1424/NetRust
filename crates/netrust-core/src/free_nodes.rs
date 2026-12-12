@@ -2678,7 +2678,7 @@ fn cache_nodes(nodes: &[CompactFreeNode]) {
         cache.clear();
     }
     for node in nodes {
-        cache.insert(node.id.clone(), node.clone());
+        cache.insert(node.id.to_string(), node.clone());
     }
 }
 
