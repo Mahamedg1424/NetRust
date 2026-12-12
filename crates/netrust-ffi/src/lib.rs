@@ -988,16 +988,21 @@ impl NetRustEngine {
         nodes
             .into_iter()
             .map(|node| {
+                // The Android contract carries profile JSON, so materialize
+                // this one node's profile at the boundary and drop it.
+                let profile = node
+                    .to_profile()
+                    .map_err(|message| FfiError::FreeNodes { message })?;
                 let profile_json =
-                    serde_json::to_string(&node.profile).map_err(|error| FfiError::FreeNodes {
+                    serde_json::to_string(&profile).map_err(|error| FfiError::FreeNodes {
                         message: format!("could not encode a free node profile: {error}"),
                     })?;
                 Ok(FreeNodeInfo {
-                    id: node.id,
+                    id: node.id.to_string(),
                     profile_json,
-                    country_code: node.country_code,
-                    country_name: node.country_name,
-                    source_name: node.source_name,
+                    country_code: node.country_code().to_owned(),
+                    country_name: node.country_name().to_owned(),
+                    source_name: node.source_name().unwrap_or("").to_owned(),
                     latency_ms: node.latency_ms,
                 })
             })

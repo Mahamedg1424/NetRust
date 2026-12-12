@@ -56,7 +56,7 @@ const CATALOG_MAX_FEED_BYTES: usize = 196_608;
 const CATALOG_MAX_NODES_PER_SOURCE: usize = 120;
 const CATALOG_POOL_IDLE_PER_HOST: usize = 64;
 const CATALOG_ABORT_POLL: Duration = Duration::from_millis(25);
-const CACHE_SCHEMA_VERSION: u32 = 2;
+const CACHE_SCHEMA_VERSION: u32 = 3;
 const MAX_CATALOG_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const SOURCES_SCHEMA_VERSION: u32 = 4;
 const MAX_FEED_BYTES: usize = 8 * 1024 * 1024;
@@ -158,57 +158,436 @@ pub fn free_node_source_name(source_id: u16) -> Option<&'static str> {
     table.get(source_id as usize).copied()
 }
 
-fn serialize_source_ids<S>(source_ids: &[u16], serializer: S) -> Result<S::Ok, S::Error>
+/// One persisted source reference: the interned display name when the index
+/// is known in this process, otherwise the bare numeric index. Names keep
+/// the cache portable across processes whose intern tables were built in a
+/// different order; numbers keep unknown indices loss-free.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum SourceIndexWire {
+    Name(String),
+    Index(u16),
+}
+
+fn serialize_source_indices<S>(source_indices: &[u16], serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
-    let names: Vec<&str> = source_ids
+    let wires: Vec<SourceIndexWire> = source_indices
         .iter()
-        .filter_map(|source_id| free_node_source_name(*source_id))
+        .map(|source_id| match free_node_source_name(*source_id) {
+            Some(name) => SourceIndexWire::Name(name.to_owned()),
+            None => SourceIndexWire::Index(*source_id),
+        })
         .collect();
-    names.serialize(serializer)
+    wires.serialize(serializer)
+}
+
+fn deserialize_source_index_list<'de, D>(deserializer: D) -> Result<Vec<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let wires = Vec::<SourceIndexWire>::deserialize(deserializer)?;
+    Ok(wires
+        .into_iter()
+        .map(|wire| match wire {
+            SourceIndexWire::Name(name) => intern_source_id(&name),
+            SourceIndexWire::Index(index) => index,
+        })
+        .collect())
 }
 
 fn deserialize_source_ids<'de, D>(deserializer: D) -> Result<Vec<u16>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let names = Vec::<String>::deserialize(deserializer)?;
-    Ok(names
-        .into_iter()
-        .map(|name| intern_source_id(&name))
-        .collect())
+    deserialize_source_index_list(deserializer)
 }
 
-/// One downloadable free node ready for the desktop or Android directory.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FreeNode {
-    /// Stable opaque identifier derived from every technical profile field;
-    /// only the display name is excluded. Never contains the credential itself.
-    pub id: String,
-    /// Parsed profile. Its `id` is zero until the host saves it.
-    pub profile: Profile,
-    /// ISO 3166-1 alpha-2 exit country, or `UN` for an unknown/global row.
-    pub country_code: String,
-    /// Display name for the exit country.
-    pub country_name: String,
-    /// Display name of the subscription feed or legacy source that supplied the node.
-    pub source_name: String,
-    /// Every independent source that supplied this exact profile, stored as
-    /// compact indices into the process-wide source name table. Duplicates in
+fn deserialize_source_indices<'de, D>(deserializer: D) -> Result<Box<[u16]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(deserialize_source_index_list(deserializer)?.into_boxed_slice())
+}
+
+/// Two-byte ISO country code kept as fixed bytes (`UN`/`--` when unknown)
+/// instead of a heap `String` per node.
+fn country_bytes(code: &str) -> [u8; 2] {
+    let code = code.trim();
+    if code == "--" {
+        return *b"--";
+    }
+    let bytes = code.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1].is_ascii_alphabetic() {
+        return [bytes[0].to_ascii_uppercase(), bytes[1].to_ascii_uppercase()];
+    }
+    *b"UN"
+}
+
+fn default_country() -> [u8; 2] {
+    *b"UN"
+}
+
+fn country_str(country: &[u8; 2]) -> &str {
+    std::str::from_utf8(country).unwrap_or("UN")
+}
+
+fn is_unknown_country(country: &[u8; 2]) -> bool {
+    country == b"UN" || country == b"--"
+}
+
+fn deserialize_country<'de, D>(deserializer: D) -> Result<[u8; 2], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct CountryVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for CountryVisitor {
+        type Value = [u8; 2];
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a two-letter country code")
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(country_bytes(value))
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            Ok(country_bytes(&value))
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let first = seq
+                .next_element::<u8>()?
+                .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+            let second = seq
+                .next_element::<u8>()?
+                .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+            Ok([first, second])
+        }
+    }
+
+    deserializer.deserialize_any(CountryVisitor)
+}
+
+/// Compact, low-allocation summary of one downloadable free node.
+///
+/// Up to 2,500 of these are retained in memory and persisted in
+/// `free_nodes_cache.json`, so the node keeps only boxed slices (no spare
+/// `Vec`/`String` capacity), fixed-size enum tags, a two-byte country code,
+/// and `u16` source indices into the shared intern table. The full
+/// [`Profile`] (15+ heap strings) is materialized lazily by
+/// [`CompactFreeNode::to_profile`] only on Connect/Import-to-Profiles, in
+/// the inspector, or inside one Stage-2 probe worker, and is dropped as
+/// soon as that single use finishes. `Copy URI` copies `raw_uri` directly.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CompactFreeNode {
+    /// Stable opaque identifier: the first 16 hex characters of the
+    /// technical-identity digest. Never contains the credential itself.
+    pub id: Box<str>,
+    /// Canonical share URI. Parsing it on demand rebuilds the full profile.
+    pub raw_uri: Box<str>,
+    /// Display remark (already cleaned; falls back to the address).
+    pub name: Box<str>,
+    /// Server address/hostname for card subtitles, search, and Stage-1 TCP
+    /// reachability without materializing a profile.
+    pub address: Box<str>,
+    /// Server port.
+    pub port: u16,
+    /// Compact protocol tag.
+    pub protocol: Protocol,
+    /// Compact transport-security tag.
+    pub security: Security,
+    /// Compact compound transport tag.
+    pub transport: Transport,
+    /// ISO 3166-1 alpha-2 exit country as fixed bytes (`UN`/`--` unknown).
+    pub country: [u8; 2],
+    /// Every independent source that supplied this exact node, as compact
+    /// indices into the shared process-wide source name table. Duplicates in
     /// another feed append their index instead of allocating another name.
-    #[serde(
-        default,
-        serialize_with = "serialize_source_ids",
-        deserialize_with = "deserialize_source_ids"
-    )]
-    pub source_ids: Vec<u16>,
+    pub source_indices: Box<[u16]>,
     /// Heuristic 0..=100 probability that this node works, computed while the
     /// catalog is deduplicated. A zero value can also mean an older cache.
-    #[serde(default)]
     pub liveness_score: u8,
     /// Last locally measured TCP latency in milliseconds.
     pub latency_ms: Option<u32>,
+}
+
+/// Backward-compatible alias: `FreeNode` now denotes the compact summary.
+pub type FreeNode = CompactFreeNode;
+
+impl std::fmt::Debug for CompactFreeNode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CompactFreeNode")
+            .field("id", &self.id)
+            .field("raw_uri", &"<redacted>")
+            .field("name", &self.name)
+            .field("address", &self.address)
+            .field("port", &self.port)
+            .field("protocol", &self.protocol)
+            .field("security", &self.security)
+            .field("transport", &self.transport)
+            .field("country", &self.country_code())
+            .field("source_indices", &self.source_indices)
+            .field("liveness_score", &self.liveness_score)
+            .field("latency_ms", &self.latency_ms)
+            .finish()
+    }
+}
+
+impl CompactFreeNode {
+    /// ISO 3166-1 alpha-2 exit country (`UN`/`--` for an unknown row).
+    pub fn country_code(&self) -> &str {
+        country_str(&self.country)
+    }
+
+    /// English display name for [`country_code`](Self::country_code), or
+    /// `Global` when the code is unknown. Resolved from the static table, so
+    /// it allocates nothing.
+    pub fn country_name(&self) -> &'static str {
+        static_country_name(self.country_code()).unwrap_or("Global")
+    }
+
+    /// Display name of the first contributing source, from the intern table.
+    pub fn source_name(&self) -> Option<&'static str> {
+        self.source_indices
+            .first()
+            .and_then(|index| free_node_source_name(*index))
+    }
+
+    /// Canonical share URI, copied directly for **Copy URI**.
+    pub fn share_uri(&self) -> &str {
+        &self.raw_uri
+    }
+
+    /// Materialize the full profile lazily by parsing `raw_uri`. The
+    /// retained compact name wins over the URI fragment so a cleaner
+    /// duplicate remark kept during deduplication is preserved. Callers
+    /// drop the returned profile as soon as the single use (connect, save,
+    /// inspector, or one probe) finishes.
+    pub fn to_profile(&self) -> Result<Profile, String> {
+        let mut profile = parser::parse_uri(&self.raw_uri)?;
+        if !self.name.trim().is_empty() {
+            profile.name = self.name.to_string();
+        }
+        Ok(profile)
+    }
+
+    /// Build a compact node from a freshly parsed profile. Returns `None`
+    /// when the profile cannot be exported as a share URI (free nodes only
+    /// carry exportable VLESS/VMess/Trojan/Shadowsocks rows). The caller
+    /// drops the transient profile immediately after this call.
+    pub fn from_profile(
+        profile: &Profile,
+        country_code: &str,
+        source_indices: &[u16],
+    ) -> Option<Self> {
+        compact_from_profile(profile, country_code, source_indices)
+    }
+}
+
+fn compact_from_profile(
+    profile: &Profile,
+    country_code: &str,
+    source_indices: &[u16],
+) -> Option<CompactFreeNode> {
+    let raw_uri = parser::export_uri(profile).ok()?;
+    if raw_uri.is_empty() {
+        return None;
+    }
+    let mut indices: Vec<u16> = source_indices.to_vec();
+    indices.sort_unstable();
+    indices.dedup();
+    let name = if profile.name.trim().is_empty() {
+        profile.address.clone()
+    } else {
+        profile.name.clone()
+    };
+    Some(CompactFreeNode {
+        id: node_id(profile).into_boxed_str(),
+        raw_uri: raw_uri.into_boxed_str(),
+        name: name.into_boxed_str(),
+        address: profile.address.clone().into_boxed_str(),
+        port: profile.port,
+        protocol: profile.protocol,
+        security: profile.security,
+        transport: profile.transport,
+        country: country_bytes(country_code),
+        source_indices: indices.into_boxed_slice(),
+        liveness_score: 0,
+        latency_ms: None,
+    })
+}
+
+impl Serialize for CompactFreeNode {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct as _;
+        let mut state = serializer.serialize_struct("CompactFreeNode", 12)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("raw_uri", &self.raw_uri)?;
+        state.serialize_field("name", &self.name)?;
+        state.serialize_field("address", &self.address)?;
+        state.serialize_field("port", &self.port)?;
+        state.serialize_field("protocol", &self.protocol)?;
+        state.serialize_field("security", &self.security)?;
+        state.serialize_field("transport", &self.transport)?;
+        state.serialize_field("country", &country_str(&self.country))?;
+        state.serialize_field("source_indices", &SourceIndicesRef(&self.source_indices))?;
+        state.serialize_field("liveness_score", &self.liveness_score)?;
+        state.serialize_field("latency_ms", &self.latency_ms)?;
+        state.end()
+    }
+}
+
+/// Serializes source indices as interned names (numbers when unknown) so
+/// the on-disk cache stays portable between processes.
+struct SourceIndicesRef<'a>(&'a [u16]);
+
+impl Serialize for SourceIndicesRef<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serialize_source_indices(self.0, serializer)
+    }
+}
+
+/// Compact (schema 3) wire form.
+#[derive(Deserialize)]
+struct CompactFreeNodeWire {
+    id: Box<str>,
+    raw_uri: Box<str>,
+    name: Box<str>,
+    address: Box<str>,
+    port: u16,
+    protocol: Protocol,
+    security: Security,
+    transport: Transport,
+    #[serde(
+        default = "default_country",
+        alias = "country_code",
+        deserialize_with = "deserialize_country"
+    )]
+    country: [u8; 2],
+    #[serde(default, deserialize_with = "deserialize_source_indices")]
+    source_indices: Box<[u16]>,
+    #[serde(default)]
+    liveness_score: u8,
+    #[serde(default)]
+    latency_ms: Option<u32>,
+}
+
+/// Legacy (schema 2, v0.43.5 and earlier) wire form carrying a full
+/// `profile` object plus duplicated country/source strings.
+#[derive(Deserialize)]
+struct LegacyFreeNodeWire {
+    #[serde(default)]
+    id: String,
+    profile: Profile,
+    #[serde(default)]
+    country_code: String,
+    #[serde(default)]
+    source_name: String,
+    #[serde(default, deserialize_with = "deserialize_source_ids")]
+    source_ids: Vec<u16>,
+    #[serde(default)]
+    liveness_score: u8,
+    #[serde(default)]
+    latency_ms: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CompactFreeNodeWireEnum {
+    Compact(CompactFreeNodeWire),
+    Legacy(LegacyFreeNodeWire),
+}
+
+impl CompactFreeNode {
+    fn from_legacy_wire(legacy: LegacyFreeNodeWire) -> Self {
+        let profile = legacy.profile;
+        let raw_uri = parser::export_uri(&profile).unwrap_or_default();
+        let name = {
+            let cleaned = clean_remark(&profile.name);
+            if cleaned.trim().is_empty() {
+                profile.address.clone()
+            } else {
+                cleaned
+            }
+        };
+        let id = if legacy.id.trim().is_empty() {
+            node_id(&profile)
+        } else {
+            legacy.id.clone()
+        };
+        let mut indices = legacy.source_ids;
+        if !legacy.source_name.trim().is_empty() {
+            let primary = intern_source_id(&legacy.source_name);
+            if !indices.contains(&primary) {
+                indices.push(primary);
+            }
+        }
+        indices.sort_unstable();
+        indices.dedup();
+        CompactFreeNode {
+            id: id.into_boxed_str(),
+            raw_uri: raw_uri.into_boxed_str(),
+            name: name.into_boxed_str(),
+            address: profile.address.clone().into_boxed_str(),
+            port: profile.port,
+            protocol: profile.protocol,
+            security: profile.security,
+            transport: profile.transport,
+            country: country_bytes(if legacy.country_code.trim().is_empty() {
+                "UN"
+            } else {
+                &legacy.country_code
+            }),
+            source_indices: indices.into_boxed_slice(),
+            liveness_score: legacy.liveness_score,
+            latency_ms: legacy.latency_ms,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CompactFreeNode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match CompactFreeNodeWireEnum::deserialize(deserializer)? {
+            CompactFreeNodeWireEnum::Compact(wire) => Ok(CompactFreeNode {
+                id: wire.id,
+                raw_uri: wire.raw_uri,
+                name: wire.name,
+                address: wire.address,
+                port: wire.port,
+                protocol: wire.protocol,
+                security: wire.security,
+                transport: wire.transport,
+                country: wire.country,
+                source_indices: wire.source_indices,
+                liveness_score: wire.liveness_score,
+                latency_ms: wire.latency_ms,
+            }),
+            CompactFreeNodeWireEnum::Legacy(wire) => Ok(CompactFreeNode::from_legacy_wire(wire)),
+        }
+    }
 }
 
 /// Last successful desktop catalog, persisted so the page can paint before any
@@ -218,7 +597,7 @@ pub struct FreeNodeCatalogCache {
     /// Unix timestamp in seconds for the fetch that produced this snapshot.
     pub fetched_at: u64,
     /// Deduplicated nodes in display order.
-    pub nodes: Vec<FreeNode>,
+    pub nodes: Vec<CompactFreeNode>,
     /// Node count after deduplication, keyed by source display name.
     pub source_counts: HashMap<String, usize>,
     /// Sources selected for the fetch that produced this snapshot. Empty means
@@ -525,9 +904,11 @@ struct V2NodesHome {
 }
 
 static V2NODES_HOME_CACHE: OnceLock<Mutex<Option<V2NodesHome>>> = OnceLock::new();
-static NODE_CACHE: OnceLock<Mutex<HashMap<String, FreeNode>>> = OnceLock::new();
-static V2NODES_SOURCE_CACHE: OnceLock<Mutex<HashMap<String, Vec<FreeNode>>>> = OnceLock::new();
-static OPENKEYS_SOURCE_CACHE: OnceLock<Mutex<HashMap<String, Vec<FreeNode>>>> = OnceLock::new();
+static NODE_CACHE: OnceLock<Mutex<HashMap<String, CompactFreeNode>>> = OnceLock::new();
+static V2NODES_SOURCE_CACHE: OnceLock<Mutex<HashMap<String, Vec<CompactFreeNode>>>> =
+    OnceLock::new();
+static OPENKEYS_SOURCE_CACHE: OnceLock<Mutex<HashMap<String, Vec<CompactFreeNode>>>> =
+    OnceLock::new();
 
 /// Every ISO country supported by remark and hostname inference.
 ///
@@ -562,12 +943,13 @@ pub fn free_node_countries() -> Vec<FreeNodeCountry> {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     for node in cache.values() {
-        if node.country_code == "UN" {
+        if is_unknown_country(&node.country) {
             continue;
         }
-        countries
-            .entry(node.country_code.clone())
-            .or_insert_with(|| node.country_name.clone());
+        let code = node.country_code();
+        if !countries.contains_key(code) {
+            countries.insert(code.to_owned(), node.country_name().to_owned());
+        }
     }
     let mut countries: Vec<FreeNodeCountry> = countries
         .into_iter()
@@ -758,23 +1140,27 @@ pub fn load_free_node_catalog_cache() -> Result<Option<FreeNodeCatalogCache>, St
     }
     let mut cache = document.cache;
     for node in &mut cache.nodes {
-        let primary = intern_source_id(&node.source_name);
-        if node.source_ids.is_empty() {
-            node.source_ids.push(primary);
-        }
-        if !node.source_ids.contains(&primary) {
-            node.source_ids.push(primary);
-        }
-        node.source_ids.sort_unstable();
-        node.source_ids.dedup();
-        node.id = node_id(&node.profile);
+        let mut indices: Vec<u16> = node.source_indices.iter().copied().collect();
+        indices.sort_unstable();
+        indices.dedup();
+        node.source_indices = indices.into_boxed_slice();
+        // Stored ids are trusted (legacy wire conversion recomputes a
+        // missing one); only a zero liveness score needs the lazy profile.
         if node.liveness_score == 0 {
-            node.liveness_score = heuristic_liveness_score(
-                &node.profile,
-                1,
-                is_verified_source(&node.source_name),
-                false,
-            );
+            node.liveness_score = match node.to_profile() {
+                Ok(profile) => heuristic_liveness_score(
+                    &profile,
+                    1,
+                    node.source_name().is_some_and(is_verified_source),
+                    false,
+                ),
+                Err(_) => heuristic_liveness_score_from_compact(node, 1, false, false),
+            };
+        }
+        if node.id.trim().is_empty()
+            && let Ok(profile) = node.to_profile()
+        {
+            node.id = node_id(&profile).into_boxed_str();
         }
     }
     cache.nodes = retain_top_nodes(cache.nodes, MAX_RETAINED_NODES);
@@ -794,7 +1180,7 @@ pub fn clear_free_node_catalog_cache() -> Result<(), String> {
 }
 
 fn save_free_node_catalog_cache(
-    nodes: &[FreeNode],
+    nodes: &[CompactFreeNode],
     source_counts: &HashMap<String, usize>,
     selected_sources: &[String],
     etags: &HashMap<String, String>,
@@ -816,16 +1202,16 @@ fn save_free_node_catalog_cache(
     storage::write_private_json_compact(&free_node_catalog_cache_path()?, &document)
 }
 
-fn source_counts(nodes: &[FreeNode]) -> HashMap<String, usize> {
-    let mut counts = HashMap::new();
+fn source_counts(nodes: &[CompactFreeNode]) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
     for node in nodes {
-        if node.source_ids.is_empty() {
-            *counts.entry(node.source_name.clone()).or_default() += 1;
-            continue;
-        }
-        for source_id in &node.source_ids {
+        for source_id in node.source_indices.iter() {
             if let Some(name) = free_node_source_name(*source_id) {
-                *counts.entry(name.to_owned()).or_default() += 1;
+                if let Some(count) = counts.get_mut(name) {
+                    *count += 1;
+                } else {
+                    counts.insert(name.to_owned(), 1);
+                }
             }
         }
     }
@@ -900,7 +1286,7 @@ pub fn save_free_node_sources(sources: Vec<FreeNodeSource>) -> Result<(), String
 pub fn fetch_free_nodes(
     country_code: Option<String>,
     source_filter: &str,
-) -> Result<Vec<FreeNode>, String> {
+) -> Result<Vec<CompactFreeNode>, String> {
     let filter = FreeNodeSourceFilter::parse(source_filter)?;
     let requested = country_code
         .as_deref()
@@ -995,7 +1381,7 @@ pub fn fetch_free_nodes(
     }
 
     let mut nodes = retain_top_nodes(deduplicate(collected), MAX_RETAINED_NODES);
-    nodes.sort_by_key(|node| protocol_priority(node.profile.protocol));
+    nodes.sort_by_key(|node| protocol_priority(node.protocol));
     if nodes.is_empty() {
         return Err(if errors.is_empty() {
             String::from("no free nodes are available")
@@ -1012,7 +1398,9 @@ pub fn fetch_free_nodes(
 /// This is the compatibility entry point with an empty selection. The desktop
 /// page uses [`fetch_free_node_catalog_selected`] when its multi-select is
 /// non-empty.
-pub fn fetch_free_node_catalog(country_code: Option<String>) -> Result<Vec<FreeNode>, String> {
+pub fn fetch_free_node_catalog(
+    country_code: Option<String>,
+) -> Result<Vec<CompactFreeNode>, String> {
     fetch_free_node_catalog_selected(country_code, Vec::new())
 }
 
@@ -1029,7 +1417,7 @@ pub fn fetch_free_node_catalog(country_code: Option<String>) -> Result<Vec<FreeN
 pub fn fetch_free_node_catalog_selected(
     country_code: Option<String>,
     selected_sources: Vec<String>,
-) -> Result<Vec<FreeNode>, String> {
+) -> Result<Vec<CompactFreeNode>, String> {
     fetch_free_node_catalog_selected_with_progress(country_code, selected_sources, None)
 }
 
@@ -1040,7 +1428,7 @@ pub fn fetch_free_node_catalog_selected_with_progress(
     country_code: Option<String>,
     selected_sources: Vec<String>,
     progress: Option<Sender<FreeNodeFetchProgress>>,
-) -> Result<Vec<FreeNode>, String> {
+) -> Result<Vec<CompactFreeNode>, String> {
     fetch_free_node_catalog_selected_with_control(country_code, selected_sources, progress, None)
 }
 
@@ -1056,7 +1444,7 @@ pub fn fetch_free_node_catalog_selected_with_control(
     selected_sources: Vec<String>,
     progress: Option<Sender<FreeNodeFetchProgress>>,
     abort: Option<Arc<AtomicBool>>,
-) -> Result<Vec<FreeNode>, String> {
+) -> Result<Vec<CompactFreeNode>, String> {
     let requested = country_code
         .as_deref()
         .map(str::trim)
@@ -1168,7 +1556,7 @@ pub fn fetch_free_node_catalog_selected_with_control(
             format!("no free nodes could be loaded: {}", errors.join("; "))
         });
     }
-    nodes.sort_by_key(|node| protocol_priority(node.profile.protocol));
+    nodes.sort_by_key(|node| protocol_priority(node.protocol));
     let counts = source_counts(&nodes);
     let mut selected_list: Vec<String> = selected.iter().cloned().collect();
     selected_list.sort();
@@ -1180,13 +1568,13 @@ pub fn fetch_free_node_catalog_selected_with_control(
 struct AsyncFeedJob {
     source_name: String,
     url: String,
-    cached_nodes: Option<Vec<FreeNode>>,
+    cached_nodes: Option<Vec<CompactFreeNode>>,
 }
 
 struct AsyncFeedOutcome {
     source_name: String,
     url: String,
-    nodes: Result<Vec<FreeNode>, String>,
+    nodes: Result<Vec<CompactFreeNode>, String>,
     etag: Option<String>,
 }
 
@@ -1217,7 +1605,7 @@ async fn run_catalog_fetch(
         completed += 1;
         if let Ok(nodes) = &outcome.nodes {
             for node in nodes {
-                unique.insert(identity_digest(&node.profile));
+                unique.insert(node_digest_key(node));
             }
         }
         if let Some(progress) = &progress {
@@ -1360,7 +1748,7 @@ fn feed_priority(source_name: &str, url: &str) -> (u8, String) {
 fn cached_nodes_by_url(
     sources: &[FreeNodeSource],
     cache: Option<&FreeNodeCatalogCache>,
-) -> HashMap<String, Vec<FreeNode>> {
+) -> HashMap<String, Vec<CompactFreeNode>> {
     let Some(cache) = cache else {
         return HashMap::new();
     };
@@ -1368,7 +1756,7 @@ fn cached_nodes_by_url(
         .iter()
         .map(|source| (source.name.as_str(), source.url.as_str()))
         .collect();
-    let mut by_url: HashMap<String, Vec<FreeNode>> = HashMap::new();
+    let mut by_url: HashMap<String, Vec<CompactFreeNode>> = HashMap::new();
     for node in &cache.nodes {
         for source_id in source_ids_for(node) {
             let Some(name) = free_node_source_name(source_id) else {
@@ -1395,11 +1783,14 @@ async fn wait_for_abort(abort: Option<Arc<AtomicBool>>) {
     }
 }
 
-fn filter_catalog_nodes(nodes: Vec<FreeNode>, country: Option<&str>) -> Vec<FreeNode> {
+fn filter_catalog_nodes(
+    nodes: Vec<CompactFreeNode>,
+    country: Option<&str>,
+) -> Vec<CompactFreeNode> {
     match country {
         Some(code) => nodes
             .into_iter()
-            .filter(|node| node.country_code.as_str() == code)
+            .filter(|node| node.country_code() == code)
             .collect(),
         None => nodes,
     }
@@ -1448,7 +1839,9 @@ fn openkeys_source_enabled() -> bool {
         .any(|source| source.enabled && is_openkeys_source(source))
 }
 
-fn source_cache(filter: FreeNodeSourceFilter) -> &'static Mutex<HashMap<String, Vec<FreeNode>>> {
+fn source_cache(
+    filter: FreeNodeSourceFilter,
+) -> &'static Mutex<HashMap<String, Vec<CompactFreeNode>>> {
     match filter {
         FreeNodeSourceFilter::OpenKeys => {
             OPENKEYS_SOURCE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1457,7 +1850,7 @@ fn source_cache(filter: FreeNodeSourceFilter) -> &'static Mutex<HashMap<String, 
     }
 }
 
-fn cache_source_nodes(filter: FreeNodeSourceFilter, key: &str, nodes: &[FreeNode]) {
+fn cache_source_nodes(filter: FreeNodeSourceFilter, key: &str, nodes: &[CompactFreeNode]) {
     if nodes.is_empty() {
         return;
     }
@@ -1470,7 +1863,7 @@ fn cache_source_nodes(filter: FreeNodeSourceFilter, key: &str, nodes: &[FreeNode
     cache.insert(key.to_owned(), nodes.to_vec());
 }
 
-fn cached_source_nodes(filter: FreeNodeSourceFilter, key: &str) -> Option<Vec<FreeNode>> {
+fn cached_source_nodes(filter: FreeNodeSourceFilter, key: &str) -> Option<Vec<CompactFreeNode>> {
     source_cache(filter)
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -1482,7 +1875,7 @@ fn cached_filtered_nodes(
     filter: FreeNodeSourceFilter,
     key: &str,
     openkeys_enabled: bool,
-) -> Option<Vec<FreeNode>> {
+) -> Option<Vec<CompactFreeNode>> {
     let v2nodes = cached_source_nodes(FreeNodeSourceFilter::V2Nodes, key);
     let openkeys = if openkeys_enabled {
         cached_source_nodes(FreeNodeSourceFilter::OpenKeys, key)
@@ -1501,14 +1894,14 @@ fn cached_filtered_nodes(
         },
     };
     nodes = retain_top_nodes(deduplicate(nodes), MAX_RETAINED_NODES);
-    nodes.sort_by_key(|node| protocol_priority(node.profile.protocol));
+    nodes.sort_by_key(|node| protocol_priority(node.protocol));
     Some(nodes)
 }
 
 fn fetch_v2nodes_until(
     country: Option<&(String, String)>,
     deadline: Instant,
-) -> (Vec<FreeNode>, Vec<String>) {
+) -> (Vec<CompactFreeNode>, Vec<String>) {
     let mut errors = Vec::new();
     let (key, _active_countries) = match v2nodes_home_until(deadline) {
         Ok(home) => home,
@@ -1555,10 +1948,10 @@ fn fetch_v2nodes_until(
 fn fetch_openkeys_until(
     country: Option<&(String, String)>,
     deadline: Instant,
-) -> (Vec<FreeNode>, Vec<String>) {
+) -> (Vec<CompactFreeNode>, Vec<String>) {
     let (mut nodes, mut errors) = crawl_openkeys_until(deadline);
     if let Some((code, _)) = country {
-        nodes.retain(|node| node.country_code == *code);
+        nodes.retain(|node| node.country_code() == code.as_str());
     }
     let cache_key = country.map(|(code, _)| code.as_str()).unwrap_or("ALL");
     if nodes.is_empty() && errors.is_empty() {
@@ -1605,7 +1998,7 @@ fn openkeys_get_until(url: &str, deadline: Instant) -> Result<String, String> {
 /// details are interleaved per protocol and fetched by 15 workers. A worker
 /// that outlives the deadline is detached; it can never extend the caller's
 /// wait or publish into the returned result.
-fn crawl_openkeys_until(deadline: Instant) -> (Vec<FreeNode>, Vec<String>) {
+fn crawl_openkeys_until(deadline: Instant) -> (Vec<CompactFreeNode>, Vec<String>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut expected = 0usize;
     for (protocol_index, protocol) in OPENKEYS_PROTOCOLS.iter().enumerate() {
@@ -1699,9 +2092,9 @@ fn crawl_openkeys_until(deadline: Instant) -> (Vec<FreeNode>, Vec<String>) {
 fn fetch_openkeys_details_until(
     links: Vec<OpenKeysLink>,
     deadline: Instant,
-) -> (Vec<FreeNode>, Vec<String>) {
+) -> (Vec<CompactFreeNode>, Vec<String>) {
     enum DetailResult {
-        Node(Box<FreeNode>),
+        Node(Box<CompactFreeNode>),
         Error(String),
     }
 
@@ -1759,23 +2152,20 @@ fn fetch_openkeys_details_until(
                     )));
                     continue;
                 }
-                let (country_code, country_name) =
+                let (country_code, _country_name) =
                     infer_country_with_address(&link.title, &profile.address);
                 let mut profile = profile;
                 profile.name = clean_remark(&link.title);
                 if profile.name.trim().is_empty() {
                     profile.name = profile.address.clone();
                 }
-                let _ = tx.send(DetailResult::Node(Box::new(FreeNode {
-                    id: node_id(&profile),
-                    profile,
-                    country_code: country_code.to_owned(),
-                    country_name: country_name.to_owned(),
-                    source_name: String::from(OPENKEYS_NAME),
-                    source_ids: vec![intern_source_id(OPENKEYS_NAME)],
-                    liveness_score: 0,
-                    latency_ms: None,
-                })));
+                if let Some(node) =
+                    compact_from_profile(&profile, country_code, &[intern_source_id(OPENKEYS_NAME)])
+                {
+                    let _ = tx.send(DetailResult::Node(Box::new(node)));
+                }
+                // The transient profile drops here; only the compact node
+                // (and its raw URI) is retained.
             }
         });
     }
@@ -1956,7 +2346,7 @@ fn collect_jobs_until(
     user_agent: &str,
     request_timeout: Duration,
     deadline: Instant,
-    collected: &mut Vec<FreeNode>,
+    collected: &mut Vec<CompactFreeNode>,
     errors: &mut Vec<String>,
 ) {
     collect_jobs_until_with(
@@ -1982,7 +2372,7 @@ fn collect_jobs_until_with(
     user_agent: &str,
     options: FeedFetchOptions,
     deadline: Instant,
-    collected: &mut Vec<FreeNode>,
+    collected: &mut Vec<CompactFreeNode>,
     errors: &mut Vec<String>,
     progress: Option<&Sender<FreeNodeFetchProgress>>,
 ) {
@@ -2076,13 +2466,13 @@ fn collect_jobs_until_with(
                     options.max_nodes,
                 );
                 if let Some((code, _)) = forced {
-                    parsed.retain(|node| node.country_code == code);
+                    parsed.retain(|node| node.country_code() == code);
                 }
                 if parsed.is_empty() {
                     errors.push(format!("{} returned no usable nodes", result.source_name));
                 }
                 for node in &parsed {
-                    unique.insert(identity_digest(&node.profile));
+                    unique.insert(node_digest_key(node));
                 }
                 collected.extend(parsed);
             }
@@ -2098,16 +2488,16 @@ fn collect_jobs_until_with(
     }
 }
 
-fn cached_country_nodes(code: &str, filter: FreeNodeSourceFilter) -> Vec<FreeNode> {
+fn cached_country_nodes(code: &str, filter: FreeNodeSourceFilter) -> Vec<CompactFreeNode> {
     let cache = node_cache()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     cache
         .values()
-        .filter(|node| node.country_code == code)
+        .filter(|node| node.country_code() == code)
         .filter(|node| match filter {
-            FreeNodeSourceFilter::V2Nodes => node.source_name == "V2Nodes",
-            FreeNodeSourceFilter::OpenKeys => node.source_name == OPENKEYS_NAME,
+            FreeNodeSourceFilter::V2Nodes => node.source_name() == Some("V2Nodes"),
+            FreeNodeSourceFilter::OpenKeys => node.source_name() == Some(OPENKEYS_NAME),
             FreeNodeSourceFilter::All => true,
         })
         .cloned()
@@ -2171,14 +2561,17 @@ pub fn ping_free_nodes_streaming(
     if node_ids.is_empty() {
         return;
     }
-    let mut targets: Vec<(String, Profile)> = Vec::new();
+    // Only the compact raw URI crosses into the workers; each probe task
+    // materializes its own temporary profile for Stage 2 and drops it as
+    // soon as that single node's probe completes.
+    let mut targets: Vec<(String, Box<str>)> = Vec::new();
     {
         let cache = node_cache()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         for id in node_ids {
             match cache.get(&id) {
-                Some(node) => targets.push((id, node.profile.clone())),
+                Some(node) => targets.push((id, node.raw_uri.clone())),
                 None => {
                     let _ = results.send(FreeNodePing {
                         id,
@@ -2213,7 +2606,7 @@ pub fn ping_free_nodes_streaming(
     runtime.block_on(async move {
         let semaphore = Arc::new(tokio::sync::Semaphore::new(PING_CONCURRENCY));
         let mut handles = Vec::with_capacity(targets.len());
-        for (id, profile) in targets {
+        for (id, raw_uri) in targets {
             let semaphore = Arc::clone(&semaphore);
             let cancel = Arc::clone(&cancel);
             let results = results.clone();
@@ -2224,6 +2617,19 @@ pub fn ping_free_nodes_streaming(
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
+                // Lazy Stage-2 materialization: parse this one node's URI,
+                // probe through the temporary profile, then drop it.
+                let profile = match parser::parse_uri(&raw_uri) {
+                    Ok(profile) => profile,
+                    Err(_) => {
+                        let _ = results.send(FreeNodePing {
+                            id,
+                            latency_ms: None,
+                            download_kbps: None,
+                        });
+                        return;
+                    }
+                };
                 let outcome = tokio::select! {
                     _ = wait_for_probe_cancel(Arc::clone(&cancel)) => None,
                     outcome = crate::core::xray_engine::probe_proxy_profile_fail_fast(
@@ -2260,11 +2666,11 @@ async fn wait_for_probe_cancel(cancel: Arc<AtomicBool>) {
     }
 }
 
-fn node_cache() -> &'static Mutex<HashMap<String, FreeNode>> {
+fn node_cache() -> &'static Mutex<HashMap<String, CompactFreeNode>> {
     NODE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn cache_nodes(nodes: &[FreeNode]) {
+fn cache_nodes(nodes: &[CompactFreeNode]) {
     let mut cache = node_cache()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -2459,7 +2865,7 @@ fn parse_payload(
     payload: &str,
     source_name: &str,
     forced_country: Option<(&str, &str)>,
-    out: &mut Vec<FreeNode>,
+    out: &mut Vec<CompactFreeNode>,
 ) {
     parse_payload_limited(payload, source_name, forced_country, out, usize::MAX);
 }
@@ -2468,7 +2874,7 @@ fn parse_payload_limited(
     payload: &str,
     source_name: &str,
     forced_country: Option<(&str, &str)>,
-    out: &mut Vec<FreeNode>,
+    out: &mut Vec<CompactFreeNode>,
     limit: usize,
 ) {
     let max_len = out.len().saturating_add(limit);
@@ -2476,6 +2882,8 @@ fn parse_payload_limited(
         return;
     }
     let decoded = decode_payload(payload);
+    // Intern the source once per payload instead of per parsed line.
+    let source_id = intern_source_id(source_name);
     for line in decoded.lines() {
         if out.len() >= max_len {
             break;
@@ -2501,28 +2909,20 @@ fn parse_payload_limited(
         ) {
             continue;
         }
-        let (country_code, country_name) = match forced_country {
-            Some((code, name)) => (code.to_owned(), name.to_owned()),
-            None => {
-                let (code, name) = infer_country_with_address(&profile.name, &profile.address);
-                (code.to_owned(), name.to_owned())
-            }
+        let country_code: &str = match forced_country {
+            Some((code, _name)) => code,
+            None => infer_country_with_address(&profile.name, &profile.address).0,
         };
         let mut profile = profile;
         profile.name = clean_remark(&profile.name);
         if profile.name.trim().is_empty() {
             profile.name = profile.address.clone();
         }
-        out.push(FreeNode {
-            id: node_id(&profile),
-            profile,
-            country_code,
-            country_name,
-            source_name: source_name.to_owned(),
-            source_ids: vec![intern_source_id(source_name)],
-            liveness_score: 0,
-            latency_ms: None,
-        });
+        // Compact immediately: the parsed profile (and every heap string
+        // in it) drops at the end of this iteration.
+        if let Some(node) = compact_from_profile(&profile, country_code, &[source_id]) {
+            out.push(node);
+        }
     }
 }
 
@@ -2560,7 +2960,7 @@ fn protocol_priority(protocol: Protocol) -> u8 {
     }
 }
 
-fn retain_top_nodes(mut nodes: Vec<FreeNode>, limit: usize) -> Vec<FreeNode> {
+fn retain_top_nodes(mut nodes: Vec<CompactFreeNode>, limit: usize) -> Vec<CompactFreeNode> {
     if nodes.len() <= limit {
         nodes.shrink_to_fit();
         return nodes;
@@ -2569,18 +2969,15 @@ fn retain_top_nodes(mut nodes: Vec<FreeNode>, limit: usize) -> Vec<FreeNode> {
         right
             .liveness_score
             .cmp(&left.liveness_score)
-            .then_with(|| right.source_ids.len().cmp(&left.source_ids.len()))
-            .then_with(|| {
-                protocol_priority(left.profile.protocol)
-                    .cmp(&protocol_priority(right.profile.protocol))
-            })
-            .then_with(|| left.profile.name.cmp(&right.profile.name))
+            .then_with(|| right.source_indices.len().cmp(&left.source_indices.len()))
+            .then_with(|| protocol_priority(left.protocol).cmp(&protocol_priority(right.protocol)))
+            .then_with(|| left.name.cmp(&right.name))
     });
     let mut keep = vec![false; nodes.len()];
     let mut countries: HashSet<&str> = HashSet::new();
     let mut kept = 0usize;
     for (index, node) in nodes.iter().enumerate() {
-        if countries.insert(node.country_code.as_str()) {
+        if countries.insert(node.country_code()) {
             keep[index] = true;
             kept += 1;
             if kept >= limit {
@@ -2600,7 +2997,7 @@ fn retain_top_nodes(mut nodes: Vec<FreeNode>, limit: usize) -> Vec<FreeNode> {
         }
     }
     drop(countries);
-    let mut retained: Vec<FreeNode> = nodes
+    let mut retained: Vec<CompactFreeNode> = nodes
         .into_iter()
         .zip(keep)
         .filter_map(|(node, keep)| keep.then_some(node))
@@ -2609,23 +3006,22 @@ fn retain_top_nodes(mut nodes: Vec<FreeNode>, limit: usize) -> Vec<FreeNode> {
     retained
 }
 
-fn deduplicate(nodes: Vec<FreeNode>) -> Vec<FreeNode> {
+fn deduplicate(nodes: Vec<CompactFreeNode>) -> Vec<CompactFreeNode> {
     let curated_sources: HashSet<String> = default_free_node_sources()
         .into_iter()
         .map(|source| source.name)
         .collect();
-    let mut seen: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut seen: HashMap<[u8; 8], usize> = HashMap::new();
     let mut source_sets: Vec<HashSet<u16>> = Vec::new();
-    let mut out: Vec<FreeNode> = Vec::with_capacity(nodes.len());
+    let mut out: Vec<CompactFreeNode> = Vec::with_capacity(nodes.len());
     for node in nodes {
-        let digest = identity_digest(&node.profile);
+        let digest = node_digest_key(&node);
         if let Some(&index) = seen.get(&digest) {
-            if display_name_quality(&node.profile.name, &node.profile.address)
-                > display_name_quality(&out[index].profile.name, &out[index].profile.address)
+            if display_name_quality(&node.name, &node.address)
+                > display_name_quality(&out[index].name, &out[index].address)
             {
-                out[index].profile.name = node.profile.name.clone();
-                out[index].country_code = node.country_code.clone();
-                out[index].country_name = node.country_name.clone();
+                out[index].name = node.name.clone();
+                out[index].country = node.country;
             }
             for source_id in source_ids_for(&node) {
                 source_sets[index].insert(source_id);
@@ -2646,31 +3042,29 @@ fn deduplicate(nodes: Vec<FreeNode>) -> Vec<FreeNode> {
                 custom |= !curated_sources.contains(name);
             }
         }
-        node.liveness_score =
-            heuristic_liveness_score(&node.profile, sources.len(), verified, custom);
-        node.source_ids = sources.iter().copied().collect();
-        node.source_ids.sort_unstable();
-        node.source_ids.dedup();
+        // Materialize one profile at a time for the heuristic inputs the
+        // compact summary does not retain (credential, SNI, REALITY key),
+        // then drop it before moving to the next unique node.
+        node.liveness_score = match node.to_profile() {
+            Ok(profile) => heuristic_liveness_score(&profile, sources.len(), verified, custom),
+            Err(_) => heuristic_liveness_score_from_compact(node, sources.len(), verified, custom),
+        };
+        let mut indices: Vec<u16> = sources.iter().copied().collect();
+        indices.sort_unstable();
+        indices.dedup();
+        node.source_indices = indices.into_boxed_slice();
     }
     out.sort_by(|left, right| {
-        left.country_name
-            .cmp(&right.country_name)
-            .then_with(|| {
-                protocol_key(left.profile.protocol).cmp(protocol_key(right.profile.protocol))
-            })
-            .then_with(|| left.profile.name.cmp(&right.profile.name))
+        left.country_name()
+            .cmp(right.country_name())
+            .then_with(|| protocol_key(left.protocol).cmp(protocol_key(right.protocol)))
+            .then_with(|| left.name.cmp(&right.name))
     });
     out
 }
 
-fn source_ids_for(node: &FreeNode) -> Vec<u16> {
-    let mut ids = node.source_ids.clone();
-    if !node.source_name.trim().is_empty() {
-        let primary = intern_source_id(&node.source_name);
-        if !ids.contains(&primary) {
-            ids.push(primary);
-        }
-    }
+fn source_ids_for(node: &CompactFreeNode) -> Vec<u16> {
+    let mut ids: Vec<u16> = node.source_indices.iter().copied().collect();
     ids.sort_unstable();
     ids.dedup();
     ids
@@ -2730,6 +3124,65 @@ fn heuristic_liveness_score(
         _ => 0,
     };
     score.clamp(0, 100) as u8
+}
+
+/// Fallback heuristic using only compact fields, for a node whose raw URI
+/// cannot be parsed back into a profile. Mirrors the consensus / verified /
+/// custom / port / bogon terms of [`heuristic_liveness_score`]; credential,
+/// SNI, and REALITY-key terms are unavailable without materializing.
+fn heuristic_liveness_score_from_compact(
+    node: &CompactFreeNode,
+    consensus: usize,
+    verified_source: bool,
+    custom_source: bool,
+) -> u8 {
+    let mut score: i32 = 30;
+    if consensus >= 2 {
+        score += 18 + (consensus.min(5) as i32 - 2) * 3;
+    }
+    if verified_source {
+        score += 12;
+    }
+    if custom_source && !verified_source {
+        score += 6;
+    }
+    if endpoint_is_bogon(&node.address) {
+        score -= 30;
+    } else {
+        score += 8;
+    }
+    if matches!(node.port, 443 | 2053 | 2083 | 2087 | 2096 | 8443) {
+        score += 7;
+    }
+    score += match (node.protocol, node.security, node.transport) {
+        (Protocol::Vless, Security::Reality, _) => 10,
+        (Protocol::Vless, Security::Tls, Transport::Ws) => 8,
+        (Protocol::Trojan, Security::Tls, _) => 8,
+        _ => 0,
+    };
+    score.clamp(0, 100) as u8
+}
+
+/// Deduplication/progress key derived from the node's 16-hex id (the first
+/// 8 bytes of its technical-identity digest), avoiding a per-node profile
+/// resurrection or full digest recomputation. Falls back to hashing the
+/// raw URI when an id is not well-formed hex.
+fn node_digest_key(node: &CompactFreeNode) -> [u8; 8] {
+    let id: &str = &node.id;
+    let bytes = id.as_bytes();
+    if bytes.len() == 16 && bytes.iter().all(|byte| byte.is_ascii_hexdigit()) {
+        let mut key = [0u8; 8];
+        for (index, pair) in bytes.chunks_exact(2).enumerate() {
+            let high =
+                u8::from_str_radix(std::str::from_utf8(pair).unwrap_or("00"), 16).unwrap_or(0);
+            key[index] = high;
+        }
+        return key;
+    }
+    let digest = Sha256::digest(node.raw_uri.as_bytes());
+    let mut key = [0u8; 8];
+    key.copy_from_slice(&digest[..8]);
+    key
 }
 
 fn has_valid_sni(profile: &Profile) -> bool {
@@ -3115,10 +3568,11 @@ mod tests {
         let mut nodes = Vec::new();
         parse_payload(plain, "plain", None, &mut nodes);
         assert_eq!(nodes.len(), 2);
-        assert!(nodes.iter().all(|node| matches!(
-            node.profile.protocol,
-            Protocol::Vless | Protocol::Shadowsocks
-        )));
+        assert!(
+            nodes
+                .iter()
+                .all(|node| matches!(node.protocol, Protocol::Vless | Protocol::Shadowsocks))
+        );
 
         let encoded = STANDARD.encode(plain);
         let mut decoded = Vec::new();
@@ -3201,7 +3655,7 @@ mod tests {
         let unique = deduplicate(combined);
         assert_eq!(unique.len(), 1);
         let mut names: Vec<&str> = unique[0]
-            .source_ids
+            .source_indices
             .iter()
             .filter_map(|source_id| free_node_source_name(*source_id))
             .collect();
@@ -3225,13 +3679,13 @@ vless://id@c.example.com:443#C"#,
         );
         for (node, (country, score)) in nodes.iter_mut().zip([("FR", 90u8), ("US", 80), ("DE", 70)])
         {
-            node.country_code = country.to_owned();
+            node.country = country_bytes(country);
             node.liveness_score = score;
         }
         let retained = retain_top_nodes(nodes, 2);
         assert_eq!(retained.len(), 2);
-        assert!(retained.iter().any(|node| node.country_code == "FR"));
-        assert!(retained.iter().any(|node| node.country_code == "US"));
+        assert!(retained.iter().any(|node| node.country_code() == "FR"));
+        assert!(retained.iter().any(|node| node.country_code() == "US"));
     }
 
     #[test]
@@ -3251,10 +3705,80 @@ vless://id@1.2.3.4:443?security=tls&type=ws&path=/vless&fp=chrome#IP host"#,
         let domain = unique
             .iter()
             .find(|node| {
-                node.profile.address == "example.com" && !node.profile.fingerprint.is_empty()
+                &*node.address == "example.com"
+                    && node
+                        .to_profile()
+                        .is_ok_and(|profile| !profile.fingerprint.is_empty())
             })
             .expect("domain fingerprint row");
-        assert_eq!(domain.profile.name, "Much Cleaner Name");
+        assert_eq!(&*domain.name, "Much Cleaner Name");
+    }
+
+    #[test]
+    fn compact_node_round_trips_and_materializes_profile_lazily() {
+        let mut nodes = Vec::new();
+        parse_payload(
+            "vless://id@example.com:443?security=tls&type=ws&sni=example.com#Paris\n",
+            "feed",
+            None,
+            &mut nodes,
+        );
+        assert_eq!(nodes.len(), 1);
+        let node = &nodes[0];
+        assert_eq!(node.protocol, Protocol::Vless);
+        assert_eq!(node.security, Security::Tls);
+        assert_eq!(node.transport, Transport::Ws);
+        assert_eq!(node.port, 443);
+        assert_eq!(&*node.address, "example.com");
+        assert_eq!(&*node.name, "Paris");
+        assert_eq!(node.country_code(), "UN");
+        assert!(node.raw_uri.starts_with("vless://"));
+        let profile = node.to_profile().expect("compact node materializes");
+        assert_eq!(profile.address, "example.com");
+        assert_eq!(profile.credential, "id");
+        assert_eq!(profile.name, "Paris");
+        let json = serde_json::to_string(node).expect("compact node serializes");
+        assert!(json.contains("\"raw_uri\""), "json was: {json}");
+        assert!(json.contains("\"country\":\"UN\""), "json was: {json}");
+        assert!(!json.contains("\"profile\""), "json was: {json}");
+        let back: CompactFreeNode = serde_json::from_str(&json).expect("compact node deserializes");
+        assert_eq!(back.id, node.id);
+        assert_eq!(back.raw_uri, node.raw_uri);
+        assert_eq!(back.country, node.country);
+        assert_eq!(back.source_indices, node.source_indices);
+        assert_eq!(back.to_profile().expect("round-trip parses").port, 443);
+    }
+
+    #[test]
+    fn legacy_free_node_json_deserializes_into_a_compact_node() {
+        let profile = parser::parse_uri(
+            "vless://01234567-89ab-cdef-0123-456789abcdef@example.com:443?security=tls&type=tcp#Berlin",
+        )
+        .expect("valid profile");
+        let legacy = serde_json::json!({
+            "id": "0123456789abcdef",
+            "profile": profile,
+            "country_code": "DE",
+            "country_name": "Germany",
+            "source_name": "feed-x",
+            "source_ids": ["feed-x"],
+            "liveness_score": 55,
+            "latency_ms": null,
+        })
+        .to_string();
+        let node: CompactFreeNode =
+            serde_json::from_str(&legacy).expect("legacy node deserializes");
+        assert_eq!(node.country_code(), "DE");
+        assert_eq!(node.country_name(), "Germany");
+        assert_eq!(node.source_name(), Some("feed-x"));
+        assert_eq!(node.liveness_score, 55);
+        assert_eq!(&*node.address, "example.com");
+        let materialized = node.to_profile().expect("legacy node materializes");
+        assert_eq!(materialized.address, "example.com");
+        assert_eq!(
+            materialized.credential,
+            "01234567-89ab-cdef-0123-456789abcdef"
+        );
     }
 
     #[test]

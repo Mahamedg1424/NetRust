@@ -15,13 +15,13 @@ use eframe::egui::{
 };
 
 use crate::free_nodes::{
-    FREE_NODES_GROUP, FreeNode, FreeNodeCatalogCache, FreeNodeDetails, FreeNodeFetchProgress,
-    FreeNodePing, FreeNodeSource, clear_free_node_cache, clear_free_node_catalog_cache,
-    default_free_node_sources, fetch_free_node_catalog_selected_with_control, free_node_countries,
-    free_node_country_catalog, free_node_id, free_node_source_label, free_node_source_name,
-    get_free_node_sources, is_curated_free_node_source_url, load_free_node_catalog_cache,
-    normalize_free_node_sources, ping_free_nodes_streaming, ping_free_nodes_with_speed,
-    save_free_node_sources,
+    CompactFreeNode, FREE_NODES_GROUP, FreeNodeCatalogCache, FreeNodeDetails,
+    FreeNodeFetchProgress, FreeNodePing, FreeNodeSource, clear_free_node_cache,
+    clear_free_node_catalog_cache, default_free_node_sources,
+    fetch_free_node_catalog_selected_with_control, free_node_countries, free_node_country_catalog,
+    free_node_id, free_node_source_label, free_node_source_name, get_free_node_sources,
+    is_curated_free_node_source_url, load_free_node_catalog_cache, normalize_free_node_sources,
+    ping_free_nodes_streaming, ping_free_nodes_with_speed, save_free_node_sources,
 };
 use crate::models::{
     AppState, ConnectionStatus, LogLevel, Protocol, Security, ToastKind, Transport,
@@ -42,7 +42,7 @@ const AUTO_PROBE_LIMIT: usize = 48;
 
 struct FetchResult {
     key: String,
-    nodes: Result<Vec<FreeNode>, String>,
+    nodes: Result<Vec<CompactFreeNode>, String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -98,10 +98,10 @@ impl SecurityFilter {
         }
     }
 
-    fn matches(self, profile: &crate::models::Profile) -> bool {
+    fn matches(self, security: Security) -> bool {
         match self {
             Self::All => true,
-            Self::Reality => profile.security == Security::Reality,
+            Self::Reality => security == Security::Reality,
         }
     }
 }
@@ -149,16 +149,15 @@ impl TransportFilter {
         }
     }
 
-    fn matches(self, profile: &crate::models::Profile) -> bool {
+    fn matches(self, security: Security, transport: Transport) -> bool {
         if self == Self::All {
             return true;
         }
         if self == Self::Other {
-            return !Self::is_compound(profile);
+            return !Self::is_compound(security, transport);
         }
-        let reality = profile.security == Security::Reality;
-        let tls = profile.security == Security::Tls;
-        let transport = profile.transport;
+        let reality = security == Security::Reality;
+        let tls = security == Security::Tls;
         match self {
             Self::RealityTcp => reality && transport == Transport::Tcp,
             Self::RealityGrpc => reality && transport == Transport::Grpc,
@@ -166,15 +165,15 @@ impl TransportFilter {
             Self::TlsWs => tls && transport == Transport::Ws,
             Self::TlsGrpc => tls && transport == Transport::Grpc,
             Self::TlsXhttp => tls && transport == Transport::Xhttp,
-            Self::TcpPlain => profile.security == Security::None && transport == Transport::Tcp,
-            Self::WsPlain => profile.security == Security::None && transport == Transport::Ws,
+            Self::TcpPlain => security == Security::None && transport == Transport::Tcp,
+            Self::WsPlain => security == Security::None && transport == Transport::Ws,
             Self::All | Self::Other => false,
         }
     }
 
-    fn is_compound(profile: &crate::models::Profile) -> bool {
+    fn is_compound(security: Security, transport: Transport) -> bool {
         matches!(
-            (profile.security, profile.transport),
+            (security, transport),
             (Security::Reality, Transport::Tcp | Transport::Grpc)
                 | (
                     Security::Tls,
@@ -213,10 +212,44 @@ struct FilterCache {
     country_counts: HashMap<String, usize>,
 }
 
+/// ASCII case-insensitive substring test over the already-lowercased
+/// needle, with zero allocation per node (unlike `to_ascii_lowercase` on
+/// every haystack). Non-ASCII needle bytes compare exactly.
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Port search against a stack buffer instead of `port.to_string()`.
+fn port_contains(port: u16, needle: &str) -> bool {
+    let mut buffer = [0u8; 5];
+    let mut position = buffer.len();
+    let mut value = port;
+    loop {
+        position -= 1;
+        buffer[position] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    let digits = std::str::from_utf8(&buffer[position..]).unwrap_or("");
+    contains_ascii_ci(digits, needle)
+}
+
 /// Local page state: caches, filters, background workers, and the Sources
 /// modal draft. Nothing here blocks the UI thread.
 pub struct FreeNodesUi {
-    nodes: Vec<FreeNode>,
+    nodes: Vec<CompactFreeNode>,
     latencies: HashMap<String, u32>,
     downloads: HashMap<String, u32>,
     country: String,
@@ -265,7 +298,7 @@ pub struct FreeNodesUi {
     save_rx: Option<Receiver<(Vec<FreeNodeSource>, Result<(), String>)>>,
     saved_node_ids: HashSet<String>,
     saved_ids_ready: bool,
-    details: Option<FreeNode>,
+    details: Option<CompactFreeNode>,
     details_ping_rx: Option<Receiver<Vec<FreeNodePing>>>,
     details_ping_running: bool,
     profile_save_rx: Option<Receiver<(usize, Result<(), String>)>>,
@@ -438,10 +471,11 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                             .map(|country| (country.code, country.name))
                             .collect();
                         for node in &this.nodes {
-                            if node.country_code != "UN" {
-                                known
-                                    .entry(node.country_code.clone())
-                                    .or_insert_with(|| node.country_name.clone());
+                            if node.country_code() != "UN" && node.country_code() != "--" {
+                                let code = node.country_code();
+                                if !known.contains_key(code) {
+                                    known.insert(code.to_owned(), node.country_name().to_owned());
+                                }
                             }
                         }
                         let mut countries: Vec<(String, String, usize)> = known
@@ -530,13 +564,9 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                         let sources = this.sources.clone();
                         let mut by_source: HashMap<&str, usize> = HashMap::new();
                         for node in &this.nodes {
-                            if node.source_ids.is_empty() {
-                                *by_source.entry(node.source_name.as_str()).or_default() += 1;
-                            } else {
-                                for source_id in &node.source_ids {
-                                    if let Some(name) = free_node_source_name(*source_id) {
-                                        *by_source.entry(name).or_default() += 1;
-                                    }
+                            for source_id in node.source_indices.iter() {
+                                if let Some(name) = free_node_source_name(*source_id) {
+                                    *by_source.entry(name).or_default() += 1;
                                 }
                             }
                         }
@@ -834,9 +864,9 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                 for offset in range {
                     let index = visible[offset];
                     let node = this.nodes[index].clone();
-                    let saved = this.saved_node_ids.contains(&node.id);
-                    let speed = this.downloads.get(&node.id).copied();
-                    let dead = this.dead_ids.contains(&node.id);
+                    let saved = this.saved_node_ids.contains(&*node.id);
+                    let speed = this.downloads.get(&*node.id).copied();
+                    let dead = this.dead_ids.contains(&*node.id);
                     if let Some(action) = node_card(ui, &node, saved, speed, dead) {
                         match action {
                             NodeAction::Details => {
@@ -1220,7 +1250,7 @@ impl FreeNodesUi {
         let ids: Vec<String> = self
             .filtered_indices()
             .into_iter()
-            .map(|index| self.nodes[index].id.clone())
+            .map(|index| self.nodes[index].id.to_string())
             .collect();
         let measure_download = self.speed_test;
         self.start_ping_ids(ctx, ids, measure_download);
@@ -1263,17 +1293,12 @@ impl FreeNodesUi {
             self.nodes[*right]
                 .liveness_score
                 .cmp(&self.nodes[*left].liveness_score)
-                .then_with(|| {
-                    self.nodes[*left]
-                        .profile
-                        .name
-                        .cmp(&self.nodes[*right].profile.name)
-                })
+                .then_with(|| self.nodes[*left].name.cmp(&self.nodes[*right].name))
         });
         indices.truncate(AUTO_PROBE_LIMIT);
         let ids: Vec<String> = indices
             .into_iter()
-            .map(|index| self.nodes[index].id.clone())
+            .map(|index| self.nodes[index].id.to_string())
             .collect();
         self.start_ping_ids(ctx, ids, false);
     }
@@ -1316,10 +1341,10 @@ impl FreeNodesUi {
 
     fn apply_latencies(&mut self) {
         for node in &mut self.nodes {
-            node.latency_ms = if self.dead_ids.contains(&node.id) {
+            node.latency_ms = if self.dead_ids.contains(&*node.id) {
                 None
             } else {
-                self.latencies.get(&node.id).copied()
+                self.latencies.get(&*node.id).copied()
             };
         }
     }
@@ -1345,22 +1370,21 @@ impl FreeNodesUi {
         hasher.finish()
     }
 
-    fn matches_active_filters(&self, node: &FreeNode, needle: &str) -> bool {
-        (!self.hide_dead || !self.dead_ids.contains(&node.id))
+    fn matches_active_filters(&self, node: &CompactFreeNode, needle: &str) -> bool {
+        (!self.hide_dead || !self.dead_ids.contains(&*node.id))
             && (self.selected_sources.is_empty()
-                || self.selected_sources.contains(&node.source_name)
-                || node.source_ids.iter().any(|source_id| {
+                || node.source_indices.iter().any(|source_id| {
                     free_node_source_name(*source_id)
                         .is_some_and(|name| self.selected_sources.contains(name))
                 }))
-            && self.protocol.matches(node.profile.protocol)
-            && self.security.matches(&node.profile)
-            && self.transport.matches(&node.profile)
+            && self.protocol.matches(node.protocol)
+            && self.security.matches(node.security)
+            && self.transport.matches(node.security, node.transport)
             && (needle.is_empty()
-                || node.profile.name.to_ascii_lowercase().contains(needle)
-                || node.profile.address.to_ascii_lowercase().contains(needle)
-                || node.profile.port.to_string().contains(needle)
-                || node.country_name.to_ascii_lowercase().contains(needle))
+                || contains_ascii_ci(&node.name, needle)
+                || contains_ascii_ci(&node.address, needle)
+                || port_contains(node.port, needle)
+                || contains_ascii_ci(node.country_name(), needle))
     }
 
     fn ensure_filter_cache(&mut self) {
@@ -1373,7 +1397,12 @@ impl FreeNodesUi {
         let mut all_count = 0usize;
         for node in &self.nodes {
             if self.matches_active_filters(node, &needle) {
-                *country_counts.entry(node.country_code.clone()).or_default() += 1;
+                let code = node.country_code();
+                if let Some(count) = country_counts.get_mut(code) {
+                    *count += 1;
+                } else {
+                    country_counts.insert(code.to_owned(), 1);
+                }
                 all_count += 1;
             }
         }
@@ -1384,14 +1413,14 @@ impl FreeNodesUi {
             .iter()
             .enumerate()
             .filter(|(_, node)| {
-                (self.country == ALL_COUNTRIES || node.country_code == self.country)
+                (self.country == ALL_COUNTRIES || node.country_code() == self.country.as_str())
                     && self.matches_active_filters(node, &needle)
             })
             .map(|(index, _)| index)
             .collect();
         indices.sort_by(|left, right| {
-            let left_dead = self.dead_ids.contains(&self.nodes[*left].id);
-            let right_dead = self.dead_ids.contains(&self.nodes[*right].id);
+            let left_dead = self.dead_ids.contains(&*self.nodes[*left].id);
+            let right_dead = self.dead_ids.contains(&*self.nodes[*right].id);
             left_dead.cmp(&right_dead).then_with(|| match self.sort {
                 SortMode::Recommended => self.nodes[*right]
                     .latency_ms
@@ -1408,60 +1437,34 @@ impl FreeNodesUi {
                             .liveness_score
                             .cmp(&self.nodes[*left].liveness_score)
                     })
-                    .then_with(|| {
-                        self.nodes[*left]
-                            .profile
-                            .name
-                            .cmp(&self.nodes[*right].profile.name)
-                    }),
+                    .then_with(|| self.nodes[*left].name.cmp(&self.nodes[*right].name)),
                 SortMode::FastestPing => self.nodes[*left]
                     .latency_ms
                     .unwrap_or(u32::MAX)
                     .cmp(&self.nodes[*right].latency_ms.unwrap_or(u32::MAX))
-                    .then_with(|| {
-                        self.nodes[*left]
-                            .profile
-                            .name
-                            .cmp(&self.nodes[*right].profile.name)
-                    }),
+                    .then_with(|| self.nodes[*left].name.cmp(&self.nodes[*right].name)),
                 SortMode::FastestDownload => self
                     .downloads
-                    .get(&self.nodes[*right].id)
+                    .get(&*self.nodes[*right].id)
                     .copied()
                     .unwrap_or(0)
                     .cmp(
                         &self
                             .downloads
-                            .get(&self.nodes[*left].id)
+                            .get(&*self.nodes[*left].id)
                             .copied()
                             .unwrap_or(0),
                     )
-                    .then_with(|| {
-                        self.nodes[*left]
-                            .profile
-                            .name
-                            .cmp(&self.nodes[*right].profile.name)
-                    }),
+                    .then_with(|| self.nodes[*left].name.cmp(&self.nodes[*right].name)),
                 SortMode::Protocol => self.nodes[*left]
-                    .profile
                     .protocol
                     .label()
-                    .cmp(self.nodes[*right].profile.protocol.label())
-                    .then_with(|| {
-                        self.nodes[*left]
-                            .profile
-                            .name
-                            .cmp(&self.nodes[*right].profile.name)
-                    }),
+                    .cmp(self.nodes[*right].protocol.label())
+                    .then_with(|| self.nodes[*left].name.cmp(&self.nodes[*right].name)),
                 SortMode::Country => self.nodes[*left]
-                    .country_name
-                    .cmp(&self.nodes[*right].country_name)
-                    .then_with(|| {
-                        self.nodes[*left]
-                            .profile
-                            .name
-                            .cmp(&self.nodes[*right].profile.name)
-                    }),
+                    .country_name()
+                    .cmp(self.nodes[*right].country_name())
+                    .then_with(|| self.nodes[*left].name.cmp(&self.nodes[*right].name)),
             })
         });
         self.filter_cache = FilterCache {
@@ -1817,10 +1820,13 @@ pub fn show_sources_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
 }
 
 impl FreeNodesUi {
-    fn mark_saved(&mut self, state: &mut AppState, node: &FreeNode) {
-        let already_saved = self.saved_node_ids.contains(&node.id);
-        self.saved_node_ids.insert(node.id.clone());
-        let (profile_id, created) = save_node(state, node);
+    fn mark_saved(&mut self, state: &mut AppState, node: &CompactFreeNode) {
+        let already_saved = self.saved_node_ids.contains(&*node.id);
+        let Some((profile_id, created)) = save_node(state, node) else {
+            state.notify(ToastKind::Error, "Could not import this free node");
+            return;
+        };
+        self.saved_node_ids.insert(node.id.to_string());
         state.select_profile(profile_id);
         if created {
             self.persist_profiles_async(state);
@@ -1916,7 +1922,7 @@ impl FreeNodesUi {
                     self.apply_latencies();
                     if let Some((id, latency)) = measured {
                         if let Some(details) = &mut self.details
-                            && details.id == id
+                            && &*details.id == id.as_str()
                         {
                             details.latency_ms = Some(latency);
                         }
@@ -1939,10 +1945,37 @@ pub fn show_details_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
     let Some(node) = this.details.clone() else {
         return;
     };
-    let details = FreeNodeDetails::from_profile(&node.profile);
-    let speed = this.downloads.get(&node.id).copied();
-    let saved = this.saved_node_ids.contains(&node.id);
-    let dead = this.dead_ids.contains(&node.id);
+    // Materialize the full profile only while the inspector is open; the
+    // fallback renders from compact fields if the URI no longer parses.
+    let details = match node.to_profile() {
+        Ok(profile) => FreeNodeDetails::from_profile(&profile),
+        Err(_) => FreeNodeDetails {
+            protocol_type: protocol_label(node.protocol).to_owned(),
+            server: node.address.to_string(),
+            port: node.port.to_string(),
+            credential: String::new(),
+            method: String::new(),
+            flow: String::new(),
+            encryption: String::new(),
+            security: node.security.display().to_owned(),
+            sni: String::new(),
+            alpn: String::new(),
+            network: node.transport.display().to_owned(),
+            fingerprint: String::new(),
+            header_type: String::new(),
+            reality_public_key: String::new(),
+            reality_short_id: String::new(),
+            path: String::new(),
+            host_header: String::new(),
+            service_name: String::new(),
+            mode: String::new(),
+            remark: node.name.to_string(),
+            share_uri: node.raw_uri.to_string(),
+        },
+    };
+    let speed = this.downloads.get(&*node.id).copied();
+    let saved = this.saved_node_ids.contains(&*node.id);
+    let dead = this.dead_ids.contains(&*node.id);
     let ping_running = this.details_ping_running;
     let mut close = false;
     let mut copy_uri = false;
@@ -1963,31 +1996,27 @@ pub fn show_details_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
             ui.horizontal(|ui| {
                 let (rect, _) =
                     ui.allocate_exact_size(vec2(FLAG_WIDTH, FLAG_HEIGHT), Sense::hover());
-                paint_country_flag(ui, rect, &node.country_code);
+                paint_country_flag(ui, rect, node.country_code());
                 ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(node.profile.name.as_str())
-                            .size(17.0)
-                            .strong()
-                            .color(TEXT),
-                    );
+                    ui.label(RichText::new(&*node.name).size(17.0).strong().color(TEXT));
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!(
                                 "{} · {} · {}",
-                                node.country_name,
-                                protocol_label(node.profile.protocol),
-                                node.profile.transport.display()
+                                node.country_name(),
+                                protocol_label(node.protocol),
+                                node.transport.display()
                             ))
                             .size(11.0)
                             .color(MUTED),
                         );
-                        let source_color = if node.source_name == "OpenKeys" {
+                        let source_name = node.source_name().unwrap_or("");
+                        let source_color = if source_name == "OpenKeys" {
                             GREEN
                         } else {
                             MUTED
                         };
-                        chip(ui, node.source_name.as_str(), source_color);
+                        chip(ui, source_name, source_color);
                     });
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2078,18 +2107,19 @@ pub fn show_details_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
         });
 
     if copy_uri {
-        if details.share_uri.is_empty() {
+        if node.raw_uri.is_empty() {
             state.notify(
                 ToastKind::Warning,
                 "This profile cannot be exported as a URI",
             );
         } else {
-            ctx.copy_text(details.share_uri.clone());
+            // Copy the retained URI directly; no profile is serialized.
+            ctx.copy_text(node.raw_uri.to_string());
             state.notify(ToastKind::Success, "Share URI copied to the clipboard");
         }
     }
     if ping && !ping_running {
-        this.start_details_ping(ctx, &node.id);
+        this.start_details_ping(ctx, &*node.id);
     }
     if save {
         this.mark_saved(state, &node);
@@ -2136,7 +2166,7 @@ fn country_menu_row(
 
 fn node_card(
     ui: &mut Ui,
-    node: &FreeNode,
+    node: &CompactFreeNode,
     saved: bool,
     speed: Option<u32>,
     dead: bool,
@@ -2152,7 +2182,7 @@ fn node_card(
             ui.horizontal(|ui| {
                 let (rect, _) =
                     ui.allocate_exact_size(vec2(FLAG_WIDTH, FLAG_HEIGHT), Sense::hover());
-                paint_country_flag(ui, rect, &node.country_code);
+                paint_country_flag(ui, rect, node.country_code());
                 // Bounded, truncating country label: long country/source
                 // names must ellipsize here instead of pushing the latency
                 // pill off the card's right edge.
@@ -2162,30 +2192,31 @@ fn node_card(
                     |ui| {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(node.country_name.as_str())
+                                RichText::new(node.country_name())
                                     .size(12.0)
                                     .strong()
                                     .color(TEXT),
                             )
                             .truncate(),
                         )
-                        .on_hover_text(node.country_name.as_str());
+                        .on_hover_text(node.country_name());
                     },
                 );
                 ui.add_space(4.0);
-                chip(ui, protocol_label(node.profile.protocol), ACCENT_BRIGHT);
-                chip(ui, node.profile.transport.display(), CYAN);
-                if node.profile.security == Security::Reality {
+                chip(ui, protocol_label(node.protocol), ACCENT_BRIGHT);
+                chip(ui, node.transport.display(), CYAN);
+                if node.security == Security::Reality {
                     chip(ui, "REALITY", ACCENT_BRIGHT);
-                } else if node.profile.security != Security::None {
-                    chip(ui, node.profile.security.display(), AMBER);
+                } else if node.security != Security::None {
+                    chip(ui, node.security.display(), AMBER);
                 }
-                let source_color = if node.source_name == "OpenKeys" {
+                let source_name = node.source_name().unwrap_or("");
+                let source_color = if source_name == "OpenKeys" {
                     GREEN
                 } else {
                     MUTED
                 };
-                source_chip(ui, node.source_name.as_str(), source_color);
+                source_chip(ui, source_name, source_color);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     latency_chip(ui, node.latency_ms, dead);
                     speed_chip(ui, speed);
@@ -2203,21 +2234,17 @@ fn node_card(
                     Layout::top_down(Align::Min),
                     |ui| {
                         let title = ui.add(
-                            egui::Label::new(
-                                RichText::new(node.profile.name.as_str())
-                                    .size(13.0)
-                                    .color(TEXT),
-                            )
-                            .sense(Sense::click())
-                            .truncate(),
+                            egui::Label::new(RichText::new(&*node.name).size(13.0).color(TEXT))
+                                .sense(Sense::click())
+                                .truncate(),
                         );
                         if title
-                            .on_hover_text(format!("{} — Open Server Details", node.profile.name))
+                            .on_hover_text(format!("{} — Open Server Details", &*node.name))
                             .clicked()
                         {
                             action = Some(NodeAction::Details);
                         }
-                        let endpoint = format!("{}:{}", node.profile.address, node.profile.port);
+                        let endpoint = format!("{}:{}", &*node.address, node.port);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(endpoint.as_str()).size(11.0).color(MUTED),
@@ -2311,31 +2338,40 @@ fn protocol_label(protocol: Protocol) -> &'static str {
     }
 }
 
-fn save_node(state: &mut AppState, node: &FreeNode) -> (u64, bool) {
-    if let Some(existing) = state.profiles.iter().find(|profile| {
+fn save_node(state: &mut AppState, node: &CompactFreeNode) -> Option<(u64, bool)> {
+    // Endpoint fast path on compact fields first; the full profile is
+    // materialized lazily exactly once, only for Save/Connect, to compare
+    // the credential and to build the new saved profile.
+    let has_endpoint_match = state.profiles.iter().any(|profile| {
         profile.group.as_deref() == Some(FREE_NODES_GROUP)
-            && profile.protocol == node.profile.protocol
-            && profile.address == node.profile.address
-            && profile.port == node.profile.port
-            && profile.credential == node.profile.credential
-    }) {
-        let id = existing.id;
-        state.select_profile(id);
-        return (id, false);
+            && profile.protocol == node.protocol
+            && profile.address.as_str() == &*node.address
+            && profile.port == node.port
+    });
+    let mut profile = node.to_profile().ok()?;
+    if has_endpoint_match {
+        if let Some(existing) = state.profiles.iter().find(|saved| {
+            saved.group.as_deref() == Some(FREE_NODES_GROUP)
+                && saved.protocol == node.protocol
+                && saved.address.as_str() == &*node.address
+                && saved.port == node.port
+                && saved.credential == profile.credential
+        }) {
+            return Some((existing.id, false));
+        }
     }
-    let mut profile = node.profile.clone();
     profile.id = state.allocate_profile_id();
     profile.group = Some(String::from(FREE_NODES_GROUP));
-    profile.country_code = Some(node.country_code.clone());
+    profile.country_code = Some(node.country_code().to_owned());
     if profile.name.trim().is_empty() {
         profile.name = profile.address.clone();
     }
     let id = profile.id;
     state.save_profile(profile, true);
-    (id, true)
+    Some((id, true))
 }
 
-fn connect_node(state: &mut AppState, node: &FreeNode) {
+fn connect_node(state: &mut AppState, node: &CompactFreeNode) {
     if state.status != ConnectionStatus::Disconnected {
         state.notify(
             ToastKind::Warning,
@@ -2343,7 +2379,10 @@ fn connect_node(state: &mut AppState, node: &FreeNode) {
         );
         return;
     }
-    let (id, _) = save_node(state, node);
+    let Some((id, _)) = save_node(state, node) else {
+        state.notify(ToastKind::Error, "Could not import this free node");
+        return;
+    };
     state.select_profile(id);
     state.start_connection();
 }
