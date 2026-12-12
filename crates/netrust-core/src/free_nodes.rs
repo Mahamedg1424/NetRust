@@ -51,9 +51,9 @@ const ALL_SOURCE_DEADLINE: Duration = Duration::from_secs(12);
 const CATALOG_FETCH_BUDGET: Duration = Duration::from_millis(9_500);
 const CATALOG_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_200);
 const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_millis(2_200);
-const CATALOG_FETCH_CONCURRENCY: usize = 128;
-const CATALOG_MAX_FEED_BYTES: usize = 393_216;
-const CATALOG_MAX_NODES_PER_SOURCE: usize = 200;
+const CATALOG_FETCH_CONCURRENCY: usize = 48;
+const CATALOG_MAX_FEED_BYTES: usize = 196_608;
+const CATALOG_MAX_NODES_PER_SOURCE: usize = 120;
 const CATALOG_POOL_IDLE_PER_HOST: usize = 64;
 const CATALOG_ABORT_POLL: Duration = Duration::from_millis(25);
 const CACHE_SCHEMA_VERSION: u32 = 2;
@@ -66,6 +66,7 @@ const MAX_SOURCE_URL: usize = 2048;
 const PING_CONCURRENCY: usize = 48;
 const FETCH_WORKERS: usize = 8;
 const NODE_CACHE_LIMIT: usize = 20_000;
+const MAX_RETAINED_NODES: usize = 2_500;
 
 /// Built-in fallback URLs that used to be shipped but now return HTTP 404.
 /// They are removed from both the defaults and any previously saved list.
@@ -127,6 +128,58 @@ const BROWSER_ACCEPT: &str =
     "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8";
 const BROWSER_LANGUAGE: &str = "en-US,en;q=0.9";
 
+/// Process-wide intern table for feed display names. Node rows keep compact
+/// `u16` indices instead of one `String` allocation per contributing source;
+/// the table itself holds each name once for the lifetime of the process.
+static SOURCE_NAME_TABLE: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
+
+fn source_name_table() -> &'static Mutex<Vec<&'static str>> {
+    SOURCE_NAME_TABLE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn intern_source_id(name: &str) -> u16 {
+    let name = name.trim();
+    let mut table = source_name_table()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(index) = table.iter().position(|candidate| *candidate == name) {
+        return index as u16;
+    }
+    let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+    table.push(leaked);
+    (table.len() - 1) as u16
+}
+
+/// Resolve a compact source index to its interned display name.
+pub fn free_node_source_name(source_id: u16) -> Option<&'static str> {
+    let table = source_name_table()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    table.get(source_id as usize).copied()
+}
+
+fn serialize_source_ids<S>(source_ids: &[u16], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let names: Vec<&str> = source_ids
+        .iter()
+        .filter_map(|source_id| free_node_source_name(*source_id))
+        .collect();
+    names.serialize(serializer)
+}
+
+fn deserialize_source_ids<'de, D>(deserializer: D) -> Result<Vec<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let names = Vec::<String>::deserialize(deserializer)?;
+    Ok(names
+        .into_iter()
+        .map(|name| intern_source_id(&name))
+        .collect())
+}
+
 /// One downloadable free node ready for the desktop or Android directory.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FreeNode {
@@ -141,14 +194,15 @@ pub struct FreeNode {
     pub country_name: String,
     /// Display name of the subscription feed or legacy source that supplied the node.
     pub source_name: String,
-    /// Stable primary source identifier. The curated catalog uses the unique
-    /// source display name so older selected-source files remain compatible.
-    #[serde(default)]
-    pub source_id: String,
-    /// Every independent source that supplied this exact profile. A duplicate
-    /// in a second feed appends its id here instead of being discarded.
-    #[serde(default)]
-    pub source_ids: Vec<String>,
+    /// Every independent source that supplied this exact profile, stored as
+    /// compact indices into the process-wide source name table. Duplicates in
+    /// another feed append their index instead of allocating another name.
+    #[serde(
+        default,
+        serialize_with = "serialize_source_ids",
+        deserialize_with = "deserialize_source_ids"
+    )]
+    pub source_ids: Vec<u16>,
     /// Heuristic 0..=100 probability that this node works, computed while the
     /// catalog is deduplicated. A zero value can also mean an older cache.
     #[serde(default)]
@@ -704,21 +758,14 @@ pub fn load_free_node_catalog_cache() -> Result<Option<FreeNodeCatalogCache>, St
     }
     let mut cache = document.cache;
     for node in &mut cache.nodes {
-        let primary = if node.source_id.trim().is_empty() {
-            node.source_name.clone()
-        } else {
-            node.source_id.clone()
-        };
-        if node.source_id.trim().is_empty() {
-            node.source_id = primary.clone();
-        }
+        let primary = intern_source_id(&node.source_name);
         if node.source_ids.is_empty() {
-            node.source_ids.push(primary.clone());
-        }
-        if !node.source_ids.iter().any(|id| id == &primary) {
             node.source_ids.push(primary);
         }
-        node.source_ids.sort();
+        if !node.source_ids.contains(&primary) {
+            node.source_ids.push(primary);
+        }
+        node.source_ids.sort_unstable();
         node.source_ids.dedup();
         node.id = node_id(&node.profile);
         if node.liveness_score == 0 {
@@ -730,9 +777,8 @@ pub fn load_free_node_catalog_cache() -> Result<Option<FreeNodeCatalogCache>, St
             );
         }
     }
-    if cache.source_counts.is_empty() {
-        cache.source_counts = source_counts(&cache.nodes);
-    }
+    cache.nodes = retain_top_nodes(cache.nodes, MAX_RETAINED_NODES);
+    cache.source_counts = source_counts(&cache.nodes);
     cache_nodes(&cache.nodes);
     Ok(Some(cache))
 }
@@ -778,7 +824,9 @@ fn source_counts(nodes: &[FreeNode]) -> HashMap<String, usize> {
             continue;
         }
         for source_id in &node.source_ids {
-            *counts.entry(source_id.clone()).or_default() += 1;
+            if let Some(name) = free_node_source_name(*source_id) {
+                *counts.entry(name.to_owned()).or_default() += 1;
+            }
         }
     }
     counts
@@ -946,7 +994,7 @@ pub fn fetch_free_nodes(
         }
     }
 
-    let mut nodes = deduplicate(collected);
+    let mut nodes = retain_top_nodes(deduplicate(collected), MAX_RETAINED_NODES);
     nodes.sort_by_key(|node| protocol_priority(node.profile.protocol));
     if nodes.is_empty() {
         return Err(if errors.is_empty() {
@@ -1000,8 +1048,8 @@ pub fn fetch_free_node_catalog_selected_with_progress(
 ///
 /// The whole network phase is capped at 9.5 seconds so deduplication and the
 /// cache write fit inside the 10-second Refresh budget. Requests run on one
-/// shared HTTP/2 client with 128-way concurrency; each feed is capped at
-/// 384 KiB and 200 parsed nodes. A Stop click sets `abort`, which cancels the
+/// shared HTTP/2 client with 48-way concurrency; each feed is capped at
+/// 192 KiB and 120 parsed nodes. A Stop click sets `abort`, which cancels the
 /// remaining queued and in-flight requests and returns the partial catalog.
 pub fn fetch_free_node_catalog_selected_with_control(
     country_code: Option<String>,
@@ -1112,7 +1160,7 @@ pub fn fetch_free_node_catalog_selected_with_control(
         }
     }
 
-    let mut nodes = deduplicate(nodes);
+    let mut nodes = retain_top_nodes(deduplicate(nodes), MAX_RETAINED_NODES);
     if nodes.is_empty() {
         return Err(if errors.is_empty() {
             String::from("no free nodes are available from the subscription feeds")
@@ -1323,7 +1371,10 @@ fn cached_nodes_by_url(
     let mut by_url: HashMap<String, Vec<FreeNode>> = HashMap::new();
     for node in &cache.nodes {
         for source_id in source_ids_for(node) {
-            if let Some(url) = by_name.get(source_id.as_str()) {
+            let Some(name) = free_node_source_name(source_id) else {
+                continue;
+            };
+            if let Some(url) = by_name.get(name) {
                 by_url
                     .entry((*url).to_owned())
                     .or_default()
@@ -1449,7 +1500,7 @@ fn cached_filtered_nodes(
             _ => return None,
         },
     };
-    nodes = deduplicate(nodes);
+    nodes = retain_top_nodes(deduplicate(nodes), MAX_RETAINED_NODES);
     nodes.sort_by_key(|node| protocol_priority(node.profile.protocol));
     Some(nodes)
 }
@@ -1721,8 +1772,7 @@ fn fetch_openkeys_details_until(
                     country_code: country_code.to_owned(),
                     country_name: country_name.to_owned(),
                     source_name: String::from(OPENKEYS_NAME),
-                    source_id: String::from(OPENKEYS_NAME),
-                    source_ids: vec![String::from(OPENKEYS_NAME)],
+                    source_ids: vec![intern_source_id(OPENKEYS_NAME)],
                     liveness_score: 0,
                     latency_ms: None,
                 })));
@@ -2469,8 +2519,7 @@ fn parse_payload_limited(
             country_code,
             country_name,
             source_name: source_name.to_owned(),
-            source_id: source_name.to_owned(),
-            source_ids: vec![source_name.to_owned()],
+            source_ids: vec![intern_source_id(source_name)],
             liveness_score: 0,
             latency_ms: None,
         });
@@ -2511,13 +2560,62 @@ fn protocol_priority(protocol: Protocol) -> u8 {
     }
 }
 
+fn retain_top_nodes(mut nodes: Vec<FreeNode>, limit: usize) -> Vec<FreeNode> {
+    if nodes.len() <= limit {
+        nodes.shrink_to_fit();
+        return nodes;
+    }
+    nodes.sort_by(|left, right| {
+        right
+            .liveness_score
+            .cmp(&left.liveness_score)
+            .then_with(|| right.source_ids.len().cmp(&left.source_ids.len()))
+            .then_with(|| {
+                protocol_priority(left.profile.protocol)
+                    .cmp(&protocol_priority(right.profile.protocol))
+            })
+            .then_with(|| left.profile.name.cmp(&right.profile.name))
+    });
+    let mut keep = vec![false; nodes.len()];
+    let mut countries: HashSet<&str> = HashSet::new();
+    let mut kept = 0usize;
+    for (index, node) in nodes.iter().enumerate() {
+        if countries.insert(node.country_code.as_str()) {
+            keep[index] = true;
+            kept += 1;
+            if kept >= limit {
+                break;
+            }
+        }
+    }
+    if kept < limit {
+        for index in 0..nodes.len() {
+            if !keep[index] {
+                keep[index] = true;
+                kept += 1;
+                if kept >= limit {
+                    break;
+                }
+            }
+        }
+    }
+    drop(countries);
+    let mut retained: Vec<FreeNode> = nodes
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(node, keep)| keep.then_some(node))
+        .collect();
+    retained.shrink_to_fit();
+    retained
+}
+
 fn deduplicate(nodes: Vec<FreeNode>) -> Vec<FreeNode> {
     let curated_sources: HashSet<String> = default_free_node_sources()
         .into_iter()
         .map(|source| source.name)
         .collect();
     let mut seen: HashMap<[u8; 32], usize> = HashMap::new();
-    let mut source_sets: Vec<HashSet<String>> = Vec::new();
+    let mut source_sets: Vec<HashSet<u16>> = Vec::new();
     let mut out: Vec<FreeNode> = Vec::with_capacity(nodes.len());
     for node in nodes {
         let digest = identity_digest(&node.profile);
@@ -2540,18 +2638,19 @@ fn deduplicate(nodes: Vec<FreeNode>) -> Vec<FreeNode> {
     }
     for (index, node) in out.iter_mut().enumerate() {
         let sources = &source_sets[index];
-        let verified = sources.iter().any(|source| is_verified_source(source));
-        let custom = sources
-            .iter()
-            .any(|source| !curated_sources.contains(source));
+        let mut verified = false;
+        let mut custom = false;
+        for source_id in sources {
+            if let Some(name) = free_node_source_name(*source_id) {
+                verified |= is_verified_source(name);
+                custom |= !curated_sources.contains(name);
+            }
+        }
         node.liveness_score =
             heuristic_liveness_score(&node.profile, sources.len(), verified, custom);
-        node.source_ids = sources.iter().cloned().collect();
-        node.source_ids.sort();
+        node.source_ids = sources.iter().copied().collect();
+        node.source_ids.sort_unstable();
         node.source_ids.dedup();
-        if node.source_id.trim().is_empty() {
-            node.source_id = node.source_name.clone();
-        }
     }
     out.sort_by(|left, right| {
         left.country_name
@@ -2564,14 +2663,16 @@ fn deduplicate(nodes: Vec<FreeNode>) -> Vec<FreeNode> {
     out
 }
 
-fn source_ids_for(node: &FreeNode) -> Vec<String> {
-    let mut ids: Vec<String> = node.source_ids.clone();
-    if !node.source_id.trim().is_empty() && !ids.iter().any(|id| id == &node.source_id) {
-        ids.push(node.source_id.clone());
+fn source_ids_for(node: &FreeNode) -> Vec<u16> {
+    let mut ids = node.source_ids.clone();
+    if !node.source_name.trim().is_empty() {
+        let primary = intern_source_id(&node.source_name);
+        if !ids.contains(&primary) {
+            ids.push(primary);
+        }
     }
-    if !node.source_name.trim().is_empty() && !ids.iter().any(|id| id == &node.source_name) {
-        ids.push(node.source_name.clone());
-    }
+    ids.sort_unstable();
+    ids.dedup();
     ids
 }
 
@@ -3099,10 +3200,38 @@ mod tests {
         );
         let unique = deduplicate(combined);
         assert_eq!(unique.len(), 1);
-        assert_eq!(unique[0].source_ids, vec!["feed-a", "feed-b"]);
+        let mut names: Vec<&str> = unique[0]
+            .source_ids
+            .iter()
+            .filter_map(|source_id| free_node_source_name(*source_id))
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, vec!["feed-a", "feed-b"]);
         let counts = source_counts(&unique);
         assert_eq!(counts.get("feed-a"), Some(&1));
         assert_eq!(counts.get("feed-b"), Some(&1));
+    }
+
+    #[test]
+    fn retention_caps_nodes_and_keeps_the_best_per_country() {
+        let mut nodes = Vec::new();
+        parse_payload(
+            r#"vless://id@a.example.com:443#A
+vless://id@b.example.com:443#B
+vless://id@c.example.com:443#C"#,
+            "feed",
+            None,
+            &mut nodes,
+        );
+        for (node, (country, score)) in nodes.iter_mut().zip([("FR", 90u8), ("US", 80), ("DE", 70)])
+        {
+            node.country_code = country.to_owned();
+            node.liveness_score = score;
+        }
+        let retained = retain_top_nodes(nodes, 2);
+        assert_eq!(retained.len(), 2);
+        assert!(retained.iter().any(|node| node.country_code == "FR"));
+        assert!(retained.iter().any(|node| node.country_code == "US"));
     }
 
     #[test]

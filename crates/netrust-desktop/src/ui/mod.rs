@@ -904,6 +904,9 @@ impl eframe::App for NetrustApp {
             if matches!(self.last_page, Page::Home | Page::Profiles) {
                 self.state.cancel_profile_probes();
             }
+            if self.last_page == Page::FreeNodes {
+                self.free_nodes.unload_nodes();
+            }
             self.last_page = self.state.page;
         }
         self.drain_engine_events(&ctx);

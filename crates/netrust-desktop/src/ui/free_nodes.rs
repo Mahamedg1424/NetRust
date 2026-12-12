@@ -18,9 +18,10 @@ use crate::free_nodes::{
     FREE_NODES_GROUP, FreeNode, FreeNodeCatalogCache, FreeNodeDetails, FreeNodeFetchProgress,
     FreeNodePing, FreeNodeSource, clear_free_node_cache, clear_free_node_catalog_cache,
     default_free_node_sources, fetch_free_node_catalog_selected_with_control, free_node_countries,
-    free_node_country_catalog, free_node_id, free_node_source_label, get_free_node_sources,
-    is_curated_free_node_source_url, load_free_node_catalog_cache, normalize_free_node_sources,
-    ping_free_nodes_streaming, ping_free_nodes_with_speed, save_free_node_sources,
+    free_node_country_catalog, free_node_id, free_node_source_label, free_node_source_name,
+    get_free_node_sources, is_curated_free_node_source_url, load_free_node_catalog_cache,
+    normalize_free_node_sources, ping_free_nodes_streaming, ping_free_nodes_with_speed,
+    save_free_node_sources,
 };
 use crate::models::{
     AppState, ConnectionStatus, LogLevel, Protocol, Security, ToastKind, Transport,
@@ -216,7 +217,6 @@ struct FilterCache {
 /// modal draft. Nothing here blocks the UI thread.
 pub struct FreeNodesUi {
     nodes: Vec<FreeNode>,
-    cache: HashMap<String, Vec<FreeNode>>,
     latencies: HashMap<String, u32>,
     downloads: HashMap<String, u32>,
     country: String,
@@ -276,7 +276,6 @@ impl Default for FreeNodesUi {
     fn default() -> Self {
         Self {
             nodes: Vec::new(),
-            cache: HashMap::new(),
             latencies: HashMap::new(),
             downloads: HashMap::new(),
             country: String::from(ALL_COUNTRIES),
@@ -535,7 +534,9 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                                 *by_source.entry(node.source_name.as_str()).or_default() += 1;
                             } else {
                                 for source_id in &node.source_ids {
-                                    *by_source.entry(source_id.as_str()).or_default() += 1;
+                                    if let Some(name) = free_node_source_name(*source_id) {
+                                        *by_source.entry(name).or_default() += 1;
+                                    }
                                 }
                             }
                         }
@@ -904,7 +905,7 @@ impl FreeNodesUi {
 
     fn select_country(&mut self, ctx: &egui::Context, key: String) {
         self.country = key;
-        if self.cache.is_empty() && !self.loading && !self.cache_loading && self.fetch_rx.is_none()
+        if self.nodes.is_empty() && !self.loading && !self.cache_loading && self.fetch_rx.is_none()
         {
             let cache_key = self.cache_key(&self.country.clone());
             self.start_fetch(ctx, cache_key);
@@ -1000,9 +1001,8 @@ impl FreeNodesUi {
                                 }
                                 self.nodes = cache.nodes;
                                 self.nodes_revision = self.nodes_revision.saturating_add(1);
-                                let key = self.cache_key(&self.country.clone());
-                                self.cache.insert(key, self.nodes.clone());
                                 self.apply_latencies();
+                                crate::memory::trim_process_working_set();
                             }
                             Ok(None) | Err(_) => {
                                 let key = self.cache_key(&self.country.clone());
@@ -1046,7 +1046,6 @@ impl FreeNodesUi {
                         match result.nodes {
                             Ok(nodes) => {
                                 self.error = None;
-                                self.remember_cache(result.key.clone(), nodes.clone());
                                 self.nodes = nodes;
                                 self.nodes_revision = self.nodes_revision.saturating_add(1);
                                 self.dead_ids.clear();
@@ -1055,8 +1054,6 @@ impl FreeNodesUi {
                             }
                             Err(error) => {
                                 self.error = Some(error);
-                                self.nodes =
-                                    self.cache.get(&result.key).cloned().unwrap_or_default();
                                 self.nodes_revision = self.nodes_revision.saturating_add(1);
                                 self.apply_latencies();
                             }
@@ -1069,6 +1066,7 @@ impl FreeNodesUi {
                     if fetched_ok && !had_queued {
                         self.auto_probe_top(ctx);
                     }
+                    crate::memory::trim_process_working_set();
                 }
                 Err(TryRecvError::Empty) => self.fetch_rx = Some(rx),
                 Err(TryRecvError::Disconnected) => {
@@ -1079,6 +1077,7 @@ impl FreeNodesUi {
                     if let Some(next) = self.queued_key.take() {
                         self.start_fetch(ctx, next);
                     }
+                    crate::memory::trim_process_working_set();
                 }
             }
         }
@@ -1116,6 +1115,7 @@ impl FreeNodesUi {
                                 connect_node(state, &node);
                             }
                         }
+                        crate::memory::trim_process_working_set();
                         break;
                     }
                 }
@@ -1131,6 +1131,40 @@ impl FreeNodesUi {
         if self.loading || self.ping_running {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+    }
+
+    /// Drop the heavy catalog state when the user leaves the page. The disk
+    /// snapshot remains, so the next visit reloads it lazily; filters, saved
+    /// ids, and source toggles stay lightweight and survive the round trip.
+    pub fn unload_nodes(&mut self) {
+        if self.loading
+            || self.cache_loading
+            || self.ping_running
+            || self.sources_open
+            || self.fetch_rx.is_some()
+            || self.cache_rx.is_some()
+        {
+            return;
+        }
+        self.nodes.clear();
+        self.nodes.shrink_to_fit();
+        self.latencies.clear();
+        self.latencies.shrink_to_fit();
+        self.downloads.clear();
+        self.downloads.shrink_to_fit();
+        self.dead_ids.clear();
+        self.dead_ids.shrink_to_fit();
+        self.filter_cache = FilterCache::default();
+        self.details = None;
+        self.ping_done = 0;
+        self.ping_alive = 0;
+        self.ping_total = 0;
+        self.cache_checked = false;
+        self.started = false;
+        self.nodes_revision = self.nodes_revision.saturating_add(1);
+        self.data_revision = self.data_revision.saturating_add(1);
+        clear_free_node_cache();
+        crate::memory::trim_process_working_set();
     }
 
     fn start_cache_load(&mut self, ctx: &egui::Context) {
@@ -1253,15 +1287,6 @@ impl FreeNodesUi {
         self.ping_cancel.store(true, Ordering::Relaxed);
     }
 
-    fn remember_cache(&mut self, key: String, nodes: Vec<FreeNode>) {
-        // Keep the cache bounded if a future selector adds more result
-        // buckets; the catalog path normally stores one merged list.
-        if self.cache.len() >= 512 && !self.cache.contains_key(&key) {
-            self.cache.clear();
-        }
-        self.cache.insert(key, nodes);
-    }
-
     fn remember_latency(&mut self, id: String, latency: u32) {
         // Fetches rotate node ids over a long session; keep this side table in
         // step with the core's bounded node cache instead of growing forever.
@@ -1324,10 +1349,10 @@ impl FreeNodesUi {
         (!self.hide_dead || !self.dead_ids.contains(&node.id))
             && (self.selected_sources.is_empty()
                 || self.selected_sources.contains(&node.source_name)
-                || node
-                    .source_ids
-                    .iter()
-                    .any(|source_id| self.selected_sources.contains(source_id)))
+                || node.source_ids.iter().any(|source_id| {
+                    free_node_source_name(*source_id)
+                        .is_some_and(|name| self.selected_sources.contains(name))
+                }))
             && self.protocol.matches(node.profile.protocol)
             && self.security.matches(&node.profile)
             && self.transport.matches(&node.profile)
@@ -1568,8 +1593,8 @@ impl FreeNodesUi {
                         let _ = clear_free_node_catalog_cache();
                         self.cache_rx = None;
                         self.cache_loading = false;
-                        self.cache.clear();
                         self.nodes.clear();
+                        self.nodes.shrink_to_fit();
                         self.nodes_revision = self.nodes_revision.saturating_add(1);
                         self.started = false;
                         state.notify(ToastKind::Success, "Free node sources saved");
