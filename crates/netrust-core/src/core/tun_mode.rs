@@ -18,15 +18,18 @@
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+use std::pin::Pin;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::process::Command;
 use std::process::Stdio;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command as TokioCommand};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tun2proxy::{ArgDns, Args, CancellationToken, LevelFilter, ProxyParameters};
 
@@ -42,6 +45,9 @@ use crate::models::{LogLevel, Profile};
 /// in [`tcp_mss_for`] keeps the inner TCP segments below the physical MTU even
 /// when the link is narrower than a full 1500-byte Ethernet frame.
 pub const TUN_MTU: u16 = 1380;
+/// Hard ceiling for route/DNS restoration after Disconnect. Route deletions run
+/// concurrently, so this only trips on a wedged platform command.
+const TUN_ROUTE_STOP_TIMEOUT: Duration = Duration::from_millis(1_500);
 /// One selectable address plan for the TUN device. `subnet` is the on-link
 /// route that makes the virtual peer gateway reachable, and `address`/`peer`
 /// both live inside it.
@@ -147,14 +153,130 @@ impl Ipv6Plan {
 pub type LogSink = Arc<dyn Fn(LogLevel, String) + Send + Sync>;
 
 static TUN_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Monotonic owner of the active direct TUN session. A late stop from an old
+/// session must never clear the flag belonging to its replacement.
+static TUN_SESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Serializes route-table installation and teardown. A cleanup that exceeds
+/// the stop bound keeps running in the background; this gate makes a fast
+/// Start wait for it instead of letting the old delete race the new install.
+static ROUTE_LIFECYCLE: Mutex<()> = Mutex::new(());
+thread_local! {
+    /// True while this thread owns `ROUTE_LIFECYCLE`. A guard dropped during
+    /// unwinding from `install` must clean up without re-locking the same
+    /// non-reentrant mutex.
+    static ROUTE_LIFECYCLE_OWNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+const BRIDGE_START_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct RouteLifecycleGuard {
+    gate: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl RouteLifecycleGuard {
+    fn acquire() -> Self {
+        if ROUTE_LIFECYCLE_OWNED.with(std::cell::Cell::get) {
+            return Self { gate: None };
+        }
+        let gate = ROUTE_LIFECYCLE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ROUTE_LIFECYCLE_OWNED.with(|owned| owned.set(true));
+        Self { gate: Some(gate) }
+    }
+}
+
+impl Drop for RouteLifecycleGuard {
+    fn drop(&mut self) {
+        if self.gate.is_some() {
+            ROUTE_LIFECYCLE_OWNED.with(|owned| owned.set(false));
+        }
+    }
+}
 
 /// Whether the desktop or Android TUN bridge is currently up.
 pub(crate) fn is_active() -> bool {
     TUN_ACTIVE.load(Ordering::Relaxed)
 }
 
-fn set_active(active: bool) {
-    TUN_ACTIVE.store(active, Ordering::Relaxed);
+/// Claim the direct-session slot and remember which session owns it.
+fn begin_session() -> u64 {
+    let epoch = TUN_SESSION_EPOCH
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    TUN_ACTIVE.store(true, Ordering::Release);
+    epoch
+}
+
+/// Release the slot only when `epoch` is still the newest session.
+fn end_session(epoch: u64) {
+    if TUN_SESSION_EPOCH.load(Ordering::Acquire) == epoch {
+        TUN_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+/// TUN device wrapper that reports the first time tun2proxy actually polls it.
+///
+/// tun2proxy has no readiness callback. Its userspace stack is live once it
+/// reads from (or writes to) the device, so the first poll is a deterministic
+/// readiness edge: no fixed startup sleep is needed, and a stack that fails
+/// before that edge still surfaces its task error immediately.
+pub(crate) struct ReadyDevice<D> {
+    device: D,
+    ready: Option<oneshot::Sender<()>>,
+}
+
+impl<D> ReadyDevice<D> {
+    pub(crate) fn new(device: D, ready: oneshot::Sender<()>) -> Self {
+        Self {
+            device,
+            ready: Some(ready),
+        }
+    }
+
+    fn signal_ready(&mut self) {
+        if let Some(ready) = self.ready.take() {
+            let _ = ready.send(());
+        }
+    }
+}
+
+// Both fields are Unpin; this keeps the projection below explicit.
+impl<D: Unpin> Unpin for ReadyDevice<D> {}
+
+impl<D: AsyncRead + Unpin> AsyncRead for ReadyDevice<D> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        self.signal_ready();
+        Pin::new(&mut self.device).poll_read(context, buffer)
+    }
+}
+
+impl<D: AsyncWrite + Unpin> AsyncWrite for ReadyDevice<D> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        self.signal_ready();
+        Pin::new(&mut self.device).poll_write(context, bytes)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.device).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.device).poll_shutdown(context)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -308,6 +430,7 @@ impl SecondaryBypass {
         if !self.owned {
             return;
         }
+        let _lifecycle = RouteLifecycleGuard::acquire();
         self.owned = false;
         if let Err(error) = platform_remove_bypass(self.server_ip, &self.physical) {
             eprintln!(
@@ -321,6 +444,7 @@ impl SecondaryBypass {
 /// Install the secondary server's host route through the physical gateway.
 /// Call only while [`is_active`] is true; ordinary Proxy mode needs no route.
 pub(crate) fn install_secondary_bypass(server_ip: Ipv4Addr) -> Result<SecondaryBypass, String> {
+    let _lifecycle = RouteLifecycleGuard::acquire();
     let physical = platform_detect_physical_route(server_ip)?;
     #[cfg(target_os = "linux")]
     {
@@ -371,6 +495,43 @@ fn normalise_bypass_ips(server_ip: Ipv4Addr, bypass_ips: &[Ipv4Addr]) -> Vec<Ipv
         }
     }
     addresses
+}
+
+/// Run independent route operations concurrently.
+///
+/// Route and netsh commands dominate connect time on Windows, and each one is
+/// an independent process. Keeping the synchronous platform helpers but
+/// joining them here removes the serial subprocess latency without adding an
+/// async dependency to the route code. Operations that must stay ordered
+/// (bypasses before split defaults, DNS before device teardown) are grouped by
+/// the callers instead of being scheduled through this helper.
+fn parallel_route_map<T, F>(count: usize, operation: F) -> Result<Vec<T>, String>
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync,
+{
+    std::thread::scope(|scope| {
+        let operation = &operation;
+        let handles: Vec<_> = (0..count)
+            .map(|index| scope.spawn(move || operation(index)))
+            .collect();
+        let mut results = Vec::with_capacity(count);
+        let mut panicked = false;
+        for handle in handles {
+            match handle.join() {
+                Ok(value) => results.push(value),
+                // Every handle must be joined before returning, otherwise the
+                // scope re-raises the panic while unwinding the remaining
+                // handles.
+                Err(_) => panicked = true,
+            }
+        }
+        if panicked {
+            Err(String::from("a TUN route operation worker panicked"))
+        } else {
+            Ok(results)
+        }
+    })
 }
 
 /// Command line for the process that runs as root and owns only the TUN bridge.
@@ -698,6 +859,8 @@ pub struct SudoTunRuntime {
     stdin: Option<ChildStdin>,
     pid: u32,
     task: Option<JoinHandle<Result<(), String>>>,
+    /// Monotonic direct-session owner shared with the in-process paths.
+    epoch: u64,
     failure: tokio::sync::watch::Receiver<Option<String>>,
     _failure_tx: tokio::sync::watch::Sender<Option<String>>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
@@ -710,7 +873,7 @@ impl SudoTunRuntime {
     }
 
     pub async fn stop(mut self) {
-        set_active(false);
+        end_session(self.epoch);
         emit(
             &self.logs,
             LogLevel::Info,
@@ -732,7 +895,7 @@ impl SudoTunRuntime {
             self.pid = 0;
             return;
         };
-        match tokio::time::timeout(Duration::from_secs(10), &mut task).await {
+        match tokio::time::timeout(WORKER_STOP_GRACE, &mut task).await {
             Ok(Ok(Ok(()))) => emit(
                 &self.logs,
                 LogLevel::Success,
@@ -750,12 +913,15 @@ impl SudoTunRuntime {
             ),
             Err(_) => {
                 kill_process_group(self.pid);
-                let _ = tokio::time::timeout(Duration::from_secs(2), &mut task).await;
+                let _ = tokio::time::timeout(WORKER_KILL_GRACE, &mut task).await;
                 task.abort();
                 emit(
                     &self.logs,
                     LogLevel::Warn,
-                    "TUN worker did not stop within 10 seconds; the sudo process group was killed.",
+                    format!(
+                        "TUN worker did not stop within {} ms; the sudo process group was killed.",
+                        WORKER_STOP_GRACE.as_millis()
+                    ),
                 );
             }
         }
@@ -764,6 +930,10 @@ impl SudoTunRuntime {
 }
 
 const WORKER_EOF_GRACE: Duration = Duration::from_millis(1_500);
+// The worker's own route teardown is bounded at 1.5 s, so keep a little
+// headroom for process exit before killing its group.
+const WORKER_STOP_GRACE: Duration = Duration::from_millis(2_000);
+const WORKER_KILL_GRACE: Duration = Duration::from_millis(500);
 const WORKER_EOF_POLL: Duration = Duration::from_millis(10);
 
 /// Run a blocking cleanup (`ip`/`netsh` subprocesses or a bounded wait) from
@@ -791,7 +961,7 @@ fn wait_for_worker_exit(task: &Option<JoinHandle<Result<(), String>>>) -> bool {
 
 impl Drop for SudoTunRuntime {
     fn drop(&mut self) {
-        set_active(false);
+        end_session(self.epoch);
         if self.pid == 0 && self.task.is_none() {
             self.stdin.take();
             return;
@@ -977,11 +1147,12 @@ pub async fn start_privileged_worker(
         LogLevel::Success,
         "Privileged TUN worker reported readiness.",
     );
-    set_active(true);
+    let epoch = begin_session();
     Ok(SudoTunRuntime {
         stdin: Some(stdin),
         pid,
         task: Some(task),
+        epoch,
         failure,
         _failure_tx: failure_tx,
         stopping,
@@ -1143,6 +1314,8 @@ pub struct TunRuntime {
     cancel: CancellationToken,
     task: Option<JoinHandle<Result<(), String>>>,
     routes: Option<RouteGuard>,
+    /// Monotonic direct-session owner; a late stop cannot clear a newer TUN.
+    epoch: u64,
     /// Kernel descriptor handed in by the host (Android `VpnService`).
     ///
     /// The tun crate opens this descriptor with `close_fd_on_drop(false)`, so
@@ -1166,11 +1339,11 @@ impl TunRuntime {
     ///
     /// The device teardown is hard-bounded so Android can drop the `tun`
     /// descriptor long before the VpnService leaves the foreground: cancel the
-    /// bridge, abort its task, and wait at most 500 ms for the aborted future
+    /// bridge, abort its task, and wait at most 200 ms for the aborted future
     /// (which owns the `AsyncDevice`) to be dropped. Route cleanup runs only
-    /// after the descriptor is gone and keeps its own bound.
+    /// after the descriptor is gone and keeps its own 1.5 s bound.
     pub async fn stop(mut self) {
-        set_active(false);
+        end_session(self.epoch);
         emit(
             &self.logs,
             LogLevel::Info,
@@ -1198,16 +1371,24 @@ impl TunRuntime {
         }
         if let Some(mut routes) = self.routes.take() {
             match tokio::time::timeout(
-                Duration::from_secs(10),
+                TUN_ROUTE_STOP_TIMEOUT,
                 tokio::task::spawn_blocking(move || routes.teardown()),
             )
             .await
             {
-                Ok(_) => {}
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => emit(
+                    &self.logs,
+                    LogLevel::Warn,
+                    format!("Route teardown task failed: {error}"),
+                ),
                 Err(_) => emit(
                     &self.logs,
                     LogLevel::Warn,
-                    "Route teardown is still running after 10 seconds.",
+                    format!(
+                        "Route teardown exceeded its {} ms stop bound; the cleanup worker continues in the background.",
+                        TUN_ROUTE_STOP_TIMEOUT.as_millis()
+                    ),
                 ),
             }
         }
@@ -1216,7 +1397,7 @@ impl TunRuntime {
 
 impl Drop for TunRuntime {
     fn drop(&mut self) {
-        set_active(false);
+        end_session(self.epoch);
         // Restore DNS and remove the split routes while the Wintun adapter is
         // still open. Closing the device first makes netsh resolve an invalid
         // interface and produces "The filename, directory name, or volume
@@ -1253,6 +1434,17 @@ struct RouteGuard {
     logs: LogSink,
 }
 
+#[derive(Clone, Copy)]
+enum TeardownAction {
+    Ipv6(&'static str),
+    Ipv6Address,
+    Split(&'static str),
+    Multicast,
+    Subnet,
+    Lan(usize),
+    Bypass(usize),
+}
+
 impl RouteGuard {
     fn install(
         bypass_ips: Vec<Ipv4Addr>,
@@ -1261,6 +1453,7 @@ impl RouteGuard {
         physical: PhysicalRoute,
         logs: LogSink,
     ) -> Result<Self, String> {
+        let lifecycle = RouteLifecycleGuard::acquire();
         let tun_if_index = platform_tun_interface_index(layout.address)?;
         if let Some(index) = tun_if_index {
             emit(
@@ -1297,47 +1490,48 @@ impl RouteGuard {
             dns_override: false,
             logs,
         };
-        guard.add_bypasses()?;
-        if options.bypass_lan {
-            for (index, cidr) in LAN_BYPASS.iter().enumerate() {
-                guard.lan_owned[index] = guard.add_lan(cidr)?;
-            }
-        } else {
-            emit(
-                &guard.logs,
-                LogLevel::Info,
-                "LAN bypass is disabled in Settings; private ranges are routed through the tunnel.",
-            );
-        }
-        guard.add_multicast()?;
-        guard.add_subnet()?;
-        guard.add_split(SPLIT_LOW)?;
-        guard.add_split(SPLIT_HIGH)?;
-        let ipv6 = Ipv6Plan::for_leak_block(options.block_ipv6);
-        if let Some(address) = ipv6.address {
-            guard.ipv6_address_owned = guard.add_ipv6_address(address);
-        }
-        for prefix in ipv6.routes {
-            let owned = guard.add_ipv6(prefix);
-            if prefix == IPV6_SPLIT_LOW {
-                guard.ipv6_low_owned = owned;
+        let configured = (|| -> Result<(), String> {
+            guard.add_bypasses()?;
+            if options.bypass_lan {
+                guard.add_lans()?;
             } else {
-                guard.ipv6_high_owned = owned;
+                emit(
+                    &guard.logs,
+                    LogLevel::Info,
+                    "LAN bypass is disabled in Settings; private ranges are routed through the tunnel.",
+                );
             }
+            guard.add_device_routes()?;
+            guard.add_splits()?;
+            let ipv6 = Ipv6Plan::for_leak_block(options.block_ipv6);
+            if let Some(address) = ipv6.address {
+                guard.ipv6_address_owned = guard.add_ipv6_address(address);
+            }
+            guard.add_ipv6_splits(ipv6.routes);
+            if ipv6.forwards {
+                emit(
+                    &guard.logs,
+                    LogLevel::Info,
+                    "IPv6 leak blocking is disabled in Settings; IPv6 traffic is forwarded through the tunnel.",
+                );
+            } else {
+                emit(
+                    &guard.logs,
+                    LogLevel::Info,
+                    "IPv6 leak blocking is enabled in Settings; IPv6 traffic is blackholed into the TUN.",
+                );
+            }
+            Ok(())
+        })();
+        if let Err(error) = configured {
+            // Roll back routes installed by earlier phases before releasing
+            // the gate. The guard's Drop must not re-lock while we still hold
+            // it, so clean here and leave every owned flag cleared.
+            guard.teardown_locked();
+            drop(lifecycle);
+            return Err(error);
         }
-        if ipv6.forwards {
-            emit(
-                &guard.logs,
-                LogLevel::Info,
-                "IPv6 leak blocking is disabled in Settings; IPv6 traffic is forwarded through the tunnel.",
-            );
-        } else {
-            emit(
-                &guard.logs,
-                LogLevel::Info,
-                "IPv6 leak blocking is enabled in Settings; IPv6 traffic is blackholed into the TUN.",
-            );
-        }
+        drop(lifecycle);
         Ok(guard)
     }
 
@@ -1365,117 +1559,236 @@ impl RouteGuard {
     /// pull all other IPv4 traffic into the TUN. A server left without a /32
     /// would loop back into `netrust0` and its transport would time out.
     fn add_bypasses(&mut self) -> Result<(), String> {
-        for index in 0..self.bypass_ips.len() {
+        let bypass_ips = &self.bypass_ips;
+        let physical = &self.physical;
+        let results = match parallel_route_map(bypass_ips.len(), |index| {
+            platform_add_bypass(bypass_ips[index], physical)
+        }) {
+            Ok(results) => results,
+            Err(error) => {
+                // A panicked worker may have installed its route before the
+                // panic. Treat every bypass as owned so the guard's drop path
+                // attempts removal; deleting an absent route is benign.
+                self.bypass_owned.fill(true);
+                return Err(error);
+            }
+        };
+        let mut first_error = None;
+        for (index, result) in results.into_iter().enumerate() {
             let ip = self.bypass_ips[index];
-            let owned = platform_add_bypass(ip, &self.physical)?;
-            self.bypass_owned[index] = owned;
-            if owned {
-                emit(
-                    &self.logs,
-                    LogLevel::Success,
-                    format!(
-                        "Installed server bypass {ip}/32 via {}.",
-                        self.physical.describe()
-                    ),
-                );
-            } else {
-                emit(
-                    &self.logs,
-                    LogLevel::Info,
-                    format!("Server route {ip}/32 already exists; leaving it untouched."),
-                );
+            match result {
+                Ok(owned) => {
+                    self.bypass_owned[index] = owned;
+                    if owned {
+                        emit(
+                            &self.logs,
+                            LogLevel::Success,
+                            format!(
+                                "Installed server bypass {ip}/32 via {}.",
+                                self.physical.describe()
+                            ),
+                        );
+                    } else {
+                        emit(
+                            &self.logs,
+                            LogLevel::Info,
+                            format!("Server route {ip}/32 already exists; leaving it untouched."),
+                        );
+                    }
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
             }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Keep private LAN traffic on the physical interface. Routes that already
     /// exist are left untouched and are not removed on teardown.
-    fn add_lan(&mut self, cidr: &'static str) -> Result<bool, String> {
-        if platform_add_lan_bypass(cidr, &self.physical)? {
-            emit(
-                &self.logs,
-                LogLevel::Success,
-                format!(
-                    "Installed LAN bypass {cidr} via {}.",
-                    self.physical.describe()
-                ),
-            );
-            Ok(true)
-        } else {
-            emit(
-                &self.logs,
-                LogLevel::Info,
-                format!("LAN bypass {cidr} already exists; leaving the existing route untouched."),
-            );
-            Ok(false)
+    fn add_lans(&mut self) -> Result<(), String> {
+        let physical = &self.physical;
+        let results = match parallel_route_map(LAN_BYPASS.len(), |index| {
+            platform_add_lan_bypass(LAN_BYPASS[index], physical)
+        }) {
+            Ok(results) => results,
+            Err(error) => {
+                self.lan_owned.fill(true);
+                return Err(error);
+            }
+        };
+        let mut first_error = None;
+        for (index, result) in results.into_iter().enumerate() {
+            let cidr = LAN_BYPASS[index];
+            match result {
+                Ok(owned) => {
+                    self.lan_owned[index] = owned;
+                    if owned {
+                        emit(
+                            &self.logs,
+                            LogLevel::Success,
+                            format!(
+                                "Installed LAN bypass {cidr} via {}.",
+                                self.physical.describe()
+                            ),
+                        );
+                    } else {
+                        emit(
+                            &self.logs,
+                            LogLevel::Info,
+                            format!(
+                                "LAN bypass {cidr} already exists; leaving the existing route untouched."
+                            ),
+                        );
+                    }
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 
-    /// Keep IPv4 multicast (mDNS/LLMNR) on the physical NIC. The split
-    /// defaults cover 224.0.0.0/4, so without this more-specific bypass
-    /// Windows would hand multicast packets to Wintun.
-    fn add_multicast(&mut self) -> Result<(), String> {
-        let owned = platform_add_multicast_bypass(&self.physical)?;
-        self.multicast_owned = owned;
-        if owned {
-            emit(
-                &self.logs,
-                LogLevel::Success,
-                format!(
-                    "Installed multicast bypass {MULTICAST_BYPASS} via {}.",
-                    self.physical.describe()
-                ),
-            );
-        } else {
-            emit(
-                &self.logs,
-                LogLevel::Info,
-                format!("Multicast bypass {MULTICAST_BYPASS} is not required on this platform."),
-            );
-        }
-        Ok(())
-    }
-
-    /// Make the virtual peer gateway reachable on-link before the split
-    /// defaults point at it.
-    fn add_subnet(&mut self) -> Result<(), String> {
+    /// Install the multicast bypass and the on-link TUN subnet together.
+    ///
+    /// Both are independent platform route probes/adds, and the split defaults
+    /// must come after them. Joining the two avoids a serial subprocess pair
+    /// on every connect.
+    fn add_device_routes(&mut self) -> Result<(), String> {
+        let physical = &self.physical;
         let subnet = self.layout.subnet;
-        let owned = platform_add_tun_subnet(subnet, self.tun_if_index)?;
-        self.subnet_owned = owned;
-        if owned {
-            emit(
-                &self.logs,
-                LogLevel::Success,
-                format!("Installed on-link TUN subnet {subnet} through {TUN_NAME}."),
-            );
-        } else {
-            emit(
-                &self.logs,
-                LogLevel::Info,
-                format!("On-link TUN subnet {subnet} is not required on this platform."),
-            );
+        let if_index = self.tun_if_index;
+        let results = match parallel_route_map(2, |index| {
+            if index == 0 {
+                platform_add_multicast_bypass(physical)
+            } else {
+                platform_add_tun_subnet(subnet, if_index)
+            }
+        }) {
+            Ok(results) => results,
+            Err(error) => {
+                self.multicast_owned = true;
+                self.subnet_owned = true;
+                return Err(error);
+            }
+        };
+        let mut results = results.into_iter();
+        let multicast_result = results
+            .next()
+            .unwrap_or_else(|| Err(String::from("multicast bypass task did not run")));
+        let subnet_result = results
+            .next()
+            .unwrap_or_else(|| Err(String::from("TUN subnet task did not run")));
+        let mut first_error = None;
+        match multicast_result {
+            Ok(owned) => {
+                self.multicast_owned = owned;
+                if owned {
+                    emit(
+                        &self.logs,
+                        LogLevel::Success,
+                        format!(
+                            "Installed multicast bypass {MULTICAST_BYPASS} via {}.",
+                            self.physical.describe()
+                        ),
+                    );
+                } else {
+                    emit(
+                        &self.logs,
+                        LogLevel::Info,
+                        format!(
+                            "Multicast bypass {MULTICAST_BYPASS} is not required on this platform."
+                        ),
+                    );
+                }
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
         }
-        Ok(())
+        match subnet_result {
+            Ok(owned) => {
+                self.subnet_owned = owned;
+                if owned {
+                    emit(
+                        &self.logs,
+                        LogLevel::Success,
+                        format!(
+                            "Installed on-link TUN subnet {} through {TUN_NAME}.",
+                            self.layout.subnet
+                        ),
+                    );
+                } else {
+                    emit(
+                        &self.logs,
+                        LogLevel::Info,
+                        format!(
+                            "On-link TUN subnet {} is not required on this platform.",
+                            self.layout.subnet
+                        ),
+                    );
+                }
+            }
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
-    fn add_split(&mut self, cidr: &'static str) -> Result<(), String> {
-        platform_add_split(cidr, self.tun_if_index, self.layout.peer)?;
-        if cidr == SPLIT_LOW {
-            self.low_owned = true;
-        } else {
-            self.high_owned = true;
-        }
+    fn add_splits(&mut self) -> Result<(), String> {
         let detail = match self.tun_if_index {
             Some(index) => format!("{TUN_NAME} (IF {index})"),
             None => TUN_NAME.to_owned(),
         };
-        emit(
-            &self.logs,
-            LogLevel::Success,
-            format!("Installed split default {cidr} through {detail}."),
-        );
-        Ok(())
+        let prefixes = [SPLIT_LOW, SPLIT_HIGH];
+        let results = match parallel_route_map(prefixes.len(), |index| {
+            platform_add_split(prefixes[index], self.tun_if_index, self.layout.peer)
+        }) {
+            Ok(results) => results,
+            Err(error) => {
+                self.low_owned = true;
+                self.high_owned = true;
+                return Err(error);
+            }
+        };
+        let mut first_error = None;
+        for (index, result) in results.into_iter().enumerate() {
+            match result {
+                Ok(()) => {
+                    if index == 0 {
+                        self.low_owned = true;
+                    } else {
+                        self.high_owned = true;
+                    }
+                    emit(
+                        &self.logs,
+                        LogLevel::Success,
+                        format!(
+                            "Installed split default {} through {detail}.",
+                            prefixes[index]
+                        ),
+                    );
+                }
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Assign the ULA source address to the TUN interface before the IPv6
@@ -1518,119 +1831,170 @@ impl RouteGuard {
     /// Point the IPv6 halves at the TUN device. When forwarding is enabled the
     /// traffic reaches tun2proxy; when leak blocking is enabled the same route
     /// is a blackhole because tun2proxy has IPv6 disabled.
-    fn add_ipv6(&mut self, prefix: &'static str) -> bool {
-        match platform_add_ipv6_split(prefix, self.tun_if_index) {
-            Ok(owned) => {
-                if owned {
-                    emit(
-                        &self.logs,
-                        LogLevel::Success,
-                        format!("Installed IPv6 split route {prefix} through {TUN_NAME}."),
-                    );
-                } else {
-                    emit(
-                        &self.logs,
-                        LogLevel::Info,
-                        format!(
-                            "IPv6 split route {prefix} already exists through {TUN_NAME} or is not required on this platform."
-                        ),
-                    );
-                }
-                owned
-            }
+    fn add_ipv6_splits(&mut self, prefixes: [&'static str; 2]) {
+        let results = match parallel_route_map(prefixes.len(), |index| {
+            platform_add_ipv6_split(prefixes[index], self.tun_if_index)
+        }) {
+            Ok(results) => results,
             Err(error) => {
+                self.ipv6_low_owned = true;
+                self.ipv6_high_owned = true;
                 emit(
                     &self.logs,
                     LogLevel::Warn,
-                    format!("Could not install the IPv6 split route {prefix}: {error}"),
+                    format!("Could not start the IPv6 split route tasks: {error}"),
                 );
-                false
+                return;
+            }
+        };
+        for (index, result) in results.into_iter().enumerate() {
+            let prefix = prefixes[index];
+            let owned = match result {
+                Ok(owned) => owned,
+                Err(error) => {
+                    emit(
+                        &self.logs,
+                        LogLevel::Warn,
+                        format!("Could not install the IPv6 split route {prefix}: {error}"),
+                    );
+                    continue;
+                }
+            };
+            if index == 0 {
+                self.ipv6_low_owned = owned;
+            } else {
+                self.ipv6_high_owned = owned;
+            }
+            if owned {
+                emit(
+                    &self.logs,
+                    LogLevel::Success,
+                    format!("Installed IPv6 split route {prefix} through {TUN_NAME}."),
+                );
+            } else {
+                emit(
+                    &self.logs,
+                    LogLevel::Info,
+                    format!(
+                        "IPv6 split route {prefix} already exists through {TUN_NAME} or is not required on this platform."
+                    ),
+                );
             }
         }
     }
 
     fn teardown(&mut self) {
+        let _lifecycle = RouteLifecycleGuard::acquire();
+        self.teardown_locked();
+    }
+
+    fn teardown_locked(&mut self) {
         if self.dns_override {
             self.dns_override = false;
             platform_disable_dns(&self.logs);
         }
-        let mut removed = false;
+        let mut actions = Vec::new();
         if self.ipv6_high_owned {
             self.ipv6_high_owned = false;
-            self.remove_ipv6(IPV6_SPLIT_HIGH);
-            removed = true;
+            actions.push(TeardownAction::Ipv6(IPV6_SPLIT_HIGH));
         }
         if self.ipv6_low_owned {
             self.ipv6_low_owned = false;
-            self.remove_ipv6(IPV6_SPLIT_LOW);
-            removed = true;
+            actions.push(TeardownAction::Ipv6(IPV6_SPLIT_LOW));
         }
         if self.ipv6_address_owned {
             self.ipv6_address_owned = false;
-            self.remove_ipv6_address(TUN_IPV6_ADDRESS);
-            removed = true;
+            actions.push(TeardownAction::Ipv6Address);
         }
         if self.high_owned {
             self.high_owned = false;
-            self.remove_split(SPLIT_HIGH);
-            removed = true;
+            actions.push(TeardownAction::Split(SPLIT_HIGH));
         }
         if self.low_owned {
             self.low_owned = false;
-            self.remove_split(SPLIT_LOW);
-            removed = true;
+            actions.push(TeardownAction::Split(SPLIT_LOW));
         }
         if self.multicast_owned {
             self.multicast_owned = false;
-            self.remove_multicast();
-            removed = true;
+            actions.push(TeardownAction::Multicast);
         }
         if self.subnet_owned {
             self.subnet_owned = false;
-            self.remove_subnet();
-            removed = true;
+            actions.push(TeardownAction::Subnet);
         }
-        for (index, cidr) in LAN_BYPASS.iter().enumerate() {
+        for index in 0..LAN_BYPASS.len() {
             if self.lan_owned[index] {
                 self.lan_owned[index] = false;
-                self.remove_lan(cidr);
-                removed = true;
+                actions.push(TeardownAction::Lan(index));
             }
         }
         for index in 0..self.bypass_ips.len() {
-            if !self.bypass_owned[index] {
-                continue;
+            if self.bypass_owned[index] {
+                self.bypass_owned[index] = false;
+                actions.push(TeardownAction::Bypass(index));
             }
-            self.bypass_owned[index] = false;
-            let ip = self.bypass_ips[index];
-            emit(
-                &self.logs,
-                LogLevel::Info,
-                format!(
-                    "Removing server bypass {ip}/32 via {}.",
-                    self.physical.describe()
-                ),
-            );
-            if let Err(error) = platform_remove_bypass(ip, &self.physical) {
-                emit(
-                    &self.logs,
-                    LogLevel::Warn,
-                    format!("Could not remove the server bypass {ip}: {error}"),
-                );
-            } else {
-                emit(
-                    &self.logs,
-                    LogLevel::Success,
-                    format!("Server bypass route {ip} removed."),
-                );
-            }
-            removed = true;
         }
-        if removed {
+        if actions.is_empty() {
+            return;
+        }
+        // DNS has already been restored. Route deletions are independent, so
+        // issue the whole batch concurrently and keep teardown inside the
+        // engine's 1.5 s stop budget instead of paying one subprocess at a
+        // time.
+        if let Err(error) = parallel_route_map(actions.len(), |index| {
+            self.remove_action(actions[index]);
+        }) {
             emit(
                 &self.logs,
-                LogLevel::Info,
-                "TUN routes removed; the physical default route was untouched.",
+                LogLevel::Warn,
+                format!("A TUN route cleanup worker failed: {error}"),
+            );
+        }
+        emit(
+            &self.logs,
+            LogLevel::Info,
+            "TUN routes removed; the physical default route was untouched.",
+        );
+    }
+
+    fn remove_action(&self, action: TeardownAction) {
+        match action {
+            TeardownAction::Ipv6(prefix) => self.remove_ipv6(prefix),
+            TeardownAction::Ipv6Address => self.remove_ipv6_address(TUN_IPV6_ADDRESS),
+            TeardownAction::Split(cidr) => self.remove_split(cidr),
+            TeardownAction::Multicast => self.remove_multicast(),
+            TeardownAction::Subnet => self.remove_subnet(),
+            TeardownAction::Lan(index) => self.remove_lan(LAN_BYPASS[index]),
+            TeardownAction::Bypass(index) => self.remove_bypass(index),
+        }
+    }
+
+    fn remove_bypass(&self, index: usize) {
+        let ip = self.bypass_ips[index];
+        emit(
+            &self.logs,
+            LogLevel::Info,
+            format!(
+                "Removing server bypass {ip}/32 via {}.",
+                self.physical.describe()
+            ),
+        );
+        if let Err(error) = platform_remove_bypass(ip, &self.physical) {
+            let level = if route_is_already_absent(&error) {
+                LogLevel::Debug
+            } else {
+                LogLevel::Warn
+            };
+            emit(
+                &self.logs,
+                level,
+                format!("Could not remove the server bypass {ip}: {error}"),
+            );
+        } else {
+            emit(
+                &self.logs,
+                LogLevel::Success,
+                format!("Server bypass route {ip} removed."),
             );
         }
     }
@@ -1798,6 +2162,13 @@ struct StartupGuard {
     task: Option<JoinHandle<Result<(), String>>>,
 }
 
+enum BridgeStartup {
+    Ready,
+    Exited(Result<Result<(), String>, tokio::task::JoinError>),
+    DeviceDropped,
+    TimedOut,
+}
+
 impl StartupGuard {
     fn new(cancel: CancellationToken, task: JoinHandle<Result<(), String>>) -> Self {
         Self {
@@ -1806,14 +2177,56 @@ impl StartupGuard {
         }
     }
 
-    fn task_is_finished(&self) -> bool {
-        self.task
-            .as_ref()
-            .is_some_and(tokio::task::JoinHandle::is_finished)
-    }
-
-    fn take_task(&mut self) -> Option<JoinHandle<Result<(), String>>> {
-        self.task.take()
+    /// Wait for tun2proxy's first device poll without a fixed startup sleep.
+    ///
+    /// The task itself is the only other event: if it exits or drops its
+    /// device before polling, startup fails immediately instead of waiting for
+    /// an arbitrary delay. The timeout is a liveness guard for a wedged stack,
+    /// not a normal latency path.
+    async fn wait_started(&mut self, ready: oneshot::Receiver<()>) -> Result<(), String> {
+        let Some(task) = self.task.as_mut() else {
+            return Err(String::from("TUN bridge task disappeared during startup"));
+        };
+        let outcome = tokio::select! {
+            biased;
+            outcome = task => BridgeStartup::Exited(outcome),
+            signal = ready => match signal {
+                Ok(()) => BridgeStartup::Ready,
+                Err(_) => BridgeStartup::DeviceDropped,
+            },
+            _ = tokio::time::sleep(BRIDGE_START_TIMEOUT) => BridgeStartup::TimedOut,
+        };
+        match outcome {
+            BridgeStartup::Ready => Ok(()),
+            BridgeStartup::Exited(outcome) => {
+                self.task.take();
+                let message = match outcome {
+                    Ok(Err(message)) => message,
+                    Ok(Ok(())) => String::from("tun2proxy TUN bridge exited during startup."),
+                    Err(error) => {
+                        format!("tun2proxy TUN bridge task failed during startup: {error}")
+                    }
+                };
+                Err(message)
+            }
+            BridgeStartup::DeviceDropped => {
+                if let Some(task) = self.task.take() {
+                    task.abort();
+                }
+                Err(String::from(
+                    "the TUN bridge dropped its device before reading it",
+                ))
+            }
+            BridgeStartup::TimedOut => {
+                if let Some(task) = self.task.take() {
+                    task.abort();
+                }
+                Err(format!(
+                    "tun2proxy did not begin reading the TUN device within {} seconds",
+                    BRIDGE_START_TIMEOUT.as_secs()
+                ))
+            }
+        }
     }
 
     /// Hand ownership to a TunRuntime without canceling the bridge.
@@ -1894,16 +2307,22 @@ pub async fn start(
         LogLevel::Info,
         "Detecting the physical default gateway before changing routes.",
     );
-    let physical = tokio::task::spawn_blocking(move || platform_detect_physical_route(server_ip))
-        .await
-        .map_err(|error| format!("physical route detection task failed: {error}"))??;
+    // Both probes only read the route table and must finish before any route
+    // is changed. Keep them on the blocking pool: select_layout may spawn a
+    // platform command, which must never run on an async engine worker.
+    let detection_logs = logs.clone();
+    let (physical, layout) = tokio::task::spawn_blocking(move || {
+        let physical = platform_detect_physical_route(server_ip)?;
+        let layout = select_layout(&detection_logs);
+        Ok::<_, String>((physical, layout))
+    })
+    .await
+    .map_err(|error| format!("physical route detection task failed: {error}"))??;
     emit(
         &logs,
         LogLevel::Info,
         format!("Physical route: {}.", physical.describe()),
     );
-
-    let layout = select_layout(&logs);
     emit(
         &logs,
         LogLevel::Info,
@@ -1967,11 +2386,11 @@ pub async fn start(
             options.dns_server
         ),
     );
-    set_active(true);
-    match run_bridge(device, TUN_MTU, options, Some(routes), logs, None).await {
+    let epoch = begin_session();
+    match run_bridge(device, TUN_MTU, options, Some(routes), logs, None, epoch).await {
         Ok(runtime) => Ok(runtime),
         Err(error) => {
-            set_active(false);
+            end_session(epoch);
             Err(error)
         }
     }
@@ -2038,6 +2457,7 @@ async fn run_bridge(
     routes: Option<RouteGuard>,
     logs: LogSink,
     device_fd: Option<std::fs::File>,
+    epoch: u64,
 ) -> Result<TunRuntime, String> {
     let proxy_url = format!("socks5://127.0.0.1:{}", options.socks_port);
     let args = bridge_args(&options, mtu)?;
@@ -2049,9 +2469,11 @@ async fn run_bridge(
 
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
+    let (ready_tx, ready_rx) = oneshot::channel();
     let (failure_tx, failure) = tokio::sync::watch::channel(None);
     let task_failure = failure_tx.clone();
     let task = tokio::spawn(async move {
+        let device = ReadyDevice::new(device, ready_tx);
         let message = match tun2proxy::run(device, mtu, args, task_cancel).await {
             Ok(_) => String::from("tun2proxy TUN bridge stopped unexpectedly."),
             Err(error) => format!("tun2proxy TUN bridge stopped with an error: {error}"),
@@ -2061,20 +2483,10 @@ async fn run_bridge(
     });
     let mut startup = StartupGuard::new(cancel, task);
 
-    // tun2proxy has no readiness callback. Give its stack a moment to fail so a
-    // broken bridge is reported before the engine publishes Connected. The guard
-    // cancels and aborts this task if the start future is dropped before it
-    // returns (for example when a newer connection supersedes this one).
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    if startup.task_is_finished() {
-        let Some(task) = startup.take_task() else {
-            return Err(String::from("TUN bridge task disappeared during startup"));
-        };
-        let message = match task.await {
-            Ok(Err(message)) => message,
-            Ok(Ok(())) => String::from("tun2proxy TUN bridge exited during startup."),
-            Err(error) => format!("tun2proxy TUN bridge task failed during startup: {error}"),
-        };
+    // The first device poll is the readiness edge. No fixed startup sleep: a
+    // listener prepared before this call is already bound, and a bridge that
+    // fails before polling reports its task error instead of waiting.
+    if let Err(message) = startup.wait_started(ready_rx).await {
         emit(&logs, LogLevel::Error, message.clone());
         return Err(message);
     }
@@ -2103,6 +2515,7 @@ async fn run_bridge(
         cancel,
         task: Some(task),
         routes,
+        epoch,
         device_fd,
         failure,
         _failure_tx: failure_tx,
@@ -2166,11 +2579,11 @@ pub async fn start_with_fd(
         LogLevel::Success,
         format!("VpnService TUN descriptor is ready ({mtu} MTU)."),
     );
-    set_active(true);
-    match run_bridge(device, mtu, options, None, logs, Some(device_fd)).await {
+    let epoch = begin_session();
+    match run_bridge(device, mtu, options, None, logs, Some(device_fd), epoch).await {
         Ok(runtime) => Ok(runtime),
         Err(error) => {
-            set_active(false);
+            end_session(epoch);
             Err(error)
         }
     }
@@ -2227,9 +2640,36 @@ fn route_is_already_absent(message: &str) -> bool {
 #[cfg(target_os = "linux")]
 fn platform_enable_dns(dns_server: Ipv4Addr, logs: &LogSink) -> bool {
     let dns = dns_server.to_string();
+    let dns_arguments = ["dns", TUN_NAME, dns.as_str()];
+    let domain_arguments = ["domain", TUN_NAME, "~."];
+    // Server assignment and the routing-domain change are independent
+    // resolvectl transactions; run them together for a single connect step.
+    let results = parallel_route_map(2, |index| {
+        if index == 0 {
+            run_resolvectl(&dns_arguments)
+        } else {
+            run_resolvectl(&domain_arguments)
+        }
+    });
+    let mut results = match results {
+        Ok(results) => results,
+        Err(error) => {
+            emit(
+                logs,
+                LogLevel::Warn,
+                format!("Could not start the system resolver setup tasks: {error}"),
+            );
+            return false;
+        }
+    };
+    let domain = results
+        .pop()
+        .unwrap_or_else(|| Err(String::from("routing-domain command did not run")));
+    let resolver = results
+        .pop()
+        .unwrap_or_else(|| Err(String::from("resolver command did not run")));
     let mut changed = false;
-
-    match run_resolvectl(&["dns", TUN_NAME, &dns]) {
+    match resolver {
         Ok(_) => {
             changed = true;
             emit(
@@ -2246,8 +2686,7 @@ fn platform_enable_dns(dns_server: Ipv4Addr, logs: &LogSink) -> bool {
             ),
         ),
     }
-
-    match run_resolvectl(&["domain", TUN_NAME, "~."]) {
+    match domain {
         Ok(_) => {
             changed = true;
             emit(
@@ -2262,7 +2701,6 @@ fn platform_enable_dns(dns_server: Ipv4Addr, logs: &LogSink) -> bool {
             format!("Could not route system DNS through the TUN: {error}. DNS may bypass TUN."),
         ),
     }
-
     changed
 }
 
@@ -2273,7 +2711,34 @@ fn platform_disable_dns(logs: &LogSink) {
         LogLevel::Info,
         "Restoring the system resolver configuration for the TUN link.",
     );
-    match run_resolvectl(&["revert", TUN_NAME]) {
+    let results = parallel_route_map(2, |index| {
+        if index == 0 {
+            run_resolvectl(&["revert", TUN_NAME])
+        } else {
+            // Flush cached answers so a name that resolved through the TUN is
+            // not reused against the physical resolver after the routes are
+            // gone. It is independent of the revert transaction.
+            run_resolvectl(&["flush-caches"])
+        }
+    });
+    let mut results = match results {
+        Ok(results) => results,
+        Err(error) => {
+            emit(
+                logs,
+                LogLevel::Warn,
+                format!("Could not start the system resolver restore tasks: {error}"),
+            );
+            return;
+        }
+    };
+    let flush = results
+        .pop()
+        .unwrap_or_else(|| Err(String::from("DNS cache flush did not run")));
+    let revert = results
+        .pop()
+        .unwrap_or_else(|| Err(String::from("resolver revert did not run")));
+    match revert {
         Ok(_) => emit(
             logs,
             LogLevel::Success,
@@ -2285,9 +2750,7 @@ fn platform_disable_dns(logs: &LogSink) {
             format!("Could not restore the system resolver configuration: {error}"),
         ),
     }
-    // Flush cached answers so a name that resolved through the TUN is not
-    // reused against the physical resolver after the routes are gone.
-    match run_resolvectl(&["flush-caches"]) {
+    match flush {
         Ok(_) => emit(logs, LogLevel::Success, "System DNS cache flushed."),
         Err(error) => emit(
             logs,
@@ -2344,27 +2807,65 @@ fn run_resolvectl(arguments: &[&str]) -> Result<String, String> {
 fn platform_enable_dns(dns_server: Ipv4Addr, logs: &LogSink) -> bool {
     let dns = dns_server.to_string();
     let address = format!("address={dns}");
-    match run_windows_command(
-        "netsh.exe",
-        &[
-            "interface",
-            "ipv4",
-            "set",
-            "dnsservers",
-            "name=netrust0",
-            "source=static",
-            &address,
-            "register=primary",
-            "validate=no",
-        ],
-    ) {
-        Ok(_) => {
+    // Setting the resolver and its interface metric are independent netsh
+    // calls. Issue them together so connect does not pay two process starts in
+    // sequence. The resolver assignment remains the required command.
+    let results = parallel_route_map(2, |index| {
+        if index == 0 {
+            run_windows_command(
+                "netsh.exe",
+                &[
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "dnsservers",
+                    "name=netrust0",
+                    "source=static",
+                    &address,
+                    "register=primary",
+                    "validate=no",
+                ],
+            )
+        } else {
+            // The Windows DNS client prefers the interface with the lowest
+            // metric. The Wintun adapter is ours, so no previous metric needs
+            // restoring.
+            run_windows_command(
+                "netsh.exe",
+                &[
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "interface",
+                    "name=netrust0",
+                    "metric=1",
+                ],
+            )
+        }
+    });
+    let mut results = match results {
+        Ok(results) => results,
+        Err(error) => {
             emit(
                 logs,
-                LogLevel::Success,
-                format!("Wintun DNS set to {dns_server}."),
+                LogLevel::Warn,
+                format!("Could not start the Wintun DNS setup tasks: {error}"),
             );
+            return false;
         }
+    };
+    let metric = results
+        .pop()
+        .unwrap_or_else(|| Err(String::from("metric command did not run")));
+    let resolver = results
+        .pop()
+        .unwrap_or_else(|| Err(String::from("resolver command did not run")));
+    match resolver {
+        Ok(_) => emit(
+            logs,
+            LogLevel::Success,
+            format!("Wintun DNS set to {dns_server}."),
+        ),
         Err(error) => {
             emit(
                 logs,
@@ -2376,19 +2877,7 @@ fn platform_enable_dns(dns_server: Ipv4Addr, logs: &LogSink) -> bool {
             return false;
         }
     }
-    // The Windows DNS client prefers the interface with the lowest metric.
-    // The Wintun adapter is ours, so no previous metric needs restoring.
-    match run_windows_command(
-        "netsh.exe",
-        &[
-            "interface",
-            "ipv4",
-            "set",
-            "interface",
-            "name=netrust0",
-            "metric=1",
-        ],
-    ) {
+    match metric {
         Ok(_) => emit(
             logs,
             LogLevel::Success,
@@ -2406,17 +2895,43 @@ fn platform_enable_dns(dns_server: Ipv4Addr, logs: &LogSink) -> bool {
 #[cfg(target_os = "windows")]
 fn platform_disable_dns(logs: &LogSink) {
     emit(logs, LogLevel::Info, "Restoring Wintun DNS to DHCP.");
-    match run_windows_command(
-        "netsh.exe",
-        &[
-            "interface",
-            "ipv4",
-            "set",
-            "dnsservers",
-            "name=netrust0",
-            "source=dhcp",
-        ],
-    ) {
+    // DNS restoration and the cache flush are independent. Run them together
+    // so Disconnect does not serialize two Windows process starts.
+    let results = parallel_route_map(2, |index| {
+        if index == 0 {
+            run_windows_command(
+                "netsh.exe",
+                &[
+                    "interface",
+                    "ipv4",
+                    "set",
+                    "dnsservers",
+                    "name=netrust0",
+                    "source=dhcp",
+                ],
+            )
+        } else {
+            run_windows_command("ipconfig.exe", &["/flushdns"])
+        }
+    });
+    let mut results = match results {
+        Ok(results) => results,
+        Err(error) => {
+            emit(
+                logs,
+                LogLevel::Warn,
+                format!("Could not start the Wintun DNS restore tasks: {error}"),
+            );
+            return;
+        }
+    };
+    let flush = results
+        .pop()
+        .unwrap_or_else(|| Err(String::from("DNS cache flush did not run")));
+    let restore = results
+        .pop()
+        .unwrap_or_else(|| Err(String::from("Wintun DNS restore did not run")));
+    match restore {
         Ok(_) => emit(
             logs,
             LogLevel::Success,
@@ -2433,7 +2948,7 @@ fn platform_disable_dns(logs: &LogSink) {
             format!("Could not restore Wintun DNS: {error}"),
         ),
     }
-    match run_windows_command("ipconfig.exe", &["/flushdns"]) {
+    match flush {
         Ok(_) => emit(logs, LogLevel::Success, "Windows DNS cache flushed."),
         Err(error) => emit(
             logs,
@@ -3151,7 +3666,11 @@ fn platform_remove_ipv6_split(_prefix: &str, _if_index: Option<u32>) -> Result<(
 #[cfg(target_os = "windows")]
 fn platform_tun_interface_index(address: Ipv4Addr) -> Result<Option<u32>, String> {
     let mut last_error = String::new();
-    for attempt in 0..20 {
+    let mut delay = Duration::from_millis(5);
+    // A freshly created Wintun adapter usually appears on the first probe.
+    // Back off from 5 ms to 50 ms and remain bounded: the old fixed 100 ms
+    // cadence added up to two seconds before any route could be installed.
+    for attempt in 0..40 {
         let name_error = match windows_interface_index(TUN_NAME) {
             Ok(index) => return Ok(Some(index)),
             Err(error) => error,
@@ -3160,8 +3679,9 @@ fn platform_tun_interface_index(address: Ipv4Addr) -> Result<Option<u32>, String
             Ok(index) => return Ok(Some(index)),
             Err(error) => last_error = format!("{name_error}; {error}"),
         }
-        if attempt < 19 {
-            std::thread::sleep(Duration::from_millis(100));
+        if attempt < 39 {
+            std::thread::sleep(delay);
+            delay = (delay * 2).min(Duration::from_millis(50));
         }
     }
     Err(last_error)
@@ -3957,6 +4477,7 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
             cancel,
             task: Some(task),
             routes: None,
+            epoch: begin_session(),
             device_fd: None,
             failure,
             _failure_tx: failure_tx,

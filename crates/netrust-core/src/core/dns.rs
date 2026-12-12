@@ -193,7 +193,13 @@ fn build_query(id: u16, name: &str, qtype: u16) -> io::Result<Vec<u8>> {
                 "DNS label is longer than 63 bytes",
             ));
         }
-        packet.push(u8::try_from(label.len()).expect("label length fits in a u8"));
+        let length = u8::try_from(label.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "DNS label cannot be represented on the wire",
+            )
+        })?;
+        packet.push(length);
         packet.extend_from_slice(label.as_bytes());
     }
     packet.push(0);

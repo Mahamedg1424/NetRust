@@ -916,6 +916,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         lastProfileJson = ""
         lastProfileName = ""
         lastRoutingJson = ""
+        // The LAN credentials are only needed by a live/reconnecting session.
+        // Do not keep them on a service that has already published Disconnected.
+        lastLanUsername = ""
+        lastLanPassword = ""
         NetRustTileService.requestTileRefresh(this)
         hideForegroundNotification()
         stopSelf()
@@ -1188,6 +1192,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         lastProfileJson = ""
         lastProfileName = ""
         lastRoutingJson = ""
+        lastLanUsername = ""
+        lastLanPassword = ""
         // Clear the callback delegate eagerly; Rust/JNA must never pin a
         // destroyed service (it holds only a WeakReference already).
         EngineHolder.detach(this)

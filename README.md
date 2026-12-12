@@ -2,7 +2,7 @@
 
 **Cross-platform Rust proxy and VPN client: one protocol engine, a native egui desktop app for Windows and Linux, and a Kotlin / Jetpack Compose Android app.**
 
-![Version](https://img.shields.io/badge/version-v0.43.6-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-v0.44.0-2ea44f?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android-3b82f6?style=flat-square)
 ![Core](https://img.shields.io/badge/core-Rust-EA580C?style=flat-square)
 ![Android UI](https://img.shields.io/badge/Android%20UI-Kotlin%20%2F%20Jetpack%20Compose-7F52FF?style=flat-square)
@@ -38,6 +38,7 @@ The client can run in three modes:
 - **High-throughput relay:** 64 KiB `copy_bidirectional_with_sizes` buffers per direction, `TCP_NODELAY`, and a bounded 75 s/20 s TCP keep-alive on accepted clients and outbound proxy sockets.
 - **Ordered routing rules** for domains and IPs with `proxy`, `direct`, and `block` actions, optional IPv4/IPv6 pinning, and policy-filtered DNS answers.
 - **Secondary Proxy Outbound (parallel dual exit):** an independent `127.0.0.1:10809` SOCKS5/HTTP listener with its own profile, remote DNS through that exit, a physical bypass route and source bind during TUN, and a one-click app launcher that injects proxy environment variables and Chromium/Electron proxy flags.
+- **Fast, bounded TUN lifecycle:** readiness comes from tun2proxy's first device poll instead of a fixed 200 ms sleep, independent route and DNS commands run concurrently, and every TUN session carries a monotonic epoch so a late stop cannot clear its replacement. A route-table lifecycle gate serializes install/cleanup, so a timed-out teardown cannot race a fast restart. Disconnect restores DNS and deletes the owned route batch under a 1.5 s ceiling while the UI stays responsive.
 - **Lifecycle and memory audit:** every engine listener, TUN bridge, probe batch, secondary listener, and Android service task is shut down through its own generation/cancellation guard; logs, DNS answers, traffic history, node caches, latency rows, and UI result maps have fixed caps. Android clears credentials after teardown and never joins a native stop on the main thread.
 - **Permanent Disconnecting fix:** `stop_vpn` now signals the core engine, TUN bridge, and event pump before any blocking join and returns immediately; blocking cleanup runs on a detached worker. Android bounds the JNI call to 1.5 s, closes the TUN descriptor first, and arms a 2.5 s repository watchdog that removes the notification and forces `Disconnected` even if the service was killed or the stop intent was dropped.
 - **TLS SNI and HTTP Host sniffing** so domain rules still match connections that arrive as raw IP destinations in TUN mode.
@@ -108,7 +109,7 @@ The workspace is Rust 2024, pinned to Rust 1.95 or newer, with three members. Ve
 | **Linux** | x86-64, X11 or Wayland desktop libraries. TUN mode uses a sudo worker unless the process already runs as root. | `netrust-<version>-desktop-linux-x86_64.zip` from GitHub Releases. |
 | **Android** | Android 8.0+ (API 26), arm64-v8a or x86_64. Android 11+ for the Shizuku hotspot bridge. | `netrust-<version>-android-arm64.apk` from GitHub Releases. |
 
-Current release: **NetRust 0.43.6**, Android `versionCode = 4306`, spec version **0.29**.
+Current release: **NetRust 0.44.0**, Android `versionCode = 4400`, spec version **0.29**.
 
 ## Installation and First Run
 
@@ -182,7 +183,7 @@ The binary is `target\release\netrust.exe`. Windows TUN resolves `wintun.dll` ne
 New-Item -ItemType Directory -Force staging | Out-Null
 Copy-Item target\release\netrust.exe staging\
 Copy-Item release_builds\wintun.dll staging\
-$version = "0.43.6"
+$version = "0.44.0"
 Compress-Archive -Path staging\* -DestinationPath "netrust-$version-desktop-windows-x86_64.zip" -Force
 ```
 
@@ -249,8 +250,8 @@ Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `AND
 
 | Component | Value |
 |---|---|
-| NetRust application and workspace | 0.43.6 |
-| Android `versionCode` / `versionName` | 4306 / `0.43.6` |
+| NetRust application and workspace | 0.44.0 |
+| Android `versionCode` / `versionName` | 4400 / `0.44.0` |
 | Spec version | 0.29 |
 | Rust edition / minimum toolchain | 2024 / 1.95 |
 | Android min / target SDK | 26 / 35 |

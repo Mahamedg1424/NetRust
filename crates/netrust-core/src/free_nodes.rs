@@ -66,6 +66,11 @@ const MAX_SOURCE_URL: usize = 2048;
 const PING_CONCURRENCY: usize = 48;
 const FETCH_WORKERS: usize = 8;
 const NODE_CACHE_LIMIT: usize = 20_000;
+/// Total nodes retained across every per-country source-cache entry. Each
+/// country can carry the full retained pool, so a key-count-only ceiling would
+/// allow hundreds of thousands of clones to stay resident for the process
+/// lifetime. One full country page plus recent pages is plenty of reuse.
+const SOURCE_CACHE_NODE_LIMIT: usize = 8_000;
 const MAX_RETAINED_NODES: usize = 2_500;
 
 /// Built-in fallback URLs that used to be shipped but now return HTTP 404.
@@ -1810,15 +1815,15 @@ pub fn clear_free_node_cache() {
         source_cache(FreeNodeSourceFilter::V2Nodes),
         source_cache(FreeNodeSourceFilter::OpenKeys),
     ] {
-        cache
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clear();
+        let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
+        cache.clear();
+        cache.shrink_to_fit();
     }
-    node_cache()
+    let mut cache = node_cache()
         .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .clear();
+        .unwrap_or_else(|error| error.into_inner());
+    cache.clear();
+    cache.shrink_to_fit();
     V2NODES_HOME_CACHE
         .get_or_init(|| Mutex::new(None))
         .lock()
@@ -1857,8 +1862,10 @@ fn cache_source_nodes(filter: FreeNodeSourceFilter, key: &str, nodes: &[CompactF
     let mut cache = source_cache(filter)
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if cache.len() >= 128 {
+    let retained: usize = cache.values().map(Vec::len).sum();
+    if cache.len() >= 128 || retained.saturating_add(nodes.len()) > SOURCE_CACHE_NODE_LIMIT {
         cache.clear();
+        cache.shrink_to_fit();
     }
     cache.insert(key.to_owned(), nodes.to_vec());
 }
@@ -2676,6 +2683,7 @@ fn cache_nodes(nodes: &[CompactFreeNode]) {
         .unwrap_or_else(|error| error.into_inner());
     if cache.len().saturating_add(nodes.len()) > NODE_CACHE_LIMIT {
         cache.clear();
+        cache.shrink_to_fit();
     }
     for node in nodes {
         cache.insert(node.id.to_string(), node.clone());

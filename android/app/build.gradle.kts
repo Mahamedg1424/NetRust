@@ -14,8 +14,8 @@ android {
         applicationId = "com.netrust.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4306
-        versionName = "0.43.6"
+        versionCode = 4400
+        versionName = "0.44.0"
 
         ndk {
             // Keep the APK small; add armeabi-v7a only if you build that target.

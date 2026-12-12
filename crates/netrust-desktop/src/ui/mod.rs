@@ -575,10 +575,11 @@ impl NetrustApp {
                 EngineEvent::Disconnected => {
                     self.state.mark_disconnected();
                     self.state.shrink_log_buffers();
-                    // Return the setup pages a moment later instead of paying
-                    // a working-set trim on the frame that paints Disconnected.
-                    // The scheduled wake still runs it exactly once.
-                    self.connected_trim_at = Some(Instant::now() + Duration::from_millis(500));
+                    // Trim after this frame paints Disconnected, not before it.
+                    // `schedule_connected_trim` runs after the UI pass, so the
+                    // freed TUN/session pages are returned in the same frame
+                    // without delaying the visible status transition.
+                    self.connected_trim_at = Some(Instant::now());
                 }
                 EngineEvent::SudoAuthFailed => {
                     self.state.handle_sudo_auth_failed();

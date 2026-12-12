@@ -30,6 +30,8 @@ use tun2proxy::{ArgDns, Args, CancellationToken, LevelFilter, ProxyParameters};
 
 use crate::core::tun_mode::LogSink;
 #[cfg(unix)]
+use crate::core::tun_mode::ReadyDevice;
+#[cfg(unix)]
 use crate::models::{LogLevel, MIN_LOCAL_PORT};
 
 /// Name Android gives the test TUN created through `ITestNetworkManager`.
@@ -153,7 +155,9 @@ pub fn start(
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
     let task_logs = Arc::clone(&logs);
-    let task = runtime.spawn(async move {
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let mut task = runtime.spawn(async move {
+        let device = ReadyDevice::new(device, ready_tx);
         let message = match tun2proxy::run(device, HOTSPOT_MTU, args, task_cancel).await {
             Ok(_) => String::from("Shizuku hotspot TUN bridge stopped unexpectedly."),
             Err(error) => format!("Shizuku hotspot TUN bridge stopped with an error: {error}"),
@@ -162,16 +166,29 @@ pub fn start(
         Err(message)
     });
 
-    // tun2proxy has no readiness callback. Give its stack a moment to fail so a
-    // bad descriptor or proxy URL is reported before the Android service marks
-    // the hotspot bridge active.
-    runtime.block_on(tokio::time::sleep(Duration::from_millis(200)));
-    if task.is_finished() {
-        let message = match runtime.block_on(task) {
-            Ok(Err(message)) => message,
-            Ok(Ok(())) => String::from("Shizuku hotspot TUN bridge exited during startup."),
-            Err(error) => format!("Shizuku hotspot TUN bridge task failed during startup: {error}"),
-        };
+    // The first device poll is the readiness edge. A bad descriptor or proxy
+    // URL still fails immediately because the task exits before that poll.
+    let startup = runtime.block_on(async {
+        tokio::select! {
+            biased;
+            outcome = &mut task => Err(match outcome {
+                Ok(Err(message)) => message,
+                Ok(Ok(())) => String::from("Shizuku hotspot TUN bridge exited during startup."),
+                Err(error) => format!("Shizuku hotspot TUN bridge task failed during startup: {error}"),
+            }),
+            signal = ready_rx => match signal {
+                Ok(()) => Ok(()),
+                Err(_) => Err(String::from(
+                    "the Shizuku hotspot bridge dropped its device before reading it",
+                )),
+            },
+            _ = tokio::time::sleep(Duration::from_secs(3)) => Err(String::from(
+                "the Shizuku hotspot bridge did not begin reading the TUN device within 3 seconds",
+            )),
+        }
+    });
+    if let Err(message) = startup {
+        task.abort();
         logs(LogLevel::Error, message.clone());
         return Err(message);
     }
