@@ -19,9 +19,10 @@ use crate::free_nodes::{
     FreeNodeFetchProgress, FreeNodePing, FreeNodeSource, clear_free_node_cache,
     clear_free_node_catalog_cache, default_free_node_sources,
     fetch_free_node_catalog_selected_with_control, free_node_countries, free_node_country_catalog,
-    free_node_id, free_node_source_label, free_node_source_name, get_free_node_sources,
-    is_curated_free_node_source_url, load_free_node_catalog_cache, normalize_free_node_sources,
-    ping_free_nodes_streaming, ping_free_nodes_with_speed, save_free_node_sources,
+    free_node_id, free_node_source_label, free_node_source_name, free_nodes_v2nodes_warning,
+    get_free_node_sources, is_curated_free_node_source_url, load_free_node_catalog_cache,
+    normalize_free_node_sources, ping_free_nodes_streaming, ping_free_nodes_with_speed,
+    save_free_node_sources,
 };
 use crate::models::{
     AppState, ConnectionStatus, LogLevel, Protocol, Security, ToastKind, Transport,
@@ -762,7 +763,11 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                         this.protocol = filter;
                     }
                 }
-                ui.add_space(6.0);
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
                 ComboBox::from_id_salt("free_nodes_transport")
                     .width(138.0)
                     .selected_text(this.transport.label())
@@ -782,7 +787,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                         }
                     });
                 ComboBox::from_id_salt("free_nodes_host_sni")
-                    .width(150.0)
+                    .width(176.0)
                     .selected_text(this.host_sni.label())
                     .truncate()
                     .show_ui(ui, |ui| {
@@ -1135,6 +1140,9 @@ impl FreeNodesUi {
                                 self.nodes_revision = self.nodes_revision.saturating_add(1);
                                 self.dead_ids.clear();
                                 self.apply_latencies();
+                                if let Some(warning) = free_nodes_v2nodes_warning() {
+                                    state.push_log(LogLevel::Warn, "FreeNodes", warning);
+                                }
                                 fetched_ok = true;
                             }
                             Err(error) => {

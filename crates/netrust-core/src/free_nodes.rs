@@ -35,8 +35,8 @@ const V2NODES_FEED_BASE: &str = "https://www.v2nodes.com/subscriptions/country";
 const V2NODES_KEY_TTL: Duration = Duration::from_secs(600);
 const V2NODES_NAME: &str = "V2Nodes";
 const V2NODES_DEADLINE: Duration = Duration::from_secs(10);
-const V2NODES_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
-const V2NODES_CATALOG_DEADLINE: Duration = Duration::from_secs(8);
+const V2NODES_REQUEST_TIMEOUT: Duration = Duration::from_millis(4_500);
+const V2NODES_CATALOG_DEADLINE: Duration = Duration::from_secs(9);
 const CATALOG_FETCH_BUDGET: Duration = Duration::from_millis(9_500);
 const CATALOG_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_200);
 const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_millis(2_200);
@@ -61,6 +61,11 @@ const NODE_CACHE_LIMIT: usize = 20_000;
 /// lifetime. One full country page plus recent pages is plenty of reuse.
 const SOURCE_CACHE_NODE_LIMIT: usize = 8_000;
 const MAX_RETAINED_NODES: usize = 2_500;
+/// Guaranteed slots for the built-in V2Nodes feed, which does not appear in
+/// the GitHub mirror consensus and would otherwise be evicted by score.
+const V2NODES_RETENTION_QUOTA: usize = 300;
+/// Guaranteed slots for user-added sources, independent of consensus.
+const CUSTOM_RETENTION_QUOTA: usize = 300;
 
 /// Built-in fallback URLs that used to be shipped but now return HTTP 404.
 /// They are removed from both the defaults and any previously saved list.
@@ -908,6 +913,23 @@ static V2NODES_HOME_CACHE: OnceLock<Mutex<Option<V2NodesHome>>> = OnceLock::new(
 static NODE_CACHE: OnceLock<Mutex<HashMap<String, CompactFreeNode>>> = OnceLock::new();
 static V2NODES_SOURCE_CACHE: OnceLock<Mutex<HashMap<String, Vec<CompactFreeNode>>>> =
     OnceLock::new();
+static V2NODES_LAST_WARNING: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn set_v2nodes_warning(message: Option<String>) {
+    if let Ok(mut warning) = V2NODES_LAST_WARNING.get_or_init(|| Mutex::new(None)).lock() {
+        *warning = message;
+    }
+}
+
+/// Warning from the most recent V2Nodes fetch, consumed by the desktop Logs
+/// page. `None` means the last fetch produced at least one usable node.
+pub fn free_nodes_v2nodes_warning() -> Option<String> {
+    V2NODES_LAST_WARNING
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
 
 /// Every ISO country supported by remark and hostname inference.
 ///
@@ -1410,6 +1432,9 @@ pub fn fetch_free_node_catalog_selected_with_control(
             && source.enabled
             && (selected.is_empty() || selected.contains(&source.name))
     });
+    if !fetch_v2nodes {
+        set_v2nodes_warning(None);
+    }
     let mut jobs: Vec<AsyncFeedJob> = sources
         .iter()
         .filter(|source| source.enabled)
@@ -1855,15 +1880,19 @@ fn fetch_v2nodes_until(
     country: Option<&(String, String)>,
     deadline: Instant,
 ) -> (Vec<CompactFreeNode>, Vec<String>) {
+    set_v2nodes_warning(None);
     let mut errors = Vec::new();
     let (key, _active_countries) = match v2nodes_home_until(deadline) {
         Ok(home) => home,
         Err(error) => {
             errors.push(error);
+            set_v2nodes_warning(Some(format!(
+                "V2Nodes fetch returned 0 nodes: {}",
+                errors.join("; ")
+            )));
             return (Vec::new(), errors);
         }
     };
-    let user_agent = format!("NetRust/{}", env!("CARGO_PKG_VERSION"));
     let mut jobs = Vec::new();
     if let Some((code, name)) = country {
         jobs.push(FeedJob {
@@ -1884,7 +1913,7 @@ fn fetch_v2nodes_until(
     let mut nodes = Vec::new();
     collect_jobs_until(
         jobs,
-        &user_agent,
+        BROWSER_USER_AGENT,
         V2NODES_REQUEST_TIMEOUT,
         deadline,
         &mut nodes,
@@ -1892,6 +1921,14 @@ fn fetch_v2nodes_until(
     );
     if let Some((code, _)) = country {
         nodes.extend(cached_country_nodes(code));
+    }
+    if nodes.is_empty() {
+        let reason = if errors.is_empty() {
+            String::from("no usable nodes")
+        } else {
+            errors.join("; ")
+        };
+        set_v2nodes_warning(Some(format!("V2Nodes fetch returned 0 nodes: {reason}")));
     }
     let cache_key = country.map(|(code, _)| code.as_str()).unwrap_or("ALL");
     cache_source_nodes(cache_key, &nodes);
@@ -2461,37 +2498,99 @@ fn parse_payload_limited(
             continue;
         }
         let lower = line.to_ascii_lowercase();
-        if !(lower.starts_with("vless://")
+        if lower.starts_with("vless://")
             || lower.starts_with("vmess://")
             || lower.starts_with("trojan://")
-            || lower.starts_with("ss://"))
+            || lower.starts_with("ss://")
         {
+            add_config_uri(&decode_html_entities(line), source_id, forced_country, out);
             continue;
         }
-        let Ok(profile) = parser::parse_uri(line) else {
-            continue;
-        };
-        if !matches!(
-            profile.protocol,
-            Protocol::Vless | Protocol::Vmess | Protocol::Trojan | Protocol::Shadowsocks
-        ) {
+        if !line.contains("://") {
             continue;
         }
-        let country_code: &str = match forced_country {
-            Some((code, _name)) => code,
-            None => infer_country_with_address(&profile.name, &profile.address).0,
-        };
-        let mut profile = profile;
-        profile.name = clean_remark(&profile.name);
-        if profile.name.trim().is_empty() {
-            profile.name = profile.address.clone();
-        }
-        // Compact immediately: the parsed profile (and every heap string
-        // in it) drops at the end of this iteration.
-        if let Some(node) = compact_from_profile(&profile, country_code, &[source_id]) {
-            out.push(node);
+        // A subscription endpoint can return an HTML page wrapping the same
+        // URIs in anchors or textareas. Pull every supported inline URI out of
+        // that markup instead of requiring one bare URI per line.
+        for uri in inline_config_uris(line) {
+            if out.len() >= max_len {
+                break;
+            }
+            add_config_uri(&uri, source_id, forced_country, out);
         }
     }
+}
+
+fn add_config_uri(
+    line: &str,
+    source_id: u16,
+    forced_country: Option<(&str, &str)>,
+    out: &mut Vec<CompactFreeNode>,
+) {
+    let Ok(profile) = parser::parse_uri(line) else {
+        return;
+    };
+    if !matches!(
+        profile.protocol,
+        Protocol::Vless | Protocol::Vmess | Protocol::Trojan | Protocol::Shadowsocks
+    ) {
+        return;
+    }
+    let country_code: &str = match forced_country {
+        Some((code, _name)) => code,
+        None => infer_country_with_address(&profile.name, &profile.address).0,
+    };
+    let mut profile = profile;
+    profile.name = clean_remark(&profile.name);
+    if profile.name.trim().is_empty() {
+        profile.name = profile.address.clone();
+    }
+    // Compact immediately: the parsed profile (and every heap string
+    // in it) drops at the end of this iteration.
+    if let Some(node) = compact_from_profile(&profile, country_code, &[source_id]) {
+        out.push(node);
+    }
+}
+
+fn inline_config_uris(line: &str) -> Vec<String> {
+    let mut uris = Vec::new();
+    for scheme in ["vless://", "vmess://", "trojan://", "ss://"] {
+        let mut offset = 0usize;
+        while let Some(found) = line[offset..].find(scheme) {
+            let start = offset + found;
+            let tail = &line[start..];
+            let end = tail
+                .find(|character: char| {
+                    character.is_whitespace()
+                        || matches!(character, '"' | '\'' | '<' | '>' | '`' | '\\')
+                })
+                .unwrap_or(tail.len());
+            if end > scheme.len() {
+                uris.push(decode_html_entities(&tail[..end]));
+            }
+            offset = start + scheme.len();
+        }
+    }
+    uris
+}
+
+fn decode_html_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_owned();
+    }
+    let mut decoded = text.to_owned();
+    for (entity, character) in [
+        ("&amp;", "&"),
+        ("&#38;", "&"),
+        ("&#x26;", "&"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+    ] {
+        decoded = decoded.replace(entity, character);
+    }
+    decoded
 }
 
 fn decode_payload(payload: &str) -> String {
@@ -2528,10 +2627,39 @@ fn protocol_priority(protocol: Protocol) -> u8 {
     }
 }
 
-fn retain_top_nodes(mut nodes: Vec<CompactFreeNode>, limit: usize) -> Vec<CompactFreeNode> {
+fn node_has_source(node: &CompactFreeNode, source_name: &str) -> bool {
+    node.source_indices
+        .iter()
+        .any(|source_id| free_node_source_name(*source_id) == Some(source_name))
+}
+
+fn node_has_custom_source(node: &CompactFreeNode, curated: &HashSet<String>) -> bool {
+    node.source_indices.iter().any(|source_id| {
+        free_node_source_name(*source_id).is_some_and(|name| !curated.contains(name))
+    })
+}
+
+fn retain_top_nodes(nodes: Vec<CompactFreeNode>, limit: usize) -> Vec<CompactFreeNode> {
+    retain_top_nodes_with_quotas(
+        nodes,
+        limit,
+        V2NODES_RETENTION_QUOTA,
+        CUSTOM_RETENTION_QUOTA,
+    )
+}
+
+fn retain_top_nodes_with_quotas(
+    mut nodes: Vec<CompactFreeNode>,
+    limit: usize,
+    v2nodes_quota: usize,
+    custom_quota: usize,
+) -> Vec<CompactFreeNode> {
     if nodes.len() <= limit {
         nodes.shrink_to_fit();
         return nodes;
+    }
+    if limit == 0 {
+        return Vec::new();
     }
     nodes.sort_by(|left, right| {
         right
@@ -2541,16 +2669,48 @@ fn retain_top_nodes(mut nodes: Vec<CompactFreeNode>, limit: usize) -> Vec<Compac
             .then_with(|| protocol_priority(left.protocol).cmp(&protocol_priority(right.protocol)))
             .then_with(|| left.name.cmp(&right.name))
     });
+    let curated: HashSet<String> = default_free_node_sources()
+        .into_iter()
+        .map(|source| source.name)
+        .collect();
     let mut keep = vec![false; nodes.len()];
-    let mut countries: HashSet<&str> = HashSet::new();
     let mut kept = 0usize;
     for (index, node) in nodes.iter().enumerate() {
-        if countries.insert(node.country_code()) {
+        if kept >= v2nodes_quota.min(limit) {
+            break;
+        }
+        if node_has_source(node, V2NODES_NAME) {
             keep[index] = true;
             kept += 1;
-            if kept >= limit {
+        }
+    }
+    let custom_budget = custom_quota.min(limit.saturating_sub(kept));
+    let mut custom_kept = 0usize;
+    if custom_budget > 0 {
+        for (index, node) in nodes.iter().enumerate() {
+            if custom_kept >= custom_budget {
                 break;
             }
+            if !keep[index] && node_has_custom_source(node, &curated) {
+                keep[index] = true;
+                kept += 1;
+                custom_kept += 1;
+            }
+        }
+    }
+    let mut countries: HashSet<&str> = HashSet::new();
+    for (index, node) in nodes.iter().enumerate() {
+        if keep[index] {
+            countries.insert(node.country_code());
+        }
+    }
+    for (index, node) in nodes.iter().enumerate() {
+        if kept >= limit {
+            break;
+        }
+        if !keep[index] && countries.insert(node.country_code()) {
+            keep[index] = true;
+            kept += 1;
         }
     }
     if kept < limit {
@@ -3149,6 +3309,22 @@ mod tests {
     }
 
     #[test]
+    fn extracts_config_uris_wrapped_in_html_markup() {
+        let html = r#"<div><a href="vless://id@example.com:443?security=tls&amp;type=tcp#Paris">Paris</a>
+            <textarea>trojan://pw@trojan.example.com:443?sni=cdn.example.com&amp;type=tcp#Rome</textarea></div>"#;
+        let mut nodes = Vec::new();
+        parse_payload(html, "html-feed", None, &mut nodes);
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes.iter().any(|node| &*node.address == "example.com"));
+        assert!(
+            nodes
+                .iter()
+                .any(|node| &*node.address == "trojan.example.com")
+        );
+        assert_eq!(nodes[0].source_name(), Some("html-feed"));
+    }
+
+    #[test]
     fn infers_country_from_flags_names_and_codes() {
         assert_eq!(infer_country("🇫🇷 Paris"), ("FR", "France"));
         assert_eq!(infer_country("Amsterdam NL"), ("NL", "Netherlands"));
@@ -3254,6 +3430,60 @@ vless://id@c.example.com:443#C"#,
         assert_eq!(retained.len(), 2);
         assert!(retained.iter().any(|node| node.country_code() == "FR"));
         assert!(retained.iter().any(|node| node.country_code() == "US"));
+    }
+
+    #[test]
+    fn retention_reserves_v2nodes_and_custom_quota_slots() {
+        let curated_name = default_free_node_sources()[1].name.clone();
+        let mut nodes = Vec::new();
+        for (index, (source, country)) in [
+            (V2NODES_NAME, "US"),
+            (V2NODES_NAME, "DE"),
+            (V2NODES_NAME, "FR"),
+            ("custom-feed", "GB"),
+            ("custom-feed", "NL"),
+            ("custom-feed", "SE"),
+            (curated_name.as_str(), "JP"),
+            (curated_name.as_str(), "KR"),
+            (curated_name.as_str(), "BR"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let uri = format!(
+                "vless://id@node-{index}.example.com:443?security=tls&type=tcp#Node {index}"
+            );
+            let profile = parser::parse_uri(&uri).expect("synthetic profile");
+            let mut node = compact_from_profile(&profile, country, &[intern_source_id(source)])
+                .expect("compact node");
+            node.liveness_score = 90 - index as u8;
+            nodes.push(node);
+        }
+        let retained = retain_top_nodes_with_quotas(nodes, 7, 2, 2);
+        assert_eq!(retained.len(), 7);
+        assert!(
+            retained
+                .iter()
+                .filter(|node| node_has_source(node, V2NODES_NAME))
+                .count()
+                >= 2
+        );
+        let curated: HashSet<String> = default_free_node_sources()
+            .into_iter()
+            .map(|source| source.name)
+            .collect();
+        assert!(
+            retained
+                .iter()
+                .filter(|node| node_has_custom_source(node, &curated))
+                .count()
+                >= 2
+        );
+        assert!(
+            retained
+                .iter()
+                .any(|node| node_has_source(node, &curated_name))
+        );
     }
 
     #[test]
