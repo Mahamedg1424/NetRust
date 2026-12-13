@@ -191,6 +191,10 @@ pub struct FreeNodeInfo {
     pub source_name: String,
     /// Last measured latency, when the host has measured it.
     pub latency_ms: Option<u32>,
+    /// Whether the profile carries a non-empty `host` header override.
+    pub has_host: bool,
+    /// Whether the profile carries a non-empty TLS server name (SNI).
+    pub has_sni: bool,
 }
 
 /// Live status of the independent secondary SOCKS5/HTTP listener.
@@ -975,9 +979,9 @@ impl NetRustEngine {
 
     /// Fetch one Free Nodes source for the global feed or one country feed.
     ///
-    /// `source_filter` is `v2nodes` (default), `openkeys`, or `all`. Runs
-    /// blocking HTTPS work with hard deadlines; call from a background
-    /// coroutine.
+    /// `source_filter` is `v2nodes` (default) or `all`; both select the
+    /// built-in V2Nodes source. Runs blocking HTTPS work with hard deadlines;
+    /// call from a background coroutine.
     pub fn fetch_free_nodes(
         &self,
         country_code: Option<String>,
@@ -1004,6 +1008,8 @@ impl NetRustEngine {
                     country_name: node.country_name().to_owned(),
                     source_name: node.source_name().unwrap_or("").to_owned(),
                     latency_ms: node.latency_ms,
+                    has_host: node.has_host,
+                    has_sni: node.has_sni,
                 })
             })
             .collect()

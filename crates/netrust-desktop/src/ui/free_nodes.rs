@@ -107,6 +107,36 @@ impl SecurityFilter {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum HostSniFilter {
+    All,
+    NoHost,
+    NoSni,
+    NoHostAndNoSni,
+}
+
+impl HostSniFilter {
+    const ALL: [Self; 4] = [Self::All, Self::NoHost, Self::NoSni, Self::NoHostAndNoSni];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All Host / SNI",
+            Self::NoHost => "No Host",
+            Self::NoSni => "No SNI",
+            Self::NoHostAndNoSni => "No Host & No SNI",
+        }
+    }
+
+    fn matches(self, node: &CompactFreeNode) -> bool {
+        match self {
+            Self::All => true,
+            Self::NoHost => !node.has_host,
+            Self::NoSni => !node.has_sni,
+            Self::NoHostAndNoSni => !node.has_host && !node.has_sni,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum TransportFilter {
     All,
     RealityTcp,
@@ -257,6 +287,7 @@ pub struct FreeNodesUi {
     protocol: ProtocolFilter,
     security: SecurityFilter,
     transport: TransportFilter,
+    host_sni: HostSniFilter,
     sort: SortMode,
     search: String,
     speed_test: bool,
@@ -316,6 +347,7 @@ impl Default for FreeNodesUi {
             protocol: ProtocolFilter::All,
             security: SecurityFilter::All,
             transport: TransportFilter::All,
+            host_sni: HostSniFilter::All,
             sort: SortMode::Recommended,
             search: String::new(),
             speed_test: false,
@@ -749,6 +781,15 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                             ui.selectable_value(&mut this.security, filter, filter.label());
                         }
                     });
+                ComboBox::from_id_salt("free_nodes_host_sni")
+                    .width(150.0)
+                    .selected_text(this.host_sni.label())
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        for filter in HostSniFilter::ALL {
+                            ui.selectable_value(&mut this.host_sni, filter, filter.label());
+                        }
+                    });
                 ComboBox::from_id_salt("free_nodes_sort")
                     .width(124.0)
                     .selected_text(this.sort.label())
@@ -764,10 +805,13 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                             ui.selectable_value(&mut this.sort, mode, mode.label());
                         }
                     });
+                if secondary_button(ui, "Clear Filters").clicked() {
+                    this.clear_filters();
+                }
                 // Search takes only the space left on the current line
                 // (wrapped layout moves it whole to the next line when
                 // narrow), clamped so it can never widen the frame.
-                let search_width = (ui.available_width() - 4.0).clamp(140.0, 280.0);
+                let search_width = (ui.available_width() - 4.0).clamp(0.0, 280.0);
                 ui.allocate_ui_with_layout(
                     vec2(search_width, 32.0),
                     Layout::left_to_right(Align::Center),
@@ -931,6 +975,17 @@ impl FreeNodesUi {
 
     fn cache_key(&self, _country: &str) -> String {
         String::from("catalog")
+    }
+
+    fn clear_filters(&mut self) {
+        self.search.clear();
+        self.protocol = ProtocolFilter::All;
+        self.security = SecurityFilter::All;
+        self.transport = TransportFilter::All;
+        self.host_sni = HostSniFilter::All;
+        self.selected_sources.clear();
+        self.hide_dead = false;
+        self.sort = SortMode::Recommended;
     }
 
     fn select_country(&mut self, ctx: &egui::Context, key: String) {
@@ -1357,6 +1412,7 @@ impl FreeNodesUi {
         self.protocol.hash(&mut hasher);
         self.security.hash(&mut hasher);
         self.transport.hash(&mut hasher);
+        self.host_sni.hash(&mut hasher);
         self.country.hash(&mut hasher);
         self.sort.hash(&mut hasher);
         self.hide_dead.hash(&mut hasher);
@@ -1380,6 +1436,7 @@ impl FreeNodesUi {
             && self.protocol.matches(node.protocol)
             && self.security.matches(node.security)
             && self.transport.matches(node.security, node.transport)
+            && self.host_sni.matches(node)
             && (needle.is_empty()
                 || contains_ascii_ci(&node.name, needle)
                 || contains_ascii_ci(&node.address, needle)
@@ -2011,7 +2068,7 @@ pub fn show_details_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
                             .color(MUTED),
                         );
                         let source_name = node.source_name().unwrap_or("");
-                        let source_color = if source_name == "OpenKeys" {
+                        let source_color = if source_name == "V2Nodes" {
                             GREEN
                         } else {
                             MUTED
@@ -2211,7 +2268,7 @@ fn node_card(
                     chip(ui, node.security.display(), AMBER);
                 }
                 let source_name = node.source_name().unwrap_or("");
-                let source_color = if source_name == "OpenKeys" {
+                let source_color = if source_name == "V2Nodes" {
                     GREEN
                 } else {
                     MUTED

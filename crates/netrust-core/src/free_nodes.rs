@@ -1,11 +1,10 @@
 //! Free Nodes directory: multi-country subscription resolution and local
 //! latency benchmarking.
 //!
-//! The desktop catalog is a curated set of raw HTTPS subscription feeds. The
-//! legacy V2Nodes (short-lived key) and OpenKeys (HTML directory) fetchers stay
-//! available through the `v2nodes`/`openkeys`/`all` selector used by Android
-//! and older hosts. Fetches and pings are blocking and belong on a worker
-//! thread; the desktop page and the Android host call them that way.
+//! The desktop catalog is a curated set of raw HTTPS subscription feeds plus
+//! the V2Nodes built-in source. The `v2nodes` selector stays available for
+//! Android and older hosts. Fetches and pings are blocking and belong on a
+//! worker thread; the desktop page and the Android host call them that way.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -34,20 +33,10 @@ pub const FREE_NODES_GROUP: &str = "Free Nodes";
 const V2NODES_HOME: &str = "https://www.v2nodes.com/";
 const V2NODES_FEED_BASE: &str = "https://www.v2nodes.com/subscriptions/country";
 const V2NODES_KEY_TTL: Duration = Duration::from_secs(600);
-const OPENKEYS_NAME: &str = "OpenKeys";
-const OPENKEYS_HOME: &str = "https://openkeys.net/";
-const OPENKEYS_PAGE_BASE: &str = "https://openkeys.net/protocols";
-const OPENKEYS_DETAIL_BASE: &str = "https://openkeys.net/key";
-const OPENKEYS_PROTOCOLS: &[&str] = &["vless", "trojan", "outline"];
-const OPENKEYS_MAX_PAGES: u32 = 3;
-const OPENKEYS_MAX_DETAILS: usize = 45;
-const OPENKEYS_TIMEOUT: Duration = Duration::from_secs(6);
-const OPENKEYS_DEADLINE: Duration = Duration::from_secs(12);
-const OPENKEYS_DETAIL_WORKERS: usize = 15;
-const OPENKEYS_MAX_PAGE_BYTES: usize = 4 * 1024 * 1024;
+const V2NODES_NAME: &str = "V2Nodes";
 const V2NODES_DEADLINE: Duration = Duration::from_secs(10);
 const V2NODES_REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
-const ALL_SOURCE_DEADLINE: Duration = Duration::from_secs(12);
+const V2NODES_CATALOG_DEADLINE: Duration = Duration::from_secs(8);
 const CATALOG_FETCH_BUDGET: Duration = Duration::from_millis(9_500);
 const CATALOG_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_200);
 const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_millis(2_200);
@@ -56,9 +45,9 @@ const CATALOG_MAX_FEED_BYTES: usize = 196_608;
 const CATALOG_MAX_NODES_PER_SOURCE: usize = 120;
 const CATALOG_POOL_IDLE_PER_HOST: usize = 64;
 const CATALOG_ABORT_POLL: Duration = Duration::from_millis(25);
-const CACHE_SCHEMA_VERSION: u32 = 3;
+const CACHE_SCHEMA_VERSION: u32 = 4;
 const MAX_CATALOG_CACHE_BYTES: usize = 16 * 1024 * 1024;
-const SOURCES_SCHEMA_VERSION: u32 = 4;
+const SOURCES_SCHEMA_VERSION: u32 = 5;
 const MAX_FEED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SOURCES: usize = 1_024;
 const MAX_SOURCE_NAME: usize = 80;
@@ -318,6 +307,10 @@ pub struct CompactFreeNode {
     pub transport: Transport,
     /// ISO 3166-1 alpha-2 exit country as fixed bytes (`UN`/`--` unknown).
     pub country: [u8; 2],
+    /// Whether the profile carries a non-empty `host` header override.
+    pub has_host: bool,
+    /// Whether the profile carries a non-empty TLS server name (SNI).
+    pub has_sni: bool,
     /// Every independent source that supplied this exact node, as compact
     /// indices into the shared process-wide source name table. Duplicates in
     /// another feed append their index instead of allocating another name.
@@ -345,6 +338,8 @@ impl std::fmt::Debug for CompactFreeNode {
             .field("security", &self.security)
             .field("transport", &self.transport)
             .field("country", &self.country_code())
+            .field("has_host", &self.has_host)
+            .field("has_sni", &self.has_sni)
             .field("source_indices", &self.source_indices)
             .field("liveness_score", &self.liveness_score)
             .field("latency_ms", &self.latency_ms)
@@ -430,10 +425,25 @@ fn compact_from_profile(
         security: profile.security,
         transport: profile.transport,
         country: country_bytes(country_code),
+        has_host: !profile.host.trim().is_empty(),
+        has_sni: !profile.sni.trim().is_empty(),
         source_indices: indices.into_boxed_slice(),
         liveness_score: 0,
         latency_ms: None,
     })
+}
+
+/// Recompute the Host/SNI flags for a schema-3 cache row that predates them.
+/// An unparseable URI defaults both to `true`, so legacy rows are never
+/// reported as missing a field the cache cannot prove.
+fn node_flags_from_uri(raw_uri: &str) -> (bool, bool) {
+    match parser::parse_uri(raw_uri) {
+        Ok(profile) => (
+            !profile.host.trim().is_empty(),
+            !profile.sni.trim().is_empty(),
+        ),
+        Err(_) => (true, true),
+    }
 }
 
 impl Serialize for CompactFreeNode {
@@ -442,7 +452,7 @@ impl Serialize for CompactFreeNode {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct as _;
-        let mut state = serializer.serialize_struct("CompactFreeNode", 12)?;
+        let mut state = serializer.serialize_struct("CompactFreeNode", 14)?;
         state.serialize_field("id", &self.id)?;
         state.serialize_field("raw_uri", &self.raw_uri)?;
         state.serialize_field("name", &self.name)?;
@@ -452,6 +462,8 @@ impl Serialize for CompactFreeNode {
         state.serialize_field("security", &self.security)?;
         state.serialize_field("transport", &self.transport)?;
         state.serialize_field("country", &country_str(&self.country))?;
+        state.serialize_field("has_host", &self.has_host)?;
+        state.serialize_field("has_sni", &self.has_sni)?;
         state.serialize_field("source_indices", &SourceIndicesRef(&self.source_indices))?;
         state.serialize_field("liveness_score", &self.liveness_score)?;
         state.serialize_field("latency_ms", &self.latency_ms)?;
@@ -472,7 +484,8 @@ impl Serialize for SourceIndicesRef<'_> {
     }
 }
 
-/// Compact (schema 3) wire form.
+/// Compact (schema 3+) wire form. Host/SNI flags are absent in schema 3 and
+/// recomputed from the stored URI.
 #[derive(Deserialize)]
 struct CompactFreeNodeWire {
     id: Box<str>,
@@ -489,6 +502,10 @@ struct CompactFreeNodeWire {
         deserialize_with = "deserialize_country"
     )]
     country: [u8; 2],
+    #[serde(default)]
+    has_host: Option<bool>,
+    #[serde(default)]
+    has_sni: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_source_indices")]
     source_indices: Box<[u16]>,
     #[serde(default)]
@@ -563,6 +580,8 @@ impl CompactFreeNode {
             } else {
                 &legacy.country_code
             }),
+            has_host: !profile.host.trim().is_empty(),
+            has_sni: !profile.sni.trim().is_empty(),
             source_indices: indices.into_boxed_slice(),
             liveness_score: legacy.liveness_score,
             latency_ms: legacy.latency_ms,
@@ -576,20 +595,30 @@ impl<'de> Deserialize<'de> for CompactFreeNode {
         D: serde::Deserializer<'de>,
     {
         match CompactFreeNodeWireEnum::deserialize(deserializer)? {
-            CompactFreeNodeWireEnum::Compact(wire) => Ok(CompactFreeNode {
-                id: wire.id,
-                raw_uri: wire.raw_uri,
-                name: wire.name,
-                address: wire.address,
-                port: wire.port,
-                protocol: wire.protocol,
-                security: wire.security,
-                transport: wire.transport,
-                country: wire.country,
-                source_indices: wire.source_indices,
-                liveness_score: wire.liveness_score,
-                latency_ms: wire.latency_ms,
-            }),
+            CompactFreeNodeWireEnum::Compact(wire) => {
+                let (fallback_host, fallback_sni) =
+                    if wire.has_host.is_none() || wire.has_sni.is_none() {
+                        node_flags_from_uri(&wire.raw_uri)
+                    } else {
+                        (true, true)
+                    };
+                Ok(CompactFreeNode {
+                    id: wire.id,
+                    raw_uri: wire.raw_uri,
+                    name: wire.name,
+                    address: wire.address,
+                    port: wire.port,
+                    protocol: wire.protocol,
+                    security: wire.security,
+                    transport: wire.transport,
+                    country: wire.country,
+                    has_host: wire.has_host.unwrap_or(fallback_host),
+                    has_sni: wire.has_sni.unwrap_or(fallback_sni),
+                    source_indices: wire.source_indices,
+                    liveness_score: wire.liveness_score,
+                    latency_ms: wire.latency_ms,
+                })
+            }
             CompactFreeNodeWireEnum::Legacy(wire) => Ok(CompactFreeNode::from_legacy_wire(wire)),
         }
     }
@@ -632,47 +661,14 @@ pub struct FreeNodeFetchProgress {
     pub unique_nodes: usize,
 }
 
-/// Which built-in Free Nodes source(s) a fetch should read.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FreeNodeSourceFilter {
-    /// V2Nodes only, the fast default shown on startup.
-    #[default]
-    V2Nodes,
-    /// The OpenKeys HTML directory only.
-    OpenKeys,
-    /// Both built-in sources, merged.
-    All,
-}
-
-impl FreeNodeSourceFilter {
-    /// Stable value used by the UniFFI boundary and UI caches.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::V2Nodes => "v2nodes",
-            Self::OpenKeys => "openkeys",
-            Self::All => "all",
-        }
-    }
-
-    /// Human label shown by the source selector.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::V2Nodes => "V2Nodes",
-            Self::OpenKeys => "OpenKeys",
-            Self::All => "All Sources",
-        }
-    }
-
-    /// Parse the UniFFI/UI value. Empty defaults to V2Nodes.
-    pub fn parse(value: &str) -> Result<Self, String> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "" | "v2nodes" => Ok(Self::V2Nodes),
-            "openkeys" => Ok(Self::OpenKeys),
-            "all" => Ok(Self::All),
-            _ => Err(String::from(
-                "unknown free-node source filter; use v2nodes, openkeys, or all",
-            )),
-        }
+/// Validate the UniFFI/UI source value. Empty and `all` both select the only
+/// remaining built-in source, V2Nodes.
+fn normalize_source_filter(value: &str) -> Result<(), String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "" | "v2nodes" | "all" => Ok(()),
+        _ => Err(String::from(
+            "unknown free-node source filter; use v2nodes or all",
+        )),
     }
 }
 
@@ -912,8 +908,6 @@ static V2NODES_HOME_CACHE: OnceLock<Mutex<Option<V2NodesHome>>> = OnceLock::new(
 static NODE_CACHE: OnceLock<Mutex<HashMap<String, CompactFreeNode>>> = OnceLock::new();
 static V2NODES_SOURCE_CACHE: OnceLock<Mutex<HashMap<String, Vec<CompactFreeNode>>>> =
     OnceLock::new();
-static OPENKEYS_SOURCE_CACHE: OnceLock<Mutex<HashMap<String, Vec<CompactFreeNode>>>> =
-    OnceLock::new();
 
 /// Every ISO country supported by remark and hostname inference.
 ///
@@ -1046,24 +1040,28 @@ fn truncate_source_label(label: &str) -> String {
     truncated
 }
 
-/// The built-in curated feed list. Every entry is enabled by default.
-pub fn default_free_node_sources() -> Vec<FreeNodeSource> {
-    let sources = curated_free_node_source_urls()
-        .into_iter()
-        .map(|url| FreeNodeSource {
-            name: free_node_source_label(&url),
-            url,
-            enabled: true,
-        })
-        .collect();
-    normalize_sources(sources).unwrap_or_default()
+fn v2nodes_source() -> FreeNodeSource {
+    FreeNodeSource {
+        name: String::from(V2NODES_NAME),
+        url: String::from(V2NODES_HOME),
+        enabled: true,
+    }
 }
 
-/// True for the built-in OpenKeys crawler source. It is enabled and disabled
-/// like a feed, but fetched by the HTML crawler instead of the raw-feed reader.
-fn is_openkeys_source(source: &FreeNodeSource) -> bool {
-    let url = source.url.trim();
-    url == OPENKEYS_HOME.trim_end_matches('/') || url.starts_with(OPENKEYS_HOME)
+/// The built-in V2Nodes source plus the curated feed list. Every entry is
+/// enabled by default.
+pub fn default_free_node_sources() -> Vec<FreeNodeSource> {
+    let mut sources = vec![v2nodes_source()];
+    sources.extend(
+        curated_free_node_source_urls()
+            .into_iter()
+            .map(|url| FreeNodeSource {
+                name: free_node_source_label(&url),
+                url,
+                enabled: true,
+            }),
+    );
+    normalize_sources(sources).unwrap_or_default()
 }
 
 fn migrate_legacy_sources(sources: Vec<FreeNodeSource>) -> Vec<FreeNodeSource> {
@@ -1083,9 +1081,10 @@ fn migrate_legacy_sources(sources: Vec<FreeNodeSource>) -> Vec<FreeNodeSource> {
     merged
 }
 
-/// Expand a schema-3 list that shipped with the 25-feed catalog into the full
-/// curated catalog. Existing feeds keep their enabled/disabled choice; custom
-/// entries are appended unchanged and new curated feeds start enabled.
+/// Expand an older list that shipped without the full curated catalog into the
+/// current defaults. Existing feeds keep their enabled/disabled choice; custom
+/// entries are appended unchanged and new built-in or curated feeds start
+/// enabled.
 fn expand_curated_sources(saved: Vec<FreeNodeSource>) -> Vec<FreeNodeSource> {
     let mut merged = default_free_node_sources();
     for source in saved {
@@ -1102,6 +1101,26 @@ fn expand_curated_sources(saved: Vec<FreeNodeSource>) -> Vec<FreeNodeSource> {
         }
     }
     merged
+}
+
+/// Add V2Nodes back to a schema-4 list without re-adding feeds the user
+/// deliberately removed. An explicit V2Nodes entry keeps its enabled flag.
+fn restore_v2nodes_source(saved: Vec<FreeNodeSource>) -> Vec<FreeNodeSource> {
+    let mut restored = Vec::with_capacity(saved.len() + 1);
+    let mut has_v2nodes = false;
+    for source in saved {
+        if is_retired_source_url(&source.url) {
+            continue;
+        }
+        if is_v2nodes_source(&source) {
+            has_v2nodes = true;
+        }
+        restored.push(source);
+    }
+    if !has_v2nodes {
+        restored.insert(0, v2nodes_source());
+    }
+    restored
 }
 
 fn is_retired_source_url(url: &str) -> bool {
@@ -1256,6 +1275,7 @@ pub fn get_free_node_sources() -> Result<Vec<FreeNodeSource>, String> {
     let sources = match document.schema_version {
         0..=2 => migrate_legacy_sources(document.sources),
         3 => expand_curated_sources(document.sources),
+        4 => restore_v2nodes_source(document.sources),
         _ => document.sources,
     };
     normalize_sources(sources)
@@ -1281,18 +1301,17 @@ pub fn save_free_node_sources(sources: Vec<FreeNodeSource>) -> Result<(), String
     storage::write_private_json(&free_node_sources_path()?, &document)
 }
 
-/// Fetch one source (or both built-ins) for the global or one country feed.
+/// Fetch the built-in V2Nodes feed for the global or one country selection.
 ///
-/// The default filter is [`FreeNodeSourceFilter::V2Nodes`]. V2Nodes has a
-/// strict 10s deadline and OpenKeys a strict 12s deadline; All waits only for
-/// those bounded workers, merges whatever succeeded, and never lets a slow
-/// source block the other. Source caches make a selector change instant until
-/// the host calls [`clear_free_node_cache`] for Refresh.
+/// `source_filter` is kept for UniFFI compatibility: empty, `v2nodes`, and
+/// `all` all select V2Nodes, the only remaining built-in source. V2Nodes has a
+/// strict 10s deadline. The source cache makes a repeated selection instant
+/// until the host calls [`clear_free_node_cache`] for Refresh.
 pub fn fetch_free_nodes(
     country_code: Option<String>,
     source_filter: &str,
 ) -> Result<Vec<CompactFreeNode>, String> {
-    let filter = FreeNodeSourceFilter::parse(source_filter)?;
+    normalize_source_filter(source_filter)?;
     let requested = country_code
         .as_deref()
         .map(str::trim)
@@ -1303,89 +1322,14 @@ pub fn fetch_free_nodes(
         .as_deref()
         .map(|code| (code.to_owned(), free_node_country_name(code)));
     let cache_key = requested.as_deref().unwrap_or("ALL");
-    let openkeys_enabled = openkeys_source_enabled();
 
-    if let Some(nodes) = cached_filtered_nodes(filter, cache_key, openkeys_enabled) {
+    if let Some(nodes) = cached_v2nodes(cache_key) {
         return Ok(nodes);
     }
 
-    let mut collected = Vec::new();
-    let mut errors = Vec::new();
-    match filter {
-        FreeNodeSourceFilter::V2Nodes => {
-            let (mut nodes, mut source_errors) =
-                fetch_v2nodes_until(country.as_ref(), Instant::now() + V2NODES_DEADLINE);
-            collected.append(&mut nodes);
-            errors.append(&mut source_errors);
-        }
-        FreeNodeSourceFilter::OpenKeys => {
-            if openkeys_enabled {
-                let (mut nodes, mut source_errors) =
-                    fetch_openkeys_until(country.as_ref(), Instant::now() + OPENKEYS_DEADLINE);
-                collected.append(&mut nodes);
-                errors.append(&mut source_errors);
-            } else {
-                errors.push(String::from("OpenKeys is disabled in Free Node Sources"));
-            }
-        }
-        FreeNodeSourceFilter::All => {
-            let started = Instant::now();
-            let v2_deadline = started + V2NODES_DEADLINE;
-            let openkeys_deadline = started + OPENKEYS_DEADLINE;
-            let all_deadline = started + ALL_SOURCE_DEADLINE;
-            let (tx, rx) = std::sync::mpsc::channel();
-            let mut expected = 0usize;
-
-            if let Some(nodes) = cached_source_nodes(FreeNodeSourceFilter::V2Nodes, cache_key) {
-                collected.extend(nodes);
-            } else {
-                let tx = tx.clone();
-                let country = country.clone();
-                expected += 1;
-                std::thread::spawn(move || {
-                    let (nodes, errors) = fetch_v2nodes_until(country.as_ref(), v2_deadline);
-                    let _ = tx.send((FreeNodeSourceFilter::V2Nodes, nodes, errors));
-                });
-            }
-
-            if openkeys_enabled {
-                if let Some(nodes) = cached_source_nodes(FreeNodeSourceFilter::OpenKeys, cache_key)
-                {
-                    collected.extend(nodes);
-                } else {
-                    let tx = tx.clone();
-                    let country = country.clone();
-                    expected += 1;
-                    std::thread::spawn(move || {
-                        let (nodes, errors) =
-                            fetch_openkeys_until(country.as_ref(), openkeys_deadline);
-                        let _ = tx.send((FreeNodeSourceFilter::OpenKeys, nodes, errors));
-                    });
-                }
-            }
-
-            drop(tx);
-            for _ in 0..expected {
-                let remaining = all_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                match rx.recv_timeout(remaining) {
-                    Ok((source, mut nodes, mut source_errors)) => {
-                        let label = source.label();
-                        if nodes.is_empty() {
-                            source_errors.push(format!("{label} returned no usable nodes in time"));
-                        }
-                        collected.append(&mut nodes);
-                        errors.append(&mut source_errors);
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
-    }
-
-    let mut nodes = retain_top_nodes(deduplicate(collected), MAX_RETAINED_NODES);
+    let (mut nodes, mut errors) =
+        fetch_v2nodes_until(country.as_ref(), Instant::now() + V2NODES_DEADLINE);
+    let mut nodes = retain_top_nodes(deduplicate(nodes), MAX_RETAINED_NODES);
     nodes.sort_by_key(|node| protocol_priority(node.protocol));
     if nodes.is_empty() {
         return Err(if errors.is_empty() {
@@ -1412,10 +1356,9 @@ pub fn fetch_free_node_catalog(
 /// Fetch every enabled raw feed, or only the named display sources.
 ///
 /// The desktop page uses this path so the source multi-select can filter the
-/// complete result set locally, with exact per-source counts. V2Nodes and
-/// OpenKeys are deliberately excluded here: they remain reachable through
-/// [`fetch_free_nodes`] for Android and older hosts, but their crawler
-/// deadlines would compete with the curated feed catalog. A non-empty
+/// complete result set locally, with exact per-source counts. The V2Nodes
+/// built-in runs beside the curated feeds under its own bounded worker, so its
+/// short-lived key fetch cannot block the feed catalog. A non-empty
 /// `selected_sources` downloads only those display names. An optional country
 /// code filters the merged catalog without refetching the feeds. A successful
 /// fetch writes `free_nodes_cache.json` for the next zero-network open.
@@ -1463,24 +1406,46 @@ pub fn fetch_free_node_catalog_selected_with_control(
         .filter(|name| !name.is_empty())
         .collect();
     let sources = get_free_node_sources().unwrap_or_else(|_| default_free_node_sources());
+    let fetch_v2nodes = sources.iter().any(|source| {
+        is_v2nodes_source(source)
+            && source.enabled
+            && (selected.is_empty() || selected.contains(&source.name))
+    });
     let mut jobs: Vec<AsyncFeedJob> = sources
         .iter()
         .filter(|source| source.enabled)
         .filter(|source| selected.is_empty() || selected.contains(&source.name))
-        .filter(|source| !is_openkeys_source(source) && !is_v2nodes_source(source))
+        .filter(|source| !is_v2nodes_source(source))
         .map(|source| AsyncFeedJob {
             source_name: source.name.clone(),
             url: source.url.clone(),
             cached_nodes: None,
         })
         .collect();
-    if jobs.is_empty() {
+    if jobs.is_empty() && !fetch_v2nodes {
         return Err(if selected.is_empty() {
             String::from("no subscription feeds are enabled in Free Node Sources")
         } else {
             String::from("none of the selected subscription feeds are enabled")
         });
     }
+
+    let started = Instant::now();
+    let country = requested
+        .as_deref()
+        .map(|code| (code.to_owned(), free_node_country_name(code)));
+    let v2nodes_rx = if fetch_v2nodes {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let country = country.clone();
+        std::thread::spawn(move || {
+            let (nodes, errors) =
+                fetch_v2nodes_until(country.as_ref(), Instant::now() + V2NODES_CATALOG_DEADLINE);
+            let _ = tx.send((nodes, errors));
+        });
+        Some(rx)
+    } else {
+        None
+    };
 
     let cached = load_free_node_catalog_cache().unwrap_or(None);
     let cached_by_url = cached_nodes_by_url(&sources, cached.as_ref());
@@ -1550,6 +1515,31 @@ pub fn fetch_free_node_catalog_selected_with_control(
                 nodes.append(&mut parsed);
             }
             Err(error) => errors.push(format!("{source_name}: {error}")),
+        }
+    }
+
+    if let Some(rx) = v2nodes_rx {
+        let aborted = abort
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed));
+        if !aborted {
+            let remaining =
+                (started + CATALOG_FETCH_BUDGET).saturating_duration_since(Instant::now());
+            match rx.recv_timeout(remaining) {
+                Ok((mut parsed, mut source_errors)) => {
+                    if parsed.is_empty() {
+                        source_errors.push(String::from("V2Nodes returned no usable nodes"));
+                    }
+                    nodes.append(&mut parsed);
+                    errors.append(&mut source_errors);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    errors.push(String::from("V2Nodes did not finish in time"));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    errors.push(String::from("V2Nodes stopped without a result"));
+                }
+            }
         }
     }
 
@@ -1811,14 +1801,11 @@ fn is_v2nodes_source(source: &FreeNodeSource) -> bool {
 
 /// Drop every source cache so the next fetch performs a real Refresh.
 pub fn clear_free_node_cache() {
-    for cache in [
-        source_cache(FreeNodeSourceFilter::V2Nodes),
-        source_cache(FreeNodeSourceFilter::OpenKeys),
-    ] {
-        let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
-        cache.clear();
-        cache.shrink_to_fit();
-    }
+    let mut cache = source_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    cache.clear();
+    cache.shrink_to_fit();
     let mut cache = node_cache()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -1831,35 +1818,15 @@ pub fn clear_free_node_cache() {
         .take();
 }
 
-fn openkeys_source_enabled() -> bool {
-    let sources = get_free_node_sources().unwrap_or_else(|_| default_free_node_sources());
-    // OpenKeys is no longer part of the curated desktop catalog. Keep it
-    // enabled for the legacy selector when no explicit OpenKeys entry exists,
-    // so Android's `openkeys` filter continues to work.
-    if !sources.iter().any(is_openkeys_source) {
-        return true;
-    }
-    sources
-        .iter()
-        .any(|source| source.enabled && is_openkeys_source(source))
+fn source_cache() -> &'static Mutex<HashMap<String, Vec<CompactFreeNode>>> {
+    V2NODES_SOURCE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn source_cache(
-    filter: FreeNodeSourceFilter,
-) -> &'static Mutex<HashMap<String, Vec<CompactFreeNode>>> {
-    match filter {
-        FreeNodeSourceFilter::OpenKeys => {
-            OPENKEYS_SOURCE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-        }
-        _ => V2NODES_SOURCE_CACHE.get_or_init(|| Mutex::new(HashMap::new())),
-    }
-}
-
-fn cache_source_nodes(filter: FreeNodeSourceFilter, key: &str, nodes: &[CompactFreeNode]) {
+fn cache_source_nodes(key: &str, nodes: &[CompactFreeNode]) {
     if nodes.is_empty() {
         return;
     }
-    let mut cache = source_cache(filter)
+    let mut cache = source_cache()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let retained: usize = cache.values().map(Vec::len).sum();
@@ -1870,36 +1837,16 @@ fn cache_source_nodes(filter: FreeNodeSourceFilter, key: &str, nodes: &[CompactF
     cache.insert(key.to_owned(), nodes.to_vec());
 }
 
-fn cached_source_nodes(filter: FreeNodeSourceFilter, key: &str) -> Option<Vec<CompactFreeNode>> {
-    source_cache(filter)
+fn cached_source_nodes(key: &str) -> Option<Vec<CompactFreeNode>> {
+    source_cache()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(key)
         .cloned()
 }
 
-fn cached_filtered_nodes(
-    filter: FreeNodeSourceFilter,
-    key: &str,
-    openkeys_enabled: bool,
-) -> Option<Vec<CompactFreeNode>> {
-    let v2nodes = cached_source_nodes(FreeNodeSourceFilter::V2Nodes, key);
-    let openkeys = if openkeys_enabled {
-        cached_source_nodes(FreeNodeSourceFilter::OpenKeys, key)
-    } else {
-        None
-    };
-    let mut nodes = match filter {
-        FreeNodeSourceFilter::V2Nodes => v2nodes?,
-        FreeNodeSourceFilter::OpenKeys => openkeys?,
-        FreeNodeSourceFilter::All => match (v2nodes, openkeys) {
-            (Some(mut v2nodes), Some(openkeys)) => {
-                v2nodes.extend(openkeys);
-                v2nodes
-            }
-            _ => return None,
-        },
-    };
+fn cached_v2nodes(key: &str) -> Option<Vec<CompactFreeNode>> {
+    let mut nodes = cached_source_nodes(key)?;
     nodes = retain_top_nodes(deduplicate(nodes), MAX_RETAINED_NODES);
     nodes.sort_by_key(|node| protocol_priority(node.protocol));
     Some(nodes)
@@ -1921,7 +1868,7 @@ fn fetch_v2nodes_until(
     let mut jobs = Vec::new();
     if let Some((code, name)) = country {
         jobs.push(FeedJob {
-            source_name: String::from("V2Nodes"),
+            source_name: String::from(V2NODES_NAME),
             url: v2nodes_feed_url(&code.to_ascii_lowercase(), &key),
             forced: Some((code.clone(), name.clone())),
         });
@@ -1930,7 +1877,7 @@ fn fetch_v2nodes_until(
         // live country list is still discovered from the homepage and each
         // selected country is fetched on demand.
         jobs.push(FeedJob {
-            source_name: String::from("V2Nodes"),
+            source_name: String::from(V2NODES_NAME),
             url: v2nodes_feed_url("all", &key),
             forced: None,
         });
@@ -1945,407 +1892,15 @@ fn fetch_v2nodes_until(
         &mut errors,
     );
     if let Some((code, _)) = country {
-        nodes.extend(cached_country_nodes(code, FreeNodeSourceFilter::V2Nodes));
+        nodes.extend(cached_country_nodes(code));
     }
     let cache_key = country.map(|(code, _)| code.as_str()).unwrap_or("ALL");
-    cache_source_nodes(FreeNodeSourceFilter::V2Nodes, cache_key, &nodes);
-    (nodes, errors)
-}
-
-fn fetch_openkeys_until(
-    country: Option<&(String, String)>,
-    deadline: Instant,
-) -> (Vec<CompactFreeNode>, Vec<String>) {
-    let (mut nodes, mut errors) = crawl_openkeys_until(deadline);
-    if let Some((code, _)) = country {
-        nodes.retain(|node| node.country_code() == code.as_str());
-    }
-    let cache_key = country.map(|(code, _)| code.as_str()).unwrap_or("ALL");
-    if nodes.is_empty() && errors.is_empty() {
-        errors.push(String::from("OpenKeys returned no online keys in time"));
-    }
-    cache_source_nodes(FreeNodeSourceFilter::OpenKeys, cache_key, &nodes);
+    cache_source_nodes(cache_key, &nodes);
     (nodes, errors)
 }
 
 fn v2nodes_feed_url(slug: &str, key: &str) -> String {
     format!("{V2NODES_FEED_BASE}/{slug}/?key={key}")
-}
-
-#[derive(Clone, Debug)]
-struct OpenKeysLink {
-    id: String,
-    title: String,
-}
-
-type OpenKeysPageResult = Result<(Vec<OpenKeysLink>, bool), String>;
-
-fn openkeys_list_url(protocol: &str, page: u32) -> String {
-    format!("{OPENKEYS_PAGE_BASE}/{protocol}/?protocol={protocol}&page={page}")
-}
-
-fn openkeys_get_until(url: &str, deadline: Instant) -> Result<String, String> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(String::from("the OpenKeys deadline expired"));
-    }
-    http::get_text_with_timeout(
-        url,
-        BROWSER_USER_AGENT,
-        BROWSER_ACCEPT,
-        Some(BROWSER_LANGUAGE),
-        OPENKEYS_MAX_PAGE_BYTES,
-        remaining.min(OPENKEYS_TIMEOUT),
-    )
-}
-
-/// Crawl OpenKeys within one hard deadline.
-///
-/// The nine listing pages are fetched in parallel, then up to 45 online key
-/// details are interleaved per protocol and fetched by 15 workers. A worker
-/// that outlives the deadline is detached; it can never extend the caller's
-/// wait or publish into the returned result.
-fn crawl_openkeys_until(deadline: Instant) -> (Vec<CompactFreeNode>, Vec<String>) {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut expected = 0usize;
-    for (protocol_index, protocol) in OPENKEYS_PROTOCOLS.iter().enumerate() {
-        for page in 1..=OPENKEYS_MAX_PAGES {
-            let url = openkeys_list_url(protocol, page);
-            let tx = tx.clone();
-            expected += 1;
-            std::thread::spawn(move || {
-                let result = openkeys_get_until(&url, deadline);
-                let _ = tx.send((protocol_index, page, result));
-            });
-        }
-    }
-    drop(tx);
-
-    let mut pages: Vec<Vec<(u32, OpenKeysPageResult)>> =
-        (0..OPENKEYS_PROTOCOLS.len()).map(|_| Vec::new()).collect();
-    let mut errors = Vec::new();
-    for _ in 0..expected {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        match rx.recv_timeout(remaining) {
-            Ok((protocol, page, result)) => {
-                let result = match result {
-                    Ok(html) => Ok(extract_openkeys_cards(&html, page)),
-                    Err(error) => {
-                        errors.push(format!(
-                            "{} page {page}: {error}",
-                            OPENKEYS_PROTOCOLS[protocol]
-                        ));
-                        Err(error)
-                    }
-                };
-                pages[protocol].push((page, result));
-            }
-            Err(_) => break,
-        }
-    }
-
-    let mut groups: Vec<Vec<OpenKeysLink>> = Vec::new();
-    for protocol_pages in &mut pages {
-        protocol_pages.sort_by_key(|(page, _)| *page);
-        let mut links = Vec::new();
-        for (page, result) in protocol_pages.iter() {
-            let Ok((page_links, has_next)) = result else {
-                break;
-            };
-            if page_links.is_empty() {
-                break;
-            }
-            links.extend(page_links.iter().cloned());
-            if !*has_next || *page >= OPENKEYS_MAX_PAGES {
-                break;
-            }
-        }
-        groups.push(links);
-    }
-
-    let mut seen = HashSet::new();
-    let mut selected = Vec::new();
-    let mut index = 0usize;
-    while selected.len() < OPENKEYS_MAX_DETAILS {
-        let mut added = false;
-        for group in &groups {
-            let Some(link) = group.get(index) else {
-                continue;
-            };
-            added = true;
-            if seen.insert(link.id.clone()) {
-                selected.push(link.clone());
-                if selected.len() >= OPENKEYS_MAX_DETAILS {
-                    break;
-                }
-            }
-        }
-        if !added {
-            break;
-        }
-        index += 1;
-    }
-    if selected.is_empty() {
-        return (Vec::new(), errors);
-    }
-    let (nodes, mut detail_errors) = fetch_openkeys_details_until(selected, deadline);
-    errors.append(&mut detail_errors);
-    (nodes, errors)
-}
-
-fn fetch_openkeys_details_until(
-    links: Vec<OpenKeysLink>,
-    deadline: Instant,
-) -> (Vec<CompactFreeNode>, Vec<String>) {
-    enum DetailResult {
-        Node(Box<CompactFreeNode>),
-        Error(String),
-    }
-
-    let count = links.len();
-    let queue = Arc::new(Mutex::new(links));
-    let (tx, rx) = std::sync::mpsc::channel();
-    let workers = OPENKEYS_DETAIL_WORKERS.min(count);
-    for _ in 0..workers {
-        let queue = Arc::clone(&queue);
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            loop {
-                let link = {
-                    let mut queue = queue.lock().unwrap_or_else(|error| error.into_inner());
-                    queue.pop()
-                };
-                let Some(link) = link else {
-                    break;
-                };
-                if Instant::now() >= deadline {
-                    break;
-                }
-                let url = format!("{OPENKEYS_DETAIL_BASE}/{}/", link.id);
-                let html = match openkeys_get_until(&url, deadline) {
-                    Ok(html) => html,
-                    Err(error) => {
-                        let _ = tx.send(DetailResult::Error(format!(
-                            "{} detail: {error}",
-                            link.title
-                        )));
-                        continue;
-                    }
-                };
-                let Some(uri) = extract_openkeys_config(&html) else {
-                    let _ = tx.send(DetailResult::Error(format!(
-                        "{} detail: no supported URI",
-                        link.title
-                    )));
-                    continue;
-                };
-                let Ok(profile) = parser::parse_uri(&uri) else {
-                    let _ = tx.send(DetailResult::Error(format!(
-                        "{} detail: invalid URI",
-                        link.title
-                    )));
-                    continue;
-                };
-                if !matches!(
-                    profile.protocol,
-                    Protocol::Vless | Protocol::Vmess | Protocol::Trojan | Protocol::Shadowsocks
-                ) {
-                    let _ = tx.send(DetailResult::Error(format!(
-                        "{} detail: unsupported protocol",
-                        link.title
-                    )));
-                    continue;
-                }
-                let (country_code, _country_name) =
-                    infer_country_with_address(&link.title, &profile.address);
-                let mut profile = profile;
-                profile.name = clean_remark(&link.title);
-                if profile.name.trim().is_empty() {
-                    profile.name = profile.address.clone();
-                }
-                if let Some(node) =
-                    compact_from_profile(&profile, country_code, &[intern_source_id(OPENKEYS_NAME)])
-                {
-                    let _ = tx.send(DetailResult::Node(Box::new(node)));
-                }
-                // The transient profile drops here; only the compact node
-                // (and its raw URI) is retained.
-            }
-        });
-    }
-    drop(tx);
-
-    let mut nodes = Vec::with_capacity(count);
-    let mut errors = Vec::new();
-    for _ in 0..count {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
-        match rx.recv_timeout(remaining) {
-            Ok(DetailResult::Node(node)) => nodes.push(*node),
-            Ok(DetailResult::Error(error)) => errors.push(error),
-            Err(_) => break,
-        }
-    }
-    (nodes, errors)
-}
-
-fn extract_openkeys_cards(html: &str, page: u32) -> (Vec<OpenKeysLink>, bool) {
-    let mut links = Vec::new();
-    let mut seen = HashSet::new();
-    let mut offset = 0;
-    while let Some(start) = openkeys_card_marker(html, offset) {
-        let next = openkeys_card_marker(html, start + 1).unwrap_or(html.len());
-        let card = &html[start..next];
-        offset = start + 1;
-        if !card.contains("Online") || card.contains("Offline") {
-            continue;
-        }
-        let Some(key_start) = card.find("/key/") else {
-            continue;
-        };
-        let id: String = card[key_start + "/key/".len()..]
-            .chars()
-            .take_while(|character| {
-                character.is_ascii_alphanumeric() || matches!(character, '-' | '_')
-            })
-            .collect();
-        if id.is_empty() || !seen.insert(id.clone()) {
-            continue;
-        }
-        let title = openkeys_card_title(card).unwrap_or_else(|| format!("OpenKeys #{id}"));
-        links.push(OpenKeysLink { id, title });
-    }
-    let next_page = format!("page={}", page + 1);
-    let has_next = page < OPENKEYS_MAX_PAGES && html.contains(&next_page);
-    (links, has_next)
-}
-
-/// OpenKeys renders cards as `class="card"` or `class="card mb-3"`; the
-/// nested `card-body`/`card-footer` classes must not split the outer card.
-fn openkeys_card_marker(html: &str, from: usize) -> Option<usize> {
-    let needle = "class=\"card";
-    let mut offset = from;
-    while let Some(found) = html[offset..].find(needle) {
-        let at = offset + found;
-        let after = html[at + needle.len()..].chars().next();
-        if matches!(after, Some(' ') | Some('"') | Some('>')) {
-            return Some(at);
-        }
-        offset = at + needle.len();
-    }
-    None
-}
-
-fn openkeys_card_title(card: &str) -> Option<String> {
-    let start = card.find("<h3")?;
-    let open = card[start..].find('>')? + start;
-    let rest = &card[open + 1..];
-    let end = rest.find("</h3>")?;
-    let title = decode_html_entities(&strip_html_tags(&rest[..end]));
-    let title = title.trim();
-    if title.is_empty() {
-        None
-    } else {
-        Some(title.to_owned())
-    }
-}
-
-/// Read the read-only textarea (or the fallback "Open" link) on a key page.
-fn extract_openkeys_config(html: &str) -> Option<String> {
-    if let Some(start) = html.find("<textarea")
-        && let Some(open) = html[start..].find('>')
-    {
-        let body = &html[start + open + 1..];
-        if let Some(end) = body.find("</textarea>") {
-            let uri = decode_html_entities(&body[..end]).trim().to_owned();
-            if supported_config_uri(&uri) {
-                return Some(uri);
-            }
-        }
-    }
-    for scheme in ["vless://", "trojan://", "ss://", "vmess://"] {
-        let mut rest = html;
-        while let Some(index) = rest.find(scheme) {
-            let tail = &rest[index..];
-            let end = tail.find(is_openkeys_uri_delimiter).unwrap_or(tail.len());
-            let uri = decode_html_entities(&tail[..end]).trim().to_owned();
-            if supported_config_uri(&uri) {
-                return Some(uri);
-            }
-            rest = &tail[scheme.len()..];
-        }
-    }
-    None
-}
-
-fn is_openkeys_uri_delimiter(character: char) -> bool {
-    matches!(character, '"' | '\'' | '<' | '>' | ' ')
-}
-
-fn supported_config_uri(uri: &str) -> bool {
-    let lower = uri.to_ascii_lowercase();
-    lower.starts_with("vless://")
-        || lower.starts_with("vmess://")
-        || lower.starts_with("trojan://")
-        || lower.starts_with("ss://")
-}
-
-fn decode_html_entities(text: &str) -> String {
-    let mut output = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(index) = rest.find('&') {
-        output.push_str(&rest[..index]);
-        let entity = &rest[index..];
-        let Some(end) = entity.find(';') else {
-            output.push('&');
-            rest = &entity[1..];
-            continue;
-        };
-        if end > 10 {
-            output.push('&');
-            rest = &entity[1..];
-            continue;
-        }
-        let name = &entity[1..end];
-        let decoded = match name {
-            "amp" => Some('&'),
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            "nbsp" => Some(' '),
-            _ if name.starts_with("#x") || name.starts_with("#X") => {
-                u32::from_str_radix(&name[2..], 16)
-                    .ok()
-                    .and_then(char::from_u32)
-            }
-            _ if name.starts_with('#') => name[1..].parse::<u32>().ok().and_then(char::from_u32),
-            _ => None,
-        };
-        if let Some(character) = decoded {
-            output.push(character);
-        } else {
-            output.push_str(&entity[..=end]);
-        }
-        rest = &entity[end + 1..];
-    }
-    output.push_str(rest);
-    output
-}
-
-#[derive(Clone, Copy)]
-struct FeedFetchOptions {
-    connect_timeout: Duration,
-    request_timeout: Duration,
-    workers: usize,
-    max_bytes: usize,
-    max_nodes: usize,
-    truncate: bool,
 }
 
 fn collect_jobs_until(
@@ -2495,18 +2050,14 @@ fn collect_jobs_until_with(
     }
 }
 
-fn cached_country_nodes(code: &str, filter: FreeNodeSourceFilter) -> Vec<CompactFreeNode> {
+fn cached_country_nodes(code: &str) -> Vec<CompactFreeNode> {
     let cache = node_cache()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     cache
         .values()
         .filter(|node| node.country_code() == code)
-        .filter(|node| match filter {
-            FreeNodeSourceFilter::V2Nodes => node.source_name() == Some("V2Nodes"),
-            FreeNodeSourceFilter::OpenKeys => node.source_name() == Some(OPENKEYS_NAME),
-            FreeNodeSourceFilter::All => true,
-        })
+        .filter(|node| node.source_name() == Some(V2NODES_NAME))
         .cloned()
         .collect()
 }
@@ -3740,6 +3291,8 @@ vless://id@1.2.3.4:443?security=tls&type=ws&path=/vless&fp=chrome#IP host"#,
         assert_eq!(&*node.address, "example.com");
         assert_eq!(&*node.name, "Paris");
         assert_eq!(node.country_code(), "UN");
+        assert!(!node.has_host);
+        assert!(node.has_sni);
         assert!(node.raw_uri.starts_with("vless://"));
         let profile = node.to_profile().expect("compact node materializes");
         assert_eq!(profile.address, "example.com");
@@ -3753,8 +3306,29 @@ vless://id@1.2.3.4:443?security=tls&type=ws&path=/vless&fp=chrome#IP host"#,
         assert_eq!(back.id, node.id);
         assert_eq!(back.raw_uri, node.raw_uri);
         assert_eq!(back.country, node.country);
+        assert_eq!(back.has_host, node.has_host);
+        assert_eq!(back.has_sni, node.has_sni);
         assert_eq!(back.source_indices, node.source_indices);
         assert_eq!(back.to_profile().expect("round-trip parses").port, 443);
+    }
+
+    #[test]
+    fn schema_three_cache_rows_recompute_host_and_sni_flags() {
+        let profile = parser::parse_uri(
+            "vless://id@example.com:443?security=tls&type=ws&host=cdn.example.com&sni=example.com#Edge",
+        )
+        .expect("valid profile");
+        let node = compact_from_profile(&profile, "DE", &[intern_source_id("feed")])
+            .expect("compact node");
+        assert!(node.has_host);
+        assert!(node.has_sni);
+        let mut value = serde_json::to_value(&node).expect("serializes");
+        let object = value.as_object_mut().expect("object");
+        assert!(object.remove("has_host").is_some());
+        assert!(object.remove("has_sni").is_some());
+        let back: CompactFreeNode = serde_json::from_value(value).expect("old cache row parses");
+        assert!(back.has_host);
+        assert!(back.has_sni);
     }
 
     #[test]
@@ -3780,6 +3354,8 @@ vless://id@1.2.3.4:443?security=tls&type=ws&path=/vless&fp=chrome#IP host"#,
         assert_eq!(node.country_name(), "Germany");
         assert_eq!(node.source_name(), Some("feed-x"));
         assert_eq!(node.liveness_score, 55);
+        assert!(!node.has_host);
+        assert!(!node.has_sni);
         assert_eq!(&*node.address, "example.com");
         let materialized = node.to_profile().expect("legacy node materializes");
         assert_eq!(materialized.address, "example.com");
@@ -3843,31 +3419,20 @@ vless://id@1.2.3.4:443?security=tls&type=ws&path=/vless&fp=chrome#IP host"#,
     }
 
     #[test]
-    fn source_filters_default_to_v2nodes_and_reject_unknown_values() {
-        assert_eq!(
-            FreeNodeSourceFilter::parse("").expect("empty default"),
-            FreeNodeSourceFilter::V2Nodes
-        );
-        assert_eq!(
-            FreeNodeSourceFilter::parse("OpenKeys").expect("case-insensitive"),
-            FreeNodeSourceFilter::OpenKeys
-        );
-        assert_eq!(
-            FreeNodeSourceFilter::parse("all").expect("all"),
-            FreeNodeSourceFilter::All
-        );
-        assert!(FreeNodeSourceFilter::parse("slow-feed").is_err());
-        assert_eq!(
-            FreeNodeSourceFilter::default(),
-            FreeNodeSourceFilter::V2Nodes
-        );
+    fn source_filters_accept_v2nodes_and_all_only() {
+        normalize_source_filter("").expect("empty default");
+        normalize_source_filter("V2Nodes").expect("case-insensitive");
+        normalize_source_filter("all").expect("all");
+        assert!(normalize_source_filter("slow-feed").is_err());
     }
 
     #[test]
-    fn default_sources_are_the_curated_enabled_feeds() {
+    fn default_sources_are_v2nodes_plus_the_curated_enabled_feeds() {
         let sources = default_free_node_sources();
-        assert!(sources.len() >= 555, "expected at least 555 feeds");
-        assert_eq!(sources.len(), curated_free_node_source_urls().len());
+        assert!(sources.len() >= 556, "expected at least 556 feeds");
+        assert_eq!(sources.len(), curated_free_node_source_urls().len() + 1);
+        assert_eq!(sources[0].name, V2NODES_NAME);
+        assert_eq!(sources[0].url, V2NODES_HOME);
         assert!(sources.iter().all(|source| source.enabled));
         assert!(
             sources
@@ -3878,7 +3443,6 @@ vless://id@1.2.3.4:443?security=tls&type=ws&path=/vless&fp=chrome#IP host"#,
             !LEGACY_SOURCE_URLS.contains(&source.url.as_str())
                 && !RETIRED_SOURCE_URLS.contains(&source.url.as_str())
         }));
-        assert!(!sources.iter().any(is_openkeys_source));
         let names: HashSet<&str> = sources.iter().map(|source| source.name.as_str()).collect();
         assert_eq!(names.len(), sources.len());
     }
@@ -3942,7 +3506,6 @@ vless://id@1.2.3.4:443?security=tls&type=ws&path=/vless&fp=chrome#IP host"#,
         let migrated = migrate_legacy_sources(vec![legacy, custom]);
         assert_eq!(migrated.len(), default_free_node_sources().len() + 1);
         assert!(migrated.iter().any(|source| source.name == "custom"));
-        assert!(!migrated.iter().any(is_openkeys_source));
         assert_eq!(
             migrate_legacy_sources(Vec::new()).len(),
             default_free_node_sources().len()
@@ -3986,31 +3549,19 @@ vless://id@1.2.3.4:443?security=tls&type=ws&path=/vless&fp=chrome#IP host"#,
     }
 
     #[test]
-    fn parses_online_openkeys_cards_and_skips_offline_cards() {
-        let html = r#"
-            <div class="card mb-3"><a href="/key/781/"><div class="card-body">
-                <h3>Netherlands #781</h3></div><div class="card-footer">
-                <span class="text-success">Online</span></div></a></div>
-            <div class="card"><a href="/key/782/"><h3>Germany #782</h3>
-                <span class="text-danger">Offline</span></a></div>
-            <a href="?protocol=vless&amp;page=2">Next</a>
-        "#;
-        let (links, has_next) = extract_openkeys_cards(html, 1);
-        assert!(has_next);
-        assert_eq!(links.len(), 1);
-        assert_eq!(links[0].id, "781");
-        assert_eq!(links[0].title, "Netherlands #781");
-    }
-
-    #[test]
-    fn extracts_and_parses_an_openkeys_vless_config() {
-        let html = r#"<textarea class="form-control" readonly>vless://N@chatgpt.com:80?security=none&amp;type=tcp#Netherlands%20781%20/%20OpenKeys.net</textarea>
-            <a href="vless://N@chatgpt.com:80">Open</a>"#;
-        let uri = extract_openkeys_config(html).expect("config");
-        assert!(uri.contains("&type=tcp"));
-        let profile = parser::parse_uri(&uri).expect("short id parses");
-        assert_eq!(profile.protocol, Protocol::Vless);
-        assert_eq!(profile.credential, "N");
-        assert_eq!(profile.address, "chatgpt.com");
+    fn restores_v2nodes_in_schema_four_without_reviving_removed_feeds() {
+        let custom = FreeNodeSource {
+            name: String::from("custom"),
+            url: String::from("https://example.com/feed.txt"),
+            enabled: false,
+        };
+        let restored = restore_v2nodes_source(vec![custom.clone()]);
+        assert_eq!(restored[0], v2nodes_source());
+        assert_eq!(restored.last(), Some(&custom));
+        let mut disabled = v2nodes_source();
+        disabled.enabled = false;
+        let restored = restore_v2nodes_source(vec![disabled]);
+        assert_eq!(restored.len(), 1);
+        assert!(!restored[0].enabled);
     }
 }

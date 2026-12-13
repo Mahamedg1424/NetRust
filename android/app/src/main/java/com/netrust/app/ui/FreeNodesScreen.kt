@@ -94,7 +94,6 @@ internal class FreeNodesController {
     var countries by mutableStateOf<List<Pair<String, String>>>(listOf("ALL" to "All Countries"))
         private set
     var country by mutableStateOf("ALL")
-    var sourceFilter by mutableStateOf("v2nodes")
     var protocol by mutableStateOf("All")
     var search by mutableStateOf("")
     var loading by mutableStateOf(false)
@@ -189,28 +188,11 @@ internal class FreeNodesController {
         }
     }
 
-    private fun cacheKey(): String = "$sourceFilter:$country"
+    private fun cacheKey(): String = country
 
     fun selectCountry(scope: CoroutineScope, context: android.content.Context, code: String) {
         if (country == code) return
         country = code
-        val key = cacheKey()
-        if (loading) {
-            queuedKey = key
-            return
-        }
-        cache[key]?.let {
-            nodes = it
-            latencies = emptyMap()
-            error = null
-            return
-        }
-        refresh(scope, context)
-    }
-
-    fun selectSource(scope: CoroutineScope, context: android.content.Context, filter: String) {
-        if (sourceFilter == filter) return
-        sourceFilter = filter
         val key = cacheKey()
         if (loading) {
             queuedKey = key
@@ -243,7 +225,7 @@ internal class FreeNodesController {
         loading = true
         error = null
         val requestedCountry = country
-        val requestedFilter = sourceFilter
+        val requestedFilter = "v2nodes"
         val requestedKey = key
         scope.launch(Dispatchers.IO) {
             val result = runCatching {
@@ -411,18 +393,8 @@ internal class FreeNodesController {
 
 private fun defaultFreeNodeSources(): List<FreeNodeSourceInfo> = listOf(
     FreeNodeSourceInfo(
-        name = "Barry V2ray Configs",
-        url = "https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt",
-        enabled = true,
-    ),
-    FreeNodeSourceInfo(
-        name = "Mahdibland Eternity",
-        url = "https://raw.githubusercontent.com/mahdibland/V2RayAggregator/master/Eternity.txt",
-        enabled = true,
-    ),
-    FreeNodeSourceInfo(
-        name = "OpenKeys",
-        url = "https://openkeys.net/",
+        name = "V2Nodes",
+        url = "https://www.v2nodes.com/",
         enabled = true,
     ),
 )
@@ -465,7 +437,6 @@ fun FreeNodesScreen(active: Boolean, onConnect: () -> Unit) {
     val clipboard = LocalClipboardManager.current
     val snackbarHostState = remember { SnackbarHostState() }
     var countryMenu by remember { mutableStateOf(false) }
-    var sourceMenu by remember { mutableStateOf(false) }
     var sourcesDialog by remember { mutableStateOf(false) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -542,38 +513,6 @@ fun FreeNodesScreen(active: Boolean, onConnect: () -> Unit) {
                                 onClick = {
                                     countryMenu = false
                                     controller.selectCountry(scope, context, code)
-                                },
-                            )
-                        }
-                    }
-                }
-                Box {
-                    OutlinedButton(
-                        onClick = { sourceMenu = true },
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                    ) {
-                        Text(
-                            when (controller.sourceFilter) {
-                                "openkeys" -> "OpenKeys"
-                                "all" -> "All Sources"
-                                else -> "V2Nodes"
-                            },
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                    }
-                    DropdownMenu(expanded = sourceMenu, onDismissRequest = { sourceMenu = false }) {
-                        listOf(
-                            "v2nodes" to "V2Nodes",
-                            "openkeys" to "OpenKeys",
-                            "all" to "All Sources",
-                        ).forEach { (value, label) ->
-                            DropdownMenuItem(
-                                text = { Text(label, fontSize = 12.sp) },
-                                onClick = {
-                                    sourceMenu = false
-                                    controller.selectSource(scope, context, value)
                                 },
                             )
                         }
@@ -801,7 +740,7 @@ private fun FreeNodeCard(
                 Spacer(Modifier.weight(1f))
                 Badge(
                     node.sourceName,
-                    if (node.sourceName == "OpenKeys") NetRustGreen else NetRustMuted,
+                    if (node.sourceName == "V2Nodes") NetRustGreen else NetRustMuted,
                     Modifier.widthIn(max = 96.dp),
                 )
             }
@@ -888,7 +827,7 @@ private fun FreeNodeDetailsSheet(
                     Spacer(Modifier.width(5.dp))
                     Badge(
                         node.sourceName,
-                        if (node.sourceName == "OpenKeys") NetRustGreen else NetRustMuted,
+                        if (node.sourceName == "V2Nodes") NetRustGreen else NetRustMuted,
                     )
                 }
             }
@@ -1066,7 +1005,7 @@ private fun FreeNodeSourcesDialog(
         text = {
             Column {
                 Text(
-                    "V2Nodes is always queried first. OpenKeys is the built-in HTML crawler below; turn it off to skip it. The HTTPS feeds are fallbacks.",
+                    "V2Nodes is the built-in source used by this screen. The HTTPS feeds are shared with the desktop catalog.",
                     fontSize = 11.sp,
                     color = NetRustMuted,
                 )
