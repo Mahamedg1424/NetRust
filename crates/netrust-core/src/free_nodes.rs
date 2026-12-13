@@ -1327,8 +1327,7 @@ pub fn fetch_free_nodes(
         return Ok(nodes);
     }
 
-    let (mut nodes, mut errors) =
-        fetch_v2nodes_until(country.as_ref(), Instant::now() + V2NODES_DEADLINE);
+    let (nodes, errors) = fetch_v2nodes_until(country.as_ref(), Instant::now() + V2NODES_DEADLINE);
     let mut nodes = retain_top_nodes(deduplicate(nodes), MAX_RETAINED_NODES);
     nodes.sort_by_key(|node| protocol_priority(node.protocol));
     if nodes.is_empty() {
@@ -1488,7 +1487,7 @@ pub fn fetch_free_node_catalog_selected_with_control(
         let network = async {
             tokio::select! {
                 _ = run_catalog_fetch(client, jobs, request_etags, Arc::clone(&shared), progress) => {}
-                _ = wait_for_abort(abort) => {}
+                _ = wait_for_abort(abort.clone()) => {}
             }
         };
         let _ = tokio::time::timeout(CATALOG_FETCH_BUDGET, network).await;
@@ -1901,6 +1900,16 @@ fn fetch_v2nodes_until(
 
 fn v2nodes_feed_url(slug: &str, key: &str) -> String {
     format!("{V2NODES_FEED_BASE}/{slug}/?key={key}")
+}
+
+#[derive(Clone, Copy)]
+struct FeedFetchOptions {
+    connect_timeout: Duration,
+    request_timeout: Duration,
+    workers: usize,
+    max_bytes: usize,
+    max_nodes: usize,
+    truncate: bool,
 }
 
 fn collect_jobs_until(
