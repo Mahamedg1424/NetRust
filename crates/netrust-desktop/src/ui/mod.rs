@@ -45,6 +45,7 @@ pub mod routing;
 pub mod settings;
 pub mod tools;
 pub mod tray;
+pub mod watchdog;
 
 /// Deep slate app background (#0E1219).
 pub const BG: Color32 = Color32::from_rgb(14, 18, 25);
@@ -148,6 +149,8 @@ pub struct NetrustApp {
     update: crate::updater::UpdateUi,
     /// Verified executable waiting for the VPN/system proxy to stop.
     pending_install: Option<PathBuf>,
+    /// 15-second liveness supervision for multi-hour sessions.
+    watchdog: watchdog::SessionWatchdog,
     /// Selection pair last written to `settings.json`. A row change or a new
     /// successful connection updates `AppSettings`; this field makes the app
     /// persist that change once instead of on every frame.
@@ -304,6 +307,7 @@ impl NetrustApp {
             log_view: logs::LogViewCache::default(),
             update: crate::updater::UpdateUi::default(),
             pending_install: None,
+            watchdog: watchdog::SessionWatchdog::new(),
             persisted_selection,
             #[cfg(windows)]
             main_hwnd: None,
@@ -569,23 +573,48 @@ impl NetrustApp {
                 EngineEvent::Connecting => {}
                 EngineEvent::Connected { local_port } => {
                     self.state.mark_connected_on_port(local_port);
+                    self.watchdog.on_connected();
+                    crate::core::power::set_system_required(true);
                     self.state.notify(ToastKind::Success, "Tunnel connected");
                     self.connected_trim_at = Some(Instant::now() + CONNECT_TRIM_DELAY);
                 }
                 EngineEvent::Disconnected => {
-                    self.state.mark_disconnected();
-                    self.state.shrink_log_buffers();
-                    // Trim after this frame paints Disconnected, not before it.
-                    // `schedule_connected_trim` runs after the UI pass, so the
-                    // freed TUN/session pages are returned in the same frame
-                    // without delaying the visible status transition.
-                    self.connected_trim_at = Some(Instant::now());
+                    crate::core::power::set_system_required(false);
+                    if self.watchdog.is_recovering()
+                        && self.state.status == ConnectionStatus::Connecting
+                    {
+                        // The engine emits Disconnected before it starts the
+                        // replacement route. A retry already moved the UI to
+                        // Connecting, so a late event from the old teardown
+                        // must not cancel that attempt.
+                        self.state.push_log(
+                            LogLevel::Debug,
+                            "WATCHDOG",
+                            "Ignoring a late Disconnected from the replaced route",
+                        );
+                    } else {
+                        self.state.mark_disconnected();
+                        self.state.shrink_log_buffers();
+                        self.watchdog
+                            .on_disconnected(&mut self.state, &mut self.engine);
+                        // Trim after this frame paints Disconnected, not before it.
+                        // `schedule_connected_trim` runs after the UI pass, so the
+                        // freed TUN/session pages are returned in the same frame
+                        // without delaying the visible status transition.
+                        self.connected_trim_at = Some(Instant::now());
+                    }
                 }
                 EngineEvent::SudoAuthFailed => {
+                    crate::core::power::set_system_required(false);
                     self.state.handle_sudo_auth_failed();
                     persist_settings_quiet(&mut self.state);
                 }
-                EngineEvent::Failed(message) => self.state.mark_failed(message),
+                EngineEvent::Failed(message) => {
+                    crate::core::power::set_system_required(false);
+                    self.state.mark_failed(message);
+                    self.watchdog
+                        .on_route_failed(&mut self.state, &mut self.engine);
+                }
                 EngineEvent::Traffic {
                     uploaded,
                     downloaded,
@@ -626,27 +655,35 @@ impl NetrustApp {
     }
 
     fn dispatch_pending(&mut self) {
-        if self.state.take_pending_disconnect() && !self.engine.disconnect() {
-            self.state.push_log(
-                LogLevel::Warn,
-                "CORE",
-                "Engine command queue is full; press STOP again",
-            );
-            self.state
-                .notify(ToastKind::Warning, "Engine is busy; try again");
-            self.state.restore_after_failed_stop();
+        if self.state.take_pending_disconnect() {
+            if !self.state.session_recovery_allowed() {
+                self.watchdog.cancel();
+            }
+            if !self.engine.disconnect() {
+                self.state.push_log(
+                    LogLevel::Warn,
+                    "CORE",
+                    "Engine command queue is full; press STOP again",
+                );
+                self.state
+                    .notify(ToastKind::Warning, "Engine is busy; try again");
+                self.state.restore_after_failed_stop();
+            }
         }
-        if let Some(request) = self.state.take_pending_connection()
-            && !self.engine.connect(
+        if let Some(request) = self.state.take_pending_connection() {
+            let recorded = request.clone();
+            if self.engine.connect(
                 request.profile,
                 request.mode,
                 request.network,
                 request.routing_plan,
                 request.sudo_password,
-            )
-        {
-            self.state
-                .mark_failed(String::from("Engine command queue is full"));
+            ) {
+                self.watchdog.record_request(recorded);
+            } else {
+                self.state
+                    .mark_failed(String::from("Engine command queue is full"));
+            }
         }
         if let Some(request) = self.state.take_pending_probe() {
             let retry = request.clone();
@@ -882,6 +919,13 @@ pub(crate) fn persist_profiles(state: &mut AppState) {
 impl eframe::App for NetrustApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.watchdog.tick(&mut self.state, &mut self.engine);
+        if let Some(deadline) = self.watchdog.next_wake() {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(250));
+            ctx.request_repaint_after(wait);
+        }
         // Resolve the native handle once, on the first rendered frame. The
         // tray thread cannot obtain it, so the UI thread stores it for the
         // synchronous Win32 restore path.
@@ -1070,6 +1114,7 @@ impl eframe::App for NetrustApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // Dropping the controller sends a shutdown request, joins its worker,
         // and lets the guard restore the desktop snapshot before exit.
+        crate::core::power::set_system_required(false);
         self.system_proxy = None;
         self.tray.shutdown();
         self.engine.shutdown();

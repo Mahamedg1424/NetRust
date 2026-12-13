@@ -122,6 +122,10 @@ const PROXY_STOP_GRACE: Duration = Duration::from_millis(200);
 /// Final wait after aborting a proxy task that missed the grace period. This
 /// is a drop confirmation, not a network timeout.
 const PROXY_ABORT_GRACE: Duration = Duration::from_millis(50);
+/// How often the supervisor checks that the live listener task still exists.
+/// A panic or early return in `proxy_server::serve` otherwise leaves the UI
+/// showing Connected while every new connection gets `ECONNREFUSED`.
+const ROUTE_HEALTH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A validated destination requested by the loopback proxy client.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -570,6 +574,19 @@ impl EngineHandle {
             dns_cache: Arc::new(DnsCache::new(DNS_CACHE_CAPACITY)),
             traffic,
         }
+    }
+
+    /// Whether the supervisor thread still exists and can accept commands.
+    ///
+    /// A background panic leaves the join handle finished while the UI keeps
+    /// its event receiver; the watchdog uses this to replace the dead handle
+    /// before reconnecting instead of queueing commands nobody will read.
+    pub fn is_running(&self) -> bool {
+        self.commands.is_some()
+            && self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
     }
 
     pub fn connect(
@@ -1635,6 +1652,8 @@ async fn run_engine(
     let mut tun_failure: Option<tokio::sync::watch::Receiver<Option<String>>> = None;
     let mut generation = 0u64;
     let mut probes = ProbeTasks::default();
+    let mut route_health = tokio::time::interval(ROUTE_HEALTH_INTERVAL);
+    route_health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         if *stop.borrow() {
@@ -1728,6 +1747,17 @@ async fn run_engine(
                         ProbeRequest::CancelHostCheck => probes.cancel_host().await,
                     },
                     None => break,
+                }
+            }
+            _ = route_health.tick(), if active.is_some() => {
+                if active.as_ref().is_some_and(|route| route.task.is_finished()) {
+                    if let Some(route) = active.take() {
+                        route.stop().await;
+                    }
+                    tun_failure = None;
+                    let message = String::from("Local proxy listener stopped unexpectedly.");
+                    log(&events, LogLevel::Error, "CORE", message.clone());
+                    let _ = events.send(EngineEvent::Failed(message));
                 }
             }
             prepared = ready_rx.recv() => {

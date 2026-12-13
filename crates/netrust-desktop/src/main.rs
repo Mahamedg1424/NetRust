@@ -17,6 +17,7 @@
 //! itself through sudo with `--tun-worker`; that process creates the TUN
 //! bridge, reports readiness on stdout, and waits for a STOP line on stdin.
 
+mod crash;
 mod memory;
 mod ui;
 mod updater;
@@ -107,11 +108,12 @@ fn load_first(candidates: &[&str]) -> Option<Vec<u8>> {
 }
 
 fn main() -> eframe::Result<()> {
+    crash::install_panic_hook();
     match crate::core::tun_mode::worker_options_from_env() {
         Ok(Some(options)) => return run_tun_worker(options),
         Ok(None) => {}
         Err(error) => {
-            eprintln!("netrust: {error}");
+            crash::record_fatal("worker options", &error);
             std::process::exit(2);
         }
     }
@@ -152,14 +154,18 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "netrust",
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
             Ok(Box::new(ui::NetrustApp::new(cc, instance)))
         }),
-    )
+    );
+    if let Err(error) = &result {
+        crash::record_fatal("eframe run_native", error);
+    }
+    result
 }
 
 fn run_tun_worker(options: crate::core::tun_mode::WorkerOptions) -> eframe::Result<()> {
@@ -172,14 +178,14 @@ fn run_tun_worker(options: crate::core::tun_mode::WorkerOptions) -> eframe::Resu
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("netrust: cannot start the TUN worker runtime: {error}");
+            crash::record_fatal("TUN worker runtime", &error);
             std::process::exit(1);
         }
     };
     match runtime.block_on(crate::core::tun_mode::run_worker(options)) {
         Ok(()) => Ok(()),
         Err(error) => {
-            eprintln!("netrust: TUN worker failed: {error}");
+            crash::record_fatal("TUN worker", &error);
             std::process::exit(1);
         }
     }

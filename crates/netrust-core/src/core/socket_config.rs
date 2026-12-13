@@ -13,9 +13,9 @@ use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 
 /// Idle time before the kernel starts probing a silent TCP peer.
-const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(75);
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(45);
 /// Interval between keepalive probes once probing starts.
-const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Apply low-latency and liveness options to one connected TCP stream.
 ///
@@ -39,4 +39,15 @@ pub(crate) fn configure_tcp(stream: &TcpStream) -> io::Result<()> {
 /// drop a client because the host kernel cannot configure a keepalive timer.
 pub(crate) fn configure_tcp_best_effort(stream: &TcpStream) {
     let _ = configure_tcp(stream);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keepalive_policy_matches_the_long_session_contract() {
+        assert_eq!(TCP_KEEPALIVE_INTERVAL, Duration::from_secs(30));
+        assert_eq!(TCP_KEEPALIVE_IDLE, Duration::from_secs(45));
+    }
 }

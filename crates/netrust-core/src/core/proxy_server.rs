@@ -59,7 +59,10 @@ const UDP_QUEUE_CAPACITY: usize = 8;
 /// 16 KiB covers DNS, QUIC and WebRTC payloads while keeping the worst case
 /// per association (64 targets x 8 queued datagrams) at 8 MiB.
 const UDP_MAX_DATAGRAM: usize = 16 * 1024;
-const UDP_SESSION_IDLE: Duration = Duration::from_secs(60);
+/// Idle lifetime of one UDP association. Matches a 45-60 s NAT mapping so an
+/// abandoned QUIC/WebRTC flow releases its upstream socket instead of keeping
+/// a relay task and file descriptor for the whole multi-hour session.
+const UDP_SESSION_IDLE: Duration = Duration::from_secs(45);
 const UDP_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
 /// QUIC/HTTP3 runs over UDP port 443.
 const QUIC_PORT: u16 = 443;

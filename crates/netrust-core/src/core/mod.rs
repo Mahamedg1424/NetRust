@@ -12,6 +12,7 @@ pub mod hotspot;
 pub mod instance;
 pub mod lan;
 pub mod outbound_iface;
+pub mod power;
 pub mod proxy_server;
 pub mod secondary_proxy;
 pub mod socket_config;

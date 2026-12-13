@@ -2239,6 +2239,10 @@ pub struct AppState {
     routing_revision: u64,
     /// Cached pre-parsed routing plan shared with the queued connection.
     routing_plan: Option<(u64, Arc<CompiledRoutingPolicy>)>,
+    /// False after an explicit user/update stop; the session watchdog must not
+    /// resurrect a tunnel the user just dismissed. Set back to true by every
+    /// accepted connect request.
+    session_recovery_allowed: bool,
 }
 
 /// Case-insensitive ASCII substring test that never allocates.
@@ -2325,6 +2329,7 @@ impl AppState {
             traffic_history_at: None,
             routing_revision: 0,
             routing_plan: None,
+            session_recovery_allowed: true,
         };
         state.push_log(
             LogLevel::Info,
@@ -2838,6 +2843,7 @@ impl AppState {
         let profile = request.profile.clone();
         self.status = ConnectionStatus::Connecting;
         self.stop_resume = None;
+        self.session_recovery_allowed = true;
         self.connected_since = None;
         self.session_uploaded = 0;
         self.session_downloaded = 0;
@@ -3088,6 +3094,47 @@ impl AppState {
     }
 
     pub fn stop_connection(&mut self) {
+        // An explicit stop is final: the session watchdog must not interpret
+        // the resulting Disconnected event as a crash and reconnect.
+        self.session_recovery_allowed = false;
+        self.stop_connection_for_recovery();
+    }
+
+    /// Stop the live route without changing the user's connection intent.
+    ///
+    /// The session watchdog calls this before a reconnect so the engine tears
+    /// down the stale listener/TUN while the recovered request remains armed.
+    pub fn interrupt_connection_for_recovery(&mut self) {
+        self.stop_connection_for_recovery();
+    }
+
+    /// Whether an unexpected disconnect may be recovered automatically.
+    pub fn session_recovery_allowed(&self) -> bool {
+        self.session_recovery_allowed
+    }
+
+    /// Re-enter the normal connect path with a request captured earlier. The
+    /// profile must still exist; a deleted profile fails closed instead of
+    /// dialing a stale credential.
+    pub fn resume_connection(&mut self, request: ConnectionRequest) -> bool {
+        if !self
+            .profiles
+            .iter()
+            .any(|profile| profile.id == request.profile.id)
+        {
+            self.push_log(
+                LogLevel::Warn,
+                "WATCHDOG",
+                "The active profile was removed; automatic recovery stopped",
+            );
+            self.notify(ToastKind::Warning, "Active profile was removed");
+            return false;
+        }
+        self.begin_connection(request);
+        true
+    }
+
+    fn stop_connection_for_recovery(&mut self) {
         if matches!(
             self.status,
             ConnectionStatus::Disconnected | ConnectionStatus::Disconnecting

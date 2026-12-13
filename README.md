@@ -2,7 +2,7 @@
 
 **Cross-platform Rust proxy and VPN client: one protocol engine, a native egui desktop app for Windows and Linux, and a Kotlin / Jetpack Compose Android app.**
 
-![Version](https://img.shields.io/badge/version-v0.44.3-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-v0.44.4-2ea44f?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android-3b82f6?style=flat-square)
 ![Core](https://img.shields.io/badge/core-Rust-EA580C?style=flat-square)
 ![Android UI](https://img.shields.io/badge/Android%20UI-Kotlin%20%2F%20Jetpack%20Compose-7F52FF?style=flat-square)
@@ -17,6 +17,8 @@ The client can run in three modes:
 - **Local proxy:** a mixed SOCKS5 / HTTP listener on loopback for browsers, apps, or another device on the LAN.
 - **System TUN:** a full L3 tunnel created with `tun2proxy`, with policy-filtered DNS and route cleanup on shutdown.
 - **Android VPN:** a `VpnService` TUN where every engine-created socket is protected before it dials.
+
+Long sessions are supervised rather than assumed healthy. The desktop app keeps a capped, redacted `crash.log`, requests Windows `ES_SYSTEM_REQUIRED` while connected, probes the local listener every 15 seconds, and rebuilds a stalled or post-sleep route with bounded 2/5/15-second backoff. The Android service is sticky, holds reference-counted CPU/Wi-Fi locks while connected, and rebuilds after a physical network switch.
 
 ## Supported Protocols
 
@@ -64,6 +66,7 @@ The client can run in three modes:
 - **Clean Windows TUN teardown:** DNS and split routes are removed while the Wintun adapter is still open, and already-gone-interface `netsh` errors are benign debug lines instead of warnings.
 - **Single-instance guard**, optional system-proxy control, QR export, profile editor, and a live traffic chart.
 - **Automatic update banner:** a background manifest check starts one second after launch and every 12 hours; a newer release paints a global top bar with **Update Now** and **Dismiss**, plus an amber dot beside Info in the sidebar. Download progress, SHA-256 verification, replacement, and restart stay in the existing verified updater flow.
+- **Multi-hour session supervision:** a 15-second watchdog checks the engine thread, loopback listener, and wall-clock continuity after sleep; it rebuilds a stalled route with 2/5/15-second backoff while preserving the user's connect intent, and a capped redacted `crash.log` records panics and `run_native` failures. Windows holds `ES_SYSTEM_REQUIRED` only while Connected, and every engine TCP stream uses a 45 s idle / 30 s keepalive interval.
 - **Idle working-set trimming** while the window sits in the tray, deferred five seconds after hiding so a quick restore stays warm and then re-trimmed every 30 seconds.
 
 ### Android app (`android/`)
@@ -74,6 +77,7 @@ The client can run in three modes:
 - **Free Nodes screen** backed by the built-in V2Nodes source and per-country cache, a two-row control header, protocol chips, source badges, local ping, Connect Fastest, one-tap Save, and a ModalBottomSheet Server Details inspector. Refresh clears both the UI and engine caches; the Sources dialog manages enabled feeds and custom entries.
 - **Secondary Proxy Outbound card** on Routing with a profile selector, live Active/Standby state, copyable `127.0.0.1:10809` SOCKS5/HTTP endpoint, and a Start/Stop toggle wired to the same engine listener as desktop.
 - **Session uptime and synchronized notification:** Home and the Server Details sheet tick `HH:MM:SS` from a monotonic connected-since baseline, while the foreground notification publishes the same `StateFlow` speeds, server name, and session duration once per second. Disconnect/Cancel removes the shade entry first, closes the TUN descriptor, and bounds native teardown on `Dispatchers.IO`.
+- **Long-session survival:** the service is sticky across task removal, posts its foreground notification immediately, holds reference-counted partial CPU and high-performance Wi-Fi locks while connected, isolates background failures with `SupervisorJob`, and rebuilds the route when Android switches the default physical network.
 - **Automatic update banner:** a silent launch check paints a top banner above every tab with **Update Now** and **Later**; manual checks still open the detailed update dialog.
 - **Base64 subscription import**, routing editor, live logs, and in-app APK updates.
 
@@ -109,7 +113,7 @@ The workspace is Rust 2024, pinned to Rust 1.95 or newer, with three members. Ve
 | **Linux** | x86-64, X11 or Wayland desktop libraries. TUN mode uses a sudo worker unless the process already runs as root. | `netrust-<version>-desktop-linux-x86_64.zip` from GitHub Releases. |
 | **Android** | Android 8.0+ (API 26), arm64-v8a or x86_64. Android 11+ for the Shizuku hotspot bridge. | `netrust-<version>-android-arm64.apk` from GitHub Releases. |
 
-Current release: **NetRust 0.44.3**, Android `versionCode = 4403`, spec version **0.29**.
+Current release: **NetRust 0.44.4**, Android `versionCode = 4404`, spec version **0.29**.
 
 ## Installation and First Run
 
@@ -183,7 +187,7 @@ The binary is `target\release\netrust.exe`. Windows TUN resolves `wintun.dll` ne
 New-Item -ItemType Directory -Force staging | Out-Null
 Copy-Item target\release\netrust.exe staging\
 Copy-Item release_builds\wintun.dll staging\
-$version = "0.44.3"
+$version = "0.44.4"
 Compress-Archive -Path staging\* -DestinationPath "netrust-$version-desktop-windows-x86_64.zip" -Force
 ```
 
@@ -250,8 +254,8 @@ Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `AND
 
 | Component | Value |
 |---|---|
-| NetRust application and workspace | 0.44.3 |
-| Android `versionCode` / `versionName` | 4403 / `0.44.3` |
+| NetRust application and workspace | 0.44.4 |
+| Android `versionCode` / `versionName` | 4404 / `0.44.4` |
 | Spec version | 0.29 |
 | Rust edition / minimum toolchain | 2024 / 1.95 |
 | Android min / target SDK | 26 / 35 |
