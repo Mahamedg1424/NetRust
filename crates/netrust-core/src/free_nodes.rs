@@ -37,6 +37,11 @@ const V2NODES_NAME: &str = "V2Nodes";
 const V2NODES_DEADLINE: Duration = Duration::from_secs(10);
 const V2NODES_REQUEST_TIMEOUT: Duration = Duration::from_millis(4_500);
 const V2NODES_CATALOG_DEADLINE: Duration = Duration::from_secs(9);
+const V2NODES_MAX_SERVER_PAGES: u32 = 12;
+const V2NODES_MAX_SERVERS: usize = 300;
+const V2NODES_PAGE_BYTES: usize = 512 * 1024;
+const V2NODES_PAGE_WORKERS: usize = 12;
+const V2NODES_DETAIL_WORKERS: usize = 48;
 const CATALOG_FETCH_BUDGET: Duration = Duration::from_millis(9_500);
 const CATALOG_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_200);
 const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_millis(2_200);
@@ -1349,7 +1354,8 @@ pub fn fetch_free_nodes(
         return Ok(nodes);
     }
 
-    let (nodes, errors) = fetch_v2nodes_until(country.as_ref(), Instant::now() + V2NODES_DEADLINE);
+    let (nodes, errors) =
+        fetch_v2nodes_until(country.as_ref(), Instant::now() + V2NODES_DEADLINE, None);
     let mut nodes = retain_top_nodes(deduplicate(nodes), MAX_RETAINED_NODES);
     nodes.sort_by_key(|node| protocol_priority(node.protocol));
     if nodes.is_empty() {
@@ -1458,12 +1464,16 @@ pub fn fetch_free_node_catalog_selected_with_control(
     let country = requested
         .as_deref()
         .map(|code| (code.to_owned(), free_node_country_name(code)));
+    let v2nodes_abort = abort.as_ref().map(Arc::clone);
     let v2nodes_rx = if fetch_v2nodes {
         let (tx, rx) = std::sync::mpsc::channel();
         let country = country.clone();
         std::thread::spawn(move || {
-            let (nodes, errors) =
-                fetch_v2nodes_until(country.as_ref(), Instant::now() + V2NODES_CATALOG_DEADLINE);
+            let (nodes, errors) = fetch_v2nodes_until(
+                country.as_ref(),
+                Instant::now() + V2NODES_CATALOG_DEADLINE,
+                v2nodes_abort,
+            );
             let _ = tx.send((nodes, errors));
         });
         Some(rx)
@@ -1876,57 +1886,69 @@ fn cached_v2nodes(key: &str) -> Option<Vec<CompactFreeNode>> {
     Some(nodes)
 }
 
+fn v2nodes_aborted(abort: Option<&AtomicBool>) -> bool {
+    abort.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
 fn fetch_v2nodes_until(
     country: Option<&(String, String)>,
     deadline: Instant,
+    abort: Option<Arc<AtomicBool>>,
 ) -> (Vec<CompactFreeNode>, Vec<String>) {
     set_v2nodes_warning(None);
-    let mut errors = Vec::new();
-    let (key, _active_countries) = match v2nodes_home_until(deadline) {
-        Ok(home) => home,
-        Err(error) => {
-            errors.push(error);
-            set_v2nodes_warning(Some(format!(
-                "V2Nodes fetch returned 0 nodes: {}",
-                errors.join("; ")
-            )));
-            return (Vec::new(), errors);
-        }
-    };
-    let mut jobs = Vec::new();
-    if let Some((code, name)) = country {
-        jobs.push(FeedJob {
-            source_name: String::from(V2NODES_NAME),
-            url: v2nodes_feed_url(&code.to_ascii_lowercase(), &key),
-            forced: Some((code.clone(), name.clone())),
-        });
-    } else {
-        // Startup stays fast: the global feed contains the primary pool. The
-        // live country list is still discovered from the homepage and each
-        // selected country is fetched on demand.
-        jobs.push(FeedJob {
-            source_name: String::from(V2NODES_NAME),
-            url: v2nodes_feed_url("all", &key),
-            forced: None,
-        });
+    if v2nodes_aborted(abort.as_deref()) {
+        return (Vec::new(), Vec::new());
     }
-    let mut nodes = Vec::new();
-    collect_jobs_until(
-        jobs,
-        BROWSER_USER_AGENT,
-        V2NODES_REQUEST_TIMEOUT,
-        deadline,
-        &mut nodes,
-        &mut errors,
-    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let subscription_country = country.cloned();
+    std::thread::spawn(move || {
+        let result = fetch_v2nodes_subscription_until(subscription_country.as_ref(), deadline);
+        let _ = tx.send(result);
+    });
+    let (mut nodes, mut errors) = fetch_v2nodes_pages_until(country, deadline, abort.clone());
+    if v2nodes_aborted(abort.as_deref()) {
+        let mut nodes = retain_top_nodes(deduplicate(nodes), MAX_RETAINED_NODES);
+        let cache_key = country.map(|(code, _)| code.as_str()).unwrap_or("ALL");
+        cache_source_nodes(cache_key, &nodes);
+        return (nodes, errors);
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        errors.push(String::from(
+            "V2Nodes subscription worker did not finish in time",
+        ));
+    } else {
+        match rx.recv_timeout(remaining) {
+            Ok((subscription_nodes, subscription_errors)) => {
+                nodes.extend(subscription_nodes);
+                errors.extend(subscription_errors);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                errors.push(String::from(
+                    "V2Nodes subscription worker did not finish in time",
+                ));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                errors.push(String::from(
+                    "V2Nodes subscription worker stopped without a result",
+                ));
+            }
+        }
+    }
     if let Some((code, _)) = country {
         nodes.extend(cached_country_nodes(code));
     }
+    let mut nodes = retain_top_nodes(deduplicate(nodes), MAX_RETAINED_NODES);
     if nodes.is_empty() {
         let reason = if errors.is_empty() {
             String::from("no usable nodes")
         } else {
-            errors.join("; ")
+            errors
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ")
         };
         set_v2nodes_warning(Some(format!("V2Nodes fetch returned 0 nodes: {reason}")));
     }
@@ -1935,11 +1957,229 @@ fn fetch_v2nodes_until(
     (nodes, errors)
 }
 
+fn fetch_v2nodes_subscription_until(
+    country: Option<&(String, String)>,
+    deadline: Instant,
+) -> (Vec<CompactFreeNode>, Vec<String>) {
+    let mut errors = Vec::new();
+    let (key, _active_countries) = match v2nodes_home_until(deadline) {
+        Ok(home) => home,
+        Err(error) => {
+            errors.push(error);
+            return (Vec::new(), errors);
+        }
+    };
+    let job = if let Some((code, name)) = country {
+        FeedJob {
+            source_name: String::from(V2NODES_NAME),
+            url: v2nodes_feed_url(&code.to_ascii_lowercase(), &key),
+            forced: Some((code.clone(), name.clone())),
+        }
+    } else {
+        FeedJob {
+            source_name: String::from(V2NODES_NAME),
+            url: v2nodes_feed_url("all", &key),
+            forced: None,
+        }
+    };
+    let mut nodes = Vec::new();
+    collect_jobs_until(
+        vec![job],
+        BROWSER_USER_AGENT,
+        V2NODES_REQUEST_TIMEOUT,
+        deadline,
+        &mut nodes,
+        &mut errors,
+    );
+    (nodes, errors)
+}
+
+fn fetch_v2nodes_pages_until(
+    country: Option<&(String, String)>,
+    deadline: Instant,
+    abort: Option<Arc<AtomicBool>>,
+) -> (Vec<CompactFreeNode>, Vec<String>) {
+    let mut errors = Vec::new();
+    if v2nodes_aborted(abort.as_deref()) {
+        return (Vec::new(), errors);
+    }
+    let first_url = v2nodes_page_url(country, 1);
+    let first = fetch_v2nodes_html_until(&first_url, deadline)
+        .map_err(|error| format!("V2Nodes server list page 1: {error}"));
+    let first = match first {
+        Ok(html) => html,
+        Err(error) => return (Vec::new(), vec![error]),
+    };
+    let page_count = extract_v2nodes_page_count(&first);
+    let mut server_ids = extract_v2nodes_server_ids(&first);
+    if page_count > 1 {
+        let urls: Vec<String> = (2..=page_count)
+            .map(|page| v2nodes_page_url(country, page))
+            .collect();
+        for (url, result) in fetch_text_pages_until(urls, deadline, abort.clone()) {
+            match result {
+                Ok(html) => server_ids.extend(extract_v2nodes_server_ids(&html)),
+                Err(error) => errors.push(format!("V2Nodes server list {url}: {error}")),
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    server_ids.retain(|id| seen.insert(id.clone()));
+    server_ids.truncate(V2NODES_MAX_SERVERS);
+    if server_ids.is_empty() {
+        errors.push(String::from("V2Nodes server list had no server links"));
+        return (Vec::new(), errors);
+    }
+    let jobs: Vec<FeedJob> = server_ids
+        .into_iter()
+        .map(|id| FeedJob {
+            source_name: String::from(V2NODES_NAME),
+            url: v2nodes_server_url(&id),
+            forced: None,
+        })
+        .collect();
+    let mut nodes = Vec::new();
+    collect_jobs_until_with(
+        jobs,
+        BROWSER_USER_AGENT,
+        FeedFetchOptions {
+            connect_timeout: V2NODES_REQUEST_TIMEOUT,
+            request_timeout: V2NODES_REQUEST_TIMEOUT,
+            workers: V2NODES_DETAIL_WORKERS,
+            max_bytes: V2NODES_PAGE_BYTES,
+            max_nodes: usize::MAX,
+            truncate: false,
+            abort: abort.clone(),
+        },
+        deadline,
+        &mut nodes,
+        &mut errors,
+        None,
+    );
+    (nodes, errors)
+}
+
+fn fetch_v2nodes_html_until(url: &str, deadline: Instant) -> Result<String, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(String::from("the V2Nodes deadline expired"));
+    }
+    http::get_text_with_timeout(
+        url,
+        BROWSER_USER_AGENT,
+        "text/html,application/xhtml+xml",
+        Some(BROWSER_LANGUAGE),
+        V2NODES_PAGE_BYTES,
+        remaining.min(V2NODES_REQUEST_TIMEOUT),
+    )
+}
+
+fn fetch_text_pages_until(
+    urls: Vec<String>,
+    deadline: Instant,
+    abort: Option<Arc<AtomicBool>>,
+) -> Vec<(String, Result<String, String>)> {
+    let count = urls.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let queue = Arc::new(Mutex::new(urls.into_iter()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let workers = V2NODES_PAGE_WORKERS.min(count).max(1);
+    for _ in 0..workers {
+        let queue = Arc::clone(&queue);
+        let tx = tx.clone();
+        let abort = abort.clone();
+        std::thread::spawn(move || {
+            loop {
+                if v2nodes_aborted(abort.as_deref()) {
+                    break;
+                }
+                let url = {
+                    let mut queue = queue.lock().unwrap_or_else(|error| error.into_inner());
+                    queue.next()
+                };
+                let Some(url) = url else {
+                    break;
+                };
+                let result = fetch_v2nodes_html_until(&url, deadline);
+                let _ = tx.send((url, result));
+            }
+        });
+    }
+    drop(tx);
+    let mut pages = Vec::with_capacity(count);
+    for _ in 0..count {
+        if v2nodes_aborted(abort.as_deref()) {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(page) => pages.push(page),
+            Err(_) => break,
+        }
+    }
+    pages
+}
+
+fn v2nodes_page_url(country: Option<&(String, String)>, page: u32) -> String {
+    if let Some((code, _)) = country {
+        format!(
+            "https://www.v2nodes.com/country/{}/?page={page}",
+            code.to_ascii_lowercase()
+        )
+    } else {
+        format!("{V2NODES_HOME}?page={page}")
+    }
+}
+
+fn v2nodes_server_url(id: &str) -> String {
+    format!("https://www.v2nodes.com/servers/{id}/")
+}
+
+fn extract_v2nodes_page_count(html: &str) -> u32 {
+    let mut highest = 1u32;
+    let mut offset = 0usize;
+    while let Some(found) = html[offset..].find("?page=") {
+        let start = offset + found + "?page=".len();
+        let digits: String = html[start..]
+            .chars()
+            .take_while(|character| character.is_ascii_digit())
+            .collect();
+        if let Ok(page) = digits.parse::<u32>() {
+            highest = highest.max(page);
+        }
+        offset = start;
+    }
+    highest.clamp(1, V2NODES_MAX_SERVER_PAGES)
+}
+
+fn extract_v2nodes_server_ids(html: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut offset = 0usize;
+    while let Some(found) = html[offset..].find("/servers/") {
+        let start = offset + found + "/servers/".len();
+        let tail = &html[start..];
+        let id: String = tail
+            .chars()
+            .take_while(|character| character.is_ascii_digit())
+            .collect();
+        if !id.is_empty() && tail[id.len()..].starts_with('/') {
+            ids.push(id);
+        }
+        offset = start;
+    }
+    ids
+}
+
 fn v2nodes_feed_url(slug: &str, key: &str) -> String {
     format!("{V2NODES_FEED_BASE}/{slug}/?key={key}")
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct FeedFetchOptions {
     connect_timeout: Duration,
     request_timeout: Duration,
@@ -1947,6 +2187,7 @@ struct FeedFetchOptions {
     max_bytes: usize,
     max_nodes: usize,
     truncate: bool,
+    abort: Option<Arc<AtomicBool>>,
 }
 
 fn collect_jobs_until(
@@ -1967,6 +2208,7 @@ fn collect_jobs_until(
             max_bytes: MAX_FEED_BYTES,
             max_nodes: usize::MAX,
             truncate: false,
+            abort: None,
         },
         deadline,
         collected,
@@ -2004,8 +2246,16 @@ fn collect_jobs_until_with(
         let queue = Arc::clone(&queue);
         let tx = tx.clone();
         let user_agent = user_agent.to_owned();
+        let options = options.clone();
         std::thread::spawn(move || {
             loop {
+                if options
+                    .abort
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Relaxed))
+                {
+                    break;
+                }
                 let job = {
                     let mut queue = queue.lock().unwrap_or_else(|error| error.into_inner());
                     queue.next()
@@ -2050,6 +2300,13 @@ fn collect_jobs_until_with(
     drop(tx);
 
     for _ in 0..count {
+        if options
+            .abort
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            break;
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
@@ -3288,6 +3545,32 @@ mod tests {
         let html = r#"<a href="https://www.v2nodes.com/subscriptions/country/fr/?key=AbC123xyz789">FR</a>"#;
         assert_eq!(extract_v2nodes_key(html).as_deref(), Some("AbC123xyz789"));
         assert!(extract_v2nodes_key("<html>no key here</html>").is_none());
+    }
+
+    #[test]
+    fn discovers_v2nodes_server_pages_and_links() {
+        let html = r#"
+            <div class="servers" data-id="16251721"><a href="/servers/16251721/">Node</a></div>
+            <div class="servers" data-id="918477"><a href="/servers/918477/">Node</a></div>
+            <ul><li><a href="?page=2">2</a></li><li><a href="?page=17">Last</a></li></ul>
+        "#;
+        let ids = extract_v2nodes_server_ids(html);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0], "16251721");
+        assert_eq!(ids[1], "918477");
+        assert_eq!(extract_v2nodes_page_count(html), V2NODES_MAX_SERVER_PAGES);
+        assert_eq!(v2nodes_page_url(None, 2), "https://www.v2nodes.com/?page=2");
+        assert_eq!(
+            v2nodes_page_url(
+                Some(&(String::from("US"), String::from("United States"))),
+                2
+            ),
+            "https://www.v2nodes.com/country/us/?page=2"
+        );
+        assert_eq!(
+            v2nodes_server_url("16251721"),
+            "https://www.v2nodes.com/servers/16251721/"
+        );
     }
 
     #[test]
