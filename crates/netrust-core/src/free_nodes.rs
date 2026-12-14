@@ -6,6 +6,7 @@
 //! Android and older hosts. Fetches and pings are blocking and belong on a
 //! worker thread; the desktop page and the Android host call them that way.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::net::IpAddr;
@@ -1738,8 +1739,16 @@ async fn fetch_catalog_feed(
         &mut nodes,
         CATALOG_MAX_NODES_PER_SOURCE,
     );
+    // A 200 with an unchanged ETag but an unparseable or empty body (a CDN
+    // maintenance page, a truncated transfer, or a feed that briefly emitted
+    // only comments) must not silently drop every node this URL contributed to
+    // the last catalog. Reuse the cached rows for that URL instead, so one bad
+    // response cannot evict a whole feed until the next full refresh.
     let result = if nodes.is_empty() {
-        Err(String::from("returned no usable nodes"))
+        match cached_nodes {
+            Some(cached) if !cached.is_empty() => Ok(cached),
+            _ => Err(String::from("returned no usable nodes")),
+        }
     } else {
         Ok(nodes)
     };
@@ -2831,23 +2840,98 @@ fn inline_config_uris(line: &str) -> Vec<String> {
     uris
 }
 
-fn decode_html_entities(text: &str) -> String {
-    if !text.contains('&') {
-        return text.to_owned();
+/// Decode the HTML character references a subscription feed can wrap a share
+/// link in.
+///
+/// Decoding runs in one left-to-right pass: rewriting `&amp;` first and then
+/// the rest (as a chain of `replace` calls does) would turn `&amp;lt;` into
+/// `&lt;` and then into `<`, corrupting a literal `&lt;` in a remark. Both
+/// named and numeric (`&#38;`, `&#x26;`) forms are handled, and an entity that
+/// is not a known reference or whose code point is a control character is left
+/// exactly as it arrived.
+fn decode_html_entities(text: &str) -> Cow<'_, str> {
+    let Some(first) = text.find('&') else {
+        return Cow::Borrowed(text);
+    };
+    let mut decoded = String::with_capacity(text.len());
+    decoded.push_str(&text[..first]);
+    let mut rest = &text[first..];
+    while let Some(ampersand) = rest.find('&') {
+        decoded.push_str(&rest[..ampersand]);
+        rest = &rest[ampersand..];
+        let Some(semicolon) = rest.find(';') else {
+            break;
+        };
+        // A URL query separator is `&name=value`, not an entity: only a short
+        // `&…;` run without whitespace can be a character reference.
+        let character = {
+            let entity = &rest[1..semicolon];
+            if entity.is_empty()
+                || entity.chars().count() > 10
+                || entity.contains(|character: char| character.is_whitespace() || character == '&')
+            {
+                None
+            } else {
+                decode_entity(entity)
+            }
+        };
+        match character {
+            Some(character) => {
+                decoded.push(character);
+                rest = &rest[semicolon + 1..];
+            }
+            None => {
+                decoded.push('&');
+                rest = &rest[1..];
+            }
+        }
     }
-    let mut decoded = text.to_owned();
-    for (entity, character) in [
-        ("&amp;", "&"),
-        ("&#38;", "&"),
-        ("&#x26;", "&"),
-        ("&quot;", "\""),
-        ("&#39;", "'"),
-        ("&lt;", "<"),
-        ("&gt;", ">"),
-    ] {
-        decoded = decoded.replace(entity, character);
+    decoded.push_str(rest);
+    Cow::Owned(decoded)
+}
+
+/// Resolve one character reference body (the text between `&` and `;`).
+fn decode_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" | "AMP" => Some('&'),
+        "lt" | "LT" => Some('<'),
+        "gt" | "GT" => Some('>'),
+        "quot" | "QUOT" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some(' '),
+        _ => decode_numeric_entity(entity),
     }
-    decoded
+}
+
+/// Numeric reference body: hex (`#x26`) first, then decimal (`#38`).
+fn decode_numeric_entity(entity: &str) -> Option<char> {
+    if let Some(digits) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+    {
+        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        return printable_entity(u32::from_str_radix(digits, 16).ok()?);
+    }
+    numeric_entity(entity)
+}
+
+/// Numeric reference body (`&#38;`) or nothing when it is not decimal digits.
+fn numeric_entity(entity: &str) -> Option<char> {
+    let digits = entity.strip_prefix('#')?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    printable_entity(digits.parse::<u32>().ok()?)
+}
+
+/// Reject the control range so a feed cannot inject an invisible separator.
+fn printable_entity(code: u32) -> Option<char> {
+    if code < 0x20 || code == 0x7F {
+        return None;
+    }
+    char::from_u32(code)
 }
 
 fn decode_payload(payload: &str) -> String {

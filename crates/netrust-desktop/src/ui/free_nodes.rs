@@ -877,6 +877,10 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
         this.stop_ping();
     }
 
+    // Rebuild the memoized view once for the whole frame. `filtered_indices()`
+    // below clones it because the row loop mutates `this` through its action
+    // handlers, which cannot coexist with a borrow of `this.filter_cache`.
+    this.ensure_filter_cache();
     let visible = this.filtered_indices();
     ui.add_space(8.0);
     if (this.loading || this.cache_loading) && this.nodes.is_empty() {
@@ -912,6 +916,10 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
             .show_rows(ui, NODE_ROW_HEIGHT, visible.len(), |ui, range| {
                 for offset in range {
                     let index = visible[offset];
+                    // One clone per *visible* row, only while it is being
+                    // painted: an action handler needs `&mut this` (to open the
+                    // details modal or mark the row saved), which cannot
+                    // coexist with a borrow of `this.nodes`.
                     let node = this.nodes[index].clone();
                     let saved = this.saved_node_ids.contains(&*node.id);
                     let speed = this.downloads.get(&*node.id).copied();

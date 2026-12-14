@@ -8,7 +8,7 @@ on:
       version:
         description: Version without the leading v
         required: true
-        default: '0.44.4'
+        default: '0.44.5'
 
 permissions:
   contents: write

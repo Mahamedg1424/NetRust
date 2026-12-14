@@ -43,6 +43,11 @@ pub const DNS_CACHE_REFRESH_AHEAD: u32 = 30;
 pub const DNS_CACHE_STALE_GRACE: u32 = 30;
 /// Delay before a failed refresh may be retried.
 pub const DNS_CACHE_REFRESH_RETRY: Duration = Duration::from_secs(2);
+/// How long a single-flight refresh may hold its slot before another caller is
+/// allowed to retry. Without this, a refresh task dropped by a cancelled or
+/// aborted relay would leave `refreshing` set forever and the entry would serve
+/// only its one-second stale answers until the stale window expired.
+pub const DNS_CACHE_REFRESH_SLOT_TIMEOUT: Duration = Duration::from_secs(8);
 /// Largest response kept in the cache. Combined with the entry cap this bounds
 /// the cache at roughly 8 MiB even if a resolver returns EDNS-sized packets;
 /// larger answers are relayed but not cached.
@@ -82,6 +87,9 @@ struct Entry {
     last_used: u64,
     refreshing: bool,
     refresh_retry_at: Instant,
+    /// When the in-flight refresh claimed the single-flight slot. Used to
+    /// release a slot abandoned by a dropped refresh task.
+    refresh_started_at: Instant,
 }
 
 struct State {
@@ -196,8 +204,21 @@ impl DnsCache {
                 state.entries.remove(&key);
                 return None;
             }
+            // An abandoned refresh slot is released so the entry can be
+            // revalidated instead of serving one-second answers forever.
+            if entry.refreshing
+                && now.saturating_duration_since(entry.refresh_started_at)
+                    >= DNS_CACHE_REFRESH_SLOT_TIMEOUT
+            {
+                entry.refreshing = false;
+                entry.refresh_retry_at = now;
+            }
             let stale = now >= entry.expires_at;
-            if stale && !rewrite_answer_ttls(&mut entry.response, 1) {
+            // The stale reply is rewritten on a copy, never in place: writing
+            // one-second TTLs into the stored packet permanently degraded every
+            // later fresh hit for this name and forced needless re-queries.
+            let mut response = entry.response.clone();
+            if stale && !rewrite_answer_ttls(&mut response, 1) {
                 state.entries.remove(&key);
                 return None;
             }
@@ -205,8 +226,9 @@ impl DnsCache {
                 now >= entry.refresh_at && !entry.refreshing && now >= entry.refresh_retry_at;
             if refresh_needed {
                 entry.refreshing = true;
+                entry.refresh_started_at = now;
             }
-            (stale, refresh_needed, entry.response.clone())
+            (stale, refresh_needed, response)
         };
         state.tick = state.tick.wrapping_add(1);
         let tick = state.tick;
@@ -311,6 +333,7 @@ impl DnsCache {
                 last_used: tick,
                 refreshing: false,
                 refresh_retry_at: now,
+                refresh_started_at: now,
             },
         );
     }

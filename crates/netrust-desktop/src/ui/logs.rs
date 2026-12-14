@@ -41,6 +41,10 @@ pub struct LogViewCache {
     indices: Vec<usize>,
     starts: Vec<f32>,
     heights: Vec<f32>,
+    /// Wrapped message lines for each entry in `indices`, aligned with
+    /// `heights`. Computed once per rebuild so a frame only paints the rows
+    /// inside the viewport instead of re-wrapping every visible message.
+    wrapped: Vec<Vec<String>>,
     total_height: f32,
     prefix_columns: usize,
     chars_per_line: usize,
@@ -92,17 +96,21 @@ impl LogViewCache {
 
         self.starts.clear();
         self.heights.clear();
-        self.starts.reserve(self.indices.len());
-        self.heights.reserve(self.indices.len());
+        self.wrapped.clear();
+        let rows = self.indices.len();
+        self.starts.reserve(rows);
+        self.heights.reserve(rows);
+        self.wrapped.reserve(rows);
         let mut y = 0.0_f32;
         for index in &self.indices {
             let Some(entry) = state.logs.get(*index) else {
                 continue;
             };
-            let height =
-                wrapped_lines(&entry.message, self.chars_per_line) as f32 * LINE_HEIGHT + ROW_PAD;
+            let lines = wrap_message(&entry.message, self.chars_per_line);
+            let height = lines.len() as f32 * LINE_HEIGHT + ROW_PAD;
             self.starts.push(y);
             self.heights.push(height);
+            self.wrapped.push(lines);
             y += height;
         }
         self.total_height = y;
@@ -301,13 +309,17 @@ pub fn show(ui: &mut Ui, state: &mut AppState, cache: &mut LogViewCache) {
                             row += 1;
                             continue;
                         };
+                        let Some(lines) = cache.wrapped.get(row) else {
+                            row += 1;
+                            continue;
+                        };
                         paint_entry(
                             painter,
                             pos2(area.left(), area.top() + y),
                             entry,
+                            lines,
                             char_width,
                             cache.prefix_columns,
-                            cache.chars_per_line,
                         );
                         y += cache.heights[row];
                         row += 1;
@@ -316,21 +328,24 @@ pub fn show(ui: &mut Ui, state: &mut AppState, cache: &mut LogViewCache) {
         });
 }
 
+/// Row count one message occupies. Production paths take the cached wrap from
+/// [`LogViewCache::sync`]; this wrapper keeps the row arithmetic next to the
+/// painter's own wrapper so the two can never drift.
+#[cfg(test)]
 fn wrapped_lines(message: &str, chars_per_line: usize) -> usize {
-    // Delegate to the painter's wrapper so virtual row heights can never
-    // drift from the lines actually drawn.
     wrap_message(message, chars_per_line).len()
 }
 
 /// Paint one row: faint time, colored level, cyan target, and the wrapped
-/// message. Monospace metrics make the column arithmetic exact.
+/// message. Monospace metrics make the column arithmetic exact. `lines` is the
+/// row's cached wrap, so a frame never re-wraps a message it already measured.
 fn paint_entry(
     painter: &egui::Painter,
     origin: egui::Pos2,
     entry: &LogEntry,
+    lines: &[String],
     char_width: f32,
     prefix_columns: usize,
-    chars_per_line: usize,
 ) {
     let font = FontId::monospace(LOG_FONT);
     let baseline = origin + vec2(0.0, ROW_PAD * 0.5);
@@ -359,10 +374,7 @@ fn paint_entry(
     );
 
     let message_x = origin.x + prefix_columns as f32 * char_width + PREFIX_GAP;
-    for (index, chunk) in wrap_message(&entry.message, chars_per_line)
-        .into_iter()
-        .enumerate()
-    {
+    for (index, chunk) in lines.iter().enumerate() {
         painter.text(
             pos2(message_x, baseline.y + index as f32 * LINE_HEIGHT),
             Align2::LEFT_TOP,
