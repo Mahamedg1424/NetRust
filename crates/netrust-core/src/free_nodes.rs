@@ -1916,7 +1916,7 @@ fn fetch_v2nodes_until(
     });
     let (mut nodes, mut errors) = fetch_v2nodes_pages_until(country, deadline, abort.clone());
     if v2nodes_aborted(abort.as_deref()) {
-        let mut nodes = retain_top_nodes(deduplicate(nodes), MAX_RETAINED_NODES);
+        let nodes = retain_top_nodes(deduplicate(nodes), MAX_RETAINED_NODES);
         let cache_key = country.map(|(code, _)| code.as_str()).unwrap_or("ALL");
         cache_source_nodes(cache_key, &nodes);
         return (nodes, errors);
@@ -1947,7 +1947,7 @@ fn fetch_v2nodes_until(
     if let Some((code, _)) = country {
         nodes.extend(cached_country_nodes(code));
     }
-    let mut nodes = retain_top_nodes(deduplicate(nodes), MAX_RETAINED_NODES);
+    let nodes = retain_top_nodes(deduplicate(nodes), MAX_RETAINED_NODES);
     if nodes.is_empty() {
         let reason = if errors.is_empty() {
             String::from("no usable nodes")
@@ -2832,7 +2832,7 @@ fn inline_config_uris(line: &str) -> Vec<String> {
                 })
                 .unwrap_or(tail.len());
             if end > scheme.len() {
-                uris.push(decode_html_entities(&tail[..end]));
+                uris.push(decode_html_entities(&tail[..end]).into_owned());
             }
             offset = start + scheme.len();
         }
