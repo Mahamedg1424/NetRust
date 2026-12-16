@@ -438,8 +438,8 @@ thread, the TUN watcher task, and a dedicated two-worker Tokio runtime for tun2p
 is idempotent and publishes its request before taking any lock: the pump is signalled, the TUN
 bridge is cancelled and its task aborted, and teardown is capped well under one second so the
 `tun` descriptor is closed (and the Android VPN key disappears) before a foreground service can
-finish stopping. A start that is still dialing observes the same request on every 80 ms event
-poll, closes its descriptor/listener, and returns `Cancelled` instead of publishing a session;
+finish stopping. A start that is still dialing observes the same request on each 10 ms startup
+event poll, closes its descriptor/listener, and returns `Cancelled` instead of publishing a session;
 `stop_vpn` never waits on that startup, so a hung connect cannot keep the Android service from
 removing its foreground notification. A start that fails before the session is published rolls
 back its listener, task, and descriptor, so a retry is safe. `start_vpn` returns `Unsupported` on
@@ -1626,9 +1626,16 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
   attempts are aborted, so a blocked or throttled CDN edge (for example `172.67.69.52`)
   fails over to a healthy A record (`104.21.x.x`) instead of holding the dial for the caller's
   20-25 s timeout. TUN sessions still filter IPv6 and bind/pin IPv4, and every connected
-  socket sets `TCP_NODELAY`.
-- Ordered routing rules are evaluated in the outbound forwarder for every new destination, after
-  the preflight probe, so a rule can never cut NetRust's own handshake to its server. Rules are
+  socket sets `TCP_NODELAY`. Proxy endpoint lookups use a bounded 2,048-entry in-memory cache
+  with a 30-second TTL for successful address sets, capped at 16 addresses per hostname. Cache
+  locks cover only map operations and never span DNS or socket awaits. Android's explicit
+  fallback resolver races A and AAAA queries against both configured public resolver addresses
+  and uses the first non-empty answer set; failed or empty answers do not block other candidates.
+  The resolver cache is cleared when a route starts, stops, switches profiles, or the engine
+  shuts down.
+- Ordered routing rules are evaluated in the outbound forwarder for every new destination. The
+  advisory startup probe uses the raw connector before ingress routing is applied, so a rule can
+  never cut NetRust's own handshake to its server. Rules are
   compiled once into an `Arc<CompiledRoutingPolicy>`: suffix, exact, keyword, and CIDR patterns
   are parsed up front, and every connection shares that immutable snapshot. The plan is rebuilt
   only when a saved rule, its enabled flag, the default action, or the loaded settings change;
@@ -1651,11 +1658,14 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
   priority over droppable logs and traffic samples when the queue is under pressure.
 - Start order: validate profile -> build connector -> bind `127.0.0.1:<local_socks_port>` or
   `0.0.0.0:<lan_port>` when LAN sharing is enabled
-  (default `10808`, with `SO_REUSEADDR` set before `bind`) -> run a real handshake probe to the profile's own `address:port` endpoint
-  -> spawn the ingress listener -> publish `Connected`. The probe reuses the configured endpoint so no unrelated third-party host
-  is contacted; a failed or timed-out probe is logged as a warning with the listener still
-  starting, because the probe is advisory and real failures surface on the first proxied
-  connection.
+  (default `10808`, with `SO_REUSEADDR` set before `bind`) -> finish required TUN setup when
+  TUN mode is selected -> spawn the ingress listener -> publish `Connected`. Proxy mode skips
+  TUN creation and route setup entirely. `Connected` means the local listener is bound and
+  accepting, not that an upstream server has passed a health check. The core targets local
+  readiness below 200 ms on an available port; TUN setup is outside that budget. After publishing
+  `Connected`, a tracked background task performs a bounded handshake probe to the profile's own
+  `address:port` endpoint and logs its result. It contacts no unrelated third-party host, never
+  delays local readiness, and is aborted when the route stops or changes.
 - A failed or cancelled start drops the listener and connector, emits one sanitized `Failed`
   event, and leaves no task behind.
 - Stop aborts startup or the listener task and all per-connection relays. Never log credentials,
@@ -1990,9 +2000,11 @@ Each managed resource uses the same states: `Stopped`, `Starting`, `Running`, `S
 `Failed(reason)`. Transitions are serialized by the engine supervisor.
 
 Start order for a profile: validate profile -> build connector -> bind the loopback listener ->
-run a real outbound handshake probe -> spawn proxy ingress -> publish `Connected`. Stop order is
-the reverse. If any step fails, already-started resources are torn down and one sanitized `Failed`
-event reports the first actionable error.
+perform required TUN setup when selected -> spawn proxy ingress -> publish `Connected` -> run the
+tracked advisory handshake probe in the background. Proxy mode does not create a TUN interface
+or change device routes. Stop order is the reverse, including cancelling the probe. If a required
+step fails, already-started resources are torn down and one sanitized `Failed` event reports the
+first actionable error.
 
 ### 7.9 `bulk_tester.rs` - bulk link analysis and GeoIP
 
@@ -2505,9 +2517,9 @@ every build job. It builds:
   `x86_64` native libraries and the job verifies that each ABI has both
   `libnetrust_ffi.so` and `libc++_shared.so`. The release build type uses
   `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`,
-  and `ANDROID_KEY_PASSWORD` when present; otherwise it uses the committed,
-  network-free fallback key at `.github/release-fallback.keystore` so a tag
-  always yields an installable, upgrade-compatible APK.
+  and `ANDROID_KEY_PASSWORD`. The release workflow fails before building if any
+  signing secret is missing, decodes the keystore into the runner's temporary
+  directory, and never publishes an APK signed with the development fallback.
 
 The publish job computes SHA-256 for all three artifacts, writes `latest.json`
 with the exact schema above and `android_version_code` as
@@ -2525,8 +2537,8 @@ bilingual sections (`What's New / ما الجديد` and
 `gh release view`/`gh release delete-asset` step removes every asset left
 by an earlier run of the same tag before the release action uploads the four
 authoritative files. The release step uses `body_path: release_notes.md`.
-The fallback signing key is a CI convenience, not a store key; production
-tags should set all four signing secrets.
+The fallback signing key in `android/app/build.gradle.kts` is only for local
+development builds. Release tags require all four production signing secrets.
 
 ### 11.5 Dependency policy
 

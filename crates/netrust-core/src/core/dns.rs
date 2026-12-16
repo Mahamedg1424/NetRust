@@ -9,12 +9,17 @@
 //! The client intentionally supports only the records a dial needs (A/AAAA)
 //! and no recursive CNAME following: resolvers return the address records in
 //! the same response, and a name with no address record is not dialable.
+//! Successful host lookups are cached for one route in a bounded, short-lived
+//! cache so repeated endpoint dials avoid another resolver round trip.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
@@ -24,11 +29,109 @@ const DNS_PORT: u16 = 53;
 const DNS_TIMEOUT: Duration = Duration::from_secs(2);
 const SYSTEM_TIMEOUT: Duration = Duration::from_millis(750);
 const DNS_SERVERS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)];
-/// Overall budget for the explicit fallback, so a dead resolver pair cannot
-/// stall a dial for the full per-query timeout four times over.
+/// Hard deadline around the parallel explicit-resolver race.
 const DNS_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
+const DNS_LOOKUP_CACHE_CAPACITY: usize = 2048;
+const DNS_LOOKUP_CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_RESOLVED_ADDRESSES: usize = 16;
 
 static NEXT_ID: AtomicU16 = AtomicU16::new(1);
+static LOOKUP_CACHE: OnceLock<Mutex<AddressCache>> = OnceLock::new();
+
+struct CachedAddresses {
+    addresses: Vec<IpAddr>,
+    expires_at: tokio::time::Instant,
+    last_used: u64,
+}
+
+struct AddressCache {
+    entries: HashMap<String, CachedAddresses>,
+    tick: u64,
+}
+
+impl AddressCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn get(&mut self, host: &str, now: tokio::time::Instant) -> Option<Vec<IpAddr>> {
+        let key = normalize_host(host);
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.expires_at <= now)
+        {
+            self.entries.remove(&key);
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let entry = self.entries.get_mut(&key)?;
+        entry.last_used = self.tick;
+        Some(entry.addresses.clone())
+    }
+
+    fn insert(&mut self, host: &str, addresses: Vec<IpAddr>, now: tokio::time::Instant) {
+        if addresses.is_empty() {
+            return;
+        }
+        let key = normalize_host(host);
+        if !self.entries.contains_key(&key) && self.entries.len() >= DNS_LOOKUP_CACHE_CAPACITY {
+            self.entries.retain(|_, entry| entry.expires_at > now);
+            if self.entries.len() >= DNS_LOOKUP_CACHE_CAPACITY
+                && let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(host, _)| host.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let expires_at = now
+            .checked_add(DNS_LOOKUP_CACHE_TTL)
+            .unwrap_or_else(|| now + DNS_LOOKUP_CACHE_TTL);
+        self.entries.insert(
+            key,
+            CachedAddresses {
+                addresses,
+                expires_at,
+                last_used: self.tick,
+            },
+        );
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+    }
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn bound_addresses(mut addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut seen = std::collections::HashSet::new();
+    addresses.retain(|address| seen.insert(address.ip()));
+    addresses.truncate(MAX_RESOLVED_ADDRESSES);
+    addresses
+}
+
+fn address_cache() -> &'static Mutex<AddressCache> {
+    LOOKUP_CACHE.get_or_init(|| Mutex::new(AddressCache::new()))
+}
+
+/// Clear cached endpoint addresses at a route boundary.
+pub(crate) fn clear_resolution_cache() {
+    address_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
 
 /// Resolve a dial target to one or more socket addresses.
 ///
@@ -39,6 +142,17 @@ static NEXT_ID: AtomicU16 = AtomicU16::new(1);
 pub(crate) async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     if let Ok(address) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(address, port)]);
+    }
+
+    if let Some(addresses) = address_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(host, tokio::time::Instant::now())
+    {
+        return Ok(addresses
+            .into_iter()
+            .map(|address| SocketAddr::new(address, port))
+            .collect());
     }
 
     let mut addresses = Vec::new();
@@ -72,33 +186,50 @@ pub(crate) async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>
             format!("{host} resolved to no addresses"),
         ));
     }
+    let addresses = bound_addresses(addresses);
+    let cached = addresses.iter().map(SocketAddr::ip).collect();
+    address_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(host, cached, tokio::time::Instant::now());
     Ok(addresses)
 }
 
 /// Query the explicit public resolvers over protected UDP sockets.
 async fn explicit_lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
     let name = host.trim_end_matches('.');
-    let mut addresses = Vec::new();
-    let deadline = tokio::time::Instant::now() + DNS_TOTAL_TIMEOUT;
-    for server in DNS_SERVERS {
-        if tokio::time::Instant::now() >= deadline {
-            break;
+    let lookup = async {
+        let mut requests = FuturesUnordered::new();
+        for server in DNS_SERVERS {
+            for qtype in [1, 28] {
+                requests.push(query(server, name, qtype));
+            }
         }
-        let ipv4 = query(server, name, 1).await;
-        if let Ok(found) = ipv4 {
-            addresses.extend(found.into_iter().map(|ip| SocketAddr::new(ip, port)));
+
+        let mut last_error = None;
+        while let Some(result) = requests.next().await {
+            match result {
+                Ok(found) if !found.is_empty() => {
+                    let mut addresses: Vec<_> = found
+                        .into_iter()
+                        .map(|address| SocketAddr::new(address, port))
+                        .collect();
+                    addresses.sort_unstable();
+                    addresses.dedup();
+                    return Ok(addresses);
+                }
+                Ok(_) => {}
+                Err(error) => last_error = Some(error),
+            }
         }
-        let ipv6 = query(server, name, 28).await;
-        if let Ok(found) = ipv6 {
-            addresses.extend(found.into_iter().map(|ip| SocketAddr::new(ip, port)));
+        match last_error {
+            Some(error) => Err(error),
+            None => Ok(Vec::new()),
         }
-        if !addresses.is_empty() {
-            break;
-        }
-    }
-    addresses.sort_unstable();
-    addresses.dedup();
-    Ok(addresses)
+    };
+    timeout(DNS_TOTAL_TIMEOUT, lookup)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS resolver race timed out"))?
 }
 
 /// Send one DNS question and decode the address records in the response.
@@ -116,9 +247,8 @@ async fn query(server: Ipv4Addr, name: &str, qtype: u16) -> io::Result<Vec<IpAdd
         let mut response = [0u8; 2048];
         loop {
             let (length, source) = socket.recv_from(&mut response).await?;
-            // The transaction ID is small and predictable, so the resolver
-            // address is the only trust anchor left: ignore datagrams that do
-            // not come back from the server the question was sent to.
+            // Resolver source validation complements the randomized
+            // transaction ID: ignore datagrams from any other endpoint.
             if !is_expected_source(server, source) {
                 continue;
             }
@@ -132,9 +262,10 @@ async fn query(server: Ipv4Addr, name: &str, qtype: u16) -> io::Result<Vec<IpAdd
 
 /// Whether a datagram came back from the resolver the question was sent to.
 ///
-/// The transaction ID is a small counter, so the peer address is the remaining
-/// trust anchor for an unauthenticated UDP exchange. The socket is bound to
-/// IPv4, so an IPv6 source can only come from the TUN or a hostile local host.
+/// The transaction ID is randomized, and the peer address is checked as an
+/// additional trust anchor for this unauthenticated UDP exchange. The socket
+/// is bound to IPv4, so an IPv6 source can only come from the TUN or a hostile
+/// local host.
 fn is_expected_source(expected: Ipv4Addr, source: SocketAddr) -> bool {
     match source.ip() {
         IpAddr::V4(address) => address == expected && source.port() == DNS_PORT,
@@ -330,6 +461,50 @@ fn skip_name(packet: &[u8], offset: &mut usize) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_cache_is_case_insensitive_and_expires_entries() {
+        let mut cache = AddressCache::new();
+        let now = tokio::time::Instant::now();
+        let expected = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        cache.insert("Example.COM.", vec![expected], now);
+
+        assert_eq!(cache.get("example.com", now), Some(vec![expected]));
+        assert_eq!(cache.get("EXAMPLE.com", now + DNS_LOOKUP_CACHE_TTL), None);
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
+    fn address_cache_does_not_store_empty_answers_and_stays_bounded() {
+        let mut cache = AddressCache::new();
+        let now = tokio::time::Instant::now();
+        cache.insert("empty.example", Vec::new(), now);
+        assert!(cache.entries.is_empty());
+
+        let address = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        for index in 0..=DNS_LOOKUP_CACHE_CAPACITY {
+            cache.insert(&format!("{index}.example"), vec![address], now);
+        }
+        assert_eq!(cache.entries.len(), DNS_LOOKUP_CACHE_CAPACITY);
+    }
+
+    #[test]
+    fn resolver_answer_limit_bounds_happy_eyeballs_fanout() {
+        let addresses: Vec<_> = (0..MAX_RESOLVED_ADDRESSES + 10)
+            .map(|last| {
+                SocketAddr::from((
+                    Ipv4Addr::new(
+                        192,
+                        0,
+                        2,
+                        u8::try_from(last + 1).expect("test address octet"),
+                    ),
+                    443,
+                ))
+            })
+            .collect();
+        assert_eq!(bound_addresses(addresses).len(), MAX_RESOLVED_ADDRESSES);
+    }
 
     #[test]
     fn query_encodes_the_dns_header_and_question() {

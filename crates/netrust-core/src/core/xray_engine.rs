@@ -823,6 +823,7 @@ impl EngineHandle {
         // route/TUN teardown so a stopped or switching profile never reuses
         // another tunnel's records.
         self.dns_cache.clear();
+        dns::clear_resolution_cache();
         // The watch flag wakes the engine even when the bounded command
         // queue is full, so exit cannot be delayed by queued connects.
         self.signal_stop();
@@ -859,6 +860,9 @@ impl Drop for EngineHandle {
 
 struct PreparedRoute {
     connector: Arc<dyn OutboundConnector>,
+    probe_connector: Arc<dyn OutboundConnector>,
+    probe_target: Option<Target>,
+    probe_endpoint: String,
     relay: proxy_server::RelayPolicy,
     dns_cache: Arc<DnsCache>,
     traffic: Arc<TrafficCounters>,
@@ -889,6 +893,7 @@ struct ReadyRoute {
 struct ActiveRoute {
     shutdown: tokio::sync::watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
+    probe_task: Option<tokio::task::JoinHandle<()>>,
     tun: Option<tun_mode::TunSession>,
     dns_cache: Arc<DnsCache>,
 }
@@ -902,6 +907,7 @@ impl ActiveRoute {
         let _ = self.shutdown.send(true);
         outbound_iface::clear_pin();
         let tun = self.tun.take();
+        let probe = self.probe_task.take();
         // TUN route removal shells out per route. Run it concurrently with the
         // relay drain instead of serializing two independent teardowns.
         let stop_tun = async move {
@@ -915,9 +921,16 @@ impl ActiveRoute {
                 let _ = timeout(PROXY_ABORT_GRACE, &mut self.task).await;
             }
         };
-        tokio::join!(stop_proxy, stop_tun);
+        let stop_probe = async move {
+            if let Some(probe) = probe {
+                probe.abort();
+                let _ = timeout(PROXY_ABORT_GRACE, probe).await;
+            }
+        };
+        tokio::join!(stop_proxy, stop_tun, stop_probe);
         // Session boundary: the TUN is gone, so are its DNS answers.
         self.dns_cache.clear();
+        dns::clear_resolution_cache();
     }
 }
 
@@ -925,8 +938,13 @@ impl Drop for ActiveRoute {
     fn drop(&mut self) {
         let _ = self.shutdown.send(true);
         self.task.abort();
+        if let Some(probe) = self.probe_task.take() {
+            probe.abort();
+        }
         self.tun.take();
         outbound_iface::clear_pin();
+        self.dns_cache.clear();
+        dns::clear_resolution_cache();
     }
 }
 
@@ -1922,12 +1940,14 @@ async fn run_engine(
                         traffic,
                     }) => {
                         probes.cancel_all().await;
+                        dns::clear_resolution_cache();
                         if let Some(active) = active.take() {
                             active.stop().await;
                             log(&events, LogLevel::Info, "CORE", "Stopped the previous route.");
                         }
                         tun_failure = None;
                         stop_startup(startup.take()).await;
+                        dns::clear_resolution_cache();
                         reconnect = None;
                         startup_is_reconnect = false;
                         watchdog = None;
@@ -1974,6 +1994,7 @@ async fn run_engine(
                             }
                         };
                         tokio::join!(cancel_probes, stop_startup_task, stop_active);
+                        dns::clear_resolution_cache();
                         tun_failure = None;
                         log(&events, LogLevel::Info, "CORE", "Route stopped.");
                     }
@@ -2096,6 +2117,9 @@ async fn run_engine(
                     Ok(prepared) => {
                         let PreparedRoute {
                             connector,
+                            probe_connector,
+                            probe_target,
+                            probe_endpoint,
                             relay,
                             dns_cache,
                             traffic,
@@ -2122,6 +2146,7 @@ async fn run_engine(
                         active = Some(ActiveRoute {
                             shutdown,
                             task,
+                            probe_task: None,
                             tun,
                             dns_cache,
                         });
@@ -2138,6 +2163,14 @@ async fn run_engine(
                                 Some(UpstreamWatchdog::new(Instant::now(), tx, rx, failures));
                         }
                         let _ = events.send(EngineEvent::Connected { local_port });
+                        if let Some(route) = active.as_mut() {
+                            route.probe_task = Some(spawn_preflight_probe(
+                                probe_connector,
+                                probe_target,
+                                probe_endpoint,
+                                events.clone(),
+                            ));
+                        }
                         if was_reconnect {
                             log(
                                 &events,
@@ -2215,6 +2248,7 @@ async fn run_engine(
     if let Some(active) = active.take() {
         active.stop().await;
     }
+    dns::clear_resolution_cache();
 }
 
 async fn stop_startup(startup: Option<(u64, tokio::task::JoinHandle<()>)>) {
@@ -2246,6 +2280,62 @@ async fn wait_for_tun_failure(
 
 fn enabled_label(enabled: bool) -> &'static str {
     if enabled { "on" } else { "off" }
+}
+
+/// Probe the configured upstream after local readiness has already been
+/// published. ActiveRoute owns this task and aborts it on stop or replacement.
+fn spawn_preflight_probe(
+    connector: Arc<dyn OutboundConnector>,
+    target: Result<Target, String>,
+    endpoint: String,
+    events: EventSender,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        log(
+            &events,
+            LogLevel::Info,
+            "CORE",
+            format!("Running outbound handshake probe through {endpoint}."),
+        );
+        match target {
+            Ok(target) => match timeout(PREFLIGHT_TIMEOUT, connector.connect(&target)).await {
+                Ok(Ok(stream)) => {
+                    drop(stream);
+                    log(
+                        &events,
+                        LogLevel::Success,
+                        "CORE",
+                        format!("{} handshake succeeded.", connector.describe()),
+                    );
+                }
+                Ok(Err(error)) => log(
+                    &events,
+                    LogLevel::Warn,
+                    "CORE",
+                    format!(
+                        "{} handshake probe to {endpoint} failed: {error}. The listener remains available; the first proxied connection may fail.",
+                        connector.describe()
+                    ),
+                ),
+                Err(_) => log(
+                    &events,
+                    LogLevel::Warn,
+                    "CORE",
+                    format!(
+                        "{} handshake probe to {endpoint} timed out after {}s. The listener remains available; the first proxied connection may fail.",
+                        connector.describe(),
+                        PREFLIGHT_TIMEOUT.as_secs()
+                    ),
+                ),
+            },
+            Err(error) => log(
+                &events,
+                LogLevel::Warn,
+                "CORE",
+                format!("Outbound handshake probe skipped for {endpoint}: {error}"),
+            ),
+        }
+    })
 }
 
 /// Map the connection's network snapshot onto the TUN runtime options.
@@ -2446,6 +2536,9 @@ async fn prepare_route(
         }
     }
     let connector = build_connector_with(&profile, outbound_bind, Arc::clone(&traffic), ssh_log)?;
+    let probe_connector = Arc::clone(&connector);
+    let probe_target = Target::new(profile.address.clone(), profile.port);
+    let probe_endpoint = profile.endpoint();
     if profile.security == Security::Tls && profile.allow_insecure {
         log(
             events,
@@ -2545,59 +2638,9 @@ async fn prepare_route(
         );
     }
 
-    // Probe the profile's own endpoint, never a third-party host: a sample
-    // domain can be blocked by the local network, which used to abort an
-    // otherwise healthy start. The probe is advisory, so a failure is logged
-    // and the listener still starts.
-    let probe_endpoint = profile.endpoint();
-    log(
-        events,
-        LogLevel::Info,
-        "CORE",
-        format!("Running outbound handshake probe through {probe_endpoint}."),
-    );
-    match Target::new(profile.address.clone(), profile.port) {
-        Ok(target) => match timeout(PREFLIGHT_TIMEOUT, connector.connect(&target)).await {
-            Ok(Ok(stream)) => {
-                drop(stream);
-                log(
-                    events,
-                    LogLevel::Success,
-                    "CORE",
-                    format!("{} handshake succeeded.", connector.describe()),
-                );
-            }
-            Ok(Err(error)) => log(
-                events,
-                LogLevel::Warn,
-                "CORE",
-                format!(
-                    "{} handshake probe to {probe_endpoint} failed: {error}. Starting the listener anyway; the first proxied connection may fail.",
-                    connector.describe()
-                ),
-            ),
-            Err(_) => log(
-                events,
-                LogLevel::Warn,
-                "CORE",
-                format!(
-                    "{} handshake probe to {probe_endpoint} timed out after {}s. Starting the listener anyway; the first proxied connection may fail.",
-                    connector.describe(),
-                    PREFLIGHT_TIMEOUT.as_secs()
-                ),
-            ),
-        },
-        Err(error) => log(
-            events,
-            LogLevel::Warn,
-            "CORE",
-            format!("Outbound handshake probe skipped for {probe_endpoint}: {error}"),
-        ),
-    }
-
-    // Rules wrap the connector only after the preflight probe: the probe tests
-    // the tunnel itself, and a Block rule must never cut NetRust's own
-    // handshake to its server.
+    // The advisory probe retains the raw connector, and a Block rule must
+    // never cut NetRust's own handshake to its server. Apply routing only to
+    // destinations received by the local ingress listener.
     //
     // TUN mode layers DNS interception at the virtual address, TLS/HTTP name
     // sniffing so domain rules match raw IP destinations, and QUIC blocking
@@ -2679,6 +2722,9 @@ async fn prepare_route(
     }
     Ok(PreparedRoute {
         connector,
+        probe_connector,
+        probe_target,
+        probe_endpoint,
         relay,
         dns_cache,
         traffic,
@@ -6502,6 +6548,121 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn proxy_listener_reports_connected_before_a_slow_upstream_probe() {
+        let upstream = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("upstream listener");
+        let upstream_address = upstream.local_addr().expect("upstream address");
+        let (accepted, mut accepted_rx) = tokio::sync::mpsc::channel(2);
+        let (closed, mut closed_rx) = tokio::sync::mpsc::channel(2);
+        let upstream_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = upstream.accept().await.expect("probe accept");
+                let _ = accepted.send(()).await;
+                let mut buffer = [0u8; 512];
+                while matches!(socket.read(&mut buffer).await, Ok(length) if length > 0) {}
+                let _ = closed.send(()).await;
+            }
+        });
+
+        let mut engine = EngineHandle::spawn();
+        let profile = Profile::new(
+            1,
+            Protocol::Http,
+            "slow upstream",
+            upstream_address.ip().to_string(),
+            upstream_address.port(),
+        );
+        assert!(engine.connect(
+            profile.clone(),
+            ConnectionMode::Proxy,
+            NetworkOptions {
+                local_port: 0,
+                ..NetworkOptions::default()
+            },
+            Arc::new(CompiledRoutingPolicy::compile(&RoutingPolicy::default())),
+            None,
+        ));
+
+        let connected = tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                match engine.try_event() {
+                    Some(EngineEvent::Connected { local_port }) => break local_port,
+                    Some(EngineEvent::Failed(message)) => panic!("startup failed: {message}"),
+                    _ => tokio::time::sleep(Duration::from_millis(1)).await,
+                }
+            }
+        })
+        .await
+        .expect("proxy readiness must not wait for the upstream handshake");
+        assert_ne!(connected, 0, "the local proxy must have a bound port");
+        tokio::time::timeout(Duration::from_secs(1), accepted_rx.recv())
+            .await
+            .expect("background probe should start after Connected")
+            .expect("the upstream should accept the background probe");
+
+        assert!(engine.disconnect());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if matches!(engine.try_event(), Some(EngineEvent::Disconnected)) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("disconnect should cancel the in-flight probe");
+        tokio::time::timeout(Duration::from_secs(1), closed_rx.recv())
+            .await
+            .expect("probe socket should close during disconnect")
+            .expect("the upstream should observe the closed probe socket");
+
+        assert!(engine.connect(
+            profile,
+            ConnectionMode::Proxy,
+            NetworkOptions {
+                local_port: connected,
+                ..NetworkOptions::default()
+            },
+            Arc::new(CompiledRoutingPolicy::compile(&RoutingPolicy::default())),
+            None,
+        ));
+        let reconnected = tokio::time::timeout(Duration::from_millis(200), async {
+            loop {
+                match engine.try_event() {
+                    Some(EngineEvent::Connected { local_port }) => break local_port,
+                    Some(EngineEvent::Failed(message)) => panic!("reconnect failed: {message}"),
+                    _ => tokio::time::sleep(Duration::from_millis(1)).await,
+                }
+            }
+        })
+        .await
+        .expect("a replacement listener should bind without waiting for stale sockets");
+        assert_eq!(reconnected, connected, "the local port should be reusable");
+        tokio::time::timeout(Duration::from_secs(1), accepted_rx.recv())
+            .await
+            .expect("replacement probe should start")
+            .expect("the upstream should accept the replacement probe");
+        assert!(engine.disconnect());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if matches!(engine.try_event(), Some(EngineEvent::Disconnected)) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("replacement disconnect should complete");
+        tokio::time::timeout(Duration::from_secs(1), closed_rx.recv())
+            .await
+            .expect("replacement probe socket should close")
+            .expect("the upstream should observe the replacement socket close");
+        engine.shutdown();
+        upstream_task.abort();
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn active_route_stop_flushes_the_dns_cache() {
         let cache = Arc::new(DnsCache::new(8));
@@ -6520,6 +6681,7 @@ mod tests {
         let route = ActiveRoute {
             shutdown,
             task,
+            probe_task: None,
             tun: None,
             dns_cache: Arc::clone(&cache),
         };

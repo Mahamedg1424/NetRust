@@ -45,6 +45,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 const PING_TIMEOUT: Duration = Duration::from_secs(30);
 /// Cadence at which the event pump drains the engine channel.
 const EVENT_POLL: Duration = Duration::from_millis(80);
+/// Startup wait cadence so Connected and failure events reach the Android host
+/// promptly without making the long-lived stats pump wake more often.
+const CONNECT_EVENT_POLL: Duration = Duration::from_millis(10);
 /// Upper bound for tearing the TUN bridge down during `stop_vpn`.
 ///
 /// Android removes the VpnService and its status-bar key as soon as the host
@@ -1425,7 +1428,7 @@ fn await_connected(
                 ),
             });
         }
-        std::thread::sleep(EVENT_POLL);
+        std::thread::sleep(CONNECT_EVENT_POLL);
     }
 }
 
