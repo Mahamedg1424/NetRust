@@ -89,6 +89,20 @@ impl SessionWatchdog {
         self.last_wall = Some(SystemTime::now());
     }
 
+    /// Give a native route rebuild a fresh health-check window.
+    ///
+    /// The engine supervisor tears down the old listener before emitting this
+    /// event and can take a moment to bring up its replacement. Keep the user's
+    /// session intent armed; if the rebuild does not report Connected within
+    /// the normal check interval, the desktop watchdog takes over recovery.
+    pub fn on_route_rebuilding(&mut self) {
+        if !self.armed || self.recovering {
+            return;
+        }
+        self.last_check = Some(Instant::now());
+        self.last_wall = Some(SystemTime::now());
+    }
+
     /// An explicit stop ends recovery. The user's choice wins over liveness.
     pub fn cancel(&mut self) {
         self.epoch = SESSION_EPOCH.fetch_add(1, Ordering::SeqCst);

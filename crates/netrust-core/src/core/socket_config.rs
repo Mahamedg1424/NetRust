@@ -15,7 +15,7 @@ use tokio::net::TcpStream;
 /// Idle time before the kernel starts probing a silent TCP peer.
 const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(45);
 /// Interval between keepalive probes once probing starts.
-const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Apply low-latency and liveness options to one connected TCP stream.
 ///
@@ -47,7 +47,7 @@ mod tests {
 
     #[test]
     fn keepalive_policy_matches_the_long_session_contract() {
-        assert_eq!(TCP_KEEPALIVE_INTERVAL, Duration::from_secs(30));
+        assert_eq!(TCP_KEEPALIVE_INTERVAL, Duration::from_secs(15));
         assert_eq!(TCP_KEEPALIVE_IDLE, Duration::from_secs(45));
     }
 }

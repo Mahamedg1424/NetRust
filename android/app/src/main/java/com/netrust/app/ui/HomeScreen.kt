@@ -499,6 +499,7 @@ private fun statusColor(snapshot: VpnSnapshot): Color = when {
 
 private fun statusTitle(snapshot: VpnSnapshot): String = when {
     snapshot.connected -> "Protected"
+    snapshot.reconnecting -> "Reconnecting…"
     snapshot.state == "disconnecting" -> "Disconnecting…"
     snapshot.busy -> "Connecting…"
     snapshot.failed -> "Connection error"
@@ -507,6 +508,7 @@ private fun statusTitle(snapshot: VpnSnapshot): String = when {
 
 private fun statusHint(snapshot: VpnSnapshot): String = when {
     snapshot.connected -> "Traffic is routed through the tunnel."
+    snapshot.reconnecting -> "Rebuilding the upstream session; the VPN interface stays up."
     snapshot.state == "disconnecting" -> "Releasing the tunnel and restoring the network."
     snapshot.busy -> "Dialing the server and attaching the TUN device."
     snapshot.failed -> "Open the notification or retry from here."

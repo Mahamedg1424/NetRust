@@ -2414,10 +2414,14 @@ fn bridge_args(options: &TunOptions, mtu: u16) -> Result<Args, String> {
     let proxy_url = format!("socks5://127.0.0.1:{}", options.socks_port);
     let proxy = ProxyParameters::try_from(proxy_url.as_str())
         .map_err(|error| format!("invalid local SOCKS5 endpoint {proxy_url}: {error}"))?;
-    // Keep UDP flows alive across normal QUIC/WebRTC idle gaps. tun2proxy
-    // issues SOCKS5 UDP ASSOCIATE for every intercepted UDP flow.
+    // Bound dead TCP and UDP flows instead of retaining them for the
+    // tun2proxy defaults (600 s TCP / 10 s UDP): 180 s for idle TCP and 60 s
+    // for UDP keep normal QUIC/WebRTC gaps alive without leaking stale flow
+    // state or memory after an upstream reset. tun2proxy issues SOCKS5 UDP
+    // ASSOCIATE for every intercepted UDP flow.
     let mut args = Args {
-        udp_timeout: 120,
+        tcp_timeout: 180,
+        udp_timeout: 60,
         ..Args::default()
     };
     // Advertise an MSS that leaves room for the IP/TCP headers on the inner

@@ -21,7 +21,7 @@ use netrust_core::core::hotspot::HotspotTunRuntime;
 use netrust_core::core::socket_protect::SocketProtector;
 use netrust_core::core::tun_mode::{LogSink, TUN_MTU, TunOptions};
 use netrust_core::core::xray_engine::{
-    EngineEvent, EngineHandle, TrafficCounters, probe_profile_latency_with_log,
+    EngineControl, EngineEvent, EngineHandle, TrafficCounters, probe_profile_latency_with_log,
 };
 use netrust_core::install_socket_protector;
 use netrust_core::models::{
@@ -416,6 +416,9 @@ struct SessionSignals {
     /// Cloned from the engine before its event pump takes ownership. Sending
     /// here wakes `run_engine` without waiting for the 80 ms pump poll.
     engine_stop: watch::Sender<bool>,
+    /// Cloneable command handle so Android can ask the supervisor to rebuild
+    /// the upstream route immediately after a physical-network handoff.
+    engine_control: Option<EngineControl>,
     tun_stop: watch::Sender<bool>,
 }
 
@@ -536,6 +539,22 @@ impl NetRustEngine {
     /// port.
     pub fn active_listener_port(&self) -> u16 {
         u16::try_from(self.active_port.load(Ordering::Acquire)).unwrap_or_default()
+    }
+
+    /// Tell the Rust supervisor that Android's physical network changed.
+    ///
+    /// The supervisor tears down only the upstream route and rebuilds new
+    /// protected sockets on the active network; the VpnService TUN descriptor
+    /// stays attached to the same local listener port. Returns `false` when no
+    /// committed engine route can accept the notification.
+    pub fn notify_network_changed(&self) -> bool {
+        let control = self
+            .stop_signals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+            .and_then(|signals| signals.engine_control.clone());
+        control.is_some_and(|control| control.notify_network_changed())
     }
 
     /// Attach the Shizuku test-network TUN descriptor to a second tun2proxy
@@ -1195,6 +1214,7 @@ impl NetRustEngine {
                 Err(error) => return Err(error),
             };
         let engine_stop = engine.stop_watch();
+        let engine_control = engine.control();
         if self.stop_requested.load(Ordering::Acquire) {
             engine.shutdown();
             return Err(cancelled_startup());
@@ -1274,6 +1294,7 @@ impl NetRustEngine {
             signals: SessionSignals {
                 pump_stop,
                 engine_stop,
+                engine_control,
                 tun_stop,
             },
             pump: Some(pump),
@@ -1375,6 +1396,7 @@ fn await_connected(
     stop_requested: &AtomicBool,
 ) -> Result<(EngineHandle, u16), FfiError> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
+    let mut state = String::from("connecting");
     loop {
         if stop_requested.load(Ordering::Acquire) {
             // The host already told the user the tunnel is going away; hand
@@ -1391,7 +1413,7 @@ fn await_connected(
                     engine.shutdown();
                     return Err(FfiError::Engine { message });
                 }
-                event => forward_event(host, event, "connecting", &engine),
+                event => forward_event(host, event, &mut state, &engine),
             }
         }
         if Instant::now() >= deadline {
@@ -1415,9 +1437,10 @@ fn pump_events(
     stop: Arc<AtomicBool>,
     done: std::sync::mpsc::Sender<()>,
 ) {
+    let mut state = String::from("connected");
     while !stop.load(Ordering::Acquire) {
         while let Some(event) = engine.try_event() {
-            forward_event(&host, event, "connected", &engine);
+            forward_event(&host, event, &mut state, &engine);
         }
         std::thread::sleep(EVENT_POLL);
     }
@@ -1433,13 +1456,26 @@ fn pump_events(
 fn forward_event(
     host: &Arc<dyn AndroidVpnHost>,
     event: EngineEvent,
-    state: &str,
+    state: &mut String,
     engine: &EngineHandle,
 ) {
     match event {
-        EngineEvent::Connecting => host.on_stats(0, 0, String::from("connecting")),
-        EngineEvent::Connected { .. } => host.on_stats(0, 0, String::from("connected")),
-        EngineEvent::Disconnected => host.on_stats(0, 0, String::from("disconnected")),
+        EngineEvent::Connecting => {
+            *state = String::from("connecting");
+            host.on_stats(0, 0, state.clone());
+        }
+        EngineEvent::Reconnecting => {
+            *state = String::from("reconnecting");
+            host.on_stats(0, 0, state.clone());
+        }
+        EngineEvent::Connected { .. } => {
+            *state = String::from("connected");
+            host.on_stats(0, 0, state.clone());
+        }
+        EngineEvent::Disconnected => {
+            *state = String::from("disconnected");
+            host.on_stats(0, 0, state.clone());
+        }
         EngineEvent::Log {
             level,
             target,
@@ -1451,11 +1487,12 @@ fn forward_event(
         ),
         EngineEvent::Traffic { .. } => {
             let (uploaded, downloaded) = engine.traffic_snapshot();
-            host.on_stats(uploaded, downloaded, state.to_owned());
+            host.on_stats(uploaded, downloaded, state.clone());
         }
         EngineEvent::Failed(message) => {
+            *state = String::from("error");
             host.on_log(String::from("error"), String::from("CORE"), message);
-            host.on_stats(0, 0, String::from("error"));
+            host.on_stats(0, 0, state.clone());
         }
         EngineEvent::SudoAuthFailed => host.on_log(
             String::from("error"),

@@ -131,6 +131,51 @@ fn masked_eq(expected: &[u8], supplied: &[u8]) -> bool {
     difference == 0
 }
 
+/// Transient listener read errors that must not tear down the mixed proxy.
+fn is_recoverable_accept_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// Errors that mean the outbound transport to the proxy server failed, not
+/// merely that the requested destination is unavailable or blocked.
+fn is_upstream_transport_error(error: &ConnectError) -> bool {
+    matches!(
+        error.stage,
+        "protocol handshake"
+            | "udp handshake"
+            | "udp send"
+            | "udp receive"
+            | "ssh handshake"
+            | "ssh channel"
+            | "socks5 connect"
+            | "socks5 greeting"
+            | "socks5 auth"
+            | "socks5 request"
+            | "socks5 handshake"
+            | "socks5 udp request"
+            | "socks5 udp socket"
+            | "socks5 udp protect"
+            | "socks5 udp interface"
+            | "socks5 udp send"
+            | "socks5 udp receive"
+            | "http connect"
+    )
+}
+
+fn note_connect_failure(traffic: &TrafficCounters, error: &ConnectError) {
+    if is_upstream_transport_error(error) {
+        traffic.note_upstream_failure();
+    }
+}
+
 /// Run the mixed listener until the engine stops it.
 pub(crate) async fn serve(
     listener: TcpListener,
@@ -206,13 +251,26 @@ pub(crate) async fn serve(
                         });
                     }
                     Err(error) => {
-                        log(
-                            &events,
-                            LogLevel::Error,
-                            "PROXY",
-                            format!("Accept failed: {error}"),
-                        );
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        if is_recoverable_accept_error(&error) {
+                            // A transient listener read error (a signal, a
+                            // reset during accept, or a non-blocking race) must
+                            // never stop the mixed listener: log and continue
+                            // accepting until shutdown.
+                            log(
+                                &events,
+                                LogLevel::Debug,
+                                "PROXY",
+                                format!("Recoverable accept error: {error}"),
+                            );
+                        } else {
+                            log(
+                                &events,
+                                LogLevel::Error,
+                                "PROXY",
+                                format!("Accept failed: {error}"),
+                            );
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
                     }
                 }
             }
@@ -462,6 +520,7 @@ async fn handle_socks5(
     let remote = match timeout(CONNECT_WAIT, connector.connect(&target)).await {
         Ok(Ok(remote)) => remote,
         Ok(Err(error)) => {
+            note_connect_failure(traffic, &error);
             if !replied {
                 socks_reply(stream, socks_status(&error)).await;
             }
@@ -478,6 +537,7 @@ async fn handle_socks5(
             return Ok(());
         }
         Err(_) => {
+            traffic.note_upstream_failure();
             if !replied {
                 socks_reply(stream, 0x04).await;
             }
@@ -769,12 +829,15 @@ async fn run_udp_session(
     traffic: Arc<TrafficCounters>,
 ) -> UdpSessionEnd {
     let outcome: Result<(), String> = async {
-        let upstream: Arc<dyn OutboundUdp> = Arc::from(
-            connector
-                .connect_udp(&target)
-                .await
-                .map_err(|error| error.to_string())?,
-        );
+        let upstream: Arc<dyn OutboundUdp> = match connector.connect_udp(&target).await {
+            Ok(upstream) => Arc::from(upstream),
+            Err(error) => {
+                if is_upstream_transport_error(&error) {
+                    traffic.note_upstream_failure();
+                }
+                return Err(error.to_string());
+            }
+        };
         log(
             &events,
             LogLevel::Debug,
@@ -799,9 +862,7 @@ async fn run_udp_session(
                     .send(&payload)
                     .await
                     .map_err(|error| error.to_string())?;
-                traffic
-                    .up
-                    .fetch_add(payload.len() as u64, Ordering::Relaxed);
+                traffic.note_tx(payload.len() as u64);
             }
             Ok::<(), String>(())
         };
@@ -826,7 +887,7 @@ async fn run_udp_session(
                         "local UDP relay accepted only part of the datagram",
                     ));
                 }
-                traffic.down.fetch_add(length as u64, Ordering::Relaxed);
+                traffic.note_rx(length as u64);
             }
             Ok::<(), String>(())
         };
@@ -1047,6 +1108,7 @@ async fn handle_http(
     let remote = match timeout(CONNECT_WAIT, connector.connect(&target)).await {
         Ok(Ok(remote)) => remote,
         Ok(Err(error)) => {
+            note_connect_failure(traffic, &error);
             write_http_status(stream, 502, "Bad Gateway", false).await?;
             log(
                 events,
@@ -1061,6 +1123,7 @@ async fn handle_http(
             return Ok(());
         }
         Err(_) => {
+            traffic.note_upstream_failure();
             write_http_status(stream, 504, "Gateway Timeout", false).await?;
             log(
                 events,
@@ -1428,6 +1491,7 @@ async fn handle_http_forward(
     let remote = match timeout(CONNECT_WAIT, connector.connect(&request.target)).await {
         Ok(Ok(remote)) => remote,
         Ok(Err(error)) => {
+            note_connect_failure(traffic, &error);
             write_http_status(stream, 502, "Bad Gateway", false).await?;
             log(
                 events,
@@ -1442,6 +1506,7 @@ async fn handle_http_forward(
             return Ok(());
         }
         Err(_) => {
+            traffic.note_upstream_failure();
             write_http_status(stream, 504, "Gateway Timeout", false).await?;
             log(
                 events,
@@ -1721,13 +1786,14 @@ async fn bridge(
     let counters = Arc::new(TrafficCounters {
         up: AtomicU64::new(initial_up),
         down: AtomicU64::new(initial_down),
+        ..TrafficCounters::default()
     });
     if count_shared {
         if initial_up > 0 {
-            traffic.up.fetch_add(initial_up, Ordering::Relaxed);
+            traffic.note_tx(initial_up);
         }
         if initial_down > 0 {
-            traffic.down.fetch_add(initial_down, Ordering::Relaxed);
+            traffic.note_rx(initial_down);
         }
     }
     let mut counted = CountingIo {
@@ -1912,9 +1978,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for CountingIo<S> {
         let result = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
         if let std::task::Poll::Ready(Ok(())) = &result {
             let read = buf.filled().len().saturating_sub(before) as u64;
-            self.counters.down.fetch_add(read, Ordering::Relaxed);
+            self.counters.note_rx(read);
             if self.count_shared {
-                self.traffic.down.fetch_add(read, Ordering::Relaxed);
+                self.traffic.note_rx(read);
             }
         }
         result
@@ -1930,9 +1996,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingIo<S> {
         let result = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
         if let std::task::Poll::Ready(Ok(written)) = &result {
             let written = *written as u64;
-            self.counters.up.fetch_add(written, Ordering::Relaxed);
+            self.counters.note_tx(written);
             if self.count_shared {
-                self.traffic.up.fetch_add(written, Ordering::Relaxed);
+                self.traffic.note_tx(written);
             }
         }
         result
@@ -2716,6 +2782,124 @@ mod tests {
         assert!(traffic.up.load(Ordering::Relaxed) >= 8);
         assert!(traffic.down.load(Ordering::Relaxed) >= 8);
         echo_task.abort();
+    }
+
+    struct FlakyConnector {
+        echo: SocketAddr,
+        attempts: AtomicU64,
+    }
+
+    #[async_trait::async_trait]
+    impl OutboundConnector for FlakyConnector {
+        async fn connect(&self, _target: &Target) -> Result<BoxedStream, ConnectError> {
+            // The very first flow dies with a transport error; later flows
+            // must still be served by the same listener.
+            if self.attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err(ConnectError::new(
+                    "protocol handshake",
+                    "simulated upstream reset",
+                ));
+            }
+            let stream = TcpStream::connect(self.echo)
+                .await
+                .map_err(|error| ConnectError::new("echo connect", error.to_string()))?;
+            Ok(Box::new(stream))
+        }
+
+        fn describe(&self) -> String {
+            String::from("flaky test connector")
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proxy_keeps_forwarding_after_an_upstream_flow_reset() {
+        let (echo_addr, echo_task) = echo_server().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("proxy bind");
+        let proxy_addr = listener.local_addr().expect("proxy addr");
+        let (events, _events_rx) = tokio::sync::mpsc::channel(16);
+        let events = EventSender::new(events);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let traffic = Arc::new(TrafficCounters::default());
+        let proxy = tokio::spawn(serve(
+            listener,
+            Arc::new(FlakyConnector {
+                echo: echo_addr,
+                attempts: AtomicU64::new(0),
+            }),
+            events,
+            shutdown_rx,
+            Arc::clone(&traffic),
+            RelayPolicy::default(),
+        ));
+
+        let mut first = TcpStream::connect(proxy_addr).await.expect("first connect");
+        first.write_all(&[5, 1, 0]).await.expect("first greeting");
+        let mut method = [0u8; 2];
+        first.read_exact(&mut method).await.expect("first method");
+        let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+        request.extend_from_slice(&80u16.to_be_bytes());
+        first.write_all(&request).await.expect("first request");
+        let mut reply = [0u8; 10];
+        timeout(Duration::from_secs(2), first.read_exact(&mut reply))
+            .await
+            .expect("first reply timeout")
+            .expect("first reply");
+        assert_ne!(reply[1], 0, "the simulated reset must fail the first flow");
+
+        // The server loop must still accept and relay the next flow.
+        let mut second = TcpStream::connect(proxy_addr)
+            .await
+            .expect("second connect");
+        second.write_all(&[5, 1, 0]).await.expect("second greeting");
+        second.read_exact(&mut method).await.expect("second method");
+        second.write_all(&request).await.expect("second request");
+        timeout(Duration::from_secs(2), second.read_exact(&mut reply))
+            .await
+            .expect("second reply timeout")
+            .expect("second reply");
+        assert_eq!(reply[1], 0, "the second flow must connect");
+        second
+            .write_all(b"still-alive")
+            .await
+            .expect("second write");
+        let mut echoed = [0u8; 11];
+        timeout(Duration::from_secs(2), second.read_exact(&mut echoed))
+            .await
+            .expect("echo timeout")
+            .expect("echo");
+        assert_eq!(&echoed, b"still-alive");
+
+        assert!(
+            traffic.upstream_failure_count() > 0,
+            "the transport reset must notify the liveness watchdog"
+        );
+
+        let _ = shutdown_tx.send(true);
+        timeout(Duration::from_secs(2), proxy)
+            .await
+            .expect("proxy stop timeout")
+            .expect("proxy task");
+        echo_task.abort();
+    }
+
+    #[test]
+    fn accept_errors_are_classified_as_recoverable_or_fatal() {
+        for kind in [
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::TimedOut,
+        ] {
+            assert!(is_recoverable_accept_error(&std::io::Error::new(
+                kind,
+                "transient"
+            )));
+        }
+        assert!(!is_recoverable_accept_error(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "fatal"
+        )));
     }
 
     struct EchoUdpConnector;

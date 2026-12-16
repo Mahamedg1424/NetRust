@@ -7,7 +7,6 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -411,7 +410,7 @@ impl AsyncRead for SshStream {
         let result = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
         if let std::task::Poll::Ready(Ok(())) = &result {
             let read = buf.filled().len().saturating_sub(before) as u64;
-            self.counters.down.fetch_add(read, Ordering::Relaxed);
+            self.counters.note_rx(read);
         }
         result
     }
@@ -425,9 +424,7 @@ impl AsyncWrite for SshStream {
     ) -> std::task::Poll<std::io::Result<usize>> {
         let result = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
         if let std::task::Poll::Ready(Ok(written)) = &result {
-            self.counters
-                .up
-                .fetch_add(*written as u64, Ordering::Relaxed);
+            self.counters.note_tx(*written as u64);
         }
         result
     }

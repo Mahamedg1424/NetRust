@@ -8,7 +8,7 @@ on:
       version:
         description: Version without the leading v
         required: true
-        default: '0.44.5'
+        default: '0.44.6'
 
 permissions:
   contents: write
@@ -164,7 +164,7 @@ jobs:
       - name: Set up Rust and Android targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android,x86_64-linux-android
+          targets: armv7-linux-androideabi,aarch64-linux-android,x86_64-linux-android
 
       - name: Install cargo-ndk
         run: cargo install cargo-ndk
@@ -203,6 +203,23 @@ jobs:
           export ANDROID_HOME=/usr/local/lib/android/sdk
           chmod +x gradlew
           ./gradlew assembleRelease
+
+      - name: Verify both ARM ABIs are packaged
+        run: |
+          set -euo pipefail
+          apk="android/app/build/outputs/apk/release/app-release.apk"
+          unzip -l "$apk"
+          for abi in armeabi-v7a arm64-v8a x86_64; do
+            for soname in libnetrust_ffi.so libc++_shared.so; do
+              entry="lib/$abi/$soname"
+              size=$(unzip -l "$apk" | awk -v target="$entry" '$4 == target {print $1; exit}')
+              if ! [[ "${size:-}" =~ ^[0-9]+$ ]] || [ "$size" -le 0 ]; then
+                echo "missing or empty lib/$abi/$soname in $apk" >&2
+                exit 1
+              fi
+              echo "APK contains lib/$abi/$soname ($size bytes)"
+            done
+          done
 
       - name: Stage APK
         run: |

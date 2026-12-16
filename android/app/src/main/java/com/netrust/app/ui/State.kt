@@ -57,7 +57,8 @@ data class VpnSnapshot(
     val connectedSinceElapsedMs: Long? = null,
 ) {
     val connected: Boolean get() = state == "connected"
-    val busy: Boolean get() = state == "connecting" || state == "disconnecting"
+    val reconnecting: Boolean get() = state == "reconnecting"
+    val busy: Boolean get() = state == "connecting" || state == "disconnecting" || reconnecting
     val failed: Boolean get() = state == "error"
 
     /**
@@ -123,6 +124,9 @@ object NetRustState {
         if (state != "disconnecting") clearDisconnectWatchdog()
         _snapshot.update { previous ->
             val connected = state == "connected"
+            // An automatic upstream rebuild keeps the same session clock so
+            // uptime does not reset while the TUN stays attached.
+            val keepSession = connected || state == "reconnecting"
             VpnSnapshot(
                 state = state,
                 bytesUp = bytesUp.toLong(),
@@ -137,13 +141,15 @@ object NetRustState {
                 } else {
                     0L
                 },
-                connectedSinceEpochMs = if (connected) {
-                    previous.connectedSinceEpochMs ?: System.currentTimeMillis()
+                connectedSinceEpochMs = if (keepSession) {
+                    previous.connectedSinceEpochMs
+                        ?: if (connected) System.currentTimeMillis() else null
                 } else {
                     null
                 },
-                connectedSinceElapsedMs = if (connected) {
-                    previous.connectedSinceElapsedMs ?: SystemClock.elapsedRealtime()
+                connectedSinceElapsedMs = if (keepSession) {
+                    previous.connectedSinceElapsedMs
+                        ?: if (connected) SystemClock.elapsedRealtime() else null
                 } else {
                     null
                 },

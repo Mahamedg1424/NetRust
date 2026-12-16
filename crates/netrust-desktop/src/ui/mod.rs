@@ -578,6 +578,19 @@ impl NetrustApp {
                     self.state.notify(ToastKind::Success, "Tunnel connected");
                     self.connected_trim_at = Some(Instant::now() + CONNECT_TRIM_DELAY);
                 }
+                EngineEvent::Reconnecting => {
+                    // The engine supervisor detected a stalled upstream and is
+                    // rebuilding it without touching the user's connect intent.
+                    // Keep status/power active until the replacement Connected
+                    // event lands.
+                    crate::core::power::set_system_required(true);
+                    self.watchdog.on_route_rebuilding();
+                    self.state.push_log(
+                        LogLevel::Warn,
+                        "WATCHDOG",
+                        "Upstream connection stalled; rebuilding the tunnel transport",
+                    );
+                }
                 EngineEvent::Disconnected => {
                     crate::core::power::set_system_required(false);
                     if self.watchdog.is_recovering()

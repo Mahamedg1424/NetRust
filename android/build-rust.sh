@@ -23,9 +23,11 @@ cd "$ROOT"
 # NDK's shared C++ runtime. `--link-libcxx-shared` also copies the matching
 # `libc++_shared.so` into every ABI directory; without it `dlopen` fails with
 # "library libc++_shared.so not found" the first time JNA loads the bridge.
-cargo ndk --link-libcxx-shared -t arm64-v8a -t x86_64 -o "$JNI_DIR" build --release -p netrust-ffi
+cargo ndk --link-libcxx-shared \
+    -t armeabi-v7a -t arm64-v8a -t x86_64 \
+    -o "$JNI_DIR" build --release -p netrust-ffi
 
-for abi in arm64-v8a x86_64; do
+for abi in armeabi-v7a arm64-v8a x86_64; do
     if [[ ! -f "$JNI_DIR/$abi/libnetrust_ffi.so" ]]; then
         echo "error: cargo-ndk did not produce $JNI_DIR/$abi/libnetrust_ffi.so" >&2
         exit 1
@@ -49,4 +51,4 @@ mkdir -p "$BINDINGS_DIR"
 cargo run -p netrust-ffi --features cli --bin uniffi-bindgen -- \
     generate --library "$HOST_LIB" --language kotlin --no-format --out-dir "$BINDINGS_DIR"
 
-echo "Built libnetrust_ffi.so for arm64-v8a and x86_64, and generated Kotlin bindings."
+echo "Built libnetrust_ffi.so for armeabi-v7a, arm64-v8a and x86_64, and generated Kotlin bindings."

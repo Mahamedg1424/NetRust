@@ -14,12 +14,13 @@ android {
         applicationId = "com.netrust.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4405
-        versionName = "0.44.5"
+        versionCode = 4406
+        versionName = "0.44.6"
 
         ndk {
-            // Keep the APK small; add armeabi-v7a only if you build that target.
-            abiFilters += listOf("arm64-v8a", "x86_64")
+            // Ship a single universal APK with 64-bit and 32-bit ARM plus the
+            // emulator ABI. CI builds and verifies every Rust target below.
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86_64")
         }
     }
 

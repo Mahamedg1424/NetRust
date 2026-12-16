@@ -339,10 +339,27 @@ impl std::error::Error for ConnectError {}
 /// The local proxy normally updates these while bridging bytes. An outbound
 /// that counts its own decrypted stream (SSH) reports `counts_traffic()` and
 /// updates the same atomics instead, so the dashboard never double-counts.
+///
+/// The monotonic activity timestamps and upstream handshake failure count are
+/// read by the supervisor's liveness watchdog: a route that stays open while
+/// the upstream silently disappears must be replaced even though the local
+/// listener is still accepting sockets.
 #[derive(Default)]
 pub struct TrafficCounters {
     pub(crate) up: AtomicU64,
     pub(crate) down: AtomicU64,
+    pub(crate) last_tx_bytes_at: AtomicU64,
+    pub(crate) last_rx_bytes_at: AtomicU64,
+    pub(crate) upstream_failures: AtomicU64,
+}
+
+fn activity_clock_ms() -> u64 {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let elapsed = ORIGIN.get_or_init(Instant::now).elapsed();
+    // Reserve 0 for "no activity recorded yet".
+    u64::try_from(elapsed.as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_add(1)
 }
 
 impl TrafficCounters {
@@ -358,6 +375,116 @@ impl TrafficCounters {
     pub fn reset(&self) {
         self.up.store(0, Ordering::Relaxed);
         self.down.store(0, Ordering::Relaxed);
+        self.last_tx_bytes_at.store(0, Ordering::Relaxed);
+        self.last_rx_bytes_at.store(0, Ordering::Relaxed);
+        self.upstream_failures.store(0, Ordering::Relaxed);
+    }
+
+    /// Record bytes written into the upstream tunnel and stamp the TX activity.
+    pub(crate) fn note_tx(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.up.fetch_add(bytes, Ordering::Relaxed);
+        self.last_tx_bytes_at
+            .store(activity_clock_ms(), Ordering::Relaxed);
+    }
+
+    /// Record payload bytes read from the upstream tunnel and stamp RX activity.
+    pub(crate) fn note_rx(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.down.fetch_add(bytes, Ordering::Relaxed);
+        self.last_rx_bytes_at
+            .store(activity_clock_ms(), Ordering::Relaxed);
+    }
+
+    /// Record an upstream transport/handshake failure for the watchdog.
+    pub(crate) fn note_upstream_failure(&self) {
+        self.upstream_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count of upstream transport failures since the route started.
+    pub fn upstream_failure_count(&self) -> u64 {
+        self.upstream_failures.load(Ordering::Relaxed)
+    }
+
+    /// `(tx, rx, last_tx_ms, last_rx_ms, upstream_failures)` for the watchdog.
+    pub fn activity_snapshot(&self) -> (u64, u64, u64, u64, u64) {
+        (
+            self.up.load(Ordering::Relaxed),
+            self.down.load(Ordering::Relaxed),
+            self.last_tx_bytes_at.load(Ordering::Relaxed),
+            self.last_rx_bytes_at.load(Ordering::Relaxed),
+            self.upstream_failures.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Outbound progress with no inbound payload for this long means a stalled tunnel.
+const UPSTREAM_NO_RX_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded exponential reconnect backoff: 1s, 2s, 4s, 8s, then 15s.
+const UPSTREAM_RECONNECT_DELAYS: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
+];
+
+fn upstream_reconnect_delay(attempt: usize) -> Duration {
+    UPSTREAM_RECONNECT_DELAYS[attempt.min(UPSTREAM_RECONNECT_DELAYS.len() - 1)]
+}
+
+/// Pure liveness state machine for one active upstream route.
+///
+/// RX progress always wins and resets the stall window. A route is declared
+/// stalled only when TX has advanced since the last RX progress and no RX
+/// arrived for [`UPSTREAM_NO_RX_TIMEOUT`]; an idle route with neither TX nor
+/// RX is left alone. Any new upstream handshake failure is surfaced
+/// immediately so the supervisor can rebuild dead transports without waiting
+/// for the client timeout.
+#[derive(Debug, Clone, Copy)]
+struct UpstreamWatchdog {
+    baseline_tx: u64,
+    baseline_rx: u64,
+    baseline_failures: u64,
+    tx_at_last_rx: u64,
+    last_rx_progress_at: Instant,
+}
+
+impl UpstreamWatchdog {
+    fn new(now: Instant, tx: u64, rx: u64, failures: u64) -> Self {
+        Self {
+            baseline_tx: tx,
+            baseline_rx: rx,
+            baseline_failures: failures,
+            tx_at_last_rx: tx,
+            last_rx_progress_at: now,
+        }
+    }
+
+    fn check(&mut self, now: Instant, tx: u64, rx: u64, failures: u64) -> Option<&'static str> {
+        if failures > self.baseline_failures {
+            self.baseline_failures = failures;
+            return Some("upstream transport handshake failed");
+        }
+        if rx > self.baseline_rx {
+            self.baseline_rx = rx;
+            self.baseline_tx = tx;
+            self.tx_at_last_rx = tx;
+            self.last_rx_progress_at = now;
+            return None;
+        }
+        if tx > self.baseline_tx {
+            self.baseline_tx = tx;
+        }
+        let stalled_for = now.saturating_duration_since(self.last_rx_progress_at);
+        if tx > self.tx_at_last_rx && stalled_for >= UPSTREAM_NO_RX_TIMEOUT {
+            return Some("outbound traffic sent but no upstream payload returned for 15s");
+        }
+        None
     }
 }
 
@@ -423,6 +550,9 @@ pub enum EngineEvent {
         /// Actual mixed-listener port after any automatic fallback.
         local_port: u16,
     },
+    /// The upstream transport stalled or failed and the supervisor is
+    /// rebuilding it while keeping the local listener/TUN alive.
+    Reconnecting,
     Disconnected,
     Log {
         level: LogLevel,
@@ -504,7 +634,26 @@ enum EngineCommand {
         traffic: Arc<TrafficCounters>,
     },
     Disconnect,
+    /// Android's default physical network changed (Wi-Fi <-> cellular).
+    /// Rebuild the upstream transport immediately on the new network.
+    NotifyNetworkChanged,
     Probe(ProbeRequest),
+}
+
+/// Cloneable control surface for an [`EngineHandle`] whose event receiver is
+/// owned by another thread (the Android FFI event pump).
+#[derive(Clone)]
+pub struct EngineControl {
+    commands: mpsc::Sender<EngineCommand>,
+}
+
+impl EngineControl {
+    /// Ask the supervisor to rebuild the active upstream route immediately.
+    pub fn notify_network_changed(&self) -> bool {
+        self.commands
+            .try_send(EngineCommand::NotifyNetworkChanged)
+            .is_ok()
+    }
 }
 
 /// UI-side handle for the background engine.
@@ -615,6 +764,13 @@ impl EngineHandle {
     /// Cumulative `(uploaded, downloaded)` bytes of the current or last route.
     pub fn traffic_snapshot(&self) -> (u64, u64) {
         self.traffic.snapshot()
+    }
+
+    /// Cloneable command handle for external network-change notifications.
+    pub fn control(&self) -> Option<EngineControl> {
+        self.commands.as_ref().map(|commands| EngineControl {
+            commands: commands.clone(),
+        })
     }
 
     pub fn disconnect(&self) -> bool {
@@ -772,6 +928,91 @@ impl Drop for ActiveRoute {
         self.tun.take();
         outbound_iface::clear_pin();
     }
+}
+
+/// The last accepted connection request, retained so the supervisor can rebuild
+/// only the upstream route after a stall or physical-network switch. On
+/// Android the VpnService TUN descriptor is owned by the FFI bridge, not this
+/// route, so rebuilding keeps that local interface open while fresh sockets
+/// are protected and rebound to the new network.
+#[derive(Clone)]
+struct SessionSpec {
+    profile: Profile,
+    mode: ConnectionMode,
+    network: NetworkOptions,
+    routing_plan: Arc<CompiledRoutingPolicy>,
+    sudo_password: Option<String>,
+    dns_cache: Arc<DnsCache>,
+    traffic: Arc<TrafficCounters>,
+}
+
+struct ReconnectState {
+    /// Index into the bounded backoff table for the next retry.
+    attempt: usize,
+    next_at: tokio::time::Instant,
+    /// True while a replacement route's handshake/routes are being prepared.
+    startup_in_flight: bool,
+}
+
+fn spawn_prepare(
+    spec: SessionSpec,
+    generation: u64,
+    events: EventSender,
+    ready_tx: mpsc::Sender<ReadyRoute>,
+    allow_listener_fallback: bool,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let result = prepare_route(
+            spec.profile,
+            spec.mode,
+            spec.network,
+            spec.routing_plan,
+            spec.sudo_password,
+            spec.dns_cache,
+            spec.traffic,
+            &events,
+            allow_listener_fallback,
+        )
+        .await;
+        let _ = ready_tx.send(ReadyRoute { generation, result }).await;
+    })
+}
+
+/// Tear down one unhealthy route and arm the bounded reconnect timer.
+async fn retire_active_route(
+    active: &mut Option<ActiveRoute>,
+    startup: &mut Option<(u64, tokio::task::JoinHandle<()>)>,
+    watchdog: &mut Option<UpstreamWatchdog>,
+    reconnect: &mut Option<ReconnectState>,
+    events: &EventSender,
+    reason: &str,
+    immediate: bool,
+) {
+    stop_startup(startup.take()).await;
+    if let Some(route) = active.take() {
+        route.stop().await;
+    }
+    *watchdog = None;
+    let delay = if immediate {
+        Duration::ZERO
+    } else {
+        upstream_reconnect_delay(0)
+    };
+    *reconnect = Some(ReconnectState {
+        attempt: 0,
+        next_at: tokio::time::Instant::now() + delay,
+        startup_in_flight: false,
+    });
+    let _ = events.send(EngineEvent::Reconnecting);
+    log(
+        events,
+        LogLevel::Warn,
+        "WATCHDOG",
+        format!(
+            "Upstream route unhealthy ({reason}); rebuilding the transport (next attempt in {}s).",
+            delay.as_secs()
+        ),
+    );
 }
 
 const PROBE_CANCEL_GRACE: Duration = Duration::from_millis(200);
@@ -1648,17 +1889,22 @@ async fn run_engine(
 ) {
     let (ready_tx, mut ready_rx) = mpsc::channel::<ReadyRoute>(STARTUP_READY_CAPACITY);
     let mut startup: Option<(u64, tokio::task::JoinHandle<()>)> = None;
+    let mut startup_is_reconnect = false;
     let mut active: Option<ActiveRoute> = None;
     let mut tun_failure: Option<tokio::sync::watch::Receiver<Option<String>>> = None;
     let mut generation = 0u64;
     let mut probes = ProbeTasks::default();
     let mut route_health = tokio::time::interval(ROUTE_HEALTH_INTERVAL);
     route_health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut watchdog: Option<UpstreamWatchdog> = None;
+    let mut active_spec: Option<SessionSpec> = None;
+    let mut reconnect: Option<ReconnectState> = None;
 
     loop {
         if *stop.borrow() {
             break;
         }
+        let reconnect_deadline = reconnect.as_ref().map(|state| state.next_at);
         tokio::select! {
             _ = stop.changed() => break,
             command = commands.recv() => {
@@ -1682,33 +1928,39 @@ async fn run_engine(
                         }
                         tun_failure = None;
                         stop_startup(startup.take()).await;
+                        reconnect = None;
+                        startup_is_reconnect = false;
+                        watchdog = None;
                         generation = generation.wrapping_add(1);
                         let current = generation;
+                        let spec = SessionSpec {
+                            profile: *profile,
+                            mode,
+                            network,
+                            routing_plan,
+                            sudo_password,
+                            dns_cache,
+                            traffic,
+                        };
+                        active_spec = Some(spec.clone());
                         let _ = events.send(EngineEvent::Connecting);
-                        let task_events = events.clone();
-                        let task_ready = ready_tx.clone();
-                        startup = Some((current, tokio::spawn(async move {
-                            let result = prepare_route(
-                                *profile,
-                                mode,
-                                network,
-                                routing_plan,
-                                sudo_password,
-                                dns_cache,
-                                traffic,
-                                &task_events,
-                            )
-                            .await;
-                            let _ = task_ready
-                                .send(ReadyRoute {
-                                    generation: current,
-                                    result,
-                                })
-                                .await;
-                        })));
+                        startup = Some((
+                            current,
+                            spawn_prepare(
+                                spec,
+                                current,
+                                events.clone(),
+                                ready_tx.clone(),
+                                true,
+                            ),
+                        ));
                     }
                     Some(EngineCommand::Disconnect) => {
                         generation = generation.wrapping_add(1);
+                        active_spec = None;
+                        reconnect = None;
+                        startup_is_reconnect = false;
+                        watchdog = None;
                         // Publish the status before teardown. The UI swaps to
                         // STOPPING at click time and to Disconnected here, so
                         // route cleanup and the desktop-proxy restore can run
@@ -1724,6 +1976,35 @@ async fn run_engine(
                         tokio::join!(cancel_probes, stop_startup_task, stop_active);
                         tun_failure = None;
                         log(&events, LogLevel::Info, "CORE", "Route stopped.");
+                    }
+                    Some(EngineCommand::NotifyNetworkChanged) => {
+                        if active_spec.is_none() {
+                            continue;
+                        }
+                        if active.is_some() {
+                            tun_failure = None;
+                            probes.cancel_all().await;
+                            retire_active_route(
+                                &mut active,
+                                &mut startup,
+                                &mut watchdog,
+                                &mut reconnect,
+                                &events,
+                                "physical network restored",
+                                true,
+                            )
+                            .await;
+                        } else if let Some(state) = reconnect.as_mut() {
+                            if !state.startup_in_flight {
+                                state.next_at = tokio::time::Instant::now();
+                            }
+                            log(
+                                &events,
+                                LogLevel::Info,
+                                "NETWORK",
+                                "Physical network restored; retrying the upstream transport now.",
+                            );
+                        }
                     }
                     Some(EngineCommand::Probe(request)) => match request {
                         ProbeRequest::Profiles {
@@ -1750,15 +2031,55 @@ async fn run_engine(
                 }
             }
             _ = route_health.tick(), if active.is_some() => {
-                if active.as_ref().is_some_and(|route| route.task.is_finished()) {
-                    if let Some(route) = active.take() {
-                        route.stop().await;
-                    }
-                    tun_failure = None;
-                    let message = String::from("Local proxy listener stopped unexpectedly.");
-                    log(&events, LogLevel::Error, "CORE", message.clone());
-                    let _ = events.send(EngineEvent::Failed(message));
+                let mut unhealthy = active
+                    .as_ref()
+                    .is_some_and(|route| route.task.is_finished())
+                    .then_some("local proxy listener stopped unexpectedly");
+                if unhealthy.is_none()
+                    && let (Some(state), Some(spec)) = (watchdog.as_mut(), active_spec.as_ref())
+                {
+                    let (tx, rx, _last_tx, _last_rx, failures) =
+                        spec.traffic.activity_snapshot();
+                    unhealthy = state.check(Instant::now(), tx, rx, failures);
                 }
+                if let Some(reason) = unhealthy {
+                    tun_failure = None;
+                    probes.cancel_all().await;
+                    retire_active_route(
+                        &mut active,
+                        &mut startup,
+                        &mut watchdog,
+                        &mut reconnect,
+                        &events,
+                        reason,
+                        false,
+                    )
+                    .await;
+                }
+            }
+            _ = async {
+                match reconnect_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if reconnect.as_ref().is_some_and(|state| !state.startup_in_flight)
+                && startup.is_none()
+                && active.is_none() =>
+            {
+                let Some(spec) = active_spec.clone() else {
+                    reconnect = None;
+                    continue;
+                };
+                if let Some(state) = reconnect.as_mut() {
+                    state.startup_in_flight = true;
+                }
+                generation = generation.wrapping_add(1);
+                let current = generation;
+                startup = Some((
+                    current,
+                    spawn_prepare(spec, current, events.clone(), ready_tx.clone(), false),
+                ));
+                startup_is_reconnect = true;
             }
             prepared = ready_rx.recv() => {
                 if *stop.borrow() {
@@ -1768,7 +2089,9 @@ async fn run_engine(
                 if prepared.generation != generation {
                     continue;
                 }
+                let was_reconnect = startup_is_reconnect;
                 startup = None;
+                startup_is_reconnect = false;
                 match prepared.result {
                     Ok(prepared) => {
                         let PreparedRoute {
@@ -1802,13 +2125,57 @@ async fn run_engine(
                             tun,
                             dns_cache,
                         });
+                        reconnect = None;
+                        if let Some(spec) = active_spec.as_mut() {
+                            // Keep the supervisor's session description in sync
+                            // with the port the listener actually bound. Android's
+                            // tun2proxy targets this fixed port, so every rebuilt
+                            // listener must reuse it exactly.
+                            spec.network.local_port = local_port;
+                            let (tx, rx, _last_tx, _last_rx, failures) =
+                                spec.traffic.activity_snapshot();
+                            watchdog =
+                                Some(UpstreamWatchdog::new(Instant::now(), tx, rx, failures));
+                        }
                         let _ = events.send(EngineEvent::Connected { local_port });
+                        if was_reconnect {
+                            log(
+                                &events,
+                                LogLevel::Info,
+                                "CORE",
+                                "Upstream transport rebuilt; tunnel is connected again.",
+                            );
+                        }
                     }
                     Err(PrepareError::SudoAuth) => {
+                        reconnect = None;
+                        active_spec = None;
                         let _ = events.send(EngineEvent::SudoAuthFailed);
                     }
                     Err(PrepareError::Failed(message)) => {
-                        let _ = events.send(EngineEvent::Failed(message));
+                        if was_reconnect {
+                            if let Some(state) = reconnect.as_mut() {
+                                state.startup_in_flight = false;
+                                state.attempt = state.attempt.saturating_add(1);
+                                let delay = upstream_reconnect_delay(state.attempt);
+                                state.next_at = tokio::time::Instant::now() + delay;
+                                log(
+                                    &events,
+                                    LogLevel::Warn,
+                                    "WATCHDOG",
+                                    format!(
+                                        "Reconnect attempt failed: {message}; retrying in {}s.",
+                                        delay.as_secs()
+                                    ),
+                                );
+                            } else {
+                                reconnect = None;
+                                active_spec = None;
+                            }
+                        } else {
+                            active_spec = None;
+                            let _ = events.send(EngineEvent::Failed(message));
+                        }
                     }
                 }
             }
@@ -1816,14 +2183,29 @@ async fn run_engine(
                 if *stop.borrow() {
                     break;
                 }
-                generation = generation.wrapping_add(1);
-                stop_startup(startup.take()).await;
-                if let Some(active) = active.take() {
-                    active.stop().await;
+                if active_spec.is_some() {
+                    tun_failure = None;
+                    probes.cancel_all().await;
+                    retire_active_route(
+                        &mut active,
+                        &mut startup,
+                        &mut watchdog,
+                        &mut reconnect,
+                        &events,
+                        &failure,
+                        false,
+                    )
+                    .await;
+                } else {
+                    generation = generation.wrapping_add(1);
+                    stop_startup(startup.take()).await;
+                    if let Some(active) = active.take() {
+                        active.stop().await;
+                    }
+                    tun_failure = None;
+                    log(&events, LogLevel::Error, "TUN", failure.clone());
+                    let _ = events.send(EngineEvent::Failed(failure));
                 }
-                tun_failure = None;
-                log(&events, LogLevel::Error, "TUN", failure.clone());
-                let _ = events.send(EngineEvent::Failed(failure));
             }
         }
     }
@@ -1886,6 +2268,7 @@ async fn prepare_route(
     dns_cache: Arc<DnsCache>,
     traffic: Arc<TrafficCounters>,
     events: &EventSender,
+    allow_listener_fallback: bool,
 ) -> Result<PreparedRoute, PrepareError> {
     let original_summary = profile.summary();
     let mut network = network;
@@ -2107,7 +2490,11 @@ async fn prepare_route(
     } else {
         Ipv4Addr::LOCALHOST
     };
-    let bound = bind_mixed_listener(bind_address, requested_port)?;
+    let bound = if allow_listener_fallback {
+        bind_mixed_listener(bind_address, requested_port)?
+    } else {
+        bind_mixed_listener_exact(bind_address, requested_port)?
+    };
     let local_port = bound.port;
     if let Some(requested) = bound.fallback_from {
         log(
@@ -2406,6 +2793,31 @@ fn bind_mixed_listener(
         }
         Err(error) => Err(format!(
             "cannot bind {bind_address}:{local_port}: {first_error}; no fallback port was available ({last_error}; ephemeral: {error})"
+        )),
+    }
+}
+
+/// Rebind the listener at exactly the port a live session already announced.
+/// Route rebuilds must not move the proxy port: tun2proxy, the LAN URL, and the
+/// Android host keep targeting the port negotiated when the session started.
+fn bind_mixed_listener_exact(
+    bind_address: Ipv4Addr,
+    local_port: u16,
+) -> Result<BoundMixedListener, String> {
+    if local_port == 0 {
+        return Err(String::from(
+            "cannot rebuild the route while the engine listener uses an ephemeral port",
+        ));
+    }
+    match bind_mixed_listener_once(bind_address, local_port) {
+        Ok(listener) => Ok(BoundMixedListener {
+            listener,
+            port: local_port,
+            fallback_from: None,
+            fallback_error: None,
+        }),
+        Err(error) => Err(format!(
+            "cannot rebind the engine listener on {bind_address}:{local_port}: {error}"
         )),
     }
 }
@@ -6115,6 +6527,78 @@ mod tests {
         assert!(
             cache.is_empty(),
             "stopping a route must flush its DNS answers"
+        );
+    }
+
+    #[test]
+    fn upstream_watchdog_triggers_reconnect_when_tx_stalls_without_rx() {
+        let start = Instant::now();
+        let mut watchdog = UpstreamWatchdog::new(start, 0, 0, 0);
+        let mut now = start;
+        assert_eq!(watchdog.check(now, 0, 0, 0), None);
+        // Outbound payload is sent, but nothing comes back.
+        assert_eq!(watchdog.check(now, 512, 0, 0), None);
+        now += Duration::from_secs(10);
+        assert_eq!(watchdog.check(now, 1024, 0, 0), None);
+        now += Duration::from_secs(5);
+        assert_eq!(
+            watchdog.check(now, 1536, 0, 0),
+            Some("outbound traffic sent but no upstream payload returned for 15s")
+        );
+    }
+
+    #[test]
+    fn upstream_watchdog_resets_its_window_when_rx_resumes() {
+        let start = Instant::now();
+        let mut watchdog = UpstreamWatchdog::new(start, 0, 0, 0);
+        assert_eq!(watchdog.check(start, 256, 0, 0), None);
+        let resumed = start + Duration::from_secs(10);
+        assert_eq!(watchdog.check(resumed, 512, 128, 0), None);
+        // Five more seconds and more TX must not trip the reset window.
+        assert_eq!(
+            watchdog.check(resumed + Duration::from_secs(5), 1024, 128, 0),
+            None
+        );
+        // Without further RX, the next fifteen seconds trip the watchdog.
+        assert_eq!(
+            watchdog.check(resumed + Duration::from_secs(20), 2048, 128, 0),
+            Some("outbound traffic sent but no upstream payload returned for 15s")
+        );
+    }
+
+    #[test]
+    fn upstream_watchdog_surfaces_transport_failures_immediately() {
+        let start = Instant::now();
+        let mut watchdog = UpstreamWatchdog::new(start, 0, 0, 0);
+        assert_eq!(
+            watchdog.check(start, 0, 0, 1),
+            Some("upstream transport handshake failed")
+        );
+        // A later change in counters alone must not re-fire the same failure.
+        assert_eq!(
+            watchdog.check(start + Duration::from_secs(1), 0, 0, 1),
+            None
+        );
+    }
+
+    #[test]
+    fn traffic_activity_timestamps_track_arrival_without_rx() {
+        let traffic = TrafficCounters::default();
+        traffic.reset();
+        assert_eq!(traffic.activity_snapshot(), (0, 0, 0, 0, 0));
+        traffic.note_tx(128);
+        let (tx, rx, last_tx, last_rx, _) = traffic.activity_snapshot();
+        assert_eq!((tx, rx, last_rx), (128, 0, 0));
+        assert!(
+            last_tx > 0,
+            "TX bytes must stamp the outbound activity clock"
+        );
+        traffic.note_rx(64);
+        let (tx, rx, _, last_rx, _) = traffic.activity_snapshot();
+        assert_eq!((tx, rx), (128, 64));
+        assert!(
+            last_rx > 0,
+            "RX bytes must stamp the inbound activity clock"
         );
     }
 

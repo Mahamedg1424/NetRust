@@ -324,7 +324,16 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) {
                 return
             }
-            refreshForNetworkChange()
+            onPhysicalNetworkChanged()
+        }
+
+        override fun onCapabilitiesChanged(
+            network: Network,
+            capabilities: NetworkCapabilities,
+        ) {
+            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+            if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return
+            onPhysicalNetworkChanged()
         }
 
         override fun onLost(network: Network) {
@@ -756,7 +765,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             runCatching {
                 val power = getSystemService(PowerManager::class.java) ?: return@runCatching
                 wakeLock = power
-                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "netrust:vpn")
+                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NetRust:VpnKeepAlive")
                     .apply {
                         setReferenceCounted(false)
                         acquire()
@@ -803,15 +812,15 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     }
 
     /**
-     * Rebuild after Android switched the default physical network.
+     * React to Android switching the default physical network.
      *
-     * The old engine sockets are bound to the previous interface and cannot
-     * recover on their own. Stop the listener/TUN first, then reuse the normal
-     * serialized connect path so the replacement interface and notification
-     * remain consistent.
+     * Prefer asking the Rust supervisor to rebuild only the upstream transport:
+     * that keeps the VpnService TUN descriptor attached and replaces sockets on
+     * the active network. Only when no committed engine route accepts the
+     * notification fall back to the full service-level session rebuild.
      */
-    private fun refreshForNetworkChange() {
-        val token = synchronized(lifecycleLock) {
+    private fun onPhysicalNetworkChanged() {
+        synchronized(lifecycleLock) {
             if (stopping || !isRunning || connectJob?.isActive == true ||
                 reconnectJob?.isActive == true || lastProfileJson.isBlank()
             ) {
@@ -820,6 +829,27 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             val now = SystemClock.elapsedRealtime()
             if (now - lastNetworkRefreshAt < NETWORK_REFRESH_DEBOUNCE_MS) return
             lastNetworkRefreshAt = now
+        }
+        val accepted = runCatching {
+            EngineHolder.active()?.notifyNetworkChanged() == true
+        }.getOrDefault(false)
+        if (accepted) {
+            NetRustState.log(
+                "info",
+                "VPN",
+                "Physical network changed; rebuilding the upstream transport.",
+            )
+            updateNotification("Reconnecting…")
+            return
+        }
+        // No committed native route accepted the notification; rebuild the
+        // service session through the serialized connect path.
+        val rebuildToken = synchronized(lifecycleLock) {
+            if (stopping || !isRunning || connectJob?.isActive == true ||
+                reconnectJob?.isActive == true || lastProfileJson.isBlank()
+            ) {
+                return
+            }
             isRunning = false
             generation.get()
         }
@@ -834,12 +864,12 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
             engineMutex.withLock {
-                if (!stopping && token == generation.get()) stopEngine()
+                if (!stopping && rebuildToken == generation.get()) stopEngine()
             }
             delay(SOCKET_SETTLE_MS)
-            if (!stopping && token == generation.get()) {
+            if (!stopping && rebuildToken == generation.get()) {
                 connect(
-                    token,
+                    rebuildToken,
                     lastProfileJson,
                     lastRoutingJson,
                     lastIpv6Block,
@@ -1473,7 +1503,17 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         when (state) {
             "connected" -> {
                 reconnectAttempts = 0
+                if (meterJob?.isActive != true && !stopping) {
+                    startMeter(generation.get())
+                }
                 updateNotification()
+                NetRustTileService.requestTileRefresh(this)
+            }
+            "reconnecting" -> {
+                // The Rust supervisor is rebuilding only the upstream
+                // transport; keep the VpnService, TUN descriptor, wake lock,
+                // and shared state owned by this service.
+                updateNotification("Rebuilding the upstream session…")
                 NetRustTileService.requestTileRefresh(this)
             }
             "error" -> {
@@ -1589,6 +1629,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         val title = when (snapshot.state) {
             "connected" -> "NetRust · Connected"
             "connecting" -> "NetRust · Connecting"
+            "reconnecting" -> "NetRust · Reconnecting"
             "disconnecting" -> "NetRust · Disconnecting"
             "error" -> "NetRust · Error"
             else -> "NetRust · Disconnected"
@@ -1596,6 +1637,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         val detail = overrideText ?: when (snapshot.state) {
             "connected" -> connectedDetail()
             "connecting" -> "Starting the tunnel"
+            "reconnecting" -> "Rebuilding the upstream session"
             "disconnecting" -> "Closing the tunnel"
             "error" -> "The tunnel stopped unexpectedly"
             else -> "No active tunnel"
