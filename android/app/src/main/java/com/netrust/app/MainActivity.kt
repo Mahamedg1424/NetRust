@@ -195,9 +195,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startTunnel() {
-        // Debounce duplicate dispatches (activity-result callback plus any
-        // resume-time retry). The service is single-flight as well, but never
-        // sending the second ACTION_START avoids a second builder.establish().
+        // Debounce duplicate dispatches from consent-result delivery and rapid
+        // taps. The service is single-flight as well, but never sending the
+        // second ACTION_START avoids a second builder.establish().
         if (!startDispatchInFlight.compareAndSet(false, true)) return
         mainHandler.postDelayed(
             { startDispatchInFlight.set(false) },

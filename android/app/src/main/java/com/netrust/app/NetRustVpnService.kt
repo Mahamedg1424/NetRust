@@ -2109,6 +2109,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 NetRustTileService.requestTileRefresh(this)
             }
             "error" -> {
+                // A reconnect job already owns this failure. A repeated terminal
+                // callback must not enter the "give up" branch below and stop
+                // the service while that reconnect is still pending.
+                if (reconnectJob?.isActive == true) return
                 isRunning = false
                 releaseSessionLocks()
                 // Stop trusting this session's callbacks immediately: a late
