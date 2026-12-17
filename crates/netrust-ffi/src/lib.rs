@@ -2016,7 +2016,7 @@ mod tests {
         );
         assert_eq!(
             parse_dns(" ", DEFAULT_TUN_DNS_SECONDARY).expect("blank secondary"),
-            IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8))
+            IpAddr::V4(std::net::Ipv4Addr::new(1, 0, 0, 1))
         );
         assert_eq!(
             parse_dns("2606:4700:4700::1111", DEFAULT_TUN_DNS).expect("IPv6 resolver"),
