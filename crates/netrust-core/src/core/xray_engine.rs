@@ -894,7 +894,7 @@ impl Drop for EngineHandle {
 struct PreparedRoute {
     connector: Arc<dyn OutboundConnector>,
     probe_connector: Arc<dyn OutboundConnector>,
-    probe_target: Option<Target>,
+    probe_target: Result<Target, ConnectError>,
     probe_endpoint: String,
     relay: proxy_server::RelayPolicy,
     dns_cache: Arc<DnsCache>,
@@ -2328,7 +2328,7 @@ fn enabled_label(enabled: bool) -> &'static str {
 /// published. ActiveRoute owns this task and aborts it on stop or replacement.
 fn spawn_preflight_probe(
     connector: Arc<dyn OutboundConnector>,
-    target: Result<Target, String>,
+    target: Result<Target, ConnectError>,
     endpoint: String,
     events: EventSender,
 ) -> tokio::task::JoinHandle<()> {
