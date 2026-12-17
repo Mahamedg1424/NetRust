@@ -46,8 +46,6 @@ if command -v desktop-file-validate >/dev/null 2>&1; then
     desktop-file-validate "$script_dir/netrust.desktop"
 fi
 
-export APPIMAGE_EXTRACT_AND_RUN=1
-
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/netrust-appimage.XXXXXX")"
 trap 'rm -rf "$work_dir"' EXIT
 appdir="$work_dir/AppDir"
@@ -67,7 +65,7 @@ install -m 0644 "$script_dir/netrust.png" \
 
 bash "$script_dir/verify_glibc.sh" "$binary" "$max_glibc"
 
-"$linuxdeploy" \
+APPIMAGE_EXTRACT_AND_RUN=1 "$linuxdeploy" \
     --appdir "$appdir" \
     --executable "$appdir/usr/bin/netrust" \
     --desktop-file "$script_dir/netrust.desktop" \
@@ -109,7 +107,7 @@ done
 
 output="$output_dir/netrust-${version}-desktop-linux-x86_64.AppImage"
 rm -f "$output"
-ARCH=x86_64 "$appimagetool" "$appdir" "$output"
+ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool" "$appdir" "$output"
 chmod 0755 "$output"
 
 if [ ! -s "$output" ] || [ ! -x "$output" ]; then
@@ -121,7 +119,7 @@ verify_dir="$work_dir/verify"
 mkdir -p "$verify_dir"
 (
     cd "$verify_dir"
-    APPIMAGE_EXTRACT_AND_RUN=1 "$output" --appimage-extract >/dev/null
+    "$output" --appimage-extract >/dev/null
 )
 if [ ! -x "$verify_dir/squashfs-root/AppRun" ]; then
     echo "build_appimage: extracted AppImage has no executable AppRun" >&2

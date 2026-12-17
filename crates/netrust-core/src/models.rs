@@ -4743,6 +4743,11 @@ mod tests {
 
     #[test]
     fn rejected_sudo_password_clears_settings_and_reopens_prompt() {
+        if !crate::core::tun_mode::sudo_required() {
+            // TUN does not prompt for a helper password when this process is
+            // already privileged, such as inside a root build container.
+            return;
+        }
         let mut state = AppState::new();
         let mut profile = Profile::new(1, Protocol::Vless, "Test", "example.com", 443);
         profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
@@ -4825,7 +4830,11 @@ mod tests {
             .take_pending_connection()
             .expect("a connect request should be pending");
         assert_eq!(request.mode, ConnectionMode::Tun);
-        assert_eq!(request.sudo_password.as_deref(), Some("test-password"));
+        if crate::core::tun_mode::sudo_required() {
+            assert_eq!(request.sudo_password.as_deref(), Some("test-password"));
+        } else {
+            assert_eq!(request.sudo_password, None);
+        }
     }
 
     fn probe_targets(request: ProbeRequest) -> Vec<ProbeTarget> {
