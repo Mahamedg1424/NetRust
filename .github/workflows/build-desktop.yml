@@ -93,6 +93,13 @@ jobs:
           RUSTFLAGS: "-C target-cpu=x86-64"
         run: cargo build --release -p netrust-desktop --locked
 
+      - name: Test Rust workspace
+        env:
+          CFLAGS: "-march=x86-64 -mtune=generic"
+          CXXFLAGS: "-march=x86-64 -mtune=generic"
+          RUSTFLAGS: "-C target-cpu=x86-64"
+        run: cargo test --workspace --all-features --locked
+
       - name: Stage release
         run: |
           set -euo pipefail

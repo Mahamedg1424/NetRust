@@ -2521,7 +2521,10 @@ and manual dispatch with the NDK and `cargo-ndk`, installs the `arm64-v8a`,
 `.github/workflows/build-desktop.yml` builds the native desktop release on pushes to `main`
 (touching `crates/**`, `vendor/**`, the workspace manifests, or `release_builds/wintun.dll`) and on
 manual dispatch. `build-linux` installs `libdbus-1-dev` (the D-Bus backend of the Linux `ksni`
-tray), CMake, libclang, and the X11/Wayland headers. `build-windows` builds with the MSVC
+tray), CMake, libclang, and the X11/Wayland headers, then builds the release binary and runs
+`cargo test --workspace --all-features --locked` so the lock-free status, DNS-cache, and bounded
+ring-buffer tests execute in CI even on Windows development hosts without a C toolchain.
+`build-windows` builds with the MSVC
 toolchain, provides MinGW `windres` so the icon and the `requireAdministrator` manifest are
 embedded, and locates MSYS2 at the path reported by `msys2/setup-msys2` (it may be under
 `$RUNNER_TEMP` rather than `C:\msys64`) so `windres` and `pkgconf.exe` are found. Both desktop
