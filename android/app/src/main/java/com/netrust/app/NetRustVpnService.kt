@@ -60,7 +60,7 @@ import java.util.concurrent.atomic.AtomicLong
  * Foreground VPN service and the Android side of the engine bridge.
  *
  * The service owns the `VpnService.Builder` lifecycle, passes the detached TUN
- * descriptor to [uniffi.netrust_ffi.NetRustEngine.startVpnWithLan], and exposes
+ * descriptor to [uniffi.netrust_ffi.NetRustEngine.startVpnWithLifecycle], and exposes
  * `VpnService.protect` through [protectFd] so the engine's outbound sockets
  * bypass the tunnel.
  */
@@ -666,7 +666,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 currentSessionId,
             )
             val live = synchronized(lifecycleLock) {
-                !stopping && (isRunning || connectJob?.isActive == true)
+                !stopping && (
+                    isRunning || connectJob?.isActive == true ||
+                        reconnectJob?.isActive == true
+                    )
             }
             if (!live) {
                 scope.launch {
@@ -726,7 +729,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                     currentSessionId,
                 )
                 val live = synchronized(lifecycleLock) {
-                    !stopping && (isRunning || connectJob?.isActive == true)
+                    !stopping && (
+                        isRunning || connectJob?.isActive == true ||
+                            reconnectJob?.isActive == true
+                        )
                 }
                 if (!live) {
                     scope.launch {
@@ -834,7 +840,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         }?.getOrNull()
         if (hashes == null) {
             val live = synchronized(lifecycleLock) {
-                !stopping && (isRunning || connectJob?.isActive == true)
+                !stopping && (
+                    isRunning || connectJob?.isActive == true ||
+                        reconnectJob?.isActive == true
+                    )
             }
             LifecycleDiag.record(
                 this,
