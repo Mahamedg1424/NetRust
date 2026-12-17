@@ -629,6 +629,7 @@ fn note(events: &EventSender, level: LogLevel, message: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::xray_engine::ConnectError;
     use crate::models::{RoutingPolicy, RoutingRule, RuleMatchType};
     use async_trait::async_trait;
 
