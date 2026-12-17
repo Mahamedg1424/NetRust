@@ -43,6 +43,14 @@ const AXIS_HEIGHT: f32 = 16.0;
 /// same x even though `GATEWAY`, `TUNNEL`, `DNS`, and `PRIVILEGE` differ in
 /// width.
 const STATUS_LABEL_WIDTH: f32 = 68.0;
+/// Width of the outline drawn by [`Frame::stroke`], which egui includes in the
+/// frame's layout margins in addition to the inner padding.
+const CARD_STROKE_WIDTH: f32 = 1.0;
+
+/// Inner content width that makes the outer card exactly `card_outer_w` wide.
+fn card_inner_width(card_outer_w: f32) -> f32 {
+    (card_outer_w - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE_WIDTH)).max(580.0)
+}
 
 pub fn show(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
     // One shared width budget for the whole page: the control strip and
@@ -104,17 +112,18 @@ fn onboarding_card(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) {
 /// Home cards derive their inner budget from the same captured outer
 /// width, so neither can render wider or narrower than the other.
 fn fixed_card<R>(ui: &mut Ui, card_outer_w: f32, height: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let inner_w = (card_outer_w - 2.0 * f32::from(CARD_PADDING)).max(580.0);
+    let inner_w = card_inner_width(card_outer_w);
+    let inner_h = (height - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE_WIDTH)).max(0.0);
     Frame::new()
         .fill(CARD)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(CARD_STROKE_WIDTH, BORDER))
         .corner_radius(CornerRadius::same(CARD_RADIUS))
         .inner_margin(Margin::same(CARD_PADDING))
         .show(ui, |ui| {
             ui.set_min_width(inner_w);
             ui.set_max_width(inner_w);
-            ui.set_min_height(height - 2.0 * f32::from(CARD_PADDING));
-            ui.set_max_height(height - 2.0 * f32::from(CARD_PADDING));
+            ui.set_min_height(inner_h);
+            ui.set_max_height(inner_h);
             add(ui)
         })
         .inner
@@ -140,7 +149,7 @@ fn control_strip(
         // ENDPOINT 31%, SESSION 25%, ROUTING takes the remainder, each in
         // a hard-capped allocation so the strip's right border aligns
         // flush with the LIVE TRAFFIC card below.
-        let inner_w = (card_outer_w - 2.0 * f32::from(CARD_PADDING)).max(580.0);
+        let inner_w = card_inner_width(card_outer_w);
         let col_gap = 10.0;
         let usable_w = inner_w - 2.0 * col_gap;
         let col1_w = (usable_w * 0.31).floor();
@@ -892,17 +901,17 @@ fn analytics_card(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) {
     // header pill/legend right-align inside it and the sparkline allocates
     // exactly the remaining inner width, so the `now` axis label at the
     // plot's right edge stays inside the card at minimum window size.
-    let inner_width = (card_outer_w - 2.0 * f32::from(CARD_PADDING)).max(580.0);
+    let inner_width = card_inner_width(card_outer_w);
+    let inner_height = (height - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE_WIDTH)).max(160.0);
     Frame::new()
         .fill(CARD)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(CARD_STROKE_WIDTH, BORDER))
         .corner_radius(CornerRadius::same(CARD_RADIUS))
         .inner_margin(Margin::same(CARD_PADDING))
         .show(ui, |ui| {
             ui.set_min_width(inner_width);
             ui.set_max_width(inner_width);
-            let inner = (height - 2.0 * f32::from(CARD_PADDING)).max(160.0);
-            ui.set_min_height(inner);
+            ui.set_min_height(inner_height);
             let labels = traffic_labels(ui, state);
 
             ui.horizontal(|ui| {

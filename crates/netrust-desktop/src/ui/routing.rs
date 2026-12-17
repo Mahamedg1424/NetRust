@@ -639,24 +639,31 @@ enum RowAction {
 }
 
 pub fn show(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
-    page_heading_with_icon(
-        ui,
-        SIGNPOST,
-        "Routing",
-        "Ordered domain and IP rules for the outbound path.",
-    );
-    ui.add_space(12.0);
+    ScrollArea::vertical()
+        .id_salt("routing_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            page_heading_with_icon(
+                ui,
+                SIGNPOST,
+                "Routing",
+                "Ordered domain and IP rules for the outbound path.",
+            );
+            ui.add_space(12.0);
 
-    let mut changed = secondary_card(ui, state, secondary);
-    ui.add_space(12.0);
-    changed |= default_card(ui, state);
-    ui.add_space(12.0);
-    changed |= preset_card(ui, state);
-    ui.add_space(12.0);
-    changed |= rules_card(ui, state);
-    if changed {
-        persist_settings(state);
-    }
+            let mut changed = secondary_card(ui, state, secondary);
+            ui.add_space(12.0);
+            changed |= default_card(ui, state);
+            ui.add_space(12.0);
+            changed |= preset_card(ui, state);
+            ui.add_space(12.0);
+            changed |= rules_card(ui, state);
+            ui.add_space(12.0);
+            if changed {
+                persist_settings(state);
+            }
+        });
 }
 
 /// Small section header shared by the three cards.

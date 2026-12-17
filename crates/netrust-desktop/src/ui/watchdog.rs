@@ -66,7 +66,7 @@ impl SessionWatchdog {
 
     /// Record a connect request that the engine accepted.
     pub fn record_request(&mut self, request: ConnectionRequest) {
-        self.epoch = SESSION_EPOCH.fetch_add(1, Ordering::SeqCst);
+        self.epoch = SESSION_EPOCH.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         self.request = Some(request);
         self.armed = false;
         self.recovering = false;
@@ -78,7 +78,7 @@ impl SessionWatchdog {
 
     /// Arm health checks after the engine reports a live listener.
     pub fn on_connected(&mut self) {
-        self.epoch = SESSION_EPOCH.fetch_add(1, Ordering::SeqCst);
+        self.epoch = SESSION_EPOCH.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         self.armed = true;
         self.recovering = false;
         self.attempts = 0;
@@ -105,7 +105,7 @@ impl SessionWatchdog {
 
     /// An explicit stop ends recovery. The user's choice wins over liveness.
     pub fn cancel(&mut self) {
-        self.epoch = SESSION_EPOCH.fetch_add(1, Ordering::SeqCst);
+        self.epoch = SESSION_EPOCH.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         self.request = None;
         self.armed = false;
         self.recovering = false;
@@ -229,7 +229,7 @@ impl SessionWatchdog {
     }
 
     fn begin_recovery(&mut self, state: &mut AppState, message: &str) {
-        self.epoch = SESSION_EPOCH.fetch_add(1, Ordering::SeqCst);
+        self.epoch = SESSION_EPOCH.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         self.recovering = true;
         self.armed = false;
         self.attempts = 0;
@@ -307,7 +307,7 @@ impl SessionWatchdog {
             self.give_up(state);
             return;
         };
-        self.epoch = SESSION_EPOCH.fetch_add(1, Ordering::SeqCst);
+        self.epoch = SESSION_EPOCH.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         state.push_log(
             LogLevel::Info,
             "WATCHDOG",
@@ -339,7 +339,7 @@ impl SessionWatchdog {
         self.connect_deadline = None;
         self.disconnect_deadline = None;
         self.request = None;
-        self.epoch = SESSION_EPOCH.fetch_add(1, Ordering::SeqCst);
+        self.epoch = SESSION_EPOCH.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         state.push_log(
             LogLevel::Error,
             "WATCHDOG",
