@@ -9,7 +9,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use crate::core::xray_engine::EngineHandle;
 use crate::models::{AppState, ConnectionRequest, LogLevel, ToastKind};
@@ -22,9 +22,6 @@ use crate::models::{AppState, ConnectionRequest, LogLevel, ToastKind};
 pub(crate) static SESSION_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(15);
-/// A wall-clock gap larger than this means the process was suspended, because
-/// even the hidden-to-tray timer wakes every 30 seconds.
-const SLEEP_DETECTION_THRESHOLD: Duration = Duration::from_secs(45);
 const LISTENER_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
 /// How long one recovered connect attempt may stay in Connecting.
 const RECOVERY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -50,7 +47,6 @@ pub(crate) struct SessionWatchdog {
     recovering: bool,
     attempts: usize,
     last_check: Option<Instant>,
-    last_wall: Option<SystemTime>,
     retry_at: Option<Instant>,
     connect_deadline: Option<Instant>,
     disconnect_deadline: Option<Instant>,
@@ -58,10 +54,7 @@ pub(crate) struct SessionWatchdog {
 
 impl SessionWatchdog {
     pub fn new() -> Self {
-        Self {
-            last_wall: Some(SystemTime::now()),
-            ..Self::default()
-        }
+        Self::default()
     }
 
     /// Record a connect request that the engine accepted.
@@ -86,7 +79,6 @@ impl SessionWatchdog {
         self.connect_deadline = None;
         self.disconnect_deadline = None;
         self.last_check = Some(Instant::now());
-        self.last_wall = Some(SystemTime::now());
     }
 
     /// Give a native route rebuild a fresh health-check window.
@@ -100,7 +92,6 @@ impl SessionWatchdog {
             return;
         }
         self.last_check = Some(Instant::now());
-        self.last_wall = Some(SystemTime::now());
     }
 
     /// An explicit stop ends recovery. The user's choice wins over liveness.
@@ -176,12 +167,6 @@ impl SessionWatchdog {
             return;
         }
         let now = Instant::now();
-        let wall = SystemTime::now();
-        let wall_gap = self
-            .last_wall
-            .and_then(|previous| wall.duration_since(previous).ok())
-            .unwrap_or_default();
-        self.last_wall = Some(wall);
 
         if !state.session_recovery_allowed() {
             if self.recovering || self.armed {
@@ -202,29 +187,24 @@ impl SessionWatchdog {
         let due = self
             .last_check
             .is_none_or(|last| now.saturating_duration_since(last) >= CHECK_INTERVAL);
-        if !due && wall_gap < SLEEP_DETECTION_THRESHOLD {
+        if !due {
             return;
         }
         self.last_check = Some(now);
 
         let listener_alive = listener_alive(state.active_listener_port());
-        if wall_gap >= SLEEP_DETECTION_THRESHOLD || !engine.is_running() || !listener_alive {
+        // A wall-clock gap is not evidence of a dead tunnel: the OS may suspend
+        // the process or coalesce timers while the upstream route is healthy.
+        // Only the native engine supervisor decides upstream health, with an
+        // active probe and a wake grace period. The desktop watchdog owns only
+        // local supervisor/listener failures, which are immediately observable.
+        if !engine.is_running() || !listener_alive {
             self.begin_recovery(
                 state,
-                "[Watchdog] Session stalled/woke from sleep — recovering connection...",
+                "[Watchdog] Engine supervisor or local listener stopped — recovering connection...",
             );
             self.ensure_engine(engine);
             engine.disconnect();
-            if wall_gap >= SLEEP_DETECTION_THRESHOLD {
-                state.push_log(
-                    LogLevel::Debug,
-                    "WATCHDOG",
-                    format!(
-                        "Watchdog resumed after a {}s wall-clock gap.",
-                        wall_gap.as_secs()
-                    ),
-                );
-            }
         }
     }
 

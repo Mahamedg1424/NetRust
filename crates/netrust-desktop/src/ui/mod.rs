@@ -578,7 +578,7 @@ impl NetrustApp {
                     self.state.notify(ToastKind::Success, "Tunnel connected");
                     self.connected_trim_at = Some(Instant::now() + CONNECT_TRIM_DELAY);
                 }
-                EngineEvent::Reconnecting => {
+                EngineEvent::Reconnecting { .. } => {
                     // The engine supervisor detected a stalled upstream and is
                     // rebuilding it without touching the user's connect intent.
                     // Keep status/power active until the replacement Connected
@@ -617,6 +617,7 @@ impl NetrustApp {
                         self.connected_trim_at = Some(Instant::now());
                     }
                 }
+                EngineEvent::Lifecycle { .. } => {}
                 EngineEvent::SudoAuthFailed => {
                     crate::core::power::set_system_required(false);
                     self.state.handle_sudo_auth_failed();

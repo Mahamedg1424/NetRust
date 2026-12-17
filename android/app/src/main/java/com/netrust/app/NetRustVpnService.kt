@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.IpPrefix
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.TrafficStats
@@ -31,6 +32,7 @@ import com.netrust.app.ui.describeThrowable
 import com.netrust.app.ui.formatSessionDuration
 import com.netrust.app.ui.humanRate
 import com.netrust.app.ui.runEngineIo
+import com.netrust.app.ui.runFfiIo
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -49,6 +51,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.netrust_ffi.AndroidVpnHost
 import uniffi.netrust_ffi.FfiException
 import uniffi.netrust_ffi.NetRustEngine
+import uniffi.netrust_ffi.TunnelConfigHashes
+import uniffi.netrust_ffi.tunnelConfigHashes
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicLong
 
@@ -80,8 +84,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
         private const val MAX_RECONNECT_ATTEMPTS = 5
         private const val MAX_RECONNECT_DELAY_MS = 30_000L
-        /** Ignore callback storms while Wi-Fi authenticates or re-associates. */
-        private const val NETWORK_REFRESH_DEBOUNCE_MS = 5_000L
+        /** Let a physical handoff settle before rebuilding its upstream sockets. */
+        private const val NETWORK_SETTLE_MS = 800L
+        /** Do not treat one transient network loss as a dead route. */
+        private const val NETWORK_LOST_CONFIRM_MS = 1_500L
 
         /**
          * Upper bound for the engine teardown during a user-visible disconnect.
@@ -296,6 +302,30 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     private var lastLanPort = SettingsStore.DEFAULT_LAN_PORT
     private var lastLanUsername = ""
     private var lastLanPassword = ""
+    private var lastBypassPackages: Set<String> = emptySet()
+
+    /** Canonical tunnel hashes for the currently accepted start request. */
+    private var lastConfigHash = ""
+    private var lastProfileHash = ""
+    private var lastRoutingHash = ""
+    private var lastSettingsHash = ""
+
+    /** Monotonic id allocated by the service for each real TUN start. */
+    @Volatile
+    private var currentSessionId = 0L
+
+    /** Physical handle passed to the native engine for the current route. */
+    @Volatile
+    private var activeNetworkHandle = 0L
+
+    private val networkTracker = NetworkChangeTracker(
+        settleDelayMs = NETWORK_SETTLE_MS,
+        lostConfirmMs = NETWORK_LOST_CONFIRM_MS,
+    )
+    @Volatile
+    private var networkJob: Job? = null
+    @Volatile
+    private var lastIgnoredNetworkLogAt = 0L
 
     /** One-second meter that publishes live rates and cumulative totals. */
     private var meterJob: Job? = null
@@ -316,37 +346,54 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
-    /** Last physical default-network change that requested a rebuild. */
-    @Volatile
-    private var lastNetworkRefreshAt = 0L
-
     /**
      * Android can move the process between Wi-Fi and cellular while the VPN is
-     * live. The old upstream sockets are then bound to a dead interface, so a
-     * default-network change rebuilds the session instead of waiting for an
-     * application timeout.
+     * live. Only a different physical network handle, or a handle that stayed
+     * lost past the confirmation window, reaches the tracker's rebuild path.
+     * Capability churn (RSSI, VALIDATED, captive-portal) is recorded as ignored.
      */
     private val networkCallback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             val manager = getSystemService(ConnectivityManager::class.java) ?: return
             val capabilities = manager.getNetworkCapabilities(network)
-            if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) {
-                return
-            }
-            onPhysicalNetworkChanged()
+            val identity = physicalIdentity(network, capabilities) ?: return
+            dispatchNetworkDecision(
+                networkTracker.onAvailable(identity, SystemClock.elapsedRealtime()),
+            )
         }
 
         override fun onCapabilitiesChanged(
             network: Network,
             capabilities: NetworkCapabilities,
         ) {
-            if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
-            if (!capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return
-            onPhysicalNetworkChanged()
+            val identity = physicalIdentity(network, capabilities) ?: return
+            dispatchNetworkDecision(
+                networkTracker.onCapabilitiesChanged(
+                    identity,
+                    SystemClock.elapsedRealtime(),
+                ),
+            )
+        }
+
+        override fun onLinkPropertiesChanged(
+            network: Network,
+            linkProperties: LinkProperties,
+        ) {
+            val capabilities = getSystemService(ConnectivityManager::class.java)
+                ?.getNetworkCapabilities(network)
+            val identity = physicalIdentity(network, capabilities, linkProperties) ?: return
+            dispatchNetworkDecision(
+                networkTracker.onLinkPropertiesChanged(
+                    identity,
+                    SystemClock.elapsedRealtime(),
+                ),
+            )
         }
 
         override fun onLost(network: Network) {
-            NetRustState.log("info", "VPN", "Physical network lost; waiting for a replacement.")
+            dispatchNetworkDecision(
+                networkTracker.onLost(network.networkHandle, SystemClock.elapsedRealtime()),
+            )
         }
     }
 
@@ -373,6 +420,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 buildNotification("NetRust", "Preparing the tunnel"),
             )
         }
+        LifecycleDiag.record(this, "service", "ServiceCreate", "service created", currentSessionId)
+        captureInitialPhysicalNetwork()
         registerNetworkCallback()
         EngineHolder.attach(this)
     }
@@ -382,6 +431,17 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         // Drop non-essential UI log history and caches under OS pressure. The
         // active tunnel, wake locks, meter job, and native session are untouched.
         NetRustState.trimMemory(level)
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        LifecycleDiag.record(
+            this,
+            "service",
+            "TaskRemoved",
+            "task removed; active tunnel and foreground service remain owned by Android",
+            currentSessionId,
+        )
+        super.onTaskRemoved(rootIntent)
     }
 
     private fun registerNetworkCallback() {
@@ -404,16 +464,227 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         }
     }
 
+    private fun physicalIdentity(
+        network: Network,
+        capabilities: NetworkCapabilities?,
+        linkProperties: LinkProperties? = null,
+    ): PhysicalNetworkIdentity? {
+        if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return null
+        val manager = getSystemService(ConnectivityManager::class.java)
+        val links = linkProperties ?: manager?.getLinkProperties(network) ?: return null
+        var transports = 0
+        if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true) transports = transports or 1
+        if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) == true) transports = transports or 2
+        if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true) transports = transports or 4
+        if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) == true) transports = transports or 8
+        return PhysicalNetworkIdentity(
+            handle = network.networkHandle,
+            transports = transports,
+            interfaceName = links.interfaceName.orEmpty(),
+            linkAddresses = links.linkAddresses
+                .map { "${it.address.hostAddress}/${it.prefixLength}" }
+                .sorted(),
+            dnsServers = links.dnsServers.mapNotNull { it.hostAddress }.sorted(),
+        )
+    }
+
+    /** Seed the tracker from the pre-VPN physical default network, if any. */
+    private fun captureInitialPhysicalNetwork(): Long {
+        networkTracker.currentHandle()?.let { return it }
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return 0L
+        val network = manager.activeNetwork ?: return 0L
+        val capabilities = manager.getNetworkCapabilities(network)
+        val identity = physicalIdentity(network, capabilities) ?: return 0L
+        networkTracker.observeInitial(identity)
+        return identity.handle
+    }
+
+    private fun dispatchNetworkDecision(decision: NetworkDecision) {
+        when (decision) {
+            is NetworkDecision.Pending -> scheduleNetworkPoll(decision.dueElapsedMs)
+            is NetworkDecision.Rebind -> applyPhysicalNetworkHandle(decision.handle)
+            is NetworkDecision.Lost -> {
+                LifecycleDiag.record(
+                    this,
+                    "network",
+                    "NetworkLost",
+                    "physical handle=${decision.handle} stayed lost past confirmation",
+                    currentSessionId,
+                )
+                applyPhysicalNetworkHandle(0L)
+            }
+            is NetworkDecision.Ignored -> {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastIgnoredNetworkLogAt >= 60_000L) {
+                    lastIgnoredNetworkLogAt = now
+                    LifecycleDiag.record(
+                        this,
+                        "network",
+                        "NetworkCallbackIgnored",
+                        decision.detail,
+                        currentSessionId,
+                    )
+                }
+            }
+            NetworkDecision.None -> {}
+        }
+    }
+
+    private fun scheduleNetworkPoll(dueElapsedMs: Long) {
+        val delayMs = (dueElapsedMs - SystemClock.elapsedRealtime()).coerceAtLeast(1L)
+        networkJob?.cancel()
+        networkJob = scope.launch {
+            delay(delayMs)
+            dispatchNetworkDecision(networkTracker.poll(SystemClock.elapsedRealtime()))
+        }
+    }
+
+    private fun applyPhysicalNetworkHandle(handle: Long) {
+        synchronized(lifecycleLock) {
+            if (stopping || !isRunning || connectJob?.isActive == true ||
+                reconnectJob?.isActive == true || lastProfileJson.isBlank()
+            ) {
+                LifecycleDiag.record(
+                    this,
+                    "network",
+                    "NetworkCallbackIgnored",
+                    "handle=$handle without a stable tunnel",
+                    currentSessionId,
+                )
+                return
+            }
+            if (handle != 0L && handle == activeNetworkHandle) {
+                LifecycleDiag.record(
+                    this,
+                    "network",
+                    "NetworkCallbackIgnored",
+                    "same_handle=$handle",
+                    currentSessionId,
+                )
+                return
+            }
+        }
+        val accepted = runCatching {
+            EngineHolder.active()?.notifyNetworkChangedWithHandle(handle.toULong()) == true
+        }.getOrDefault(false)
+        if (accepted) {
+            activeNetworkHandle = handle
+            LifecycleDiag.record(
+                this,
+                "network",
+                "NetworkHandleChanged",
+                "handle=$handle accepted by the native supervisor",
+                currentSessionId,
+            )
+            NetRustState.log(
+                "info",
+                "VPN",
+                "Physical network changed; rebuilding only the upstream transport.",
+            )
+            updateNotification("Reconnecting…")
+            return
+        }
+        // A lost network with no native route is not a reason to churn the TUN.
+        if (handle == 0L) {
+            LifecycleDiag.record(
+                this,
+                "network",
+                "NetworkLost",
+                "no native route accepted the loss notification",
+                currentSessionId,
+            )
+            return
+        }
+
+        // A real handle changed and no committed native route exists (for
+        // example the route was already between retries). Replacing the local
+        // session is the only safe fallback; it is still a reasoned transition.
+        val newSessionId = LifecycleDiag.nextSessionId(this)
+        var rebuildToken = 0L
+        synchronized(lifecycleLock) {
+            if (stopping || !isRunning || connectJob?.isActive == true ||
+                reconnectJob?.isActive == true || lastProfileJson.isBlank()
+            ) {
+                return
+            }
+            rebuildToken = generation.incrementAndGet()
+            isRunning = false
+            stopping = false
+            reconnectAttempts = 0
+            stopInProgress = false
+            currentSessionId = newSessionId
+            activeNetworkHandle = handle
+            closeTunInterface()
+            NetRustState.stats(0uL, 0uL, "connecting")
+        }
+        LifecycleDiag.record(
+            this,
+            "network",
+            "NetworkHandleChanged",
+            "handle=$handle native route unavailable; replacing the service session",
+            newSessionId,
+        )
+        reconnectJob?.cancel()
+        connectJob?.cancel()
+        stopHotspotBridge()
+        stopMeter()
+        releaseSessionLocks()
+        updateNotification("Reconnecting…")
+        NetRustTileService.requestTileRefresh(this)
+        reconnectJob = scope.launch {
+            engineMutex.withLock {
+                if (rebuildToken == generation.get()) stopEngine("NetworkHandleChanged")
+            }
+            delay(SOCKET_SETTLE_MS)
+            if (!stopping && rebuildToken == generation.get()) {
+                connect(
+                    rebuildToken,
+                    lastProfileJson,
+                    lastRoutingJson,
+                    lastIpv6Block,
+                    lastBlockQuic,
+                    SettingsStore.load(this@NetRustVpnService),
+                    "NetworkHandleChanged",
+                    newSessionId,
+                    handle,
+                )
+            }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-        when (intent?.action) {
+        val action = intent?.action
+        if (action == null) {
+            // A null intent is what Android redelivers for START_STICKY. It is
+            // not a user start and must never rebuild a live tunnel.
+            LifecycleDiag.record(
+                this,
+                "service",
+                "IntentNullStickyRestart",
+                "null start intent; existing session left untouched",
+                currentSessionId,
+            )
+            val live = synchronized(lifecycleLock) {
+                !stopping && (isRunning || connectJob?.isActive == true)
+            }
+            if (!live) {
+                scope.launch {
+                    hideForegroundNotification()
+                    stopSelf()
+                }
+                return Service.START_NOT_STICKY
+            }
+            return Service.START_STICKY
+        }
+        when (action) {
             ACTION_STOP -> {
                 // Notification, Quick Settings tile, and in-app Disconnect all
                 // land here: run the one teardown path that always releases the
                 // TUN descriptor, so Android removes the status-bar VPN key.
                 commandEpoch.incrementAndGet()
                 commandJob?.cancel()
-                stopVpnAndService()
+                scope.launch { stopVpnAndService("UserStop", "ACTION_STOP") }
                 return Service.START_NOT_STICKY
             }
             ACTION_SYNC_HOTSPOT -> {
@@ -442,39 +713,44 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 }
                 return Service.START_STICKY
             }
+            ACTION_START -> {
+                launchStartCommand(intent)
+                return Service.START_STICKY
+            }
+            else -> {
+                LifecycleDiag.record(
+                    this,
+                    "service",
+                    "ServiceActionIgnored",
+                    "unknown_action=$action",
+                    currentSessionId,
+                )
+                val live = synchronized(lifecycleLock) {
+                    !stopping && (isRunning || connectJob?.isActive == true)
+                }
+                if (!live) {
+                    scope.launch {
+                        hideForegroundNotification()
+                        stopSelf()
+                    }
+                    return Service.START_NOT_STICKY
+                }
+                return Service.START_STICKY
+            }
         }
-
-        val extras = intent
-        // Fast, disk-free idempotency check for the startIntent() extras: a
-        // duplicate ACTION_START (tile, notification, system replay) while the
-        // same tunnel is live must not read stores or restart Rust.
-        val duplicateStart = synchronized(lifecycleLock) {
-            val live = !stopping && (isRunning || connectJob?.isActive == true)
-            live &&
-                extras?.getStringExtra(EXTRA_PROFILE_JSON) == lastProfileJson &&
-                extras?.getStringExtra(EXTRA_ROUTING_JSON) == lastRoutingJson &&
-                extras?.getBooleanExtra(EXTRA_IPV6_BLOCK, lastIpv6Block) == lastIpv6Block &&
-                extras?.getBooleanExtra(EXTRA_BLOCK_QUIC, lastBlockQuic) == lastBlockQuic &&
-                !lastProfileJson.isBlank() &&
-                !lastRoutingJson.isBlank()
-        }
-        if (duplicateStart) {
-            NetRustState.log("info", "VPN", "Ignoring a duplicate ACTION_START for the active session.")
-            return Service.START_STICKY
-        }
-        launchCommand { commandToken ->
-            handleStartCommand(extras, commandToken)
-        }
-        return Service.START_STICKY
     }
 
-    private fun launchCommand(block: suspend (Long) -> Unit) {
-        val epoch = commandEpoch.incrementAndGet()
-        commandJob?.cancel()
+    /**
+     * Queue one explicit start behind earlier commands without bumping the
+     * stop epoch. Duplicate starts must not cancel an in-flight start before
+     * the canonical-hash check can prove it is a no-op.
+     */
+    private fun launchStartCommand(intent: Intent) {
+        val epoch = commandEpoch.get()
         commandJob = scope.launch {
             commandMutex.withLock {
                 if (epoch != commandEpoch.get()) return@withLock
-                block(epoch)
+                handleStartCommand(intent, epoch)
             }
         }
     }
@@ -534,26 +810,99 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         val blockQuicUdp = extras?.getBooleanExtra(EXTRA_BLOCK_QUIC, routing.blockQuic)
             ?: routing.blockQuic
 
+        // Only tunnel-affecting parameters participate. Display fields, profile
+        // ids, routing-rule labels, and inactive rules are normalized away by
+        // the Rust fingerprint, so reopening the app cannot look like a change.
+        val hashes = runFfiIo {
+            tunnelConfigHashes(
+                profileJson,
+                routingJson,
+                settings.primaryDns,
+                settings.secondaryDns,
+                settings.mtu.toUShort(),
+                ipv6LeakBlock,
+                blockQuicUdp,
+                settings.bypassPackages.sorted(),
+                settings.allowLan,
+                settings.lanPort.coerceIn(
+                    SettingsStore.MIN_LAN_PORT,
+                    SettingsStore.MAX_LAN_PORT,
+                ).toUShort(),
+                settings.lanUsername,
+                settings.lanPassword,
+            )
+        }?.getOrNull()
+        if (hashes == null) {
+            val live = synchronized(lifecycleLock) {
+                !stopping && (isRunning || connectJob?.isActive == true)
+            }
+            LifecycleDiag.record(
+                this,
+                "service",
+                "ConfigHashFailed",
+                "canonical tunnel hash unavailable; existing session left untouched",
+                currentSessionId,
+            )
+            NetRustState.log(
+                "error",
+                "VPN",
+                "Could not verify the tunnel configuration; keeping the current session.",
+            )
+            if (!live) {
+                fail("Could not verify the tunnel configuration.", generation.get(), "FatalCrash")
+            }
+            return
+        }
+
         // One serialized transition decides duplicate, replacement, or fresh
         // start. Bumping the generation invalidates every older establish,
         // dial, and callback before the new attempt touches the engine.
         var duplicateStart = false
+        var acceptedReason = "UserStart"
+        var acceptedDetail = "session_start"
+        var sessionId = 0L
+        var networkHandle = networkTracker.currentHandle() ?: captureInitialPhysicalNetwork()
         val token = synchronized(lifecycleLock) {
             if (commandToken != commandEpoch.get()) return
-            val live = !stopping && (isRunning || connectJob?.isActive == true)
-            val sameSession = live &&
-                profileJson == lastProfileJson &&
-                routingJson == lastRoutingJson &&
-                ipv6LeakBlock == lastIpv6Block &&
-                blockQuicUdp == lastBlockQuic &&
-                settings.allowLan == lastAllowLan &&
-                settings.lanPort == lastLanPort &&
-                settings.lanUsername == lastLanUsername &&
-                settings.lanPassword == lastLanPassword
+            val live = !stopping && (
+                isRunning || connectJob?.isActive == true ||
+                    reconnectJob?.isActive == true
+                )
+            val previousIdentity = if (lastConfigHash.isBlank()) {
+                null
+            } else {
+                TunnelStartIdentity(lastConfigHash, lastBypassPackages)
+            }
+            val sameSession = TunnelSessionPolicy.shouldIgnoreDuplicate(
+                live,
+                previousIdentity,
+                TunnelStartIdentity(hashes.combined, settings.bypassPackages),
+            )
             if (sameSession) {
                 duplicateStart = true
                 0L
             } else {
+                val candidateSessionId = LifecycleDiag.nextSessionId(this)
+                val changed = buildList {
+                    if (!live) {
+                        add("new_session")
+                    } else {
+                        if (hashes.profile != lastProfileHash) add("profile")
+                        if (hashes.routing != lastRoutingHash) add("routing")
+                        if (hashes.settings != lastSettingsHash ||
+                            settings.bypassPackages != lastBypassPackages
+                        ) {
+                            add("settings")
+                        }
+                    }
+                }
+                acceptedReason = if (live) "ConfigChanged" else "UserStart"
+                acceptedDetail = if (live) {
+                    "changed=" + changed.joinToString(",").ifBlank { "config_hash" }
+                } else {
+                    "session_start"
+                }
+                sessionId = candidateSessionId
                 val next = generation.incrementAndGet()
                 reconnectJob?.cancel()
                 connectJob?.cancel()
@@ -571,6 +920,13 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 lastLanPort = settings.lanPort
                 lastLanUsername = settings.lanUsername
                 lastLanPassword = settings.lanPassword
+                lastBypassPackages = settings.bypassPackages
+                lastConfigHash = hashes.combined
+                lastProfileHash = hashes.profile
+                lastRoutingHash = hashes.routing
+                lastSettingsHash = hashes.settings
+                currentSessionId = candidateSessionId
+                activeNetworkHandle = networkHandle
                 NetRustState.stats(0uL, 0uL, "connecting")
                 // Publish the foreground notification while the epoch check and
                 // lifecycle state are still serialized. A concurrent STOP then
@@ -584,12 +940,30 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             }
         }
         if (duplicateStart) {
+            LifecycleDiag.record(
+                this,
+                "service",
+                "DuplicateStartIgnored",
+                "same canonical tunnel hash; duplicate start suppressed",
+                currentSessionId,
+            )
             NetRustState.log("info", "VPN", "Ignoring a duplicate ACTION_START for the active session.")
             return
         }
 
         NetRustTileService.requestTileRefresh(this)
-        connect(token, profileJson, routingJson, ipv6LeakBlock, blockQuicUdp, settings)
+        connect(
+            token,
+            profileJson,
+            routingJson,
+            ipv6LeakBlock,
+            blockQuicUdp,
+            settings,
+            acceptedReason,
+            sessionId,
+            networkHandle,
+            acceptedDetail,
+        )
     }
 
     /**
@@ -616,6 +990,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         ipv6LeakBlock: Boolean,
         blockQuicUdp: Boolean,
         settings: com.netrust.app.ui.AppSettings,
+        reason: String = "UserStart",
+        sessionId: Long = currentSessionId,
+        networkHandle: Long = 0L,
+        detail: String = "session_start",
     ) {
         connectJob?.cancel()
         fatalError = false
@@ -623,6 +1001,13 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             vpnMutex.withLock {
                 autoReconnect = settings.autoReconnect
                 if (stopping || token != generation.get()) return@launch
+                LifecycleDiag.record(
+                    this@NetRustVpnService,
+                    "service",
+                    reason,
+                    "$detail token=$token network_handle=$networkHandle",
+                    sessionId,
+                )
                 // A restart must fully release the previous listener and TUN before
                 // Android lets the replacement bind the same port. The engine stop
                 // is signalled first so a dial that is still in flight aborts.
@@ -637,15 +1022,22 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                         "Releasing the previous tunnel and listener before rebinding.",
                     )
                     if (token == generation.get()) {
-                        runCatching { EngineHolder.active()?.stopVpn() }
+                        runCatching {
+                            EngineHolder.active()?.stopVpnWithReason(reason)
+                        }
                     }
                     engineMutex.withLock {
-                        if (token == generation.get()) stopEngine()
+                        if (token == generation.get()) stopEngine(reason)
                     }
                     closeTunInterface()
                     delay(SOCKET_SETTLE_MS)
                 }
                 if (stopping || token != generation.get()) return@launch
+                var effectiveNetworkHandle = networkHandle
+                if (effectiveNetworkHandle == 0L) {
+                    effectiveNetworkHandle =
+                        networkTracker.currentHandle() ?: captureInitialPhysicalNetwork()
+                }
                 val builder = this@NetRustVpnService.Builder()
                     .setSession("NetRust")
                     .setMtu(settings.mtu)
@@ -686,7 +1078,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                     // A stop/replacement won the race: its path owns the UI and
                     // teardown, so do not report a spurious establish failure.
                     if (stopping || token != generation.get() || !isActive) return@launch
-                    fail("Android refused to establish the VPN interface.", token)
+                    fail("Android refused to establish the VPN interface.", token, "FatalCrash")
                     return@launch
                 }
 
@@ -694,7 +1086,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                     EngineHolder.engine()
                 } catch (error: Throwable) {
                     closeTrackedTun(descriptor)
-                    fail(describeThrowable(error), token)
+                    fail(describeThrowable(error), token, "FatalCrash")
                     return@launch
                 }
 
@@ -712,7 +1104,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                         }
                         // Release any session left behind by a replaced profile/policy.
                         if (engineStarted) {
-                            stopEngine()
+                            stopEngine(reason)
                         }
                         val fd = try {
                             descriptor.detachFd()
@@ -740,11 +1132,12 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                                         (START_TIMEOUT_MS / 1000) +
                                         " seconds; the local proxy listener did not become ready.",
                                     token,
+                                    "FatalCrash",
                                 )
                             }
                         }
                         try {
-                            engine.startVpnWithLan(
+                            engine.startVpnWithLifecycle(
                                 profileJson,
                                 routingJson,
                                 fd,
@@ -760,6 +1153,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                                 ).toUShort(),
                                 settings.lanUsername,
                                 settings.lanPassword,
+                                reason,
+                                effectiveNetworkHandle.toULong(),
                             )
                             startedHere = true
                             engineStarted = true
@@ -767,11 +1162,15 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                             // A stop that landed during the dial shows up as a
                             // cancellation; the stop path already owns the UI.
                             if (token != generation.get()) return@launch
-                            fail(error.message ?: "The engine could not start the tunnel.", token)
+                            fail(
+                                error.message ?: "The engine could not start the tunnel.",
+                                token,
+                                "FatalCrash",
+                            )
                             return@launch
                         } catch (error: Throwable) {
                             if (token != generation.get()) return@launch
-                            fail(describeThrowable(error), token)
+                            fail(describeThrowable(error), token, "FatalCrash")
                             return@launch
                         } finally {
                             startupWatchdog.cancel()
@@ -789,7 +1188,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                         withContext(NonCancellable) {
                             engineMutex.withLock {
                                 if (startedHere && (token == generation.get() || stopping)) {
-                                    stopEngine()
+                                    stopEngine(reason)
                                 }
                             }
                         }
@@ -802,6 +1201,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                         } else {
                             isRunning = true
                             reconnectAttempts = 0
+                            activeNetworkHandle = effectiveNetworkHandle
                             NetRustState.stats(0uL, 0uL, "connected")
                             true
                         }
@@ -810,7 +1210,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                         withContext(NonCancellable) {
                             engineMutex.withLock {
                                 if (startedHere && (token == generation.get() || stopping)) {
-                                    stopEngine()
+                                    stopEngine(reason)
                                 }
                             }
                         }
@@ -894,75 +1294,6 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 wakeLock?.takeIf { it.isHeld }?.release()
             }
             wakeLock = null
-        }
-    }
-
-    /**
-     * React to Android switching the default physical network.
-     *
-     * Prefer asking the Rust supervisor to rebuild only the upstream transport:
-     * that keeps the VpnService TUN descriptor attached and replaces sockets on
-     * the active network. Only when no committed engine route accepts the
-     * notification fall back to the full service-level session rebuild.
-     */
-    private fun onPhysicalNetworkChanged() {
-        synchronized(lifecycleLock) {
-            if (stopping || !isRunning || connectJob?.isActive == true ||
-                reconnectJob?.isActive == true || lastProfileJson.isBlank()
-            ) {
-                return
-            }
-            val now = SystemClock.elapsedRealtime()
-            if (now - lastNetworkRefreshAt < NETWORK_REFRESH_DEBOUNCE_MS) return
-            lastNetworkRefreshAt = now
-        }
-        val accepted = runCatching {
-            EngineHolder.active()?.notifyNetworkChanged() == true
-        }.getOrDefault(false)
-        if (accepted) {
-            NetRustState.log(
-                "info",
-                "VPN",
-                "Physical network changed; rebuilding the upstream transport.",
-            )
-            updateNotification("Reconnecting…")
-            return
-        }
-        // No committed native route accepted the notification; rebuild the
-        // service session through the serialized connect path.
-        val rebuildToken = synchronized(lifecycleLock) {
-            if (stopping || !isRunning || connectJob?.isActive == true ||
-                reconnectJob?.isActive == true || lastProfileJson.isBlank()
-            ) {
-                return
-            }
-            isRunning = false
-            generation.get()
-        }
-        NetRustState.log(
-            "info",
-            "VPN",
-            "Physical network changed; rebuilding the tunnel.",
-        )
-        NetRustState.stats(0uL, 0uL, "connecting")
-        updateNotification("Reconnecting…")
-        releaseSessionLocks()
-        reconnectJob?.cancel()
-        reconnectJob = scope.launch {
-            engineMutex.withLock {
-                if (!stopping && rebuildToken == generation.get()) stopEngine()
-            }
-            delay(SOCKET_SETTLE_MS)
-            if (!stopping && rebuildToken == generation.get()) {
-                connect(
-                    rebuildToken,
-                    lastProfileJson,
-                    lastRoutingJson,
-                    lastIpv6Block,
-                    lastBlockQuic,
-                    SettingsStore.load(this@NetRustVpnService),
-                )
-            }
         }
     }
 
@@ -1142,9 +1473,19 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
      * main-thread step resets the shared state and calls `stopSelf`. The
      * generation/stopping guard prevents a late meter or callback from
      * resurrecting the notification or the UI.
-     */
+    */
     @Synchronized
-    private fun stopVpnAndService() {
+    private fun stopVpnAndService(
+        reason: String = "UserStop",
+        detail: String = "",
+    ) {
+        LifecycleDiag.record(
+            this,
+            "service",
+            reason,
+            detail.ifBlank { "stop requested" },
+            currentSessionId,
+        )
         commandEpoch.incrementAndGet()
         commandJob?.cancel()
         // Release CPU/Wi-Fi first so a wedged native teardown cannot keep the
@@ -1192,7 +1533,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                     // keep this coroutine (and the UI) on Disconnecting.
                     if (token == generation.get()) {
                         engineStarted = false
-                        stopNativeBounded(EngineHolder.active())
+                        stopNativeBounded(EngineHolder.active(), reason)
                     }
                     // After detachFd the kernel fd is Rust-owned; this also
                     // covers the pre-detach establish window.
@@ -1215,14 +1556,14 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     }
 
     /** Bounded, non-blocking native stop; the JNI call runs off-coroutine. */
-    private suspend fun stopNativeBounded(engine: NetRustEngine?) {
+    private suspend fun stopNativeBounded(engine: NetRustEngine?, reason: String) {
         if (engine == null) return
         val done = CompletableDeferred<Unit>()
         val started = runCatching {
             Thread(
                 {
                     try {
-                        runCatching { engine.stopVpn() }
+                        runCatching { engine.stopVpnWithReason(reason) }
                     } finally {
                         done.complete(Unit)
                     }
@@ -1249,6 +1590,15 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         // Do not keep them on a service that has already published Disconnected.
         lastLanUsername = ""
         lastLanPassword = ""
+        lastBypassPackages = emptySet()
+        lastConfigHash = ""
+        lastProfileHash = ""
+        lastRoutingHash = ""
+        lastSettingsHash = ""
+        activeNetworkHandle = 0L
+        currentSessionId = 0L
+        networkJob?.cancel()
+        networkJob = null
         NetRustTileService.requestTileRefresh(this)
         hideForegroundNotification()
         stopSelf()
@@ -1274,37 +1624,141 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
      * generation bump invalidates the old meter, callbacks, and connect job;
      * the engine is stopped before the replacement TUN is established.
      */
-    private fun syncLanSettings() {
+    private suspend fun canonicalHashes(
+        profileJson: String,
+        routingJson: String,
+        ipv6LeakBlock: Boolean,
+        blockQuicUdp: Boolean,
+        settings: com.netrust.app.ui.AppSettings,
+    ): TunnelConfigHashes? = runFfiIo {
+        tunnelConfigHashes(
+            profileJson,
+            routingJson,
+            settings.primaryDns,
+            settings.secondaryDns,
+            settings.mtu.toUShort(),
+            ipv6LeakBlock,
+            blockQuicUdp,
+            settings.bypassPackages.sorted(),
+            settings.allowLan,
+            settings.lanPort.coerceIn(
+                SettingsStore.MIN_LAN_PORT,
+                SettingsStore.MAX_LAN_PORT,
+            ).toUShort(),
+            settings.lanUsername,
+            settings.lanPassword,
+        )
+    }?.getOrNull()
+
+    private suspend fun syncLanSettings() {
         val settings = SettingsStore.load(this)
         var profileJson = ""
         var routingJson = ""
         var ipv6LeakBlock = true
         var blockQuicUdp = false
-        val token = synchronized(lifecycleLock) {
+        var live = false
+        var oldAllowLan = false
+        var oldLanPort = 0
+        var oldLanUsername = ""
+        var oldLanPassword = ""
+        synchronized(lifecycleLock) {
             val changed = settings.allowLan != lastAllowLan ||
                 settings.lanPort != lastLanPort ||
                 settings.lanUsername != lastLanUsername ||
                 settings.lanPassword != lastLanPassword
             if (!changed) return
-            val live = !stopping && lastProfileJson.isNotBlank() &&
+            live = !stopping && lastProfileJson.isNotBlank() &&
                 (isRunning || connectJob?.isActive == true)
             profileJson = lastProfileJson
             routingJson = lastRoutingJson
             ipv6LeakBlock = lastIpv6Block
             blockQuicUdp = lastBlockQuic
+            oldAllowLan = lastAllowLan
+            oldLanPort = lastLanPort
+            oldLanUsername = lastLanUsername
+            oldLanPassword = lastLanPassword
+        }
+        if (!live || profileJson.isBlank()) {
+            synchronized(lifecycleLock) {
+                lastAllowLan = settings.allowLan
+                lastLanPort = settings.lanPort
+                lastLanUsername = settings.lanUsername
+                lastLanPassword = settings.lanPassword
+                lastBypassPackages = settings.bypassPackages
+            }
+            return
+        }
+
+        val hashes = canonicalHashes(
+            profileJson,
+            routingJson,
+            ipv6LeakBlock,
+            blockQuicUdp,
+            settings,
+        )
+        if (hashes == null) {
+            LifecycleDiag.record(
+                this,
+                "service",
+                "ConfigHashFailed",
+                "LAN settings changed but canonical hash is unavailable; session kept",
+                currentSessionId,
+            )
+            NetRustState.log(
+                "error",
+                "VPN",
+                "Could not verify changed LAN settings; keeping the current session.",
+            )
+            return
+        }
+        val candidateSessionId = LifecycleDiag.nextSessionId(this)
+        var token = 0L
+        var sessionId = 0L
+        synchronized(lifecycleLock) {
+            if (stopping || lastProfileJson.isBlank() ||
+                !(isRunning || connectJob?.isActive == true)
+            ) {
+                return
+            }
+            // A new start or network replacement may have moved the snapshot
+            // while the canonical hash was being computed.
+            if (lastProfileHash != hashes.profile ||
+                lastRoutingHash != hashes.routing
+            ) {
+                return
+            }
             lastAllowLan = settings.allowLan
             lastLanPort = settings.lanPort
             lastLanUsername = settings.lanUsername
             lastLanPassword = settings.lanPassword
-            // Not connected: the next connect reads SettingsStore directly, so
-            // only the dedupe snapshot above has to move.
-            if (!live) return
+            lastBypassPackages = settings.bypassPackages
+            lastConfigHash = hashes.combined
+            lastSettingsHash = hashes.settings
+            if (oldAllowLan == settings.allowLan && oldLanPort == settings.lanPort &&
+                oldLanUsername == settings.lanUsername &&
+                oldLanPassword == settings.lanPassword
+            ) {
+                return
+            }
             val next = generation.incrementAndGet()
+            sessionId = candidateSessionId
+            currentSessionId = candidateSessionId
             stopping = false
             isRunning = false
+            stopInProgress = false
+            reconnectAttempts = 0
+            closeTunInterface()
             NetRustState.stats(0uL, 0uL, "connecting")
-            next
+            token = next
         }
+        if (token == 0L) return
+        LifecycleDiag.record(
+            this,
+            "service",
+            "LanSettingsChanged",
+            "listener rebind after explicit LAN settings change",
+            sessionId,
+        )
         NetRustState.log(
             "info",
             "VPN",
@@ -1327,11 +1781,26 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 ipv6LeakBlock,
                 blockQuicUdp,
                 settings,
+                "LanSettingsChanged",
+                sessionId,
+                networkTracker.currentHandle() ?: activeNetworkHandle,
+                "listener_rebind",
             )
         }
     }
 
-    private fun fail(message: String, expectedGeneration: Long) {
+    private fun fail(
+        message: String,
+        expectedGeneration: Long,
+        reason: String = "FatalCrash",
+    ) {
+        LifecycleDiag.record(
+            this,
+            "service",
+            reason,
+            message,
+            currentSessionId,
+        )
         var previousGeneration = 0L
         val token = synchronized(lifecycleLock) {
             // A newer start may already own the service; a stale failure from
@@ -1363,13 +1832,13 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 try {
                     if (token == generation.get()) {
                         engineStarted = false
-                        stopNativeBounded(EngineHolder.active())
+                        stopNativeBounded(EngineHolder.active(), reason)
                     }
                     withTimeoutOrNull(STOP_TIMEOUT_MS + 1_000L) {
                         vpnMutex.withLock {
                             engineMutex.withLock {
                                 if (token == generation.get()) {
-                                    stopEngine()
+                                    stopEngine(reason)
                                 }
                             }
                             closeTunInterface(previousGeneration)
@@ -1405,7 +1874,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         // interface, but the engine, notification, and service lifetime still
         // need the same serialized teardown as a user Disconnect.
         NetRustState.log("warn", "VPN", "Another VPN app replaced NetRust's tunnel.")
-        stopVpnAndService()
+        scope.launch {
+            stopVpnAndService("VpnRevoked", "Another VPN app replaced the tunnel")
+        }
     }
 
     /**
@@ -1413,9 +1884,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
      * hold [engineMutex]; the engine's stop is idempotent, so this is safe when
      * no session was started.
      */
-    private fun stopEngine() {
+    private fun stopEngine(reason: String = "UpstreamError") {
         engineStarted = false
-        runCatching { EngineHolder.active()?.stopVpn() }
+        runCatching { EngineHolder.active()?.stopVpnWithReason(reason) }
     }
 
     /**
@@ -1502,6 +1973,13 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 reconnectJob?.isActive == true)
 
     override fun onDestroy() {
+        LifecycleDiag.record(
+            this,
+            "service",
+            "ServiceOnDestroy",
+            "Android is destroying NetRustVpnService",
+            currentSessionId,
+        )
         commandEpoch.incrementAndGet()
         commandJob?.cancel()
         synchronized(lifecycleLock) {
@@ -1512,6 +1990,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             NetRustState.reset()
         }
         unregisterNetworkCallback()
+        networkJob?.cancel()
+        networkJob = null
         releaseSessionLocks()
         reconnectJob?.cancel()
         connectJob?.cancel()
@@ -1531,6 +2011,13 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         lastRoutingJson = ""
         lastLanUsername = ""
         lastLanPassword = ""
+        lastBypassPackages = emptySet()
+        lastConfigHash = ""
+        lastProfileHash = ""
+        lastRoutingHash = ""
+        lastSettingsHash = ""
+        activeNetworkHandle = 0L
+        currentSessionId = 0L
         // Clear the callback delegate eagerly; Rust/JNA must never pin a
         // destroyed service (it holds only a WeakReference already).
         EngineHolder.detach(this)
@@ -1541,7 +2028,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         EngineHolder.active()?.let { engine ->
             Thread(
                 {
-                    runCatching { engine.stopVpn() }
+                    runCatching { engine.stopVpnWithReason("ServiceOnDestroy") }
                 },
                 "netrust-service-destroy",
             ).start()
@@ -1551,6 +2038,20 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         // explicit if a start raced destruction and revived the instance.
         stopSelf()
         super.onDestroy()
+    }
+
+    override fun onLifecycle(scope: String, reason: String, detail: String) {
+        if (!isLiveCallback()) return
+        LifecycleDiag.record(
+            this,
+            "engine:$scope",
+            reason,
+            detail,
+            currentSessionId,
+        )
+        if (reason != "WakeClockJumpIgnored" && reason != "NetworkCallbackIgnored") {
+            NetRustState.log("info", "VPN", "Lifecycle $reason: ${detail.take(160)}")
+        }
     }
 
     // --- AndroidVpnHost -----------------------------------------------------
@@ -1626,6 +2127,17 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 ) {
                     reconnectAttempts += 1
                     val delayMs = reconnectDelayMs(reconnectAttempts)
+                    val nextSessionId = LifecycleDiag.nextSessionId(this)
+                    currentSessionId = nextSessionId
+                    LifecycleDiag.record(
+                        this,
+                        "service",
+                        "UpstreamError",
+                        "engine error callback; reconnect attempt " +
+                            "$reconnectAttempts/$MAX_RECONNECT_ATTEMPTS " +
+                            "in ${delayMs / 1000}s",
+                        nextSessionId,
+                    )
                     NetRustState.log(
                         "warn",
                         "VPN",
@@ -1638,7 +2150,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                     reconnectJob = scope.launch {
                         engineMutex.withLock {
                             if (token == generation.get()) {
-                                stopEngine()
+                                stopEngine("UpstreamError")
                             }
                         }
                         delay(delayMs)
@@ -1650,6 +2162,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                                 lastIpv6Block,
                                 lastBlockQuic,
                                 SettingsStore.load(this@NetRustVpnService),
+                                "UpstreamError",
+                                nextSessionId,
+                                networkTracker.currentHandle() ?: activeNetworkHandle,
+                                "error_reconnect_attempt_$reconnectAttempts",
                             )
                         }
                     }
@@ -1669,7 +2185,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                         // Reuse the full stop path so the TUN descriptor,
                         // notification, tile, and service lifetime are all
                         // released by one serialized transition.
-                        stopVpnAndService()
+                        stopVpnAndService("UpstreamError", detail)
                     }
                 }
             }

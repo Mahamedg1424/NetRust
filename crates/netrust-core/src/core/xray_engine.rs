@@ -42,6 +42,7 @@ use tokio::time::timeout;
 use crate::core::dns;
 use crate::core::dns_cache::{DNS_CACHE_CAPACITY, DnsCache};
 use crate::core::host_checker;
+use crate::core::lifecycle::LifecycleReason;
 use crate::core::outbound_iface;
 use crate::core::proxy_server;
 use crate::core::socket_config;
@@ -381,6 +382,15 @@ impl TrafficCounters {
         self.upstream_failures.store(0, Ordering::Relaxed);
     }
 
+    /// Account one host-supplied traffic sample on the shared lock-free
+    /// counters. Embedders that own an alternate transport can use this to
+    /// keep the status snapshot live without exposing the atomics or their
+    /// internal activity clock.
+    pub fn record_host_traffic(&self, tx_bytes: u64, rx_bytes: u64) {
+        self.note_tx(tx_bytes);
+        self.note_rx(rx_bytes);
+    }
+
     /// Record bytes written into the upstream tunnel and stamp the TX activity.
     pub(crate) fn note_tx(&self, bytes: u64) {
         if bytes == 0 {
@@ -455,8 +465,20 @@ impl Drop for ActiveConnectionGuard {
     }
 }
 
-/// Outbound progress with no inbound payload for this long means a stalled tunnel.
+/// Outbound progress with no inbound payload for this long arms a stall probe.
 const UPSTREAM_NO_RX_TIMEOUT: Duration = Duration::from_secs(15);
+/// A route-health tick gap at least this large means the process was suspended
+/// or Doze coalesced timers. It is a wake grace period, never a stall proof.
+const WATCHDOG_WAKE_GAP: Duration = Duration::from_secs(12);
+/// Do not restart a route for a stall or failure during this wake grace window.
+const WATCHDOG_WAKE_GRACE: Duration = Duration::from_secs(30);
+/// Space between active probe attempts after the first probe failure.
+const WATCHDOG_PROBE_RETRY: Duration = Duration::from_secs(5);
+/// A single failed probe is not proof of a dead transport.
+const WATCHDOG_PROBE_FAILURES_REQUIRED: u32 = 2;
+/// Upper bound for one active probe, including connector setup and one HTTP
+/// response-head exchange through the selected transport.
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bounded exponential reconnect backoff: 1s, 2s, 4s, 8s, then 15s.
 const UPSTREAM_RECONNECT_DELAYS: [Duration; 5] = [
     Duration::from_secs(1),
@@ -478,6 +500,33 @@ fn upstream_reconnect_delay(attempt: usize) -> Duration {
 /// RX is left alone. Any new upstream handshake failure is surfaced
 /// immediately so the supervisor can rebuild dead transports without waiting
 /// for the client timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchdogCandidate {
+    Stall,
+    Failure,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConfirmedStall {
+    reason: LifecycleReason,
+    detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpstreamWatchdogAction {
+    None,
+    WakeGrace { gap: Duration },
+    ProbeRequired,
+    Confirmed(ConfirmedStall),
+}
+
+/// Pure liveness state machine for one active upstream route.
+///
+/// RX progress always wins. An idle route is never touched. TX-without-RX or
+/// a new handshake failure only arms a candidate; an active health probe must
+/// fail consecutive attempts before the supervisor rebuilds the route. A large
+/// route-health tick gap is a process/Doze wake and resets the baselines inside
+/// a grace window. No wall clock is used.
 #[derive(Debug, Clone, Copy)]
 struct UpstreamWatchdog {
     baseline_tx: u64,
@@ -485,6 +534,14 @@ struct UpstreamWatchdog {
     baseline_failures: u64,
     tx_at_last_rx: u64,
     last_rx_progress_at: Instant,
+    last_tx_progress_at: Instant,
+    last_check_at: Instant,
+    candidate_since: Option<Instant>,
+    candidate_kind: Option<WatchdogCandidate>,
+    probe_in_flight: bool,
+    probe_failures: u32,
+    next_probe_at: Option<Instant>,
+    grace_until: Option<Instant>,
 }
 
 impl UpstreamWatchdog {
@@ -495,29 +552,172 @@ impl UpstreamWatchdog {
             baseline_failures: failures,
             tx_at_last_rx: tx,
             last_rx_progress_at: now,
+            last_tx_progress_at: now,
+            last_check_at: now,
+            candidate_since: None,
+            candidate_kind: None,
+            probe_in_flight: false,
+            probe_failures: 0,
+            next_probe_at: None,
+            grace_until: None,
         }
     }
 
-    fn check(&mut self, now: Instant, tx: u64, rx: u64, failures: u64) -> Option<&'static str> {
-        if failures > self.baseline_failures {
-            self.baseline_failures = failures;
-            return Some("upstream transport handshake failed");
+    fn in_grace(&self, now: Instant) -> bool {
+        self.grace_until.is_some_and(|until| now < until)
+    }
+
+    fn clear_candidate(&mut self) {
+        self.candidate_since = None;
+        self.candidate_kind = None;
+        self.probe_failures = 0;
+        self.next_probe_at = None;
+    }
+
+    fn start_candidate(&mut self, now: Instant, kind: WatchdogCandidate) {
+        if self.candidate_kind.is_none() {
+            self.candidate_since = Some(now);
+            self.candidate_kind = Some(kind);
+            self.next_probe_at = Some(now);
         }
+    }
+
+    fn reset_after_wake(&mut self, now: Instant, tx: u64, rx: u64, failures: u64) {
+        self.baseline_tx = tx;
+        self.baseline_rx = rx;
+        self.baseline_failures = failures;
+        self.tx_at_last_rx = tx;
+        self.last_rx_progress_at = now;
+        self.last_tx_progress_at = now;
+        self.last_check_at = now;
+        self.candidate_since = None;
+        self.candidate_kind = None;
+        self.probe_in_flight = false;
+        self.probe_failures = 0;
+        self.next_probe_at = None;
+        self.grace_until = Some(now + WATCHDOG_WAKE_GRACE);
+    }
+
+    /// Fold one activity sample into the baselines. Returns true on RX progress.
+    fn observe(&mut self, now: Instant, tx: u64, rx: u64, failures: u64) -> bool {
         if rx > self.baseline_rx {
             self.baseline_rx = rx;
             self.baseline_tx = tx;
             self.tx_at_last_rx = tx;
+            self.last_tx_progress_at = now;
             self.last_rx_progress_at = now;
-            return None;
+            self.clear_candidate();
+            return true;
         }
         if tx > self.baseline_tx {
             self.baseline_tx = tx;
+            self.last_tx_progress_at = now;
         }
+        if failures > self.baseline_failures {
+            self.baseline_failures = failures;
+            if !self.in_grace(now) {
+                self.start_candidate(now, WatchdogCandidate::Failure);
+            }
+        }
+        false
+    }
+
+    fn check(&mut self, now: Instant, tx: u64, rx: u64, failures: u64) -> UpstreamWatchdogAction {
+        let gap = now.saturating_duration_since(self.last_check_at);
+        self.last_check_at = now;
+        if gap >= WATCHDOG_WAKE_GAP {
+            self.reset_after_wake(now, tx, rx, failures);
+            return UpstreamWatchdogAction::WakeGrace { gap };
+        }
+
+        if self.observe(now, tx, rx, failures) {
+            return UpstreamWatchdogAction::None;
+        }
+        if self.in_grace(now) {
+            return UpstreamWatchdogAction::None;
+        }
+
         let stalled_for = now.saturating_duration_since(self.last_rx_progress_at);
-        if tx > self.tx_at_last_rx && stalled_for >= UPSTREAM_NO_RX_TIMEOUT {
-            return Some("outbound traffic sent but no upstream payload returned for 15s");
+        if self.candidate_kind.is_none()
+            && tx > self.tx_at_last_rx
+            && stalled_for >= UPSTREAM_NO_RX_TIMEOUT
+        {
+            self.start_candidate(now, WatchdogCandidate::Stall);
         }
-        None
+
+        if self.candidate_kind.is_none() || self.probe_in_flight {
+            return UpstreamWatchdogAction::None;
+        }
+        if self.next_probe_at.is_some_and(|at| now >= at) {
+            return UpstreamWatchdogAction::ProbeRequired;
+        }
+        UpstreamWatchdogAction::None
+    }
+
+    fn probe_started(&mut self) {
+        if self.candidate_kind.is_some() {
+            self.probe_in_flight = true;
+            self.next_probe_at = None;
+        }
+    }
+
+    /// Return a confirmed stall only after the required consecutive probe
+    /// failures. A successful probe or any RX progress clears the candidate.
+    fn on_probe_result(
+        &mut self,
+        now: Instant,
+        tx: u64,
+        rx: u64,
+        failures: u64,
+        result: Result<(), String>,
+    ) -> Option<ConfirmedStall> {
+        if !self.probe_in_flight {
+            return None;
+        }
+        self.probe_in_flight = false;
+        if self.observe(now, tx, rx, failures) {
+            return None;
+        }
+        if result.is_ok() {
+            self.clear_candidate();
+            self.baseline_tx = tx;
+            self.baseline_rx = rx;
+            self.tx_at_last_rx = tx;
+            self.last_tx_progress_at = now;
+            self.last_rx_progress_at = now;
+            return None;
+        }
+        if self.candidate_kind.is_none() {
+            // RX progress (or a wake reset) disarmed the candidate while this
+            // probe was in flight. A stale probe result must not re-arm it.
+            return None;
+        }
+        self.probe_failures = self.probe_failures.saturating_add(1);
+        if self.probe_failures < WATCHDOG_PROBE_FAILURES_REQUIRED {
+            self.next_probe_at = Some(now + WATCHDOG_PROBE_RETRY);
+            return None;
+        }
+        let error = result
+            .err()
+            .unwrap_or_default()
+            .replace(['\r', '\n'], " ")
+            .chars()
+            .take(240)
+            .collect::<String>();
+        let reason = match self.candidate_kind {
+            Some(WatchdogCandidate::Failure) => LifecycleReason::UpstreamError,
+            _ => LifecycleReason::WatchdogStallConfirmed,
+        };
+        let detail = format!(
+            "tx_age_ms={} rx_age_ms={} probe_failures={} probe_result={}",
+            now.saturating_duration_since(self.last_tx_progress_at)
+                .as_millis(),
+            now.saturating_duration_since(self.last_rx_progress_at)
+                .as_millis(),
+            self.probe_failures,
+            error
+        );
+        Some(ConfirmedStall { reason, detail })
     }
 }
 
@@ -585,7 +785,15 @@ pub enum EngineEvent {
     },
     /// The upstream transport stalled or failed and the supervisor is
     /// rebuilding it while keeping the local listener/TUN alive.
-    Reconnecting,
+    Reconnecting {
+        reason: LifecycleReason,
+        detail: String,
+    },
+    /// Structured lifecycle evidence. These events are never droppable.
+    Lifecycle {
+        reason: LifecycleReason,
+        detail: String,
+    },
     Disconnected,
     Log {
         level: LogLevel,
@@ -665,11 +873,17 @@ enum EngineCommand {
         sudo_password: Option<String>,
         dns_cache: Arc<DnsCache>,
         traffic: Arc<TrafficCounters>,
+        network_handle: u64,
+        reason: LifecycleReason,
     },
-    Disconnect,
+    Disconnect {
+        reason: LifecycleReason,
+    },
     /// Android's default physical network changed (Wi-Fi <-> cellular).
     /// Rebuild the upstream transport immediately on the new network.
-    NotifyNetworkChanged,
+    NotifyNetworkChanged {
+        network_handle: u64,
+    },
     Probe(ProbeRequest),
 }
 
@@ -682,9 +896,16 @@ pub struct EngineControl {
 
 impl EngineControl {
     /// Ask the supervisor to rebuild the active upstream route immediately.
-    pub fn notify_network_changed(&self) -> bool {
+    pub fn notify_network_changed(&self, network_handle: u64) -> bool {
         self.commands
-            .try_send(EngineCommand::NotifyNetworkChanged)
+            .try_send(EngineCommand::NotifyNetworkChanged { network_handle })
+            .is_ok()
+    }
+
+    /// Disconnect with a host-supplied reason without waiting on the supervisor.
+    pub fn disconnect_with_reason(&self, reason: LifecycleReason) -> bool {
+        self.commands
+            .try_send(EngineCommand::Disconnect { reason })
             .is_ok()
     }
 }
@@ -779,6 +1000,29 @@ impl EngineHandle {
         routing_plan: Arc<CompiledRoutingPolicy>,
         sudo_password: Option<String>,
     ) -> bool {
+        self.connect_on_network(
+            profile,
+            mode,
+            network,
+            routing_plan,
+            sudo_password,
+            0,
+            LifecycleReason::UserStart,
+        )
+    }
+
+    /// Connect with the identity of the physical network the host selected.
+    /// Zero means the host has no handle (desktop and legacy callers).
+    pub fn connect_on_network(
+        &self,
+        profile: Profile,
+        mode: ConnectionMode,
+        network: NetworkOptions,
+        routing_plan: Arc<CompiledRoutingPolicy>,
+        sudo_password: Option<String>,
+        network_handle: u64,
+        reason: LifecycleReason,
+    ) -> bool {
         self.commands.as_ref().is_some_and(|commands| {
             commands
                 .try_send(EngineCommand::Connect {
@@ -789,6 +1033,8 @@ impl EngineHandle {
                     sudo_password,
                     dns_cache: Arc::clone(&self.dns_cache),
                     traffic: Arc::clone(&self.traffic),
+                    network_handle,
+                    reason,
                 })
                 .is_ok()
         })
@@ -807,9 +1053,16 @@ impl EngineHandle {
     }
 
     pub fn disconnect(&self) -> bool {
-        self.commands
-            .as_ref()
-            .is_some_and(|commands| commands.try_send(EngineCommand::Disconnect).is_ok())
+        self.disconnect_with_reason(LifecycleReason::UserStop)
+    }
+
+    /// Disconnect with an explicit host-supplied reason.
+    pub fn disconnect_with_reason(&self, reason: LifecycleReason) -> bool {
+        self.commands.as_ref().is_some_and(|commands| {
+            commands
+                .try_send(EngineCommand::Disconnect { reason })
+                .is_ok()
+        })
     }
 
     /// Queue a probe request without blocking the UI thread.
@@ -842,7 +1095,9 @@ impl EngineHandle {
     pub fn signal_stop(&self) {
         let _ = self.stop.send(true);
         if let Some(commands) = self.commands.as_ref() {
-            let _ = commands.try_send(EngineCommand::Disconnect);
+            let _ = commands.try_send(EngineCommand::Disconnect {
+                reason: LifecycleReason::EngineShutdown,
+            });
         }
     }
 
@@ -926,7 +1181,12 @@ struct ReadyRoute {
 struct ActiveRoute {
     shutdown: tokio::sync::watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
+    /// Advisory preflight probe that runs once after the route is ready.
     probe_task: Option<tokio::task::JoinHandle<()>>,
+    /// End-to-end watchdog probe through the active loopback listener.
+    health_probe: Option<(u64, tokio::task::JoinHandle<()>)>,
+    health_seq: u64,
+    health_port: u16,
     tun: Option<tun_mode::TunSession>,
     dns_cache: Arc<DnsCache>,
 }
@@ -941,6 +1201,7 @@ impl ActiveRoute {
         outbound_iface::clear_pin();
         let tun = self.tun.take();
         let probe = self.probe_task.take();
+        let health_probe = self.health_probe.take();
         // TUN route removal shells out per route. Run it concurrently with the
         // relay drain instead of serializing two independent teardowns.
         let stop_tun = async move {
@@ -955,9 +1216,13 @@ impl ActiveRoute {
             }
         };
         let stop_probe = async move {
-            if let Some(probe) = probe {
+            if let Some(mut probe) = probe {
                 probe.abort();
-                let _ = timeout(PROXY_ABORT_GRACE, probe).await;
+                let _ = timeout(PROXY_ABORT_GRACE, &mut probe).await;
+            }
+            if let Some((_, mut health)) = health_probe {
+                health.abort();
+                let _ = timeout(PROXY_ABORT_GRACE, &mut health).await;
             }
         };
         tokio::join!(stop_proxy, stop_tun, stop_probe);
@@ -973,6 +1238,9 @@ impl Drop for ActiveRoute {
         self.task.abort();
         if let Some(probe) = self.probe_task.take() {
             probe.abort();
+        }
+        if let Some((_, health)) = self.health_probe.take() {
+            health.abort();
         }
         self.tun.take();
         outbound_iface::clear_pin();
@@ -1036,7 +1304,8 @@ async fn retire_active_route(
     watchdog: &mut Option<UpstreamWatchdog>,
     reconnect: &mut Option<ReconnectState>,
     events: &EventSender,
-    reason: &str,
+    reason: LifecycleReason,
+    detail: &str,
     immediate: bool,
 ) {
     stop_startup(startup.take()).await;
@@ -1054,14 +1323,19 @@ async fn retire_active_route(
         next_at: tokio::time::Instant::now() + delay,
         startup_in_flight: false,
     });
-    let _ = events.send(EngineEvent::Reconnecting);
+    let detail = detail.to_string();
+    let _ = events.send(EngineEvent::Reconnecting {
+        reason,
+        detail: detail.clone(),
+    });
     log(
         events,
         LogLevel::Warn,
         "WATCHDOG",
         format!(
-            "Upstream route unhealthy ({reason}); rebuilding the transport (next attempt in {}s).",
-            delay.as_secs()
+            "Upstream route unhealthy ({}: {detail}); rebuilding the transport (next attempt in {}s).",
+            reason.label(),
+            delay.as_secs(),
         ),
     );
 }
@@ -1953,6 +2227,9 @@ async fn run_engine(
     let mut watchdog: Option<UpstreamWatchdog> = None;
     let mut active_spec: Option<SessionSpec> = None;
     let mut reconnect: Option<ReconnectState> = None;
+    let mut last_network_handle = 0u64;
+    let mut health_generation = 0u64;
+    let (health_tx, mut health_rx) = mpsc::channel::<(u64, Result<(), String>)>(4);
 
     loop {
         if *stop.borrow() {
@@ -1974,7 +2251,14 @@ async fn run_engine(
                         sudo_password,
                         dns_cache,
                         traffic,
+                        network_handle,
+                        reason,
                     }) => {
+                        last_network_handle = network_handle;
+                        let _ = events.send(EngineEvent::Lifecycle {
+                            reason,
+                            detail: String::from("engine accepted a connect command"),
+                        });
                         probes.cancel_all().await;
                         dns::clear_resolution_cache();
                         if let Some(active) = active.take() {
@@ -2011,7 +2295,11 @@ async fn run_engine(
                             ),
                         ));
                     }
-                    Some(EngineCommand::Disconnect) => {
+                    Some(EngineCommand::Disconnect { reason }) => {
+                        let _ = events.send(EngineEvent::Lifecycle {
+                            reason,
+                            detail: String::from("engine accepted a disconnect command"),
+                        });
                         generation = generation.wrapping_add(1);
                         active_spec = None;
                         reconnect = None;
@@ -2034,10 +2322,25 @@ async fn run_engine(
                         tun_failure = None;
                         log(&events, LogLevel::Info, "CORE", "Route stopped.");
                     }
-                    Some(EngineCommand::NotifyNetworkChanged) => {
+                    Some(EngineCommand::NotifyNetworkChanged { network_handle }) => {
                         if active_spec.is_none() {
                             continue;
                         }
+                        if network_handle != 0 && network_handle == last_network_handle {
+                            let detail = format!("same_network_handle={network_handle}");
+                            let _ = events.send(EngineEvent::Lifecycle {
+                                reason: LifecycleReason::NetworkCallbackIgnored,
+                                detail,
+                            });
+                            log(
+                                &events,
+                                LogLevel::Info,
+                                "NETWORK",
+                                "Network callback ignored; the physical network handle did not change.",
+                            );
+                            continue;
+                        }
+                        last_network_handle = network_handle;
                         if active.is_some() {
                             tun_failure = None;
                             probes.cancel_all().await;
@@ -2047,7 +2350,8 @@ async fn run_engine(
                                 &mut watchdog,
                                 &mut reconnect,
                                 &events,
-                                "physical network restored",
+                                LifecycleReason::NetworkHandleChanged,
+                                &format!("physical network handle={network_handle}"),
                                 true,
                             )
                             .await;
@@ -2088,18 +2392,8 @@ async fn run_engine(
                 }
             }
             _ = route_health.tick(), if active.is_some() => {
-                let mut unhealthy = active
-                    .as_ref()
-                    .is_some_and(|route| route.task.is_finished())
-                    .then_some("local proxy listener stopped unexpectedly");
-                if unhealthy.is_none()
-                    && let (Some(state), Some(spec)) = (watchdog.as_mut(), active_spec.as_ref())
-                {
-                    let (tx, rx, _last_tx, _last_rx, failures) =
-                        spec.traffic.activity_snapshot();
-                    unhealthy = state.check(Instant::now(), tx, rx, failures);
-                }
-                if let Some(reason) = unhealthy {
+                let now = Instant::now();
+                if active.as_ref().is_some_and(|route| route.task.is_finished()) {
                     tun_failure = None;
                     probes.cancel_all().await;
                     retire_active_route(
@@ -2108,7 +2402,131 @@ async fn run_engine(
                         &mut watchdog,
                         &mut reconnect,
                         &events,
-                        reason,
+                        LifecycleReason::UpstreamError,
+                        "local proxy listener stopped unexpectedly",
+                        false,
+                    )
+                    .await;
+                } else {
+                    let action = match (watchdog.as_mut(), active_spec.as_ref()) {
+                        (Some(state), Some(spec)) => {
+                            let (tx, rx, _last_tx, _last_rx, failures) =
+                                spec.traffic.activity_snapshot();
+                            state.check(now, tx, rx, failures)
+                        }
+                        _ => UpstreamWatchdogAction::None,
+                    };
+                    match action {
+                        UpstreamWatchdogAction::None => {}
+                        UpstreamWatchdogAction::WakeGrace { gap } => {
+                            if let Some(route) = active.as_mut() {
+                                route.health_seq = 0;
+                                if let Some((_, mut probe)) = route.health_probe.take() {
+                                    probe.abort();
+                                    let _ = timeout(PROXY_ABORT_GRACE, &mut probe).await;
+                                }
+                            }
+                            let detail = format!("route_health_gap_ms={}", gap.as_millis());
+                            let _ = events.send(EngineEvent::Lifecycle {
+                                reason: LifecycleReason::WakeClockJumpIgnored,
+                                detail: detail.clone(),
+                            });
+                            log(
+                                &events,
+                                LogLevel::Info,
+                                "WATCHDOG",
+                                format!(
+                                    "Process wake or Doze gap detected ({detail}); grace period started without rebuilding the tunnel."
+                                ),
+                            );
+                        }
+                        UpstreamWatchdogAction::ProbeRequired => {
+                            let mut started = false;
+                            if let Some(route) = active.as_mut() {
+                                let can_start = route
+                                    .health_probe
+                                    .as_ref()
+                                    .is_none_or(|(_, probe)| probe.is_finished());
+                                if can_start {
+                                    if let Some((_, old_probe)) = route.health_probe.take() {
+                                        old_probe.abort();
+                                    }
+                                    health_generation = health_generation.wrapping_add(1);
+                                    let seq = health_generation;
+                                    let probe = spawn_health_probe(
+                                        route.health_port,
+                                        seq,
+                                        health_tx.clone(),
+                                    );
+                                    route.health_seq = seq;
+                                    route.health_probe = Some((seq, probe));
+                                    started = true;
+                                }
+                            }
+                            if started {
+                                if let Some(state) = watchdog.as_mut() {
+                                    state.probe_started();
+                                }
+                                log(
+                                    &events,
+                                    LogLevel::Debug,
+                                    "WATCHDOG",
+                                    "Upstream health probe started after a suspected stall.",
+                                );
+                            }
+                        }
+                        UpstreamWatchdogAction::Confirmed(confirmed) => {
+                            tun_failure = None;
+                            probes.cancel_all().await;
+                            retire_active_route(
+                                &mut active,
+                                &mut startup,
+                                &mut watchdog,
+                                &mut reconnect,
+                                &events,
+                                confirmed.reason,
+                                &confirmed.detail,
+                                false,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            health = health_rx.recv() => {
+                let Some((seq, result)) = health else {
+                    continue;
+                };
+                let Some(route) = active.as_mut() else {
+                    continue;
+                };
+                if route.health_seq != seq {
+                    continue;
+                }
+                if let Some((_, mut probe)) = route.health_probe.take() {
+                    probe.abort();
+                    let _ = timeout(PROXY_ABORT_GRACE, &mut probe).await;
+                }
+                let now = Instant::now();
+                let confirmed = match (watchdog.as_mut(), active_spec.as_ref()) {
+                    (Some(state), Some(spec)) => {
+                        let (tx, rx, _last_tx, _last_rx, failures) =
+                            spec.traffic.activity_snapshot();
+                        state.on_probe_result(now, tx, rx, failures, result)
+                    }
+                    _ => None,
+                };
+                if let Some(confirmed) = confirmed {
+                    tun_failure = None;
+                    probes.cancel_all().await;
+                    retire_active_route(
+                        &mut active,
+                        &mut startup,
+                        &mut watchdog,
+                        &mut reconnect,
+                        &events,
+                        confirmed.reason,
+                        &confirmed.detail,
                         false,
                     )
                     .await;
@@ -2189,6 +2607,9 @@ async fn run_engine(
                             shutdown,
                             task,
                             probe_task: None,
+                            health_probe: None,
+                            health_seq: 0,
+                            health_port: local_port,
                             tun,
                             dns_cache,
                         });
@@ -2214,6 +2635,10 @@ async fn run_engine(
                             ));
                         }
                         if was_reconnect {
+                            let _ = events.send(EngineEvent::Lifecycle {
+                                reason: LifecycleReason::UpstreamReconnected,
+                                detail: String::from("upstream route rebuilt and listening"),
+                            });
                             log(
                                 &events,
                                 LogLevel::Info,
@@ -2267,6 +2692,7 @@ async fn run_engine(
                         &mut watchdog,
                         &mut reconnect,
                         &events,
+                        LifecycleReason::UpstreamError,
                         &failure,
                         false,
                     )
@@ -2377,6 +2803,27 @@ fn spawn_preflight_probe(
                 format!("Outbound handshake probe skipped for {endpoint}: {error}"),
             ),
         }
+    })
+}
+
+/// Active watchdog probe. It dials the active loopback listener and completes
+/// one real HTTP exchange through the selected upstream, so a probe exercises
+/// the same listener, routing, and transport path as user traffic.
+fn spawn_health_probe(
+    local_port: u16,
+    seq: u64,
+    results: mpsc::Sender<(u64, Result<(), String>)>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let result = match timeout(HEALTH_PROBE_TIMEOUT, measure_listener_rtt(local_port)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(format!(
+                "active health probe timed out after {}s",
+                HEALTH_PROBE_TIMEOUT.as_secs()
+            )),
+        };
+        let _ = results.try_send((seq, result));
     })
 }
 
@@ -6724,6 +7171,9 @@ mod tests {
             shutdown,
             task,
             probe_task: None,
+            health_probe: None,
+            health_seq: 0,
+            health_port: 0,
             tun: None,
             dns_cache: Arc::clone(&cache),
         };
@@ -6735,54 +7185,207 @@ mod tests {
     }
 
     #[test]
-    fn upstream_watchdog_triggers_reconnect_when_tx_stalls_without_rx() {
+    fn upstream_watchdog_requires_two_failed_probes_for_a_tx_stall() {
         let start = Instant::now();
         let mut watchdog = UpstreamWatchdog::new(start, 0, 0, 0);
         let mut now = start;
-        assert_eq!(watchdog.check(now, 0, 0, 0), None);
+        assert_eq!(watchdog.check(now, 0, 0, 0), UpstreamWatchdogAction::None);
         // Outbound payload is sent, but nothing comes back.
-        assert_eq!(watchdog.check(now, 512, 0, 0), None);
+        assert_eq!(watchdog.check(now, 512, 0, 0), UpstreamWatchdogAction::None);
         now += Duration::from_secs(10);
-        assert_eq!(watchdog.check(now, 1024, 0, 0), None);
+        assert_eq!(
+            watchdog.check(now, 1024, 0, 0),
+            UpstreamWatchdogAction::None
+        );
         now += Duration::from_secs(5);
         assert_eq!(
             watchdog.check(now, 1536, 0, 0),
-            Some("outbound traffic sent but no upstream payload returned for 15s")
+            UpstreamWatchdogAction::ProbeRequired
         );
+        watchdog.probe_started();
+        assert!(
+            watchdog
+                .on_probe_result(now, 1536, 0, 0, Err(String::from("probe one")))
+                .is_none()
+        );
+
+        let retry = now + Duration::from_secs(5);
+        assert_eq!(
+            watchdog.check(retry, 1536, 0, 0),
+            UpstreamWatchdogAction::ProbeRequired
+        );
+        watchdog.probe_started();
+        let confirmed = watchdog
+            .on_probe_result(retry, 1536, 0, 0, Err(String::from("probe two")))
+            .expect("second failed probe must confirm the stall");
+        assert_eq!(confirmed.reason, LifecycleReason::WatchdogStallConfirmed);
+        assert!(confirmed.detail.contains("probe_failures=2"));
     }
 
     #[test]
     fn upstream_watchdog_resets_its_window_when_rx_resumes() {
         let start = Instant::now();
         let mut watchdog = UpstreamWatchdog::new(start, 0, 0, 0);
-        assert_eq!(watchdog.check(start, 256, 0, 0), None);
-        let resumed = start + Duration::from_secs(10);
-        assert_eq!(watchdog.check(resumed, 512, 128, 0), None);
-        // Five more seconds and more TX must not trip the reset window.
         assert_eq!(
-            watchdog.check(resumed + Duration::from_secs(5), 1024, 128, 0),
-            None
+            watchdog.check(start, 256, 0, 0),
+            UpstreamWatchdogAction::None
         );
-        // Without further RX, the next fifteen seconds trip the watchdog.
+        let resumed = start + Duration::from_secs(10);
+        assert_eq!(
+            watchdog.check(resumed, 512, 128, 0),
+            UpstreamWatchdogAction::None
+        );
+        // Ten more seconds of TX without RX are still inside the reset window.
+        assert_eq!(
+            watchdog.check(resumed + Duration::from_secs(5), 768, 128, 0),
+            UpstreamWatchdogAction::None
+        );
+        assert_eq!(
+            watchdog.check(resumed + Duration::from_secs(10), 1024, 128, 0),
+            UpstreamWatchdogAction::None
+        );
+        // Fifteen seconds after the last RX progress, the watchdog only arms a
+        // probe; it never tears down a route immediately.
         assert_eq!(
             watchdog.check(resumed + Duration::from_secs(20), 2048, 128, 0),
-            Some("outbound traffic sent but no upstream payload returned for 15s")
+            UpstreamWatchdogAction::ProbeRequired
         );
     }
 
     #[test]
-    fn upstream_watchdog_surfaces_transport_failures_immediately() {
+    fn upstream_watchdog_probe_success_clears_a_suspected_stall() {
+        let start = Instant::now();
+        let mut watchdog = UpstreamWatchdog::new(start, 0, 0, 0);
+        assert_eq!(
+            watchdog.check(start, 512, 0, 0),
+            UpstreamWatchdogAction::None
+        );
+        let stalled = start + Duration::from_secs(15);
+        assert_eq!(
+            watchdog.check(stalled, 1024, 0, 0),
+            UpstreamWatchdogAction::ProbeRequired
+        );
+        watchdog.probe_started();
+        assert!(
+            watchdog
+                .on_probe_result(stalled, 1024, 0, 0, Ok(()))
+                .is_none()
+        );
+        assert_eq!(
+            watchdog.check(stalled + Duration::from_secs(5), 1024, 0, 0),
+            UpstreamWatchdogAction::None
+        );
+    }
+
+    #[test]
+    fn upstream_watchdog_confirms_transport_failure_only_after_two_probes() {
         let start = Instant::now();
         let mut watchdog = UpstreamWatchdog::new(start, 0, 0, 0);
         assert_eq!(
             watchdog.check(start, 0, 0, 1),
-            Some("upstream transport handshake failed")
+            UpstreamWatchdogAction::ProbeRequired
         );
+        watchdog.probe_started();
+        assert!(
+            watchdog
+                .on_probe_result(start, 0, 0, 1, Err(String::from("handshake")))
+                .is_none()
+        );
+        let retry = start + Duration::from_secs(5);
+        assert_eq!(
+            watchdog.check(retry, 0, 0, 1),
+            UpstreamWatchdogAction::ProbeRequired
+        );
+        watchdog.probe_started();
+        let confirmed = watchdog
+            .on_probe_result(retry, 0, 0, 1, Err(String::from("handshake")))
+            .expect("second failed probe must confirm the failure");
+        assert_eq!(confirmed.reason, LifecycleReason::UpstreamError);
         // A later change in counters alone must not re-fire the same failure.
         assert_eq!(
-            watchdog.check(start + Duration::from_secs(1), 0, 0, 1),
-            None
+            watchdog.check(retry + Duration::from_secs(1), 0, 0, 1),
+            UpstreamWatchdogAction::None
         );
+    }
+
+    #[test]
+    fn upstream_watchdog_treats_a_wake_or_doze_timer_gap_as_grace() {
+        let start = Instant::now();
+        let mut watchdog = UpstreamWatchdog::new(start, 512, 64, 0);
+        let wake = start + Duration::from_secs(3600);
+        assert_eq!(
+            watchdog.check(wake, 1024, 64, 0),
+            UpstreamWatchdogAction::WakeGrace {
+                gap: Duration::from_secs(3600)
+            }
+        );
+        // A failure reported right after wake is not proof while the grace
+        // window is active.
+        let mut now = wake;
+        for _ in 0..4 {
+            now += Duration::from_secs(5);
+            assert_eq!(
+                watchdog.check(now, 2048, 64, 1),
+                UpstreamWatchdogAction::None
+            );
+        }
+    }
+
+    #[test]
+    fn upstream_watchdog_never_restarts_an_idle_route() {
+        let start = Instant::now();
+        let mut watchdog = UpstreamWatchdog::new(start, 0, 0, 0);
+        let mut now = start;
+        // Six quiet hours without TX or RX. An idle route must not be treated
+        // as a stall, even with a continuously running (non-Doze) timer.
+        for _ in 0..(6 * 60 * 60 / 5) {
+            now += Duration::from_secs(5);
+            assert_eq!(
+                watchdog.check(now, 0, 0, 0),
+                UpstreamWatchdogAction::None,
+                "idle silence must never arm a reconnect"
+            );
+        }
+    }
+
+    #[test]
+    fn lifecycle_events_survive_a_full_or_closed_ui_event_queue() {
+        let (tx, rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
+        let events = EventSender::new(tx);
+        loop {
+            if events
+                .send(EngineEvent::Log {
+                    level: LogLevel::Info,
+                    target: "TEST",
+                    message: String::from("queue fill"),
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+        assert!(
+            events
+                .send(EngineEvent::Lifecycle {
+                    reason: LifecycleReason::NetworkCallbackIgnored,
+                    detail: String::from("same handle"),
+                })
+                .is_ok(),
+            "lifecycle events keep reserved headroom above droppable UI logs"
+        );
+        drop(rx);
+        assert!(
+            events
+                .send(EngineEvent::Lifecycle {
+                    reason: LifecycleReason::NetworkCallbackIgnored,
+                    detail: String::from("receiver gone"),
+                })
+                .is_err(),
+            "a dropped UI receiver must surface as a lossy event send, not a panic"
+        );
+        // The sink is independent of the tunnel; dropping the UI receiver does
+        // not stop the supervisor or mutate any route state.
+        assert!(events.tx.is_closed());
     }
 
     #[test]

@@ -49,6 +49,7 @@ jobs:
         run: |
           export ANDROID_HOME=/usr/local/lib/android/sdk
           chmod +x gradlew
+          ./gradlew testDebugUnitTest
           ./gradlew assembleDebug
 
       - name: Verify both ARM ABIs are packaged

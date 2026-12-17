@@ -148,18 +148,27 @@ the shared vocabulary between them; it contains data, not behavior that performs
 - The two-worker runtime was chosen because a single worker can be held by a BoringSSL handshake
   while the listener still needs to accept and stop. Update this spec before changing it.
 - The supervisor polls the live proxy `JoinHandle` and its upstream liveness counters every
-  5 seconds. If `proxy_server::serve` returns or panics before a stop was requested, an
-  upstream transport failure is recorded, or outbound bytes were sent with no inbound payload
-  for 15 seconds, it rebuilds only the upstream route while keeping the local listener and the
-  Android TUN descriptor alive, publishes `Reconnecting`, and retries with bounded backoff
+  5 seconds. If `proxy_server::serve` returns or panics before a stop was requested, it rebuilds
+  only the upstream route while keeping the local listener and the Android TUN descriptor
+  alive, publishes `Reconnecting { reason, detail }`, and retries with bounded backoff
   (1, 2, 4, 8, then 15 seconds). An explicit disconnect cancels the cycle; the initial start
   still fails visibly with `Failed` instead of entering an endless background retry loop.
-- The desktop UI runs a 15-second session watchdog. It checks the engine thread
-  (`EngineHandle::is_running`), opens a short loopback connection to the active listener, and
-  compares wall-clock time across frames to detect suspend/resume. A failed check stops the stale
-  route and retries the retained `ConnectionRequest` after 2 s, 5 s, then 15 s, up to five
-  attempts inside one `AtomicU64` session epoch. An explicit STOP clears the retained intent and
-  cancels the recovery; a late `Disconnected` from a replaced route cannot cancel a retry.
+- The upstream watchdog is idle-safe and wake-safe. It tracks monotonic RX progress, TX since
+  the last RX, and upstream failure counts. A missed route-health interval (a process/Doze
+  wake gap) resets the activity baselines and grants a 30-second grace window; it emits
+  `Lifecycle { reason: WakeClockJumpIgnored, detail }` and never restarts on the gap itself.
+  An idle route with no new TX is never restarted. A TX/no-RX stall or a new upstream failure
+  only arms a candidate; the supervisor must run a bounded active health probe through the
+  active loopback listener and selected upstream (a real HTTP exchange), and at least two
+  consecutive probe failures are required before
+  the route is declared `WatchdogStallConfirmed`/`UpstreamError` and rebuilt. A successful
+  probe clears the candidate and probe failure count. Probes are bounded, aborted with the
+  route, and never hold the supervisor or UI locks.
+- The desktop UI watchdog checks engine/thread/listener health on a 15-second cadence and
+  retains the last user-requested `ConnectionRequest` for bounded recovery. A wall-clock or
+  monotonic gap caused by sleep/suspend is logged as wake grace and resets the check window;
+  it is never by itself a reason to disconnect a healthy listener. Explicit STOP clears the
+  retained intent, and a late `Disconnected` from a replaced route cannot cancel a retry.
 - On Windows the UI thread calls `SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`
   when `Connected` arrives and clears it on `Disconnected`, `Failed`, or exit. The display may
   still sleep; the process and its sockets stay runnable.
@@ -187,6 +196,14 @@ UI  <--EngineEvent----  bounded mpsc (capacity 4096) <--  engine supervisor
   500-entry native ring. The ring drops its oldest entry on overflow and emits through
   `try_send`; a backgrounded UI therefore accumulates neither an unbounded event backlog nor a
   full-session dump that must cross JNI when it resumes.
+- **Lifecycle stream and persistent forensic ring:** the FFI host implements
+  `on_lifecycle(scope, reason, detail)` beside `on_log`/`on_stats`. Core route transitions
+  (`Reconnecting`, wake-grace and network-ignore decisions, reconnect completion) carry a
+  structured `LifecycleReason`/detail pair. Android records service lifecycle decisions,
+  monotonic `session_id`, PID, wall time, monotonic elapsed time, and `uptime_ms` in a bounded
+  `lifecycle_diag.log` (200 lines / 64 KiB) off the main thread, and records
+  `ActivityManager.getHistoricalProcessExitReasons()` (Android 11+) on each process start.
+  None of these diagnostics feeds commands back into the engine.
 - The UI must not use `std::sync::mpsc` or a mutex around engine state.
 - Lifecycle events (`Connecting`, `Connected`, `Disconnected`, `Failed`) are never coalesced.
   Byte counters are sampled every 250 ms from the outbound transport, smoothed over a one-second
@@ -201,7 +218,10 @@ UI  <--EngineEvent----  bounded mpsc (capacity 4096) <--  engine supervisor
 
 `EngineEvent` carries, at minimum:
 
-- `Connecting`, `Connected`, `Disconnected`, and `Failed(reason)` lifecycle transitions;
+- `Connecting`, `Connected`, `Disconnected`, `Failed(reason)`, and
+  `Reconnecting { reason, detail }` lifecycle transitions;
+- `Lifecycle { reason, detail }` for structured ignored-event/telemetry transitions (for
+  example `WakeClockJumpIgnored`, `NetworkCallbackIgnored`, or `UpstreamReconnected`);
 - `Traffic { uploaded, downloaded, upload_kbps, download_kbps }` deltas plus engine-smoothed
   binary KiB/s rates;
 - `Log { level, target, message }` entries with static modules and sanitized text;
@@ -412,7 +432,9 @@ tree for prototypes; the layout above is canonical.
 adds no dependency to the core or desktop crates. Exported surface:
 
 - Callback interface `AndroidVpnHost` (`Send + Sync`): `protect_fd(fd) -> bool`,
-  `on_log(level, tag, message)`, and `on_stats(bytes_up, bytes_down, state)`. The engine
+  `on_log(level, tag, message)`, `on_stats(bytes_up, bytes_down, state)`, and
+  `on_lifecycle(scope, reason, detail)` for the bounded structured lifecycle diagnostic
+  stream. The engine
   installs a `SocketProtector` once at construction; `protect_fd` is the only path by which
   Android can call `VpnService.protect` on engine-created sockets. A rejected descriptor fails
   closed. Because the protector is process-wide, an app must keep exactly one engine.
@@ -420,17 +442,29 @@ adds no dependency to the core or desktop crates. Exported surface:
   dns_server, ipv6_leak_block, block_quic_udp)`,
   `start_vpn_with_mtu(..., dns_server, dns_server_secondary, mtu, ...)`, and
   `start_vpn_with_lan(...)` (adds `allow_lan`, `lan_port`, `lan_username`, `lan_password`),
-  `stop_vpn()`, `active_listener_port() -> u16`,
+  `start_vpn_with_lifecycle(...same fields..., reason, network_handle)`,
+  `stop_vpn_with_reason(reason)`, `stop_vpn()` (compatibility wrapper), `active_listener_port() -> u16`,
   `start_hotspot_tun(tun_fd, local_socks_port, primary_dns, secondary_dns)`,
   `stop_hotspot_tun()`, `parse_profile_uri(uri) -> json`,
   `test_profile_ping(profile_json) -> u32`, and `default_gemini_ipv4_rules_json()`. `start_vpn` accepts a share URI or already-normalized
   profile JSON; empty routing JSON means the default policy; rule patterns are validated
   against the core limits. `test_profile_ping` measures the profile directly through the
   protected connector, because Android's local listener answers HTTP `CONNECT` with 502.
-  `status_snapshot()` returns the lock-free lifecycle/traffic/uptime/active-connection snapshot,
+  `notify_network_changed_with_handle(network_handle)` (and the legacy no-handle
+  `notify_network_changed()`) carries the physical-network identity so the supervisor can
+  ignore duplicate callback notifications. `status_snapshot()` returns the
+  lock-free lifecycle/traffic/uptime/active-connection snapshot,
   and `recent_logs(max_lines)` returns a bounded tail capped at 100 lines. Neither call waits
   on the lifecycle mutex or on locks contended by packet forwarding, Xray, tun2proxy, or DNS
   workers; both are safe to call from a background dispatcher while the tunnel is saturated.
+  - Canonical configuration hashes: `tunnel_config_hashes(profile_uri_or_json, routing_json,
+    primary_dns, secondary_dns, mtu, ipv6_leak_block, block_quic_udp, bypass_packages, allow_lan,
+    lan_port, lan_username, lan_password) -> TunnelConfigHashes`. The record carries independent
+    SHA-256 hashes for the tunnel-affecting profile fields (display `id`/`name`/`group`/
+    `country_code` excluded), the effective routing policy (only enabled rules' match type,
+    pattern, action, and order), settings (DNS/MTU/IPv6/QUIC, sorted/deduplicated bypass
+    packages, plus LAN fields only while sharing is enabled), and a combined hash. It never
+    includes timestamps or display text.
   - Free functions for Android updates: `telegram_channel_url()`,
   `check_for_update(current_version) -> UpdateCheck`,
   `download_verified_update(url, expected_sha256, dest_path)`, and
@@ -544,28 +578,48 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `SupervisorJob + CoroutineExceptionHandler` so one failed meter or callback cannot cancel
   every sibling task. While connected it holds a reference-counted `PARTIAL_WAKE_LOCK` and
   high-performance `WifiLock`, both released on stop, error, disconnect, or `onDestroy`; this
-  keeps Doze from freezing a multi-hour session. A registered default-network callback ignores
-  the VPN transport, debounces 5 s, and invokes the native supervisor's immediate route rebuild
-  (`notifyNetworkChanged`) after a Wi-Fi/cellular switch; if no native engine is active it falls
-  back to the existing service stop/rebuild path. This reconnects fresh protected sockets on the
-  new physical network without closing the TUN descriptor, so sockets bound to the old interface
-  do not become a silent drop. The UI shows the reconnecting state rather than a false
-  Connected while the transport is rebuilt. `ACCESS_WIFI_STATE` and `WAKE_LOCK` are declared for
-  these locks.
+  keeps Doze from freezing a multi-hour session. The default-network callback treats a
+  callback as an observation of a **physical-network identity** (handle, transports, interface
+  name, sorted link addresses and DNS), not as a restart signal. `onAvailable` duplicates,
+  `VALIDATED`/RSSI/capability-only changes, and duplicate link snapshots are ignored with a
+  `NetworkCallbackIgnored` diagnostic. A real identity change is debounced for 800 ms and then
+  passed to Rust as `notifyNetworkChanged(networkHandle)`; the supervisor ignores a handle it
+  already applied and only retires/rebuilds the upstream route for a genuinely new handle.
+  `onLost` waits for a 1.5 s lost-confirmation window and only reports a network loss if no
+  replacement physical network appears; it never tears down a healthy route on a transient
+  callback. A full service-session replacement is used only when the native supervisor has no
+  committed route to receive the notification, and it carries `NetworkHandleChanged` /
+  `NetworkLost` in the diagnostic record. The UI shows the reconnecting state rather than a
+  false Connected while the transport is rebuilt. The TUN descriptor is not closed for a normal
+  upstream route rebuild. `ACCESS_WIFI_STATE` and `WAKE_LOCK` are declared for these locks.
+  Doze/sleep gaps detected by the Rust watchdog are absorbed by a wake-grace window and an
+  active probe; a missed tick alone never expires a route or closes the TUN.
   Every `onStart()`/`onResume()` status read and the one-second statistics meter run on
   `Dispatchers.IO` with a 500 ms bound, apply their result through `StateFlow`, and never call
   JNI, query service state, or read logs on the main thread. Resume fetches only the compact
   status snapshot and the newest 100 log lines; the Compose log view keeps a 200-line render
   ring and drains its bounded UI channel by dropping the oldest line when the UI is
-  backgrounded. `onStartCommand` is idempotent: while the same tunnel is running, a duplicate
-  start (including the activity reopening or a sticky intent redelivery) is acknowledged without
-  restarting the Rust engine, rebinding the listener, or replacing the TUN descriptor.
+  backgrounded. `onStartCommand` is idempotent by **canonical tunnel hash**, not raw JSON:
+  `tunnel_config_hashes` excludes profile display fields (`id`/`name`/`group`/`country_code`),
+  rule IDs/names/disabled rows, and settings that do not affect the current listener. A duplicate
+  `ACTION_START` for the same canonical configuration is acknowledged without bumping the
+  generation, restarting the Rust engine, rebinding the listener, or replacing the TUN
+  descriptor. Display-only profile edits therefore do not restart; a real profile/routing/settings
+  change records `ConfigChanged` with a bounded `changed=...` detail and performs one deliberate
+  replacement. A null/unknown intent is never treated as an implicit start: a null sticky
+  delivery is classified as `IntentNullStickyRestart`; if a live owner exists its state is left
+  untouched, otherwise the service removes the foreground notification and stops itself.
+  Activity/Compose reopen is an observer-only path and does not send `ACTION_START`.
+  `onStats("error")` is reserved for terminal engine failures; the Rust supervisor owns
+  route-level recovery and reports it as `Reconnecting`/`Lifecycle`, not `error`, so only a
+  terminal service/config failure invokes the explicit bounded reconnect/stop fallback.
   `onTrimMemory(level)` trims non-essential UI caches and log buffers when the process reports
   pressure (for example `TRIM_MEMORY_RUNNING_LOW`) without cancelling the active tunnel,
   meter, notification, or wake locks.
-  `ACTION_SYNC_LAN` still rebuilds a live session when the persisted LAN share switch, port,
-  or credentials differ, so the mixed listener rebinds between `127.0.0.1` and
-  `0.0.0.0:<lan_port>` without a manual disconnect. Start/stop/restart/LAN transitions are
+  `ACTION_SYNC_LAN` still rebuilds a live session only when the persisted LAN share switch,
+  port, or credentials differ, so the mixed listener rebinds between `127.0.0.1` and
+  `0.0.0.0:<lan_port>` without a manual disconnect; this explicit path records
+  `LanSettingsChanged`. Start/stop/restart/LAN transitions are
   serialized through `vpnMutex` and `engineMutex`; a replacement session still closes the old
   `tunInterface` and waits the 250 ms socket-release settle before `Builder.establish()` and
   `engine.startVpnWithLan(...)`. A 15 s startup watchdog moves
@@ -584,6 +638,24 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   tracking happen atomically under the service lifecycle lock, and `detachFd` transfers the
   kernel fd to Rust exactly once (the `tun` crate closes it on drop; Kotlin never closes the
   detached raw fd).
+  `MainActivity` and the service remain in one process (no `:vpn` isolation): the Activity
+  never owns the engine, never calls start/stop on resume, and only reads the FFI lock-free
+  snapshot; the service is the sole owner of `VpnService` and TUN, and a second process would
+  add an AIDL/Messenger boundary without fixing the supervisor or network-callback fault. OS
+  process kills are distinguished in the diagnostic stream by Android's process-exit history
+  rather than misclassified as UI-triggered stops.
+  `LifecycleDiag` writes structured JSON lines off the main thread to
+  `filesDir/lifecycle_diag.log` (bounded to 200 lines / 64 KiB, oldest lines evicted,
+  atomic rotate), covering `ProcessStart`, `ProcessExitInfo` from
+  `ActivityManager.getHistoricalProcessExitReasons()` (API 30+), `ServiceCreate`, `UiAttached`,
+  `UiDetached`, `DuplicateStartIgnored`, `ConfigChanged`, `LanSettingsChanged`, `NetworkHandleChanged`, `NetworkCallbackIgnored`,
+  `WatchdogStallConfirmed`, `WakeClockJumpIgnored`, `UpstreamError`, `TaskRemoved`,
+  `ServiceOnDestroy`, `VpnRevoked`, `ConfigHashFailed`, and `ServiceActionIgnored`.
+  Each line carries a persisted monotonically increasing `session_id`, PID, wall-clock time,
+  monotonic elapsed time, and `uptime_ms`. The native FFI lifecycle
+  callback writes the same stream; the Logs tab's **Copy diag** action exports the tail
+  off the main thread without putting file reads into a Compose frame. `onTaskRemoved` records
+  `TaskRemoved` and deliberately does not stop the tunnel; `onTrimMemory` remains tunnel-safe.
 - `NetRustTileService` toggles the same service from Quick Settings. If consent is still
   missing it surfaces the prepared intent (API 34 `PendingIntent` overload, older deprecated
   intent overload below that).
@@ -2320,13 +2392,31 @@ package installer.
   `connector.shutdown()`. Probe batches own a cancel watch and an abort handle;
   a replacement profile or disconnect stops them before starting another.
 - **Upstream liveness and reconnect.** `TrafficCounters` records monotonic TX/RX activity
-  timestamps and upstream transport failures. The supervisor's watchdog samples them and
-  rebuilds the upstream route when a transport failure is observed or TX advances with no RX
-  progress for 15 seconds; RX progress always resets the window and idle routes are left
-  alone. Reconnects use 1, 2, 4, 8, then 15 second backoff, keep a fixed listener port and
-  Android TUN descriptor, and publish `Reconnecting` until a prepared route is ready.
-  Physical-network changes can trigger the same rebuild immediately. The initial startup
-  failure remains a visible `Failed` event.
+  timestamps and upstream transport failures. The supervisor's watchdog samples them every
+  5 seconds. A route with no new TX is idle and is never touched. A TX-with-no-RX candidate
+  is armed only after 15 seconds; a new upstream failure is also only a candidate. Neither
+  candidate restarts immediately: the supervisor must run a bounded active health probe
+  through the raw upstream connector and require at least two consecutive probe failures
+  (`WatchdogStallConfirmed` / `UpstreamError`) before rebuilding. A probe success or RX progress
+  clears the candidate. A route-health tick gap larger than 12 seconds is a process/Doze wake
+  gap: activity baselines are reset, a 30-second wake-grace window is armed, and no restart is
+  allowed on the gap alone. Reconnects use 1, 2, 4, 8, then 15 second backoff, keep a fixed
+  listener port and Android TUN descriptor, and publish `Reconnecting { reason, detail }` until
+  a prepared route is ready. Physical-network notifications carry a network handle and only a
+  new handle triggers this rebuild. The initial startup failure remains a visible `Failed`
+  event.
+- **Lifecycle diagnostics and ownership.** Android's `LifecycleDiag` is a bounded, off-main
+  persistent JSON-lines ring (`filesDir/lifecycle_diag.log`, 200 lines / 64 KiB) with a
+  persisted monotonic `session_id`, PID, wall time, monotonic elapsed time, and `uptime_ms`. It records
+  process starts/exits (API 30+ historical exit reasons), every service-level start/stop/
+  replacement with an explicit reason, and FFI lifecycle callbacks. The Activity/Compose UI is
+  read-only: `onStart`/`onResume` only refresh lock-free status and the newest 100 log lines,
+  and never call start/stop. `NetRustVpnService` is the sole owner of the TUN, WakeLock, and
+  native engine; no `:vpn` process is used. The `onStats("error")` callback is reserved for
+  terminal engine failures; healthy upstream route recovery stays inside Rust as `Reconnecting`.
+  `onTrimMemory` trims only UI log/cache state.
+  `onTaskRemoved` is diagnostic-only. The 60-second maintenance sweep only bounds DNS caches
+  (1,024 entries each); it never evicts a live route or flow.
 - **TUN and FFI bounds.** `tun2proxy` runs under a `CancellationToken`; the
   sudo worker is killed as a process group if it misses the startup or teardown
   deadline. The FFI bridges both the VpnService descriptor and the Shizuku test
@@ -2716,6 +2806,18 @@ backend or enabling additional transports requires a spec update.
   WebSocket path, and ALPN parsing.
 - Engine state machine: legal/illegal transitions, start rollback order, command rejection during
   shutdown, and queue-full behavior.
+- Restart-trap regression suite: canonical tunnel hashes ignore display-only profile fields,
+  rule IDs/names/disabled rules, and irrelevant LAN fields; repeated UI/start/network
+  observations with the same canonical identity cause zero session transitions; network
+  callback spam is ignored; idle and/or clock-jump wake periods never confirm a stall; a
+  confirmed stall requires consecutive failed active probes and records
+  `WatchdogStallConfirmed`; a genuine network/config change records exactly one
+  `NetworkHandleChanged`/`ConfigChanged`; maintenance never cancels a live route; log/status
+  channels remain bounded while the tunnel session is unaffected. FFI tests also exercise
+  lock-free status snapshots under concurrent writer activity and the bounded 500-entry /
+  100-line native log ring. Android JVM tests cover the physical-network tracker and the
+  canonical duplicate-start decision; the persistent Android lifecycle ring is exercised by the
+  diagnostics export path rather than a UI render loop.
 - Redaction: known secrets never appear in formatted errors, logs, or debug output.
 
 ### 12.2 Integration tests

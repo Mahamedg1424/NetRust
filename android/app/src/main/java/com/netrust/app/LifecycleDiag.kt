@@ -1,0 +1,205 @@
+package com.netrust.app
+
+import android.app.ActivityManager
+import android.content.Context
+import android.os.Build
+import android.os.Process
+import android.os.SystemClock
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Small, persistent lifecycle trail used to prove why a tunnel transitioned.
+ *
+ * The trail deliberately lives in app-private storage instead of logcat: it
+ * survives a process kill and is readable from the Logs/Diagnostics export.
+ * Writes are serialized on one daemon thread and the file is capped at both
+ * 200 lines and 64 KiB, so long background sessions cannot grow it without
+ * bound. Never pass profile JSON, credentials, or URIs into this ring.
+ */
+object LifecycleDiag {
+    private const val FILE_NAME = "lifecycle_diag.log"
+    private const val PREFS = "netrust_lifecycle"
+    private const val KEY_SESSION = "session_counter"
+    private const val MAX_LINES = 200
+    private const val MAX_BYTES = 64 * 1024
+    private const val MAX_DETAIL_CHARS = 360
+
+    private val executor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "netrust-lifecycle-diag").apply { isDaemon = true }
+    }
+    private val writeLock = Any()
+    private val sessionGuard = Any()
+    private val sessionCounter = AtomicLong(0L)
+    private val sessionStarts = ConcurrentHashMap<Long, Long>()
+
+    @Volatile
+    private var initialized = false
+    @Volatile
+    private var appContext: Context? = null
+
+    /** Record process startup and the last three OS process-exit records once. */
+    fun initialize(context: Context) {
+        synchronized(writeLock) {
+            if (initialized) return
+            initialized = true
+        }
+        val app = context.applicationContext
+        appContext = app
+        // SharedPreferences and the persistent trail are disk-backed. Both are
+        // initialized on the diagnostics worker, never on Application.onCreate's
+        // main thread.
+        executor.execute {
+            ensureSessionCounter(app)
+            append(app, "process", "ProcessStart", "pid=${Process.myPid()}", 0L)
+            appendExitReasons(app)
+        }
+    }
+
+    /** Monotonically increasing id persisted across process death. */
+    fun nextSessionId(context: Context): Long {
+        val app = context.applicationContext
+        synchronized(sessionGuard) {
+            ensureSessionCounter(app)
+            val current = sessionCounter.get().coerceAtLeast(0L)
+            val next = if (current == Long.MAX_VALUE) 1L else current + 1L
+            sessionCounter.set(next)
+            sessionStarts[next] = SystemClock.elapsedRealtime()
+            if (sessionStarts.size > 64) {
+                val oldest = next - 64L
+                val expired = sessionStarts.keys.filter { it < oldest }
+                expired.forEach { sessionStarts.remove(it) }
+            }
+            runCatching {
+                app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putLong(KEY_SESSION, next)
+                    .commit()
+            }
+            return next
+        }
+    }
+
+    /**
+     * Append one lifecycle event. Safe to call from any thread; no file I/O or
+     * JSON encoding happens on the caller thread.
+     */
+    fun record(
+        context: Context,
+        scope: String,
+        reason: String,
+        detail: String = "",
+        sessionId: Long = 0L,
+    ) {
+        val app = context.applicationContext
+        executor.execute { append(app, scope, reason, detail, sessionId) }
+    }
+
+    /** Record from process-wide callbacks that do not carry a Context. */
+    fun record(scope: String, reason: String, detail: String = "", sessionId: Long = 0L) {
+        val context = appContext ?: return
+        record(context, scope, reason, detail, sessionId)
+    }
+
+    /** Read the bounded trail for the Logs/Diagnostics export (call off-main). */
+    fun tail(context: Context, maxLines: Int = MAX_LINES): String {
+        val file = File(context.applicationContext.filesDir, FILE_NAME)
+        return synchronized(writeLock) {
+            runCatching {
+                if (!file.exists()) {
+                    ""
+                } else {
+                    file.readLines()
+                    .filter { it.isNotBlank() }
+                    .takeLast(maxLines.coerceIn(1, MAX_LINES))
+                    .joinToString("\n")
+                }
+            }.getOrDefault("")
+        }
+    }
+
+    private fun ensureSessionCounter(context: Context) {
+        synchronized(sessionGuard) {
+            if (sessionCounter.get() != 0L) return
+            val persisted = runCatching {
+                context.applicationContext
+                    .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    .getLong(KEY_SESSION, 0L)
+            }.getOrDefault(0L)
+            sessionCounter.set(persisted.coerceAtLeast(0L))
+        }
+    }
+
+    private fun append(
+        context: Context,
+        scope: String,
+        reason: String,
+        detail: String,
+        sessionId: Long,
+    ) {
+        val file = File(context.filesDir, FILE_NAME)
+        val line = JSONObject()
+            .put("wall_ms", System.currentTimeMillis())
+            .put("elapsed_ms", SystemClock.elapsedRealtime())
+            .put("pid", Process.myPid())
+            .put("session_id", sessionId)
+            .put("uptime_ms", sessionUptimeMs(sessionId))
+            .put("scope", scope)
+            .put("reason", reason)
+            .put("detail", sanitizeDetail(detail))
+            .toString()
+        synchronized(writeLock) {
+            runCatching {
+                val existing = if (file.exists()) {
+                    file.readLines().filter { it.isNotBlank() }
+                } else {
+                    emptyList()
+                }
+                val bounded = (existing + line)
+                    .takeLast(MAX_LINES)
+                    .toMutableList()
+                while (bounded.size > 1 && byteSize(bounded) > MAX_BYTES) {
+                    bounded.removeAt(0)
+                }
+                val content = bounded.joinToString("\n") + "\n"
+                val tmp = File(context.filesDir, "$FILE_NAME.tmp")
+                tmp.writeText(content, Charsets.UTF_8)
+                if (!tmp.renameTo(file)) {
+                    file.writeText(content, Charsets.UTF_8)
+                    tmp.delete()
+                }
+            }
+        }
+    }
+
+    private fun appendExitReasons(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val manager = context.getSystemService(ActivityManager::class.java) ?: return
+        val exitReasons = runCatching {
+            manager.getHistoricalProcessExitReasons(context.packageName, 0, 3)
+        }.getOrDefault(emptyList())
+        for (info in exitReasons) {
+            val detail = runCatching {
+                "reason=${info.reason} status=${info.status} importance=${info.importance} " +
+                    "pss=${info.pss} rss=${info.rss} timestamp=${info.timestamp} " +
+                    "description=${info.description ?: ""}"
+            }.getOrDefault("unavailable")
+            append(context, "process", "ProcessExitInfo", detail, 0L)
+        }
+    }
+
+    private fun byteSize(lines: List<String>): Int =
+        lines.sumOf { it.toByteArray(Charsets.UTF_8).size + 1 }
+
+    private fun sessionUptimeMs(sessionId: Long): Long {
+        if (sessionId <= 0L) return 0L
+        val started = sessionStarts[sessionId] ?: return 0L
+        return (SystemClock.elapsedRealtime() - started).coerceAtLeast(0L)
+    }
+
+    private fun sanitizeDetail(value: String): String =
+        value.replace('\n', ' ').replace('\r', ' ').take(MAX_DETAIL_CHARS)
+}

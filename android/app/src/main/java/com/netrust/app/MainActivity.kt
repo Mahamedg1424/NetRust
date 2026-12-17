@@ -90,6 +90,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        LifecycleDiag.record(this, "ui", "UiAttached", "MainActivity.onStart", 0L)
         NetRustState.setUiForeground(true)
         refreshEngineSnapshot()
     }
@@ -104,6 +105,7 @@ class MainActivity : ComponentActivity() {
         NetRustState.setUiForeground(false)
         refreshJob?.cancel()
         refreshJob = null
+        LifecycleDiag.record(this, "ui", "UiDetached", "MainActivity.onStop", 0L)
         super.onStop()
     }
 

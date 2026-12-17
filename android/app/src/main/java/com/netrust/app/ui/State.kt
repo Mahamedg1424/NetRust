@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.netrust.app.NetRustTileService
 import com.netrust.app.NetRustVpnService
+import com.netrust.app.LifecycleDiag
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -57,6 +58,19 @@ suspend fun <T> runEngineIo(
     suspendCancellableCoroutine { continuation ->
         uiJniExecutor.execute {
             val result = runCatching { block(EngineHolder.engine()) }
+            continuation.resume(result)
+        }
+    }
+}
+
+/** Run an arbitrary UniFFI call off the UI thread with the same 500 ms bound. */
+suspend fun <T> runFfiIo(
+    timeoutMs: Long = UI_JNI_TIMEOUT_MS,
+    block: () -> T,
+): Result<T>? = withTimeoutOrNull(timeoutMs) {
+    suspendCancellableCoroutine { continuation ->
+        uiJniExecutor.execute {
+            val result = runCatching { block() }
             continuation.resume(result)
         }
     }
@@ -401,6 +415,18 @@ object EngineHolder {
                 // late "connected"/"connecting" callback must never resurrect
                 // stale "Connected" UI state after the service stopped.
                 NetRustState.stats(0uL, 0uL, "disconnected")
+            }
+        }
+
+        override fun onLifecycle(scope: String, reason: String, detail: String) {
+            val host = currentHost()
+            if (host != null) {
+                host.onLifecycle(scope, reason, detail)
+            } else {
+                LifecycleDiag.record("engine:$scope", reason, detail, 0L)
+                if (reason != "WakeClockJumpIgnored" && reason != "NetworkCallbackIgnored") {
+                    NetRustState.log("info", "VPN", "Lifecycle $reason: ${detail.take(160)}")
+                }
             }
         }
 

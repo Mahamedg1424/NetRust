@@ -5,12 +5,14 @@
 //! `spawn_blocking` boundary.
 
 pub mod bulk_tester;
+pub mod config_fingerprint;
 pub mod dns;
 pub mod dns_cache;
 pub mod host_checker;
 pub mod hotspot;
 pub mod instance;
 pub mod lan;
+pub mod lifecycle;
 pub mod outbound_iface;
 pub mod power;
 pub mod proxy_server;

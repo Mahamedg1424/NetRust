@@ -18,7 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, Instant};
 
+use netrust_core::core::config_fingerprint::TunnelSettingsFingerprint;
 use netrust_core::core::hotspot::HotspotTunRuntime;
+use netrust_core::core::lifecycle::LifecycleReason;
 use netrust_core::core::socket_protect::SocketProtector;
 use netrust_core::core::tun_mode::{LogSink, TUN_MTU, TunOptions};
 use netrust_core::core::xray_engine::{
@@ -82,6 +84,11 @@ pub trait AndroidVpnHost: Send + Sync {
     /// Live counters and connection state. `state` is `connecting`,
     /// `connected`, `disconnected`, or `error`.
     fn on_stats(&self, bytes_up: u64, bytes_down: u64, state: String);
+
+    /// Structured lifecycle evidence from the engine supervisor. `scope` is
+    /// `"engine"` or `"ffi"`; `reason` is a stable [`LifecycleReason`] label.
+    /// Implementations must persist/forward this off the UI thread.
+    fn on_lifecycle(&self, scope: String, reason: String, detail: String);
 }
 
 /// Errors surfaced to Kotlin as a single `FfiException` with a readable message.
@@ -163,6 +170,17 @@ pub enum FfiError {
         /// Human-readable detail; never contains profile credentials.
         message: String,
     },
+}
+
+/// Canonical tunnel configuration hashes exposed to the Android lifecycle
+/// owner. Display fields, inactive routing rules, and irrelevant LAN settings
+/// are excluded before hashing.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct TunnelConfigHashes {
+    pub profile: String,
+    pub routing: String,
+    pub settings: String,
+    pub combined: String,
 }
 
 /// One available release reported to the Android host.
@@ -277,6 +295,49 @@ pub struct FreeNodeCountryInfo {
 pub trait DownloadProgress: Send + Sync {
     /// Bytes written so far and the expected total, or zero when unknown.
     fn on_progress(&self, downloaded: u64, total: u64);
+}
+
+/// Compute canonical hashes for the tunnel-affecting subset of one start
+/// request. Android compares `combined` before ever touching the live engine.
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn tunnel_config_hashes(
+    profile_json: String,
+    routing_json: String,
+    primary_dns: String,
+    secondary_dns: String,
+    mtu: u16,
+    ipv6_leak_block: bool,
+    block_quic_udp: bool,
+    bypass_packages: Vec<String>,
+    allow_lan: bool,
+    lan_port: u16,
+    lan_username: String,
+    lan_password: String,
+) -> Result<TunnelConfigHashes, FfiError> {
+    let profile = parse_profile(&profile_json)?;
+    let routing = parse_routing(&routing_json)?;
+    let settings = TunnelSettingsFingerprint {
+        primary_dns,
+        secondary_dns,
+        mtu,
+        ipv6_leak_block,
+        block_quic_udp,
+        bypass_packages,
+        allow_lan,
+        lan_port,
+        lan_username,
+        lan_password,
+    };
+    let hashes =
+        netrust_core::core::config_fingerprint::tunnel_config_hashes(&profile, &routing, &settings)
+            .map_err(|message| FfiError::InvalidArgument { message })?;
+    Ok(TunnelConfigHashes {
+        profile: hashes.profile,
+        routing: hashes.routing,
+        settings: hashes.settings,
+        combined: hashes.combined,
+    })
 }
 
 /// Official Telegram channel shown in the Android About card.
@@ -505,6 +566,10 @@ impl AndroidVpnHost for ObservedHost {
     fn on_stats(&self, bytes_up: u64, bytes_down: u64, state: String) {
         self.inner.on_stats(bytes_up, bytes_down, state);
     }
+
+    fn on_lifecycle(&self, scope: String, reason: String, detail: String) {
+        self.inner.on_lifecycle(scope, reason, detail);
+    }
 }
 
 /// Adapts the UniFFI callback object to the engine's process-wide protector.
@@ -541,6 +606,9 @@ pub struct NetRustEngine {
     hotspot: Mutex<Option<HotspotTunRuntime>>,
     /// Counters shared with the engine route; polled by the Android meter.
     traffic: Arc<TrafficCounters>,
+    /// Monotonic callback generation. A pump from an older session must not
+    /// publish late Connected/Error/Log events after a stop or replacement.
+    callback_epoch: Arc<AtomicU64>,
     /// Lock-free/shared status published by event pumps and stop/start.
     status: Arc<EngineStatus>,
     /// Fixed-size ring of the most recent host-visible log lines.
@@ -571,7 +639,14 @@ struct SessionSignals {
 
 impl SessionSignals {
     fn signal_stop(&self) {
+        self.signal_stop_with_reason(LifecycleReason::EngineShutdown);
+    }
+
+    fn signal_stop_with_reason(&self, reason: LifecycleReason) {
         self.pump_stop.store(true, Ordering::Release);
+        if let Some(control) = &self.engine_control {
+            let _ = control.disconnect_with_reason(reason);
+        }
         let _ = self.engine_stop.send(true);
         let _ = self.tun_stop.send(true);
     }
@@ -671,6 +746,7 @@ impl NetRustEngine {
             active_port: AtomicU32::new(0),
             hotspot: Mutex::new(None),
             traffic: Arc::new(TrafficCounters::default()),
+            callback_epoch: Arc::new(AtomicU64::new(0)),
             status: EngineStatus::new(),
             logs,
         })
@@ -726,13 +802,21 @@ impl NetRustEngine {
     /// stays attached to the same local listener port. Returns `false` when no
     /// committed engine route can accept the notification.
     pub fn notify_network_changed(&self) -> bool {
+        self.notify_network_changed_with_handle(0)
+    }
+
+    /// Tell the supervisor that the physical network identity changed. The
+    /// Android owner compares handles before calling this method; the engine
+    /// repeats the same-handle guard so duplicate callbacks cannot rebuild a
+    /// live transport.
+    pub fn notify_network_changed_with_handle(&self, network_handle: u64) -> bool {
         let control = self
             .stop_signals
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
             .and_then(|signals| signals.engine_control.clone());
-        control.is_some_and(|control| control.notify_network_changed())
+        control.is_some_and(|control| control.notify_network_changed(network_handle))
     }
 
     /// Attach the Shizuku test-network TUN descriptor to a second tun2proxy
@@ -938,6 +1022,46 @@ impl NetRustEngine {
         lan_username: String,
         lan_password: String,
     ) -> Result<(), FfiError> {
+        self.start_vpn_with_lifecycle(
+            profile_uri_or_json,
+            routing_json,
+            tun_fd,
+            dns_server,
+            dns_server_secondary,
+            mtu,
+            ipv6_leak_block,
+            block_quic_udp,
+            allow_lan,
+            lan_port,
+            lan_username,
+            lan_password,
+            String::from("UserStart"),
+            0,
+        )
+    }
+
+    /// Same as [`Self::start_vpn_with_lan`], plus the canonical lifecycle
+    /// reason and the physical-network handle selected by the Android owner.
+    /// The lifecycle owner is responsible for suppressing duplicate starts;
+    /// this method still rejects overlapping starts at the FFI boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_vpn_with_lifecycle(
+        &self,
+        profile_uri_or_json: String,
+        routing_json: String,
+        tun_fd: i32,
+        dns_server: String,
+        dns_server_secondary: String,
+        mtu: u16,
+        ipv6_leak_block: bool,
+        block_quic_udp: bool,
+        allow_lan: bool,
+        lan_port: u16,
+        lan_username: String,
+        lan_password: String,
+        reason: String,
+        network_handle: u64,
+    ) -> Result<(), FfiError> {
         if !(1280..=1500).contains(&mtu) {
             return Err(FfiError::InvalidArgument {
                 message: format!("mtu must be between 1280 and 1500, got {mtu}"),
@@ -982,6 +1106,7 @@ impl NetRustEngine {
         let routing = parse_routing(&routing_json)?;
         let dns = parse_dns(&dns_server, DEFAULT_TUN_DNS)?;
         let dns_secondary = parse_dns(&dns_server_secondary, DEFAULT_TUN_DNS_SECONDARY)?;
+        let reason = LifecycleReason::from_label(&reason).unwrap_or(LifecycleReason::UserStart);
 
         // A new start supersedes an earlier stop request, but only once it owns
         // the engine: clearing the flag before winning `starting` would revive a
@@ -1017,6 +1142,8 @@ impl NetRustEngine {
             allow_lan,
             lan_port,
             lan_auth,
+            reason,
+            network_handle,
         )
     }
 
@@ -1032,6 +1159,23 @@ impl NetRustEngine {
     /// Idempotent: calling it with no active session still resets counters and
     /// reports `disconnected`.
     pub fn stop_vpn(&self) {
+        self.stop_vpn_with_reason(String::from("UserStop"));
+    }
+
+    /// Stop with an explicit structured lifecycle reason. The Android owner
+    /// records the same reason before calling this method; keeping it on the
+    /// FFI boundary makes direct/native callers auditable too.
+    pub fn stop_vpn_with_reason(&self, reason: String) {
+        let reason = LifecycleReason::from_label(&reason).unwrap_or(LifecycleReason::UserStop);
+        // Invalidate every pump from the session being retired before any
+        // callback or lock is touched. A replacement start allocates a fresh
+        // epoch, so a late event from this session cannot reach the new host.
+        self.callback_epoch.fetch_add(1, Ordering::AcqRel);
+        self.host.on_lifecycle(
+            String::from("ffi"),
+            reason.label().to_owned(),
+            String::from("stop_vpn requested"),
+        );
         // Publish the request first: the Android service has already told the
         // user the tunnel is going away, and a dialing start must lose.
         self.stop_requested.store(true, Ordering::Release);
@@ -1046,7 +1190,7 @@ impl NetRustEngine {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         if let Some(signals) = &signals {
-            signals.signal_stop();
+            signals.signal_stop_with_reason(reason);
         }
         let mut session = {
             // `lifecycle` is only ever held for the short session commit/take;
@@ -1352,6 +1496,8 @@ impl NetRustEngine {
         allow_lan: bool,
         lan_port: u16,
         lan_auth: Option<LanCredentials>,
+        reason: LifecycleReason,
+        network_handle: u64,
     ) -> Result<(), FfiError> {
         // A VpnService descriptor exists only on Android; the check is a
         // constant so the whole flow still type-checks and tests on the host.
@@ -1369,6 +1515,10 @@ impl NetRustEngine {
         } else {
             free_loopback_port()?
         };
+        let callback_epoch = self
+            .callback_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         self.status.set_state("connecting", Some(String::new()));
         let mut engine = EngineHandle::spawn_with_traffic(Arc::clone(&self.traffic));
         let network = NetworkOptions {
@@ -1382,7 +1532,15 @@ impl NetRustEngine {
             block_quic: block_quic_udp,
         };
         let routing_plan = Arc::new(CompiledRoutingPolicy::compile(&routing));
-        if !engine.connect(profile, ConnectionMode::Proxy, network, routing_plan, None) {
+        if !engine.connect_on_network(
+            profile,
+            ConnectionMode::Proxy,
+            network,
+            routing_plan,
+            None,
+            network_handle,
+            reason,
+        ) {
             engine.shutdown();
             self.status.set_state(
                 "error",
@@ -1394,11 +1552,17 @@ impl NetRustEngine {
                 message: String::from("the engine rejected the profile before dialing"),
             });
         }
-        let (mut engine, local_port) =
-            match await_connected(engine, &self.host, &self.stop_requested, &self.status) {
-                Ok(connected) => connected,
-                Err(error) => return Err(error),
-            };
+        let (mut engine, local_port) = match await_connected(
+            engine,
+            &self.host,
+            &self.stop_requested,
+            &self.status,
+            &self.callback_epoch,
+            callback_epoch,
+        ) {
+            Ok(connected) => connected,
+            Err(error) => return Err(error),
+        };
         let engine_stop = engine.stop_watch();
         let engine_control = engine.control();
         if self.stop_requested.load(Ordering::Acquire) {
@@ -1411,10 +1575,20 @@ impl NetRustEngine {
         let pump_flag = Arc::clone(&pump_stop);
         let pump_status = Arc::clone(&self.status);
         let (pump_done_tx, pump_done_rx) = std::sync::mpsc::channel();
+        let pump_epoch = Arc::clone(&self.callback_epoch);
         let pump = match std::thread::Builder::new()
             .name(String::from("netrust-ffi-events"))
-            .spawn(move || pump_events(engine, pump_host, pump_flag, pump_done_tx, pump_status))
-        {
+            .spawn(move || {
+                pump_events(
+                    engine,
+                    pump_host,
+                    pump_flag,
+                    pump_done_tx,
+                    pump_status,
+                    pump_epoch,
+                    callback_epoch,
+                )
+            }) {
             Ok(pump) => pump,
             Err(error) => {
                 let message = format!("failed to spawn the engine event pump: {error}");
@@ -1594,6 +1768,8 @@ fn await_connected(
     host: &Arc<dyn AndroidVpnHost>,
     stop_requested: &AtomicBool,
     status: &EngineStatus,
+    callback_epoch: &Arc<AtomicU64>,
+    epoch: u64,
 ) -> Result<(EngineHandle, u16), FfiError> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     loop {
@@ -1605,7 +1781,15 @@ fn await_connected(
             engine.shutdown_in_background();
             return Err(cancelled_startup());
         }
+        if callback_epoch.load(Ordering::Acquire) != epoch {
+            engine.shutdown_in_background();
+            return Err(cancelled_startup());
+        }
         while let Some(event) = engine.try_event() {
+            if callback_epoch.load(Ordering::Acquire) != epoch {
+                engine.shutdown_in_background();
+                return Err(cancelled_startup());
+            }
             match event {
                 EngineEvent::Connected { local_port } => {
                     return Ok((engine, local_port));
@@ -1639,9 +1823,14 @@ fn pump_events(
     stop: Arc<AtomicBool>,
     done: std::sync::mpsc::Sender<()>,
     status: Arc<EngineStatus>,
+    callback_epoch: Arc<AtomicU64>,
+    epoch: u64,
 ) {
-    while !stop.load(Ordering::Acquire) {
+    while !stop.load(Ordering::Acquire) && callback_epoch.load(Ordering::Acquire) == epoch {
         while let Some(event) = engine.try_event() {
+            if stop.load(Ordering::Acquire) || callback_epoch.load(Ordering::Acquire) != epoch {
+                break;
+            }
             forward_event(&host, event, &status, &engine);
         }
         std::thread::sleep(EVENT_POLL);
@@ -1666,9 +1855,13 @@ fn forward_event(
             status.set_state("connecting", Some(String::new()));
             host.on_stats(0, 0, status.state_label());
         }
-        EngineEvent::Reconnecting => {
+        EngineEvent::Reconnecting { reason, detail } => {
             status.set_state("reconnecting", Some(String::new()));
+            host.on_lifecycle(String::from("engine"), reason.label().to_owned(), detail);
             host.on_stats(0, 0, status.state_label());
+        }
+        EngineEvent::Lifecycle { reason, detail } => {
+            host.on_lifecycle(String::from("engine"), reason.label().to_owned(), detail);
         }
         EngineEvent::Connected { .. } => {
             status.set_state("connected", Some(String::new()));
@@ -1896,6 +2089,7 @@ mod tests {
     struct FakeHost {
         logs: Mutex<Vec<(String, String, String)>>,
         stats: Mutex<Vec<(u64, u64, String)>>,
+        lifecycle: Mutex<Vec<(String, String, String)>>,
     }
 
     impl AndroidVpnHost for FakeHost {
@@ -1916,10 +2110,44 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push((bytes_up, bytes_down, state));
         }
+
+        fn on_lifecycle(&self, scope: String, reason: String, detail: String) {
+            self.lifecycle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((scope, reason, detail));
+        }
     }
 
     fn engine() -> Arc<NetRustEngine> {
         NetRustEngine::new(Box::new(FakeHost::default()))
+    }
+
+    #[derive(Clone)]
+    struct SharedHost(Arc<FakeHost>);
+
+    impl AndroidVpnHost for SharedHost {
+        fn protect_fd(&self, fd: i32) -> bool {
+            self.0.protect_fd(fd)
+        }
+
+        fn on_log(&self, level: String, tag: String, message: String) {
+            self.0.on_log(level, tag, message);
+        }
+
+        fn on_stats(&self, bytes_up: u64, bytes_down: u64, state: String) {
+            self.0.on_stats(bytes_up, bytes_down, state);
+        }
+
+        fn on_lifecycle(&self, scope: String, reason: String, detail: String) {
+            self.0.on_lifecycle(scope, reason, detail);
+        }
+    }
+
+    fn engine_with_host() -> (Arc<NetRustEngine>, Arc<FakeHost>) {
+        let host = Arc::new(FakeHost::default());
+        let engine = NetRustEngine::new(Box::new(SharedHost(Arc::clone(&host))));
+        (engine, host)
     }
 
     fn socks_uri() -> String {
@@ -2048,6 +2276,108 @@ mod tests {
         let engine = engine();
         engine.stop_vpn();
         engine.stop_vpn();
+    }
+
+    #[test]
+    fn stop_vpn_forwards_the_structured_lifecycle_reason() {
+        let (engine, host) = engine_with_host();
+        engine.stop_vpn_with_reason(String::from("ServiceOnDestroy"));
+        let lifecycle = host
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            lifecycle
+                .iter()
+                .any(|(scope, reason, _)| { scope == "ffi" && reason == "ServiceOnDestroy" }),
+            "the FFI boundary must record the caller's explicit reason"
+        );
+    }
+
+    #[test]
+    fn canonical_tunnel_hashes_ignore_display_fields_but_track_tunnel_fields() {
+        let mut profile = Profile::new(
+            7,
+            Protocol::Socks5,
+            String::from("first display name"),
+            String::from("127.0.0.1"),
+            1080,
+        );
+        profile.group = Some(String::from("group one"));
+        profile.country_code = Some(String::from("US"));
+        let first = serde_json::to_string(&profile).expect("profile JSON");
+
+        profile.id = 99;
+        profile.name = String::from("renamed display name");
+        profile.group = Some(String::from("group two"));
+        profile.country_code = Some(String::from("DE"));
+        let display_only = serde_json::to_string(&profile).expect("profile JSON");
+
+        let base = tunnel_config_hashes(
+            first,
+            String::from(
+                r#"{"rules":[{"id":1,"enabled":true,"name":"label one","match_type":"domain_suffix","pattern":"example.com","action":"proxy_auto"}]}"#,
+            ),
+            String::from("1.1.1.1"),
+            String::from("1.0.0.1"),
+            1380,
+            true,
+            false,
+            vec![String::from("com.example.bypass")],
+            false,
+            10808,
+            String::new(),
+            String::new(),
+        )
+        .expect("base hashes");
+        let renamed = tunnel_config_hashes(
+            display_only,
+            String::from(
+                r#"{"rules":[{"id":77,"enabled":true,"name":"renamed label","match_type":"domain_suffix","pattern":"example.com","action":"proxy_auto"}]}"#,
+            ),
+            String::from("1.1.1.1"),
+            String::from("1.0.0.1"),
+            1380,
+            true,
+            false,
+            vec![String::from("com.example.bypass")],
+            false,
+            10808,
+            String::new(),
+            String::new(),
+        )
+        .expect("display-only hashes");
+        assert_eq!(
+            base.combined, renamed.combined,
+            "display-only changes must not look like a new tunnel configuration"
+        );
+
+        let changed = tunnel_config_hashes(
+            serde_json::to_string(&Profile::new(
+                7,
+                Protocol::Socks5,
+                String::from("first display name"),
+                String::from("127.0.0.1"),
+                1081,
+            ))
+            .expect("changed profile JSON"),
+            String::new(),
+            String::from("1.1.1.1"),
+            String::from("1.0.0.1"),
+            1380,
+            true,
+            false,
+            vec![String::from("com.example.bypass")],
+            false,
+            10808,
+            String::new(),
+            String::new(),
+        )
+        .expect("changed hashes");
+        assert_ne!(
+            base.combined, changed.combined,
+            "a real tunnel parameter change must produce a different identity"
+        );
     }
 
     #[test]
@@ -2239,6 +2569,52 @@ mod tests {
         assert_eq!(snapshot.active_connections, 0);
         assert!(snapshot.uptime_secs < 60);
         assert_eq!(snapshot.last_error, "none");
+    }
+
+    #[test]
+    fn status_snapshot_stays_fast_under_concurrent_throughput_writers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let engine = engine();
+        let traffic = Arc::clone(&engine.traffic);
+        let running = Arc::new(AtomicBool::new(true));
+        let mut writers = Vec::new();
+        for _ in 0..2 {
+            let traffic = Arc::clone(&traffic);
+            let running = Arc::clone(&running);
+            writers.push(std::thread::spawn(move || {
+                while running.load(Ordering::Relaxed) {
+                    traffic.record_host_traffic(1024, 2048);
+                }
+            }));
+        }
+        // Hold the session/lifecycle guards for the whole measurement too: the
+        // status getter must not wait for them while traffic writers run.
+        let _session = engine
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lifecycle = engine
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        while traffic.snapshot() == (0, 0) {
+            std::thread::yield_now();
+        }
+        let started = Instant::now();
+        for _ in 0..500 {
+            let snapshot = engine.status_snapshot();
+            assert!(snapshot.tx_bytes > 0 || snapshot.rx_bytes > 0);
+        }
+        let elapsed = started.elapsed();
+        running.store(false, Ordering::Relaxed);
+        for writer in writers {
+            writer.join().expect("traffic writer thread");
+        }
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "500 lock-free status reads took {elapsed:?} under concurrent traffic"
+        );
     }
 
     #[test]
