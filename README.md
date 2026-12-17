@@ -2,7 +2,7 @@
 
 **Cross-platform Rust proxy and VPN client: one protocol engine, a native egui desktop app for Windows and Linux, and a Kotlin / Jetpack Compose Android app.**
 
-![Version](https://img.shields.io/badge/version-v0.44.7-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-v0.44.8-2ea44f?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android-3b82f6?style=flat-square)
 ![Core](https://img.shields.io/badge/core-Rust-EA580C?style=flat-square)
 ![Android UI](https://img.shields.io/badge/Android%20UI-Kotlin%20%2F%20Jetpack%20Compose-7F52FF?style=flat-square)
@@ -85,7 +85,7 @@ Long sessions are supervised rather than assumed healthy. The desktop app keeps 
 
 - Both apps read the same `latest.json` release manifest from GitHub Releases.
 - Startup checks run in the background: network failures stay out of the UI, successful checks paint the top banner, and manual checks retain the full error and changelog detail.
-- The manifest carries the release version, Android `versionCode`, mandatory flag, changelog, and Linux, Windows, and Android URLs plus SHA-256 digests.
+- The manifest carries the release version, Android `versionCode`, mandatory flag, changelog, and Linux, Windows, and Android URLs plus SHA-256 digests. It also carries `linux_appimage` and `windows_setup` metadata; in-app updates keep using the existing Linux and Windows ZIP fields.
 - Downloads are hashed before use. Windows and Linux desktop builds replace their executable after the tunnel and system proxy stop; Android hands the verified APK to the system package installer.
 - Desktop checks shortly after the first frame and every 12 hours; both apps also expose a manual **Check for Updates** action.
 
@@ -100,6 +100,7 @@ Long sessions are supervised rather than assumed healthy. The desktop app keeps 
 | `vendor/meow-transport` | Patched dependency | Transport stack used by the VLESS / VMess / Trojan clients. |
 | `vendor/ipstack` | Patched dependency | TUN userspace stack with the upstream Wintun packaging issue worked around. |
 | `release_builds/` | Build assets | `wintun.dll` for Windows TUN, plus local release artifacts. |
+| `packaging/` | Release packaging | Linux AppImage metadata and build/GLIBC scripts, plus the Windows Inno Setup script and installer build helper. |
 | `.github/workflows/` | CI | Desktop builds, Android debug APK, tagged releases, and `latest.json` generation. |
 | `SPEC.md` | Contract | Detailed architecture, security boundaries, protocol behavior, and test expectations. |
 
@@ -109,20 +110,23 @@ The workspace is Rust 2024, pinned to Rust 1.95 or newer, with three members. Ve
 
 | Platform | Requirements | Distribution |
 |---|---|---|
-| **Windows** | Windows 10 or 11, x86-64. The executable requests Administrator at launch for TUN route changes. | `netrust-<version>-desktop-windows-x86_64.zip` from GitHub Releases. |
-| **Linux** | x86-64, X11 or Wayland desktop libraries. TUN mode uses a sudo worker unless the process already runs as root. | `netrust-<version>-desktop-linux-x86_64.zip` from GitHub Releases. |
+| **Windows** | Windows 10 or 11, x86-64. The installer and executable request Administrator for TUN route changes. | `netrust-<version>-desktop-windows-x86_64-setup.exe` (recommended) or `netrust-<version>-desktop-windows-x86_64.zip` from GitHub Releases. |
+| **Linux** | x86-64, Ubuntu 22.04 / GLIBC 2.35 baseline or newer, X11 or Wayland desktop libraries. TUN mode uses a sudo worker unless the process already runs as root. | `netrust-<version>-desktop-linux-x86_64.AppImage` or `netrust-<version>-desktop-linux-x86_64.zip` from GitHub Releases. |
 | **Android** | Android 8.0+ (API 26), arm64-v8a, armeabi-v7a (32-bit ARM), or x86_64. Android 11+ for the Shizuku hotspot bridge. | `netrust-<version>-android-arm64.apk` or `netrust-<version>-android-armv7.apk` from GitHub Releases (both are the universal APK containing all three ABIs). |
 
-Current release: **NetRust 0.44.7**, Android `versionCode = 4407`, spec version **0.30**.
+Current release: **NetRust 0.44.8**, Android `versionCode = 4408`, spec version **0.30**.
 
 ## Installation and First Run
 
 ### Windows desktop
 
-1. Download `netrust-<version>-desktop-windows-x86_64.zip` from the latest GitHub Release and replace `<version>` with the release version.
-2. Extract the whole archive. Keep `netrust.exe` and `wintun.dll` in the same folder.
-3. Run `netrust.exe`. Windows shows the UAC prompt because the embedded manifest requests Administrator for TUN route changes.
-4. Open **Profiles**, paste one or more share URIs, then connect from **Home**.
+The setup installer is the recommended option:
+
+1. Download `netrust-<version>-desktop-windows-x86_64-setup.exe` from the latest GitHub Release and run it. Windows shows a UAC prompt because the installer and the installed executable request Administrator for TUN route changes.
+2. The installer bundles `netrust.exe`, `wintun.dll`, and `SPEC.md`. Choose the optional **Create a desktop shortcut** and **Launch NetRust automatically when Windows starts** tasks as desired. Autostart registers a per-user Scheduled Task named `NetRust` that runs at logon with the highest available privileges instead of writing to the `Run` registry key.
+3. Open **Profiles**, paste one or more share URIs, then connect from **Home**.
+
+Alternatively, download `netrust-<version>-desktop-windows-x86_64.zip`, extract the whole archive while keeping `netrust.exe` and `wintun.dll` together, and run `netrust.exe`.
 
 ### Android
 
@@ -134,13 +138,16 @@ Current release: **NetRust 0.44.7**, Android `versionCode = 4407`, spec version 
 
 ### Linux desktop
 
-Download `netrust-<version>-desktop-linux-x86_64.zip` from the latest GitHub Release and replace `<version>` with the release version. The archive contains `netrust` and `SPEC.md`. Extract the archive and run `./netrust`. Alternatively, build from source as described below. TUN mode starts a sudo worker; the local proxy mode does not.
+Download `netrust-<version>-desktop-linux-x86_64.AppImage` from the latest GitHub Release, make it executable (`chmod +x <file>`), and run it. If FUSE is unavailable, launch it with `APPIMAGE_EXTRACT_AND_RUN=1 ./netrust-<version>-desktop-linux-x86_64.AppImage`. Release AppImages are assembled on Ubuntu 22.04 and verified to require no GLIBC symbol newer than 2.35; the host still needs a compatible X11 or Wayland desktop environment.
+
+Alternatively, download `netrust-<version>-desktop-linux-x86_64.zip`. The archive contains `netrust` and `SPEC.md`; extract it and run `./netrust`. TUN mode starts a sudo worker; the local proxy mode does not.
 
 ### Updates
 
 - **Desktop:** open **Info** and choose **Check for Updates**. The app also checks after startup and every 12 hours.
 - **Android:** open **Settings** and choose **Check for Updates**.
 - A newer release shows its changelog first. The download is SHA-256 verified before installation; an interrupted or tampered download is rejected.
+- Desktop in-app updates continue to download the Linux and Windows ZIP archives. The Linux AppImage and Windows setup installer are available as direct downloads on the GitHub Release.
 
 ## Building from Source
 
@@ -186,12 +193,17 @@ The binary is `target\release\netrust.exe`. Windows TUN resolves `wintun.dll` ne
 ```powershell
 New-Item -ItemType Directory -Force staging | Out-Null
 Copy-Item target\release\netrust.exe staging\
+Copy-Item SPEC.md staging\
 Copy-Item release_builds\wintun.dll staging\
-$version = "0.44.7"
+$version = "0.44.8"
 Compress-Archive -Path staging\* -DestinationPath "netrust-$version-desktop-windows-x86_64.zip" -Force
+powershell -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 `
+  -Version $version `
+  -SourceDir (Resolve-Path staging).Path `
+  -OutputDir (Get-Location).Path
 ```
 
-The release workflow builds with `RUSTFLAGS="-C target-cpu=x86-64"` so the binary runs on pre-AVX2 CPUs.
+Building the installer requires Inno Setup 6 (`ISCC.exe` on `PATH`); `build_installer.ps1` also looks in the standard install directory and tries Chocolatey when it is absent. The release workflow builds with `RUSTFLAGS="-C target-cpu=x86-64"` so the binary runs on pre-AVX2 CPUs.
 
 ### Linux
 
@@ -200,14 +212,22 @@ Install the native desktop dependencies:
 ```bash
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
-  pkg-config libdbus-1-dev cmake clang libclang-dev \
+  build-essential pkg-config libdbus-1-dev cmake clang libclang-dev \
+  libglib2.0-dev libgtk-3-dev \
+  libssl-dev perl nasm file binutils desktop-file-utils xz-utils unzip zip curl \
+  squashfs-tools patchelf libfuse2 \
   libx11-dev libxcursor-dev libxrandr-dev libxi-dev \
-  libxinerama-dev libxkbcommon-dev libwayland-dev
+  libxinerama-dev libxkbcommon-dev libwayland-dev \
+  libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev
 
 cargo build --release -p netrust-desktop --locked
+
+version="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+bash packaging/linux/verify_glibc.sh target/release/netrust GLIBC_2.35
+bash packaging/linux/build_appimage.sh "$version" target/release/netrust .
 ```
 
-For a redistributable binary, the CI workflow builds with `-march=x86-64 -mtune=generic` so the result runs on pre-AVX2 CPUs.
+For redistributable Linux binaries and AppImages, the CI workflow builds inside the Ubuntu 22.04 container with `-march=x86-64 -mtune=generic` so the result runs on pre-AVX2 CPUs, and rejects any GLIBC symbol newer than 2.35. The AppImage helper downloads its `linuxdeploy` and `appimagetool` tools on first use.
 
 ### Android (cargo-ndk + Gradle)
 
@@ -254,8 +274,8 @@ Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `AND
 
 | Component | Value |
 |---|---|
-| NetRust application and workspace | 0.44.7 |
-| Android `versionCode` / `versionName` | 4407 / `0.44.7` |
+| NetRust application and workspace | 0.44.8 |
+| Android `versionCode` / `versionName` | 4408 / `0.44.8` |
 | Spec version | 0.30 |
 | Rust edition / minimum toolchain | 2024 / 1.95 |
 | Android min / target SDK | 26 / 35 |

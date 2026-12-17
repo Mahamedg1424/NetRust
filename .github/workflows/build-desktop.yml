@@ -1,14 +1,15 @@
 name: Build desktop releases
 
-# Desktop builds are native-only: the Linux job builds with the system
-# toolchain and the Windows job builds with MSVC. Host-specific local Cargo
-# config is removed before building.
+# Desktop builds are native-only: the Linux job builds inside Ubuntu 22.04 to
+# pin the release binary to GLIBC 2.35, and the Windows job builds with MSVC.
+# Host-specific local Cargo config is removed before building.
 on:
   workflow_dispatch:
   push:
     branches: [ main ]
     paths:
       - 'crates/**'
+      - 'packaging/**'
       - 'vendor/**'
       - 'release_builds/wintun.dll'
       - 'Cargo.toml'
@@ -25,56 +26,71 @@ jobs:
   build-linux:
     name: Build Linux desktop
     runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    defaults:
+      run:
+        shell: bash
     steps:
+      - name: Install checkout prerequisites
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git zstd
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Remove host-specific Cargo config
         run: rm -f .cargo/config.toml
 
-      - name: Configure APT mirror and cache
-        run: |
-          set -euo pipefail
-          sudo rm -f /etc/apt/apt.conf.d/docker-clean
-          sudo install -d /var/cache/apt/archives
-          sudo chmod 0777 /var/cache/apt/archives
-          while IFS= read -r -d '' list; do
-            sudo sed -i \
-              -e 's|https\?://[a-z0-9.-]*\.ec2\.archive\.ubuntu\.com|http://archive.ubuntu.com|g' \
-              "$list"
-          done < <(find /etc/apt/sources.list /etc/apt/sources.list.d -maxdepth 1 -type f -print0 2>/dev/null)
-
       - name: Cache APT archives
         uses: actions/cache@v4
         with:
           path: /var/cache/apt/archives
-          key: ${{ runner.os }}-apt-${{ hashFiles('.github/workflows/*.yml') }}
+          key: ${{ runner.os }}-apt-jammy-${{ hashFiles('.github/workflows/*.yml') }}
 
       - name: Install build dependencies
         run: |
           set -euo pipefail
-          APT_OPTIONS=(-o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=2 -o Acquire::ForceIPv4=true)
-          sudo apt-get "${APT_OPTIONS[@]}" update
-          sudo apt-get "${APT_OPTIONS[@]}" install -y --no-install-recommends \
-            pkg-config \
-            libdbus-1-dev \
+          rm -f /etc/apt/apt.conf.d/docker-clean
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
             cmake \
             clang \
             libclang-dev \
+            pkg-config \
+            perl \
+            nasm \
+            zstd \
+            libssl-dev \
+            libdbus-1-dev \
+            libglib2.0-dev \
+            libgtk-3-dev \
             libx11-dev \
             libxcursor-dev \
             libxrandr-dev \
             libxi-dev \
             libxinerama-dev \
             libxkbcommon-dev \
-            libwayland-dev
+            libwayland-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libgles2-mesa-dev \
+            file \
+            binutils \
+            desktop-file-utils \
+            squashfs-tools \
+            patchelf \
+            libfuse2 \
+            xz-utils \
+            unzip \
+            zip
           libclang_path="$(find /usr/lib/llvm-* -name 'libclang.so*' -print -quit 2>/dev/null | xargs -r dirname)"
           if [ -n "$libclang_path" ]; then
             echo "LIBCLANG_PATH=$libclang_path" >> "$GITHUB_ENV"
           fi
-
-      - name: Make APT archive cache readable
-        run: sudo chmod -R a+rX /var/cache/apt/archives
 
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
@@ -82,7 +98,7 @@ jobs:
       - name: Cache Cargo and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: desktop-linux
+          shared-key: desktop-linux-jammy
 
       - name: Build netrust desktop (release)
         env:
@@ -93,6 +109,9 @@ jobs:
           RUSTFLAGS: "-C target-cpu=x86-64"
         run: cargo build --release -p netrust-desktop --locked
 
+      - name: Verify Linux binary GLIBC compatibility
+        run: bash packaging/linux/verify_glibc.sh target/release/netrust GLIBC_2.35
+
       - name: Test Rust workspace
         env:
           CFLAGS: "-march=x86-64 -mtune=generic"
@@ -100,7 +119,16 @@ jobs:
           RUSTFLAGS: "-C target-cpu=x86-64"
         run: cargo test --workspace --all-features --locked
 
-      - name: Stage release
+      - name: Read workspace version
+        run: |
+          version="$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)"
+          if [ -z "$version" ]; then
+            echo "workspace version was not found in Cargo.toml" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Stage and package release
         run: |
           set -euo pipefail
           mkdir -p staging
@@ -111,12 +139,20 @@ jobs:
             echo "the release binary has unresolved shared libraries" >&2
             exit 1
           fi
+          archive="netrust-${VERSION}-desktop-linux-x86_64.zip"
+          rm -f "$archive"
+          (cd staging && zip -q -r "../$archive" .)
+          unzip -l "$archive"
+          bash packaging/linux/build_appimage.sh "$VERSION" target/release/netrust .
 
       - name: Upload Linux artifact
         uses: actions/upload-artifact@v4
         with:
           name: netrust-desktop-linux-x86_64
-          path: staging/
+          path: |
+            staging/
+            netrust-*-desktop-linux-x86_64.zip
+            netrust-*-desktop-linux-x86_64.AppImage
           if-no-files-found: error
 
   build-windows:
@@ -241,7 +277,16 @@ jobs:
           RUSTFLAGS: "-C target-cpu=x86-64"
         run: cargo build --release -p netrust-desktop --locked
 
-      - name: Stage release
+      - name: Read workspace version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"$' | Select-Object -First 1).Matches.Groups[1].Value
+          if (-not $version) {
+            throw 'workspace version was not found in Cargo.toml'
+          }
+          "VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Stage and package release
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path staging | Out-Null
@@ -249,11 +294,22 @@ jobs:
           Copy-Item SPEC.md staging/
           # Windows TUN resolves wintun.dll next to netrust.exe.
           Copy-Item release_builds/wintun.dll staging/
-          Get-ChildItem staging
+          $archive = "netrust-$env:VERSION-desktop-windows-x86_64.zip"
+          Compress-Archive -Path staging/* -DestinationPath $archive -Force
+          Get-Item $archive
+          & ./packaging/windows/build_installer.ps1 `
+            -Version $env:VERSION `
+            -SourceDir (Join-Path $PWD 'staging') `
+            -OutputDir $PWD.Path
+          $setup = "netrust-$env:VERSION-desktop-windows-x86_64-setup.exe"
+          Get-Item $setup
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: netrust-desktop-windows-x86_64
-          path: staging/
+          path: |
+            staging/
+            netrust-*-desktop-windows-x86_64.zip
+            netrust-*-desktop-windows-x86_64-setup.exe
           if-no-files-found: error

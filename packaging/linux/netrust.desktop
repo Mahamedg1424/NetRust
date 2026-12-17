@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=NetRust
+Comment=NetRust desktop client
+Exec=netrust
+Icon=netrust
+Terminal=false
+Categories=Network;
+StartupWMClass=netrust

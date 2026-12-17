@@ -8,7 +8,7 @@ on:
       version:
         description: Version without the leading v
         required: true
-        default: '0.44.7'
+        default: '0.44.8'
 
 permissions:
   contents: write
@@ -117,7 +117,7 @@ jobs:
           RUSTFLAGS: "-C target-cpu=x86-64"
         run: cargo build --release -p netrust-desktop --locked
 
-      - name: Stage and zip release
+      - name: Stage and package release
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path staging | Out-Null
@@ -127,12 +127,20 @@ jobs:
           $archive = "netrust-$env:VERSION-desktop-windows-x86_64.zip"
           Compress-Archive -Path staging/* -DestinationPath $archive -Force
           Get-Item $archive
+          & ./packaging/windows/build_installer.ps1 `
+            -Version $env:VERSION `
+            -SourceDir (Join-Path $PWD 'staging') `
+            -OutputDir $PWD.Path
+          $setup = "netrust-$env:VERSION-desktop-windows-x86_64-setup.exe"
+          Get-Item $setup
 
       - name: Upload Windows package
         uses: actions/upload-artifact@v4
         with:
           name: windows-package
-          path: netrust-${{ env.VERSION }}-desktop-windows-x86_64.zip
+          path: |
+            netrust-${{ env.VERSION }}-desktop-windows-x86_64.zip
+            netrust-${{ env.VERSION }}-desktop-windows-x86_64-setup.exe
           if-no-files-found: error
 
   build-android:
@@ -244,44 +252,49 @@ jobs:
     name: Build Linux desktop
     needs: version
     runs-on: ubuntu-latest
+    container: ubuntu:22.04
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      DEBIAN_FRONTEND: noninteractive
+    defaults:
+      run:
+        shell: bash
     steps:
+      - name: Install checkout prerequisites
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git zstd
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Remove host-specific Cargo config
         run: rm -f .cargo/config.toml
 
-      - name: Configure APT mirror and cache
-        run: |
-          set -euo pipefail
-          sudo rm -f /etc/apt/apt.conf.d/docker-clean
-          sudo install -d /var/cache/apt/archives
-          sudo chmod 0777 /var/cache/apt/archives
-          while IFS= read -r -d '' list; do
-            sudo sed -i \
-              -e 's|https\?://[a-z0-9.-]*\.ec2\.archive\.ubuntu\.com|http://archive.ubuntu.com|g' \
-              "$list"
-          done < <(find /etc/apt/sources.list /etc/apt/sources.list.d -maxdepth 1 -type f -print0 2>/dev/null)
-
       - name: Cache APT archives
         uses: actions/cache@v4
         with:
           path: /var/cache/apt/archives
-          key: ${{ runner.os }}-apt-${{ hashFiles('.github/workflows/*.yml') }}
+          key: ${{ runner.os }}-apt-jammy-${{ hashFiles('.github/workflows/*.yml') }}
 
       - name: Install build dependencies
         run: |
           set -euo pipefail
-          APT_OPTIONS=(-o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 -o Acquire::Retries=2 -o Acquire::ForceIPv4=true)
-          sudo apt-get "${APT_OPTIONS[@]}" update
-          sudo apt-get "${APT_OPTIONS[@]}" install -y --no-install-recommends \
-            pkg-config \
-            libdbus-1-dev \
+          rm -f /etc/apt/apt.conf.d/docker-clean
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential \
             cmake \
             clang \
             libclang-dev \
+            pkg-config \
+            perl \
+            nasm \
+            zstd \
+            libssl-dev \
+            libdbus-1-dev \
+            libglib2.0-dev \
+            libgtk-3-dev \
             libx11-dev \
             libxcursor-dev \
             libxrandr-dev \
@@ -289,6 +302,16 @@ jobs:
             libxinerama-dev \
             libxkbcommon-dev \
             libwayland-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libgles2-mesa-dev \
+            file \
+            binutils \
+            desktop-file-utils \
+            squashfs-tools \
+            patchelf \
+            libfuse2 \
+            xz-utils \
             unzip \
             zip
           libclang_path="$(find /usr/lib/llvm-* -name 'libclang.so*' -print -quit 2>/dev/null | xargs -r dirname)"
@@ -296,16 +319,13 @@ jobs:
             echo "LIBCLANG_PATH=$libclang_path" >> "$GITHUB_ENV"
           fi
 
-      - name: Make APT archive cache readable
-        run: sudo chmod -R a+rX /var/cache/apt/archives
-
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Cargo and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-linux
+          shared-key: release-linux-jammy
 
       - name: Build netrust desktop (release)
         env:
@@ -313,6 +333,9 @@ jobs:
           CXXFLAGS: "-march=x86-64 -mtune=generic"
           RUSTFLAGS: "-C target-cpu=x86-64"
         run: cargo build --release -p netrust-desktop --locked
+
+      - name: Verify Linux binary GLIBC compatibility
+        run: bash packaging/linux/verify_glibc.sh target/release/netrust GLIBC_2.35
 
       - name: Stage and zip release
         run: |
@@ -330,11 +353,16 @@ jobs:
           (cd staging && zip -q -r "../$archive" .)
           unzip -l "$archive"
 
+      - name: Build and verify AppImage
+        run: bash packaging/linux/build_appimage.sh "$VERSION" target/release/netrust .
+
       - name: Upload Linux package
         uses: actions/upload-artifact@v4
         with:
           name: linux-package
-          path: netrust-${{ env.VERSION }}-desktop-linux-x86_64.zip
+          path: |
+            netrust-${{ env.VERSION }}-desktop-linux-x86_64.zip
+            netrust-${{ env.VERSION }}-desktop-linux-x86_64.AppImage
           if-no-files-found: error
 
   publish:
@@ -379,7 +407,9 @@ jobs:
 
           version = os.environ["VERSION"]
           linux = Path(f"dist/linux/netrust-{version}-desktop-linux-x86_64.zip")
+          linux_appimage = Path(f"dist/linux/netrust-{version}-desktop-linux-x86_64.AppImage")
           windows = Path(f"dist/windows/netrust-{version}-desktop-windows-x86_64.zip")
+          windows_setup = Path(f"dist/windows/netrust-{version}-desktop-windows-x86_64-setup.exe")
           android = Path(f"dist/android/netrust-{version}-android-arm64.apk")
           android_armv7 = Path(f"dist/android/netrust-{version}-android-armv7.apk")
           repo = os.environ["GITHUB_REPOSITORY"]
@@ -389,14 +419,22 @@ jobs:
               "version": version,
               "android_version_code": parts[0] * 10000 + parts[1] * 100 + parts[2],
               "mandatory": False,
-              "changelog": f"NetRust {version} release with the latest fixes and improvements.",
+              "changelog": f"NetRust {version} adds an AppImage and a Windows setup installer while improving Linux compatibility.",
               "linux": {
                   "url": f"{base}/netrust-{version}-desktop-linux-x86_64.zip",
                   "sha256": hashlib.sha256(linux.read_bytes()).hexdigest(),
               },
+              "linux_appimage": {
+                  "url": f"{base}/netrust-{version}-desktop-linux-x86_64.AppImage",
+                  "sha256": hashlib.sha256(linux_appimage.read_bytes()).hexdigest(),
+              },
               "windows": {
                   "url": f"{base}/netrust-{version}-desktop-windows-x86_64.zip",
                   "sha256": hashlib.sha256(windows.read_bytes()).hexdigest(),
+              },
+              "windows_setup": {
+                  "url": f"{base}/netrust-{version}-desktop-windows-x86_64-setup.exe",
+                  "sha256": hashlib.sha256(windows_setup.read_bytes()).hexdigest(),
               },
               "android": {
                   "url": f"{base}/netrust-{version}-android-arm64.apk",
@@ -417,7 +455,7 @@ jobs:
       - name: Prune stale release assets
         # Tag re-runs can leave assets from an earlier attempt. Remove every
         # existing asset for this tag before the release action uploads the
-        # five authoritative files.
+        # seven authoritative files.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -442,7 +480,9 @@ jobs:
           body_path: release_notes.md
           files: |
             dist/linux/netrust-${{ env.VERSION }}-desktop-linux-x86_64.zip
+            dist/linux/netrust-${{ env.VERSION }}-desktop-linux-x86_64.AppImage
             dist/windows/netrust-${{ env.VERSION }}-desktop-windows-x86_64.zip
+            dist/windows/netrust-${{ env.VERSION }}-desktop-windows-x86_64-setup.exe
             dist/android/netrust-${{ env.VERSION }}-android-arm64.apk
             dist/android/netrust-${{ env.VERSION }}-android-armv7.apk
             latest.json

@@ -2,9 +2,9 @@
 
 | Field | Value |
 |---|---|
-| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that merges the built-in V2Nodes source with 563 curated subscription feeds and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, a two-phase steady-state RTT test for Profiles/Bulk, and a 2.5-second fail-fast Free Nodes Alive Check; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.40.2 release adds a lock-free native tunnel stop that signals the engine/TUN/event pump before any join, a 1.5-second Android JNI bound with a 2.5-second repository Disconnecting watchdog, and unconditional duplicate-stop state reset; the 0.41.0 release strips regional-indicator flags, pictographs, and broken leading bracket artifacts from node/profile display names, maps Cloudflare HTTP 520-526 origin failures to named diagnostics that fail free-node pings, persists a list of secondary-proxy launch apps in settings schema 8 (migrating the single `secondary_app_path`), and closes the remaining Android stop paths that could still block on a lock or join; the 0.41.1 release fixes right-edge horizontal clipping on Home and Free Nodes by bounding every selector and toolbar row to the available column width; the 0.41.2 release hard-clamps the Home dashboard to one shared page-width budget with explicit 31/26/43 column allocations and fixed-width ellipsized profile selectors; the 0.41.3 release aligns the Home control strip and LIVE TRAFFIC card to the exact same outer width with columns summing flush to the inner budget, fills the ENDPOINT column with a compact endpoint/gateway info block, and vertically centers the SESSION orb block; the 0.41.4 release removes a ~32 px right-edge overhang on the Home control strip caused by egui item spacing stacking on explicit column gaps; the 0.42.0 release adds bounded TCP keep-alive, a stale-while-revalidate DNS cache with a 25 ms primary/secondary resolver race, a 1380-byte TUN MTU with an MSS clamp, optional 256 KiB download sampling in Free Nodes and the Bulk Tester, and automatic loopback listener port fallback for WinNAT/address-in-use failures; the 0.43.6 release cuts Free Nodes memory with a process-wide interned source table and compact `u16` source ids, 48-way/192 KiB/120-node streaming inside the same 9.5-second network and 10-second Refresh cap, a top-2,500 score-and-country retention cap, a single UI node list, lazy tab unload, and immediate working-set trims; the 0.44.0 release removes fixed 200 ms TUN/hotspot startup sleeps in favor of a first-device-poll readiness signal, runs independent route, interface-index, and DNS commands concurrently with a 1.5-second disconnect cleanup bound, tags every TUN session with a monotonic epoch so a late stop cannot clear its replacement, serializes route-table install/teardown through a lifecycle gate so a timed-out cleanup cannot race a fast restart, and caps the per-country Free Nodes source cache at 8,000 retained nodes with shrink-on-clear; the 0.44.1 release adds a Host/SNI absence filter (All Host / SNI, No Host, No SNI, No Host & No SNI), restores V2Nodes in the desktop Refresh catalog and source picker, and resets every toolbar filter with Clear Filters; the 0.44.2 release gives V2Nodes a Wave-1 4.5-second browser-UA fetch with HTML inline-URI scraping and 300 guaranteed retention slots (plus 300 for custom feeds), logs empty V2Nodes fetches to Logs, and splits the Free Nodes protocol pills onto their own wrapped toolbar row at 1000x700; the 0.44.3 release scales V2Nodes from one 25-row subscription page to 12 concurrent server-list pages plus concurrent detail-page extraction (up to 300 nodes) inside the same Refresh budget; the 0.43.4 release adds exact technical-config deduplication that ignores only the display name, a 9.5-second network/10-second total refresh pipeline over one 128-way HTTP/2 pooled client with 1.2/2.2-second timeouts, 384 KiB bodies, 200 nodes per source, priority custom/verified/REALITY ordering, ETag conditional reuse, and a live elapsed timer with Stop; the 0.43.3 release ships 563 curated HTTPS URI feeds with canonical-URL deduplication, multi-source attribution that keeps every contributing feed id so per-source counts no longer show zero, and a searchable virtualized source picker with counts and greyed zero rows; the 0.43.2 release adds a 2.5-second two-stage fail-fast Alive Check with 48 concurrent streaming/cancellable probes, Recommended heuristic liveness ranking with Hide Dead and automatic top-48 probing, and availability-aware country pickers with disabled zero-count entries and automatic empty-country fallback; the 0.43.1 release adds an instant disk snapshot for Free Nodes, bounds catalog fetches to 10 concurrent 5-second requests with 1.5 MiB bodies and 350 nodes per source, memoizes filtered/sorted rows behind a filter fingerprint, and refetches only selected sources; the 0.43.0 release replaces the desktop source list with 25 curated GitHub URI feeds, adds a multi-select source filter with quick actions and per-source counts, and adds a separate Reality-only selector plus compound Reality/TLS transport filters with a distinct REALITY badge; the 0.40.1 release added a full task/socket and memory lifecycle audit, Android session uptime on Home and Server Details, and a notification speed/teardown path that shares the service StateFlow; the 0.40.0-era Secondary Proxy Outbound work adds the bounded V2Nodes source cache, and the independent Secondary Proxy Outbound listener with a parallel-exit TUN bypass and app launcher; the 0.39.0 release adds Free Nodes source badges and toggles on both hosts and accepts non-standard VLESS ids; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers; the 0.44.6 release adds a persistent sanitized `crash.log` panic hook, a 15-second session watchdog with a monotonic epoch and 2/5/15-second bounded recovery, Windows execution-state and Android wake/Wi-Fi locks, 45/30-second TCP keepalive, and automatic Android default-network session rebuilds; the 0.44.6 release stops the DNS cache from degrading a stored answer on a stale hit and releases an abandoned refresh slot so a name can be revalidated again, keeps a feed's cached Free Nodes rows when a `200 OK` arrives with an unparseable or empty body, decodes named and numeric HTML character references in feed payloads in one non-recursive left-to-right pass, and caches the wrapped log rows plus borrows the memoized Free Nodes view instead of re-wrapping or copying them on every repaint; the 0.44.7 release moves Android resume, status, stats, and log reads off the main thread onto bounded background coroutines, serves UI status from lock-free Rust atomics and watch snapshots with log tails capped at 100 lines, bounds the Rust and Android log rings, runs 60-second TUN/DNS maintenance with a 1,024-entry DNS cache cap and reusable TUN packet buffers, and restores fallback Android release signing with arm64/armv7 APK aliases. |
+| Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that merges the built-in V2Nodes source with 563 curated subscription feeds and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, a two-phase steady-state RTT test for Profiles/Bulk, and a 2.5-second fail-fast Free Nodes Alive Check; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.40.2 release adds a lock-free native tunnel stop that signals the engine/TUN/event pump before any join, a 1.5-second Android JNI bound with a 2.5-second repository Disconnecting watchdog, and unconditional duplicate-stop state reset; the 0.41.0 release strips regional-indicator flags, pictographs, and broken leading bracket artifacts from node/profile display names, maps Cloudflare HTTP 520-526 origin failures to named diagnostics that fail free-node pings, persists a list of secondary-proxy launch apps in settings schema 8 (migrating the single `secondary_app_path`), and closes the remaining Android stop paths that could still block on a lock or join; the 0.41.1 release fixes right-edge horizontal clipping on Home and Free Nodes by bounding every selector and toolbar row to the available column width; the 0.41.2 release hard-clamps the Home dashboard to one shared page-width budget with explicit 31/26/43 column allocations and fixed-width ellipsized profile selectors; the 0.41.3 release aligns the Home control strip and LIVE TRAFFIC card to the exact same outer width with columns summing flush to the inner budget, fills the ENDPOINT column with a compact endpoint/gateway info block, and vertically centers the SESSION orb block; the 0.41.4 release removes a ~32 px right-edge overhang on the Home control strip caused by egui item spacing stacking on explicit column gaps; the 0.42.0 release adds bounded TCP keep-alive, a stale-while-revalidate DNS cache with a 25 ms primary/secondary resolver race, a 1380-byte TUN MTU with an MSS clamp, optional 256 KiB download sampling in Free Nodes and the Bulk Tester, and automatic loopback listener port fallback for WinNAT/address-in-use failures; the 0.43.6 release cuts Free Nodes memory with a process-wide interned source table and compact `u16` source ids, 48-way/192 KiB/120-node streaming inside the same 9.5-second network and 10-second Refresh cap, a top-2,500 score-and-country retention cap, a single UI node list, lazy tab unload, and immediate working-set trims; the 0.44.0 release removes fixed 200 ms TUN/hotspot startup sleeps in favor of a first-device-poll readiness signal, runs independent route, interface-index, and DNS commands concurrently with a 1.5-second disconnect cleanup bound, tags every TUN session with a monotonic epoch so a late stop cannot clear its replacement, serializes route-table install/teardown through a lifecycle gate so a timed-out cleanup cannot race a fast restart, and caps the per-country Free Nodes source cache at 8,000 retained nodes with shrink-on-clear; the 0.44.1 release adds a Host/SNI absence filter (All Host / SNI, No Host, No SNI, No Host & No SNI), restores V2Nodes in the desktop Refresh catalog and source picker, and resets every toolbar filter with Clear Filters; the 0.44.2 release gives V2Nodes a Wave-1 4.5-second browser-UA fetch with HTML inline-URI scraping and 300 guaranteed retention slots (plus 300 for custom feeds), logs empty V2Nodes fetches to Logs, and splits the Free Nodes protocol pills onto their own wrapped toolbar row at 1000x700; the 0.44.3 release scales V2Nodes from one 25-row subscription page to 12 concurrent server-list pages plus concurrent detail-page extraction (up to 300 nodes) inside the same Refresh budget; the 0.43.4 release adds exact technical-config deduplication that ignores only the display name, a 9.5-second network/10-second total refresh pipeline over one 128-way HTTP/2 pooled client with 1.2/2.2-second timeouts, 384 KiB bodies, 200 nodes per source, priority custom/verified/REALITY ordering, ETag conditional reuse, and a live elapsed timer with Stop; the 0.43.3 release ships 563 curated HTTPS URI feeds with canonical-URL deduplication, multi-source attribution that keeps every contributing feed id so per-source counts no longer show zero, and a searchable virtualized source picker with counts and greyed zero rows; the 0.43.2 release adds a 2.5-second two-stage fail-fast Alive Check with 48 concurrent streaming/cancellable probes, Recommended heuristic liveness ranking with Hide Dead and automatic top-48 probing, and availability-aware country pickers with disabled zero-count entries and automatic empty-country fallback; the 0.43.1 release adds an instant disk snapshot for Free Nodes, bounds catalog fetches to 10 concurrent 5-second requests with 1.5 MiB bodies and 350 nodes per source, memoizes filtered/sorted rows behind a filter fingerprint, and refetches only selected sources; the 0.43.0 release replaces the desktop source list with 25 curated GitHub URI feeds, adds a multi-select source filter with quick actions and per-source counts, and adds a separate Reality-only selector plus compound Reality/TLS transport filters with a distinct REALITY badge; the 0.40.1 release added a full task/socket and memory lifecycle audit, Android session uptime on Home and Server Details, and a notification speed/teardown path that shares the service StateFlow; the 0.40.0-era Secondary Proxy Outbound work adds the bounded V2Nodes source cache, and the independent Secondary Proxy Outbound listener with a parallel-exit TUN bypass and app launcher; the 0.39.0 release adds Free Nodes source badges and toggles on both hosts and accepts non-standard VLESS ids; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers; the 0.44.6 release adds a persistent sanitized `crash.log` panic hook, a 15-second session watchdog with a monotonic epoch and 2/5/15-second bounded recovery, Windows execution-state and Android wake/Wi-Fi locks, 45/30-second TCP keepalive, and automatic Android default-network session rebuilds; the 0.44.6 release stops the DNS cache from degrading a stored answer on a stale hit and releases an abandoned refresh slot so a name can be revalidated again, keeps a feed's cached Free Nodes rows when a `200 OK` arrives with an unparseable or empty body, decodes named and numeric HTML character references in feed payloads in one non-recursive left-to-right pass, and caches the wrapped log rows plus borrows the memoized Free Nodes view instead of re-wrapping or copying them on every repaint; the 0.44.7 release moves Android resume, status, stats, and log reads off the main thread onto bounded background coroutines, serves UI status from lock-free Rust atomics and watch snapshots with log tails capped at 100 lines, bounds the Rust and Android log rings, runs 60-second TUN/DNS maintenance with a 1,024-entry DNS cache cap and reusable TUN packet buffers, and restores fallback Android release signing with arm64/armv7 APK aliases; the 0.44.8 release builds Linux inside Ubuntu 22.04 with a verified GLIBC 2.35 ceiling and AppImage packaging, and adds a Windows Inno Setup installer with optional desktop shortcut and per-user scheduled-task autostart while preserving the existing ZIP updater targets. |
 | Spec version | 0.30 |
-| Application version | 0.44.7 |
+| Application version | 0.44.8 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -612,7 +612,7 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `v` + `BuildConfig.VERSION_NAME`, the `@net_rust` Telegram link (opened through
   an `ACTION_VIEW` intent), and the APK actions. Directly below **Check for Updates**, a
   successful check paints a green banner (`#163828` background, `#4ADE80` border/text)
-  reading `You are on the latest version (v0.44.7)`, or an amber banner (`#3A2E12`,
+  reading `You are on the latest version (v0.44.8)`, or an amber banner (`#3A2E12`,
   `#FACC15`) reading `Update available: v<new_version> — Please update to the latest
   release` with the changelog and **Update Now**; a failed check paints a red/amber error card
   with the reason. The card never renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
@@ -691,8 +691,8 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.44.7` (Android `versionCode = 4407`,
-`versionName = "0.44.7"`, with `buildConfig = true`) and expose only the project name
+Both applications report version `0.44.8` (Android `versionCode = 4408`,
+`versionName = "0.44.8"`, with `buildConfig = true`) and expose only the project name
 `NetRust`, that version, and the official Telegram channel
 `https://t.me/net_rust`. No repository URL is rendered in the desktop or
 Android UI, update dialog, error text, or user-visible log. The channel
@@ -707,8 +707,11 @@ constant lives in `netrust-core::updater` and is exposed to Android as
   `version`, `android_version_code`, `mandatory`, `changelog`,
   `linux { url, sha256 }`, `windows { url, sha256 }`, and
   `android { url, sha256 }`, plus the optional `android_armv7 { url, sha256 }`
-  release alias. Artifact URLs must use HTTPS and each digest must
-  be 64 hex characters.
+  release alias. The release manifest also carries optional
+  `linux_appimage { url, sha256 }` and `windows_setup { url, sha256 }`
+  download entries. Unknown fields are ignored, and the desktop updater
+  continues to select the existing ZIP `linux` and `windows` entries. Artifact
+  URLs must use HTTPS and each digest must be 64 hex characters.
 - `parse_version`/`is_newer_version` compare strictly numeric
   `major.minor.patch` values (one leading `v` is stripped). Equal or older
   versions report up to date; malformed or four-component versions fail closed.
@@ -739,6 +742,10 @@ copies the new image to `netrust.new`/`netrust.exe.new`, renames the running
 image to `netrust.old`/`netrust.exe.old`, moves the new image into place,
 spawns it, and closes the old process. Linux marks the new image `0755` before
 the rename. The next startup deletes any leftover old/new image.
+The Linux AppImage and Windows setup installer published beside the archives
+are direct-download packages for new installations; the verified in-app updater
+intentionally continues to use the ZIP archives so its replacement path remains
+unchanged.
 
 Android declares `REQUEST_INSTALL_PACKAGES` and registers
 `androidx.core.content.FileProvider` under
@@ -1217,17 +1224,17 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
-  7. **About & Updates:** the project name `NetRust`, `Version v0.44.7` from
+  7. **About & Updates:** the project name `NetRust`, `Version v0.44.8` from
      `env!("CARGO_PKG_VERSION")`, the Telegram link `https://t.me/net_rust`, update status, release
      notes, download progress, and `Check for Updates` / `Update Now` /
      `Restart & Install` actions. A successful check paints a green
-     `You are on the latest version (v0.44.7)` banner; a newer release paints an amber
+     `You are on the latest version (v0.44.8)` banner; a newer release paints an amber
      `Update available: v<version> — Please update to the latest release` banner with the
      changelog and `Update Now`; a failed check paints a red error card with the reason.
      No GitHub or repository URL is rendered anywhere in this card.
 - The sidebar lists eight pages in this order: Home, Profiles, Free Nodes, Routing, Tools, Logs, Settings,
   Info. **Info** sits directly below Settings with the info glyph and renders the project name
-  `NetRust`, `v0.44.7` from `env!("CARGO_PKG_VERSION")`, the
+  `NetRust`, `v0.44.8` from `env!("CARGO_PKG_VERSION")`, the
   `https://t.me/net_rust` Telegram link, and the same green/yellow/red update banners and
   `Check for Updates` / `Update Now` / `Restart & Install` controls as the Settings card.
   No GitHub or repository URL appears on this page or anywhere in the UI.
@@ -2498,10 +2505,16 @@ cargo test -p netrust-ffi
 (cd android && ./gradlew assembleDebug)
 ```
 
-The binary is `target/debug/netrust` or `target/release/netrust` (`netrust.exe` under the target
-triple directory on Windows). Windows release packaging copies
-`target/x86_64-pc-windows-gnu/release/netrust.exe` into `dist/netrust-0.44.7-windows-x86_64/`
-next to `wintun.dll` and `SPEC.md`, then zips that directory.
+The binary is `target/debug/netrust` or `target/release/netrust`
+(`netrust.exe` on Windows). Release packaging stages `target/release/netrust`
+with `SPEC.md` and, on Windows, `release_builds/wintun.dll`. Linux packaging
+produces `netrust-<version>-desktop-linux-x86_64.zip` and an AppImage with
+`packaging/linux/build_appimage.sh`; Windows produces the matching ZIP and
+`netrust-<version>-desktop-windows-x86_64-setup.exe` with
+`packaging/windows/build_installer.ps1`. Linux builds run
+`packaging/linux/verify_glibc.sh <binary> GLIBC_2.35` before either package is
+created. The installer helper requires Inno Setup 6 (`ISCC.exe`), or can install
+it with Chocolatey when running on a Windows build host.
 
 ### 11.3 CI gates
 
@@ -2519,17 +2532,29 @@ and manual dispatch with the NDK and `cargo-ndk`, installs the `arm64-v8a`,
 `armeabi-v7a`, and `x86_64` Rust targets, verifies that each ABI directory has both
 `libnetrust_ffi.so` and `libc++_shared.so`, and uploads the APK artifact.
 `.github/workflows/build-desktop.yml` builds the native desktop release on pushes to `main`
-(touching `crates/**`, `vendor/**`, the workspace manifests, or `release_builds/wintun.dll`) and on
-manual dispatch. `build-linux` installs `libdbus-1-dev` (the D-Bus backend of the Linux `ksni`
-tray), CMake, libclang, and the X11/Wayland headers, then builds the release binary and runs
-`cargo test --workspace --all-features --locked` so the lock-free status, DNS-cache, and bounded
-ring-buffer tests execute in CI even on Windows development hosts without a C toolchain.
-`build-windows` builds with the MSVC
-toolchain, provides MinGW `windres` so the icon and the `requireAdministrator` manifest are
-embedded, and locates MSYS2 at the path reported by `msys2/setup-msys2` (it may be under
-`$RUNNER_TEMP` rather than `C:\msys64`) so `windres` and `pkgconf.exe` are found. Both desktop
-jobs pin the baseline x86-64 target (`-C target-cpu=x86-64`, and `-march=x86-64 -mtune=generic`
-for C/C++ dependencies), so the release runs on pre-AVX2 CPUs such as Intel Ivy Bridge.
+(touching `crates/**`, `packaging/**`, `vendor/**`, the workspace manifests, or
+`release_builds/wintun.dll`) and on manual dispatch. `build-linux` runs inside
+`ubuntu:22.04` so its build environment pins the GLIBC baseline. It installs
+`build-essential`, CMake, Clang/libclang, NASM, OpenSSL headers,
+`libdbus-1-dev` (the backend of the Linux `ksni` tray), X11/Wayland/GL headers,
+and packaging tools (`file`, binutils, desktop-file-utils, zip/unzip, xz, curl),
+then builds the release binary, runs
+`packaging/linux/verify_glibc.sh target/release/netrust GLIBC_2.35`, and runs
+`cargo test --workspace --all-features --locked` so the lock-free status,
+DNS-cache, and bounded ring-buffer tests execute in CI even on Windows
+development hosts without a C toolchain. It stages `netrust` plus `SPEC.md` into
+the ZIP and builds an AppImage with `packaging/linux/build_appimage.sh`; the
+helper downloads linuxdeploy/appimagetool, excludes base system libraries,
+extracts the finished AppImage to confirm the payload, and checks the embedded
+binary's GLIBC ceiling. `build-windows` builds with the MSVC toolchain, provides
+MinGW `windres` so the icon and the `requireAdministrator` manifest are embedded,
+and locates MSYS2 at the path reported by `msys2/setup-msys2` (it may be under
+`$RUNNER_TEMP` rather than `C:\msys64`) so `windres` and `pkgconf.exe` are found.
+It packages both the ZIP and the Inno Setup installer through
+`packaging/windows/build_installer.ps1`, so installer compilation is exercised
+on every desktop build. Both desktop jobs pin the baseline x86-64 target
+(`-C target-cpu=x86-64`, and `-march=x86-64 -mtune=generic` for C/C++
+dependencies), so the release runs on pre-AVX2 CPUs such as Intel Ivy Bridge.
 No `unsafe` is allowed without a `// SAFETY:` comment and a safe abstraction at the module
 boundary. Prefer `#[expect]` over `#[allow]` for any intentional lint suppression.
 
@@ -2539,12 +2564,18 @@ The release workflow runs on a `v*` tag push and on manual dispatch with a
 `version` input. A `version` job validates the version once and exports it to
 every build job. It builds:
 
-- `netrust-<version>-desktop-linux-x86_64.zip` on `ubuntu-latest` with the
-  same libdbus, X11/Wayland, CMake, and libclang setup as the desktop CI,
-  bundling `netrust` and `SPEC.md`.
-- `netrust-<version>-desktop-windows-x86_64.zip` on `windows-latest` with the
-  same MSVC, MinGW `windres`, and libclang setup as the desktop CI, bundling
-  `netrust.exe`, `wintun.dll`, and `SPEC.md`.
+- `netrust-<version>-desktop-linux-x86_64.zip` and
+  `netrust-<version>-desktop-linux-x86_64.AppImage` on an `ubuntu:22.04`
+  container with the same dependencies as the desktop CI. The job verifies
+  `GLIBC_2.35` on the release binary, bundles `netrust` and `SPEC.md` in the
+  ZIP, and builds the AppImage through `packaging/linux/build_appimage.sh`,
+  which excludes base libraries and rechecks extraction and GLIBC.
+- `netrust-<version>-desktop-windows-x86_64.zip` and
+  `netrust-<version>-desktop-windows-x86_64-setup.exe` on `windows-latest` with
+  the same MSVC, MinGW `windres`, and libclang setup as the desktop CI. Both
+  packages contain `netrust.exe`, `wintun.dll`, and `SPEC.md`; the setup
+  installer is compiled by `packaging/windows/build_installer.ps1` with Inno
+  Setup 6 (installed through Chocolatey when it is absent).
 - `netrust-<version>-android-arm64.apk` on Ubuntu with JDK 17, NDK 27.2,
   cargo-ndk, and `./gradlew assembleRelease`. The file name is retained for update
   compatibility, but the APK contains `arm64-v8a`, `armeabi-v7a` (32-bit ARM), and
@@ -2560,11 +2591,12 @@ every build job. It builds:
   decoded into the runner's temporary directory with mode `0600`; secrets are
   never written to tracked files.
 
-The publish job computes SHA-256 for all four artifacts, writes `latest.json`
-with the exact schema above, both Android asset URLs, and `android_version_code`
-as `major*10000 + minor*100 + patch`, and publishes `latest.json` plus the
-four versioned artifacts with `softprops/action-gh-release@v2`. Version
-strings are read from `GITHUB_REF_NAME` with a leading `v` stripped.
+The publish job computes SHA-256 for all six artifacts, writes `latest.json`
+with the exact schema above plus the optional `linux_appimage` and
+`windows_setup` URL/digest entries, keeps `android_version_code` as
+`major*10000 + minor*100 + patch`, and publishes `latest.json` plus the six
+versioned artifacts with `softprops/action-gh-release@v2`. Version strings are
+read from `GITHUB_REF_NAME` with a leading `v` stripped.
 
 The same job checks out full history (`fetch-depth: 0`) and runs
 `.github/scripts/generate_release_notes.py --output release_notes.md`.
@@ -2574,7 +2606,7 @@ current version with the next older tag, reads non-merge commit subjects in
 bilingual sections (`What's New / ما الجديد` and
 `What's Fixed / الإصلاحات`) plus the Telegram footer. A
 `gh release view`/`gh release delete-asset` step removes every asset left
-by an earlier run of the same tag before the release action uploads the five
+by an earlier run of the same tag before the release action uploads the seven
 authoritative files. The release step uses `body_path: release_notes.md`.
 The fallback signing key in `android/app/build.gradle.kts` is also used by
 release builds when GitHub Secrets are absent; publishing production releases
@@ -2704,7 +2736,12 @@ backend or enabling additional transports requires a spec update.
 ### 12.3 Manual and platform tests
 
 - Linux X11 and Wayland startup, OpenGL context creation, and window close cleanup.
+- Linux AppImage launch on Ubuntu 22.04 (or another GLIBC 2.35 baseline host)
+  with FUSE, and with `APPIMAGE_EXTRACT_AND_RUN=1` when FUSE is unavailable.
 - Windows 10 and 11 startup, DPI scaling, process termination, and path/permission behavior.
+- Windows setup installer on a disposable VM: optional desktop shortcut and
+  autostart tasks, the `NetRust` ONLOGON/RL HIGHEST Scheduled Task, launch at
+  logon, and removal of the task on uninstall.
 - SSH tunnel against a disposable test server; host-key mismatch must fail.
 - TUN tests only on disposable VMs with snapshot/restore, never on a developer's primary network.
 - Sleep/resume, network change, port already in use, missing libclang/CMake, and failed
