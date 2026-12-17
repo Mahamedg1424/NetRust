@@ -2837,7 +2837,9 @@ mod tests {
         first.write_all(&[5, 1, 0]).await.expect("first greeting");
         let mut method = [0u8; 2];
         first.read_exact(&mut method).await.expect("first method");
-        let mut request = vec![5, 1, 0, 1, 127, 0, 0, 1];
+        // Use a non-loopback destination: local-only targets are rejected
+        // before reaching the connector, which would not exercise a reset.
+        let mut request = vec![5, 1, 0, 1, 93, 184, 216, 34];
         request.extend_from_slice(&80u16.to_be_bytes());
         first.write_all(&request).await.expect("first request");
         let mut reply = [0u8; 10];

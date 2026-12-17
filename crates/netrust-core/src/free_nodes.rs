@@ -3583,7 +3583,12 @@ fn infer_country_from_host(address: &str) -> Option<(&'static str, &'static str)
                 || parts
                     .get(index + 1)
                     .is_some_and(|candidate| role_words.contains(candidate));
-            if !explicit && !adjacent_role && AMBIGUOUS_HOST_CODES.contains(&code) {
+            if !explicit
+                && !adjacent_role
+                && AMBIGUOUS_HOST_CODES
+                    .iter()
+                    .any(|candidate| candidate.eq_ignore_ascii_case(code))
+            {
                 continue;
             }
             if let Some(country) = country_from_token(code) {
@@ -3961,7 +3966,10 @@ vless://id@1.2.3.4:443?security=tls&type=ws&path=/vless&fp=chrome#IP host"#,
         assert_eq!(node.source_name(), Some("feed-x"));
         assert_eq!(node.liveness_score, 55);
         assert!(!node.has_host);
-        assert!(!node.has_sni);
+        // The parser fills an omitted TLS SNI from the server address, so the
+        // exported legacy profile carries SNI even though the original URI did
+        // not spell it out.
+        assert!(node.has_sni);
         assert_eq!(&*node.address, "example.com");
         let materialized = node.to_profile().expect("legacy node materializes");
         assert_eq!(materialized.address, "example.com");
