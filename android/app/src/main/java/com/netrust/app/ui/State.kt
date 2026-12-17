@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 import org.json.JSONArray
 import org.json.JSONObject
 import rikka.shizuku.Shizuku
@@ -56,7 +57,7 @@ suspend fun <T> runEngineIo(
     suspendCancellableCoroutine { continuation ->
         uiJniExecutor.execute {
             val result = runCatching { block(EngineHolder.engine()) }
-            continuation.tryResume(result)?.let { continuation.completeResume(it) }
+            continuation.resume(result)
         }
     }
 }
