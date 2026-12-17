@@ -22,9 +22,14 @@ import com.netrust.app.ui.NetRustState
 import com.netrust.app.ui.NetRustTheme
 import com.netrust.app.ui.ProfileStore
 import com.netrust.app.ui.SettingsStore
+import com.netrust.app.ui.EngineHolder
+import com.netrust.app.ui.UI_JNI_TIMEOUT_MS
 import com.netrust.app.ui.VpnSnapshot
+import com.netrust.app.ui.runEngineIo
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.withContext
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -43,6 +48,7 @@ class MainActivity : ComponentActivity() {
      * post-dialog recomposition can both try to start; only the first wins.
      */
     private val startDispatchInFlight = AtomicBoolean(false)
+    private var refreshJob: Job? = null
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -79,6 +85,40 @@ class MainActivity : ComponentActivity() {
                     onConnectFreeNode = { connectSelectedProfile() },
                 )
             }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        NetRustState.setUiForeground(true)
+        refreshEngineSnapshot()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        NetRustState.setUiForeground(true)
+        refreshEngineSnapshot()
+    }
+
+    override fun onStop() {
+        NetRustState.setUiForeground(false)
+        refreshJob?.cancel()
+        refreshJob = null
+        super.onStop()
+    }
+
+    /**
+     * Refresh only a compact status snapshot and the tail of the native log ring.
+     * Both native calls are bounded at 500 ms and never run on the UI thread.
+     */
+    private fun refreshEngineSnapshot() {
+        refreshJob?.cancel()
+        refreshJob = lifecycleScope.launch {
+            if (EngineHolder.active() == null) return@launch
+            val status = runEngineIo { it.statusSnapshot() }?.getOrNull() ?: return@launch
+            NetRustState.applyEngineStatus(status)
+            val logs = runEngineIo { it.recentLogs(100u) }?.getOrNull() ?: return@launch
+            NetRustState.replaceLogs(logs)
         }
     }
 
@@ -161,11 +201,25 @@ class MainActivity : ComponentActivity() {
             { startDispatchInFlight.set(false) },
             START_DISPATCH_WINDOW_MS,
         )
-        runCatching {
-            ContextCompat.startForegroundService(this, NetRustVpnService.startIntent(this))
-        }.onFailure {
-            startDispatchInFlight.set(false)
-            toast(getString(R.string.vpn_start_failed))
+        lifecycleScope.launch {
+            // Building the intent reads profile/routing/settings JSON. Keep that
+            // disk work off the UI thread and do not let it outlive 500 ms.
+            val intent = withTimeoutOrNull(UI_JNI_TIMEOUT_MS) {
+                withContext(Dispatchers.IO) {
+                    runCatching { NetRustVpnService.startIntent(applicationContext) }.getOrNull()
+                }
+            }
+            if (intent == null) {
+                startDispatchInFlight.set(false)
+                toast(getString(R.string.vpn_start_failed))
+                return@launch
+            }
+            runCatching {
+                ContextCompat.startForegroundService(this@MainActivity, intent)
+            }.onFailure {
+                startDispatchInFlight.set(false)
+                toast(getString(R.string.vpn_start_failed))
+            }
         }
     }
 
@@ -189,6 +243,9 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        NetRustState.setUiForeground(false)
+        refreshJob?.cancel()
+        refreshJob = null
         // Drop a pending debounce reset so the activity is not retained.
         mainHandler.removeCallbacksAndMessages(null)
         super.onDestroy()

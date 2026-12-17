@@ -30,6 +30,7 @@ import com.netrust.app.ui.SettingsStore
 import com.netrust.app.ui.describeThrowable
 import com.netrust.app.ui.formatSessionDuration
 import com.netrust.app.ui.humanRate
+import com.netrust.app.ui.runEngineIo
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -229,6 +230,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
      */
     private val vpnMutex = Mutex()
 
+    /** Serializes onStartCommand handlers now that disk-backed work is async. */
+    private val commandMutex = Mutex()
+
     /**
      * Serializes every start/stop state transition. The lock orders the
      * generation bump, `stopping`, `isRunning`, and TUN publication so a start,
@@ -238,6 +242,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
     @Volatile
     private var connectJob: Job? = null
+    @Volatile
+    private var commandJob: Job? = null
     @Volatile
     private var reconnectJob: Job? = null
     @Volatile
@@ -249,6 +255,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
      * callback can prove it no longer owns the service.
      */
     private val generation = AtomicLong(0L)
+
+    /** Bumped by every start/stop and by destroy so a queued start cannot revive. */
+    private val commandEpoch = AtomicLong(0L)
 
     @Volatile
     private var stopping = true
@@ -368,6 +377,13 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         EngineHolder.attach(this)
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // Drop non-essential UI log history and caches under OS pressure. The
+        // active tunnel, wake locks, meter job, and native session are untouched.
+        NetRustState.trimMemory(level)
+    }
+
     private fun registerNetworkCallback() {
         runCatching {
             val manager = getSystemService(ConnectivityManager::class.java) ?: return
@@ -395,35 +411,98 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 // Notification, Quick Settings tile, and in-app Disconnect all
                 // land here: run the one teardown path that always releases the
                 // TUN descriptor, so Android removes the status-bar VPN key.
+                commandEpoch.incrementAndGet()
+                commandJob?.cancel()
                 stopVpnAndService()
                 return Service.START_NOT_STICKY
             }
             ACTION_SYNC_HOTSPOT -> {
-                // The Settings switch changed while the tunnel is up. Start or
-                // stop only the secondary bridge; the main VPN is untouched.
-                val token = generation.get()
-                if (!stopping && isRunning && token > 0L) {
-                    if (HotspotStore.enabled(this)) {
-                        startHotspotBridge(token)
-                    } else {
-                        stopHotspotBridge()
+                launchSyncCommand {
+                    if (syncActionResult() == Service.START_NOT_STICKY) return@launchSyncCommand
+                    // The Settings switch changed while the tunnel is up. Start
+                    // or stop only the secondary bridge; the main VPN is untouched.
+                    val token = generation.get()
+                    if (!stopping && isRunning && token > 0L) {
+                        if (HotspotStore.enabled(this)) {
+                            startHotspotBridge(token)
+                        } else {
+                            stopHotspotBridge()
+                        }
                     }
                 }
-                return syncActionResult()
+                return Service.START_STICKY
             }
             ACTION_SYNC_LAN -> {
-                // Share VPN over Wi-Fi / Hotspot changed while connected.
-                // Rebuild the session so the listener moves between
-                // 127.0.0.1 and 0.0.0.0:<lanPort> without a manual reconnect.
-                syncLanSettings()
-                return syncActionResult()
+                launchSyncCommand {
+                    if (syncActionResult() == Service.START_NOT_STICKY) return@launchSyncCommand
+                    // Share VPN over Wi-Fi / Hotspot changed while connected.
+                    // Rebuild the session so the listener moves between
+                    // 127.0.0.1 and 0.0.0.0:<lanPort> without a manual reconnect.
+                    syncLanSettings()
+                }
+                return Service.START_STICKY
             }
         }
 
         val extras = intent
+        // Fast, disk-free idempotency check for the startIntent() extras: a
+        // duplicate ACTION_START (tile, notification, system replay) while the
+        // same tunnel is live must not read stores or restart Rust.
+        val duplicateStart = synchronized(lifecycleLock) {
+            val live = !stopping && (isRunning || connectJob?.isActive == true)
+            live &&
+                extras?.getStringExtra(EXTRA_PROFILE_JSON) == lastProfileJson &&
+                extras?.getStringExtra(EXTRA_ROUTING_JSON) == lastRoutingJson &&
+                extras?.getBooleanExtra(EXTRA_IPV6_BLOCK, lastIpv6Block) == lastIpv6Block &&
+                extras?.getBooleanExtra(EXTRA_BLOCK_QUIC, lastBlockQuic) == lastBlockQuic &&
+                !lastProfileJson.isBlank() &&
+                !lastRoutingJson.isBlank()
+        }
+        if (duplicateStart) {
+            NetRustState.log("info", "VPN", "Ignoring a duplicate ACTION_START for the active session.")
+            return Service.START_STICKY
+        }
+        launchCommand { commandToken ->
+            handleStartCommand(extras, commandToken)
+        }
+        return Service.START_STICKY
+    }
+
+    private fun launchCommand(block: suspend (Long) -> Unit) {
+        val epoch = commandEpoch.incrementAndGet()
+        commandJob?.cancel()
+        commandJob = scope.launch {
+            commandMutex.withLock {
+                if (epoch != commandEpoch.get()) return@withLock
+                block(epoch)
+            }
+        }
+    }
+
+    /**
+     * Queue a settings sync behind a start that is still reading disk state,
+     * without bumping the start epoch. A sync arriving during startup must not
+     * cancel the startup; once the mutex is released it sees the live session
+     * (or a newer one) and applies the latest persisted settings.
+     */
+    private fun launchSyncCommand(block: suspend () -> Unit) {
+        scope.launch {
+            commandMutex.withLock {
+                block()
+            }
+        }
+    }
+
+    /**
+     * Handle ACTION_START off the main thread. Store reads, profile/routing
+     * JSON parsing, and foreground-notification work all run on the service IO
+     * scope; the epoch check prevents a slow start from reviving after STOP.
+     */
+    private suspend fun handleStartCommand(extras: Intent?, commandToken: Long) {
         val routing = RoutingStore.load(this)
         val settings = SettingsStore.load(this)
         val selectedProfile = ProfileStore.selected(this)
+        if (commandToken != commandEpoch.get()) return
         val profileJson = extras?.getStringExtra(EXTRA_PROFILE_JSON)?.takeIf { it.isNotBlank() }
             ?: selectedProfile?.json
         if (profileJson.isNullOrBlank()) {
@@ -434,7 +513,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 "No profile is selected. Import one on the Profiles tab.",
                 generation.get(),
             )
-            return Service.START_NOT_STICKY
+            return
         }
         // Read the store once: every extra lookup below is a disk-backed
         // SharedPreferences parse, and the notification needs the display name.
@@ -460,6 +539,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         // dial, and callback before the new attempt touches the engine.
         var duplicateStart = false
         val token = synchronized(lifecycleLock) {
+            if (commandToken != commandEpoch.get()) return
             val live = !stopping && (isRunning || connectJob?.isActive == true)
             val sameSession = live &&
                 profileJson == lastProfileJson &&
@@ -492,18 +572,24 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 lastLanUsername = settings.lanUsername
                 lastLanPassword = settings.lanPassword
                 NetRustState.stats(0uL, 0uL, "connecting")
+                // Publish the foreground notification while the epoch check and
+                // lifecycle state are still serialized. A concurrent STOP then
+                // either observes the new epoch before this point or hides the
+                // notification after this transition releases the lock.
+                startForeground(
+                    NOTIFICATION_ID,
+                    buildNotification("Connecting…", "Starting the tunnel"),
+                )
                 next
             }
         }
         if (duplicateStart) {
             NetRustState.log("info", "VPN", "Ignoring a duplicate ACTION_START for the active session.")
-            return Service.START_STICKY
+            return
         }
 
-        startForeground(NOTIFICATION_ID, buildNotification("Connecting…", "Starting the tunnel"))
         NetRustTileService.requestTileRefresh(this)
         connect(token, profileJson, routingJson, ipv6LeakBlock, blockQuicUdp, settings)
-        return Service.START_STICKY
     }
 
     /**
@@ -903,8 +989,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             while (isActive && token == generation.get() && !stopping) {
                 delay(1_000L)
                 if (token != generation.get() || stopping) break
-                val engine = EngineHolder.active()
-                val snapshot = runCatching { engine?.trafficSnapshot() }.getOrNull()
+                val snapshot = runEngineIo { it.trafficSnapshot() }?.getOrNull()
                 var tx = snapshot?.txBytes?.toLong() ?: 0L
                 var rx = snapshot?.rxBytes?.toLong() ?: 0L
                 if (tx == 0L && rx == 0L) {
@@ -1060,6 +1145,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
      */
     @Synchronized
     private fun stopVpnAndService() {
+        commandEpoch.incrementAndGet()
+        commandJob?.cancel()
         // Release CPU/Wi-Fi first so a wedged native teardown cannot keep the
         // device awake after the user asked to disconnect.
         releaseSessionLocks()
@@ -1312,6 +1399,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     }
 
     override fun onRevoke() {
+        commandEpoch.incrementAndGet()
+        commandJob?.cancel()
         // Another VPN replaced this one: Android may already have closed the
         // interface, but the engine, notification, and service lifetime still
         // need the same serialized teardown as a user Disconnect.
@@ -1413,6 +1502,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 reconnectJob?.isActive == true)
 
     override fun onDestroy() {
+        commandEpoch.incrementAndGet()
+        commandJob?.cancel()
         synchronized(lifecycleLock) {
             generation.incrementAndGet()
             stopping = true

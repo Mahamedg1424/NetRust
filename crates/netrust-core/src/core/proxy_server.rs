@@ -289,6 +289,7 @@ async fn handle_client(
     traffic: Arc<TrafficCounters>,
     relay: Arc<RelayPolicy>,
 ) {
+    let _connection = traffic.connection_guard();
     socket_config::configure_tcp_best_effort(&stream);
     let mut first = [0u8; 1];
     let peeked = timeout(CLIENT_HEAD_TIMEOUT, stream.peek(&mut first)).await;

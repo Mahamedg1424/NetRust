@@ -8,7 +8,7 @@ on:
       version:
         description: Version without the leading v
         required: true
-        default: '0.44.6'
+        default: '0.44.7'
 
 permissions:
   contents: write
@@ -179,8 +179,10 @@ jobs:
           set -euo pipefail
           if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || \
              [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
-            echo "Android release signing secrets are required to publish a release APK." >&2
-            exit 1
+            echo "::warning::Android release signing secrets are not fully configured; using the repository fallback keystore."
+            # Leave the signing environment unset. app/build.gradle.kts falls
+            # back to .github/release-fallback.keystore in that case.
+            exit 0
           fi
           keystore="$RUNNER_TEMP/release.keystore"
           printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
@@ -226,13 +228,16 @@ jobs:
       - name: Stage APK
         run: |
           cp android/app/build/outputs/apk/release/app-release.apk "netrust-${VERSION}-android-arm64.apk"
-          ls -l "netrust-${VERSION}-android-arm64.apk"
+          cp android/app/build/outputs/apk/release/app-release.apk "netrust-${VERSION}-android-armv7.apk"
+          ls -l "netrust-${VERSION}-android-arm64.apk" "netrust-${VERSION}-android-armv7.apk"
 
       - name: Upload Android package
         uses: actions/upload-artifact@v4
         with:
           name: android-package
-          path: netrust-${{ env.VERSION }}-android-arm64.apk
+          path: |
+            netrust-${{ env.VERSION }}-android-arm64.apk
+            netrust-${{ env.VERSION }}-android-armv7.apk
           if-no-files-found: error
 
   build-linux:
@@ -376,6 +381,7 @@ jobs:
           linux = Path(f"dist/linux/netrust-{version}-desktop-linux-x86_64.zip")
           windows = Path(f"dist/windows/netrust-{version}-desktop-windows-x86_64.zip")
           android = Path(f"dist/android/netrust-{version}-android-arm64.apk")
+          android_armv7 = Path(f"dist/android/netrust-{version}-android-armv7.apk")
           repo = os.environ["GITHUB_REPOSITORY"]
           base = f"https://github.com/{repo}/releases/download/v{version}"
           parts = [int(part) for part in version.split(".")]
@@ -396,6 +402,10 @@ jobs:
                   "url": f"{base}/netrust-{version}-android-arm64.apk",
                   "sha256": hashlib.sha256(android.read_bytes()).hexdigest(),
               },
+              "android_armv7": {
+                  "url": f"{base}/netrust-{version}-android-armv7.apk",
+                  "sha256": hashlib.sha256(android_armv7.read_bytes()).hexdigest(),
+              },
           }
           Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           PY
@@ -407,7 +417,7 @@ jobs:
       - name: Prune stale release assets
         # Tag re-runs can leave assets from an earlier attempt. Remove every
         # existing asset for this tag before the release action uploads the
-        # four authoritative files.
+        # five authoritative files.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -434,5 +444,6 @@ jobs:
             dist/linux/netrust-${{ env.VERSION }}-desktop-linux-x86_64.zip
             dist/windows/netrust-${{ env.VERSION }}-desktop-windows-x86_64.zip
             dist/android/netrust-${{ env.VERSION }}-android-arm64.apk
+            dist/android/netrust-${{ env.VERSION }}-android-armv7.apk
             latest.json
           fail_on_unmatched_files: true

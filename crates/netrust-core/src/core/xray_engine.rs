@@ -351,6 +351,7 @@ pub struct TrafficCounters {
     pub(crate) last_tx_bytes_at: AtomicU64,
     pub(crate) last_rx_bytes_at: AtomicU64,
     pub(crate) upstream_failures: AtomicU64,
+    pub(crate) active_connections: AtomicU64,
 }
 
 fn activity_clock_ms() -> u64 {
@@ -410,6 +411,19 @@ impl TrafficCounters {
         self.upstream_failures.load(Ordering::Relaxed)
     }
 
+    /// Number of client sessions currently served by the mixed listener.
+    pub fn active_connections(&self) -> u64 {
+        self.active_connections.load(Ordering::Relaxed)
+    }
+
+    /// Track one client session for the lifetime of the returned guard.
+    pub(crate) fn connection_guard(self: &Arc<Self>) -> ActiveConnectionGuard {
+        self.active_connections.fetch_add(1, Ordering::Relaxed);
+        ActiveConnectionGuard {
+            traffic: Arc::clone(self),
+        }
+    }
+
     /// `(tx, rx, last_tx_ms, last_rx_ms, upstream_failures)` for the watchdog.
     pub fn activity_snapshot(&self) -> (u64, u64, u64, u64, u64) {
         (
@@ -419,6 +433,25 @@ impl TrafficCounters {
             self.last_rx_bytes_at.load(Ordering::Relaxed),
             self.upstream_failures.load(Ordering::Relaxed),
         )
+    }
+}
+
+/// RAII guard that keeps the lock-free active-connection counter accurate even
+/// when a client task exits early or is aborted during route shutdown.
+pub(crate) struct ActiveConnectionGuard {
+    traffic: Arc<TrafficCounters>,
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        // A route replacement can let an old session drop its guard around the
+        // same time as a new session starts. Saturate so a late drop can never
+        // wrap the unsigned counter to `u64::MAX`.
+        let _ = self.traffic.active_connections.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |active| Some(active.saturating_sub(1)),
+        );
     }
 }
 
@@ -1914,6 +1947,9 @@ async fn run_engine(
     let mut probes = ProbeTasks::default();
     let mut route_health = tokio::time::interval(ROUTE_HEALTH_INTERVAL);
     route_health.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut maintenance = tokio::time::interval(Duration::from_secs(60));
+    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    maintenance.tick().await;
     let mut watchdog: Option<UpstreamWatchdog> = None;
     let mut active_spec: Option<SessionSpec> = None;
     let mut reconnect: Option<ReconnectState> = None;
@@ -2077,6 +2113,12 @@ async fn run_engine(
                     )
                     .await;
                 }
+            }
+            _ = maintenance.tick(), if active.is_some() => {
+                if let Some(route) = active.as_ref() {
+                    route.dns_cache.maintenance(Instant::now());
+                }
+                dns::maintain_resolution_cache();
             }
             _ = async {
                 match reconnect_deadline {
@@ -6761,6 +6803,55 @@ mod tests {
         assert!(
             last_rx > 0,
             "RX bytes must stamp the inbound activity clock"
+        );
+    }
+
+    #[test]
+    fn traffic_snapshot_and_connection_gauge_stay_nonblocking_under_load() {
+        use std::sync::atomic::AtomicBool;
+
+        let traffic = Arc::new(TrafficCounters::default());
+        let writer_traffic = Arc::clone(&traffic);
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_done = Arc::clone(&done);
+        let ready = Arc::new(AtomicBool::new(false));
+        let writer_ready = Arc::clone(&ready);
+        let writer = std::thread::spawn(move || {
+            while !writer_done.load(Ordering::Relaxed) {
+                writer_traffic.note_tx(64);
+                writer_traffic.note_rx(128);
+                let connection = writer_traffic.connection_guard();
+                writer_ready.store(true, Ordering::Release);
+                std::hint::spin_loop();
+                drop(connection);
+            }
+        });
+        while !ready.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+
+        let started = Instant::now();
+        let mut previous_tx = 0;
+        let mut previous_rx = 0;
+        for _ in 0..50_000 {
+            let (tx, rx) = traffic.snapshot();
+            assert!(tx >= previous_tx);
+            assert!(rx >= previous_rx);
+            previous_tx = tx;
+            previous_rx = rx;
+            assert!(traffic.active_connections() <= 1);
+            assert!(traffic.activity_snapshot().0 >= tx);
+        }
+        let elapsed = started.elapsed();
+        done.store(true, Ordering::Relaxed);
+        writer.join().expect("traffic writer thread");
+
+        assert!(previous_tx > 0);
+        assert!(previous_rx > 0);
+        assert_eq!(traffic.active_connections(), 0);
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "lock-free snapshots stalled under concurrent traffic for {elapsed:?}"
         );
     }
 

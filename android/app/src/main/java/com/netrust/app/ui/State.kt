@@ -1,6 +1,7 @@
 package com.netrust.app.ui
 
 import android.content.Context
+import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
@@ -13,12 +14,16 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import rikka.shizuku.Shizuku
@@ -29,9 +34,38 @@ import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.Collections
 import java.util.Locale
+import java.util.concurrent.Executors
 
 /** Hard cap for the in-memory engine log; the oldest lines are evicted first. */
-private const val MAX_LOG_LINES = 500
+private const val MAX_LOG_LINES = 200
+
+/** UI JNI calls are best-effort and must never hold the frame past this bound. */
+internal const val UI_JNI_TIMEOUT_MS = 500L
+
+/**
+ * Run a UniFFI call on a worker thread with a hard caller-visible timeout.
+ *
+ * A cancelled `withContext(Dispatchers.IO)` still waits for a non-cooperative
+ * blocking JNI call, so UI callers use an executor + continuation instead. A
+ * wedged native thread is detached from the UI and cannot freeze the frame.
+ */
+suspend fun <T> runEngineIo(
+    timeoutMs: Long = UI_JNI_TIMEOUT_MS,
+    block: (NetRustEngine) -> T,
+): Result<T>? = withTimeoutOrNull(timeoutMs) {
+    suspendCancellableCoroutine { continuation ->
+        uiJniExecutor.execute {
+            val result = runCatching { block(EngineHolder.engine()) }
+            continuation.tryResume(result)?.let { continuation.completeResume(it) }
+        }
+    }
+}
+
+// Bound the worker pool so a wedged JNI call cannot create an unbounded number
+// of threads during a multi-hour session. Callers still time out at 500 ms.
+private val uiJniExecutor = Executors.newFixedThreadPool(4) { runnable ->
+    Thread(runnable, "netrust-ui-jni").apply { isDaemon = true }
+}
 
 /** Hard upper bound for a UI-visible Disconnecting transition. */
 private const val DISCONNECT_WATCHDOG_MS = 2_500L
@@ -102,6 +136,18 @@ object NetRustState {
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
 
+    // Native callbacks only enqueue here. When the UI is foregrounded a single
+    // drainer publishes at most 200 lines; while backgrounded the bounded
+    // channel drops the oldest events, so returning to the app has no backlog.
+    private val logEvents = Channel<String>(MAX_LOG_LINES, BufferOverflow.DROP_OLDEST)
+    private val logScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    @Volatile
+    private var logDrainJob: Job? = null
+
+    @Volatile
+    private var uiForeground = false
+
     @Volatile
     private var minimumLogRank = 0
 
@@ -120,13 +166,20 @@ object NetRustState {
      * rate only while the tunnel stays connected, so connecting/disconnected/
      * error snapshots never show a stale speed.
      */
-    fun stats(bytesUp: ULong, bytesDown: ULong, state: String) {
+    fun stats(
+        bytesUp: ULong,
+        bytesDown: ULong,
+        state: String,
+        uptimeSeconds: Long? = null,
+    ) {
         if (state != "disconnecting") clearDisconnectWatchdog()
         _snapshot.update { previous ->
             val connected = state == "connected"
             // An automatic upstream rebuild keeps the same session clock so
             // uptime does not reset while the TUN stays attached.
             val keepSession = connected || state == "reconnecting"
+            val uptimeMs = (uptimeSeconds ?: 0L).coerceAtLeast(0L) * 1_000L
+            val nowElapsed = SystemClock.elapsedRealtime()
             VpnSnapshot(
                 state = state,
                 bytesUp = bytesUp.toLong(),
@@ -143,18 +196,40 @@ object NetRustState {
                 },
                 connectedSinceEpochMs = if (keepSession) {
                     previous.connectedSinceEpochMs
-                        ?: if (connected) System.currentTimeMillis() else null
+                        ?: if (connected) {
+                            (System.currentTimeMillis() - uptimeMs).coerceAtLeast(0L)
+                        } else {
+                            null
+                        }
                 } else {
                     null
                 },
                 connectedSinceElapsedMs = if (keepSession) {
                     previous.connectedSinceElapsedMs
-                        ?: if (connected) SystemClock.elapsedRealtime() else null
+                        ?: if (connected) {
+                            (nowElapsed - uptimeMs).coerceAtLeast(0L)
+                        } else {
+                            null
+                        }
                 } else {
                     null
                 },
             )
         }
+    }
+
+    /** Apply the compact engine snapshot fetched off-main when returning to the app. */
+    fun applyEngineStatus(status: uniffi.netrust_ffi.EngineStatusSnapshot) {
+        val state = status.connectionState.ifBlank { "disconnected" }
+        // The service usually owns the transition into "disconnected"; a stale
+        // native snapshot must not erase a stop/reconnect it already published.
+        if (state == "disconnected" && _snapshot.value.state != "disconnected") return
+        stats(
+            bytesUp = status.txBytes,
+            bytesDown = status.rxBytes,
+            state = state,
+            uptimeSeconds = status.uptimeSecs.toLong(),
+        )
     }
 
     /** Publish the service meter's cumulative totals and smoothed rates. */
@@ -173,11 +248,47 @@ object NetRustState {
         if (logRank(level) < minimumLogRank) return
         // Messages come from netrust-core, which never logs credentials.
         val line = "${level.uppercase(Locale.US)} $tag: $message"
-        _logs.update { previous -> (previous + line).takeLast(MAX_LOG_LINES) }
+        logEvents.trySend(line)
     }
 
     fun clearLogs() {
+        while (logEvents.tryReceive().isSuccess) {
+            // Drain queued events so they cannot reappear after Clear.
+        }
         _logs.value = emptyList()
+    }
+
+    /** Replace the visible tail with the compact snapshot returned by Rust on resume. */
+    fun replaceLogs(lines: List<String>) {
+        while (logEvents.tryReceive().isSuccess) {
+            // The tail already contains every line still in the native ring.
+        }
+        _logs.value = lines.takeLast(MAX_LOG_LINES)
+    }
+
+    /** Pause/resume the UI log drainer; backgrounded sessions keep at most 200 events. */
+    fun setUiForeground(active: Boolean) {
+        if (uiForeground == active) return
+        uiForeground = active
+        logDrainJob?.cancel()
+        logDrainJob = null
+        if (!active) return
+        logDrainJob = logScope.launch {
+            while (true) {
+                val line = logEvents.tryReceive().getOrNull() ?: break
+                appendLog(line)
+            }
+            for (line in logEvents) appendLog(line)
+        }
+    }
+
+    private fun appendLog(line: String) {
+        _logs.update { previous -> (previous + line).takeLast(MAX_LOG_LINES) }
+    }
+
+    /** Drop non-essential UI log buffers under pressure without touching the tunnel. */
+    fun trimMemory(level: Int) {
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) clearLogs()
     }
 
     fun publishHotspot(active: Boolean, detail: String = "") {

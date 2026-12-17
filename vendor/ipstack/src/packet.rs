@@ -111,22 +111,28 @@ impl NetworkPacket {
             tcp: matches!(self.transport, TransportHeader::Tcp(_)),
         }
     }
+    #[allow(dead_code)]
     pub fn to_bytes(&self) -> Result<Vec<u8>, IpStackError> {
         let mut buf = Vec::new();
+        self.append_to(&mut buf)?;
+        Ok(buf)
+    }
+    /// Append this packet to `buf` without clearing the caller's TUN prefix.
+    pub fn append_to(&self, buf: &mut Vec<u8>) -> Result<(), IpStackError> {
         match self.ip {
-            IpHeader::Ipv4(ref ip) => ip.write(&mut buf)?,
-            IpHeader::Ipv6(ref ip) => ip.write(&mut buf)?,
+            IpHeader::Ipv4(ref ip) => ip.write(buf)?,
+            IpHeader::Ipv6(ref ip) => ip.write(buf)?,
         }
         match self.transport {
-            TransportHeader::Tcp(ref h) => h.write(&mut buf)?,
-            TransportHeader::Udp(ref h) => h.write(&mut buf)?,
+            TransportHeader::Tcp(ref h) => h.write(buf)?,
+            TransportHeader::Udp(ref h) => h.write(buf)?,
             _ => {}
         };
 
         if let Some(payload) = &self.payload {
             buf.extend_from_slice(payload);
         }
-        Ok(buf)
+        Ok(())
     }
     pub fn ttl(&self) -> u8 {
         match &self.ip {

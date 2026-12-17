@@ -14,6 +14,10 @@ pub(crate) type PacketSender = UnboundedSender<NetworkPacket>;
 pub(crate) type PacketReceiver = UnboundedReceiver<NetworkPacket>;
 pub(crate) type SessionCollection = AHashMap<NetworkTuple, PacketSender>;
 
+/// How often abandoned/unclosed flow senders and excess map capacity are
+/// reclaimed while the stack is idle.
+const FLOW_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
+
 mod error;
 mod packet;
 mod stream;
@@ -315,6 +319,11 @@ fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let offset = if pi && cfg!(unix) { 4 } else { 0 };
     let mut buffer = vec![0_u8; config.mtu as usize + offset];
     let (up_pkt_sender, mut up_pkt_receiver) = mpsc::unbounded_channel::<NetworkPacket>();
+    let mut upstream_bytes = Vec::with_capacity(config.mtu as usize + 4);
+    let mut maintenance = tokio::time::interval(FLOW_MAINTENANCE_INTERVAL);
+    maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The first tick is immediate; consume it so startup stays cheap.
+    maintenance.tick().await;
 
     tokio::spawn(async move {
         loop {
@@ -334,7 +343,13 @@ fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                     log::debug!("session destroyed: {network_tuple}");
                 }
                 Some(packet) = up_pkt_receiver.recv() => {
-                    process_upstream_recv(packet, &mut device, #[cfg(unix)]pi).await?;
+                    process_upstream_recv(packet, &mut device, #[cfg(unix)]pi, &mut upstream_bytes).await?;
+                }
+                _ = maintenance.tick() => {
+                    sessions.retain(|_, sender| !sender.is_closed());
+                    if sessions.capacity() > sessions.len().saturating_mul(4).saturating_add(64) {
+                        sessions.shrink_to_fit();
+                    }
                 }
             }
         }
@@ -420,21 +435,22 @@ async fn process_upstream_recv<Device: AsyncWrite + Unpin + 'static>(
     up_packet: NetworkPacket,
     device: &mut Device,
     #[cfg(unix)] packet_information: bool,
+    packet_bytes: &mut Vec<u8>,
 ) -> Result<()> {
-    #[allow(unused_mut)]
-    let Ok(mut packet_bytes) = up_packet.to_bytes() else {
-        log::warn!("to_bytes error");
-        return Ok(());
-    };
+    packet_bytes.clear();
     #[cfg(unix)]
     if packet_information {
         if up_packet.src_addr().is_ipv4() {
-            packet_bytes.splice(0..0, [TUN_FLAGS, TUN_PROTO_IP4].concat());
+            packet_bytes.extend_from_slice(&[TUN_FLAGS[0], TUN_FLAGS[1], TUN_PROTO_IP4[0], TUN_PROTO_IP4[1]]);
         } else {
-            packet_bytes.splice(0..0, [TUN_FLAGS, TUN_PROTO_IP6].concat());
+            packet_bytes.extend_from_slice(&[TUN_FLAGS[0], TUN_FLAGS[1], TUN_PROTO_IP6[0], TUN_PROTO_IP6[1]]);
         }
     }
-    device.write_all(&packet_bytes).await?;
+    if up_packet.append_to(packet_bytes).is_err() {
+        log::warn!("to_bytes error");
+        return Ok(());
+    }
+    device.write_all(packet_bytes).await?;
     // device.flush().await?;
 
     Ok(())

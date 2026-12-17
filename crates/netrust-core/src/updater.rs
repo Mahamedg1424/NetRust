@@ -54,6 +54,8 @@ pub struct UpdateManifest {
     pub windows: Option<UpdateAsset>,
     /// Android APK.
     pub android: Option<UpdateAsset>,
+    /// Optional 32-bit ARM download alias for the same release.
+    pub android_armv7: Option<UpdateAsset>,
 }
 
 /// Result of comparing the running version with the latest release.
@@ -142,6 +144,8 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<UpdateManifest, String> {
         windows: Option<RawAsset>,
         #[serde(default)]
         android: Option<RawAsset>,
+        #[serde(default)]
+        android_armv7: Option<RawAsset>,
     }
 
     #[derive(serde::Deserialize)]
@@ -179,6 +183,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<UpdateManifest, String> {
         linux: raw.linux.map(asset).transpose()?,
         windows: raw.windows.map(asset).transpose()?,
         android: raw.android.map(asset).transpose()?,
+        android_armv7: raw.android_armv7.map(asset).transpose()?,
     })
 }
 

@@ -91,8 +91,27 @@ class NetRustTileService : TileService() {
             { startDispatchInFlight.set(false) },
             START_DISPATCH_WINDOW_MS,
         )
-        ContextCompat.startForegroundService(this, NetRustVpnService.startIntent(this))
-        scheduleTileRefresh()
+        // startIntent() parses persisted profile/routing JSON; keep it off the
+        // main thread so the Quick Settings panel never freezes on a slow disk.
+        tileScope.launch {
+            val intent = runCatching {
+                withContext(Dispatchers.IO) {
+                    NetRustVpnService.startIntent(applicationContext)
+                }
+            }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (intent == null) {
+                    startDispatchInFlight.set(false)
+                    return@withContext
+                }
+                runCatching {
+                    ContextCompat.startForegroundService(this@NetRustTileService, intent)
+                }.onFailure {
+                    startDispatchInFlight.set(false)
+                }
+                scheduleTileRefresh()
+            }
+        }
     }
 
     companion object {

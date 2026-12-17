@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use crate::core::tun_dns::{Question, parse_question};
 
 /// Hard upper bound on cached answers, independent of TTLs.
-pub const DNS_CACHE_CAPACITY: usize = 2048;
+pub const DNS_CACHE_CAPACITY: usize = 1024;
 /// Shortest TTL a cached answer is allowed to keep (RFC 1035 minimum used by
 /// real resolvers is commonly 30 s; clients still re-query on their own TTL).
 pub const DNS_CACHE_MIN_TTL: u32 = 30;
@@ -138,7 +138,7 @@ impl DnsCache {
         Self {
             // A zero capacity would mean "store nothing"; keep one slot so the
             // eviction loop below can never spin without progress.
-            capacity: capacity.max(1),
+            capacity: capacity.clamp(1, DNS_CACHE_CAPACITY),
             state: Mutex::new(State {
                 entries: HashMap::new(),
                 tick: 0,
@@ -180,6 +180,22 @@ impl DnsCache {
         // the buckets at the session boundary instead of keeping them until the
         // next profile fills them again.
         state.entries.shrink_to_fit();
+    }
+
+    /// Remove answers whose stale window has elapsed and release excess map
+    /// capacity. Called by the engine's periodic maintenance sweep so idle
+    /// long-lived sessions do not retain expired entries or oversized tables.
+    pub fn maintenance(&self, now: Instant) -> usize {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let before = state.entries.len();
+        state.entries.retain(|_, entry| entry.stale_until > now);
+        if state.entries.capacity() > state.entries.len().saturating_mul(4).saturating_add(64) {
+            state.entries.shrink_to_fit();
+        }
+        before.saturating_sub(state.entries.len())
     }
 
     /// Return a cached raw response for the given query, with the query's
@@ -761,6 +777,32 @@ mod tests {
         }
         assert_eq!(cache.len(), 8);
         assert_eq!(cache.capacity(), 8);
+    }
+
+    #[test]
+    fn capacity_is_clamped_and_maintenance_purges_expired_entries() {
+        let cache = DnsCache::new(usize::MAX);
+        assert_eq!(cache.capacity(), DNS_CACHE_CAPACITY);
+        assert_eq!(DNS_CACHE_CAPACITY, 1024);
+
+        let now = Instant::now();
+        let key = CacheKey {
+            name: "expired.example".into(),
+            query_type: 1,
+            query_class: 1,
+        };
+        cache.insert(
+            key,
+            answer("expired.example", 1, 1, 1),
+            Duration::from_secs(1),
+            now,
+        );
+        assert_eq!(cache.len(), 1);
+        // Past the TTL plus stale grace, maintenance must reclaim it even if
+        // no lookup ever touches this cache again.
+        let purged = cache.maintenance(now + Duration::from_secs(120));
+        assert_eq!(purged, 1);
+        assert!(cache.is_empty());
     }
 
     #[test]

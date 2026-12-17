@@ -31,7 +31,7 @@ const SYSTEM_TIMEOUT: Duration = Duration::from_millis(750);
 const DNS_SERVERS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)];
 /// Hard deadline around the parallel explicit-resolver race.
 const DNS_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
-const DNS_LOOKUP_CACHE_CAPACITY: usize = 2048;
+const DNS_LOOKUP_CACHE_CAPACITY: usize = 1024;
 const DNS_LOOKUP_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_RESOLVED_ADDRESSES: usize = 16;
 
@@ -108,6 +108,15 @@ impl AddressCache {
         self.entries.clear();
         self.entries.shrink_to_fit();
     }
+
+    fn maintenance(&mut self, now: tokio::time::Instant) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|_, entry| entry.expires_at > now);
+        if self.entries.capacity() > self.entries.len().saturating_mul(4).saturating_add(64) {
+            self.entries.shrink_to_fit();
+        }
+        before.saturating_sub(self.entries.len())
+    }
 }
 
 fn normalize_host(host: &str) -> String {
@@ -131,6 +140,14 @@ pub(crate) fn clear_resolution_cache() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clear();
+}
+
+/// Purge expired endpoint addresses and release oversized map capacity.
+pub(crate) fn maintain_resolution_cache() {
+    address_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .maintenance(tokio::time::Instant::now());
 }
 
 /// Resolve a dial target to one or more socket addresses.

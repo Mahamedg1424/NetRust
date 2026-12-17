@@ -56,8 +56,9 @@ fun NetRustApp(snapshot: VpnSnapshot, onToggle: () -> Unit, onConnectFreeNode: (
     // update check runs only after that bridge is ready.
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
-            runCatching { EngineHolder.engine() }
-                .onFailure { NetRustState.log("warn", "ENGINE", describeThrowable(it)) }
+            runEngineIo { 0 }?.onFailure {
+                NetRustState.log("warn", "ENGINE", describeThrowable(it))
+            }
             UpdateManager.ensureAutoCheck(context)
         }
     }

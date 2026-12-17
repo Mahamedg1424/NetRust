@@ -11,8 +11,9 @@
 //! This crate is intentionally a thin adapter: protocol parsing, routing, TUN
 //! bridging, and logging semantics live in `netrust-core`.
 
+use std::collections::VecDeque;
 use std::net::{IpAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, Instant};
@@ -31,7 +32,7 @@ use netrust_core::models::{
 };
 use netrust_core::parser;
 use tokio::runtime::Runtime;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle as TaskJoinHandle;
 
 uniffi::setup_scaffolding!();
@@ -59,6 +60,10 @@ const TUN_STOP_TIMEOUT: Duration = Duration::from_millis(900);
 /// The pump exits on its own flag, but a wedged host callback must not keep
 /// the detached stop worker (or repeated stop calls) blocked behind it.
 const PUMP_STOP_TIMEOUT: Duration = Duration::from_secs(1);
+/// Fixed-capacity native log ring retained for bounded resume snapshots.
+const LOG_RING_CAPACITY: usize = 500;
+/// Tail size returned to the UI on resume.
+const MAX_LOG_TAIL: usize = 100;
 
 /// Callbacks implemented by the Android host.
 ///
@@ -367,6 +372,141 @@ pub struct EngineTrafficStats {
     pub rx_bytes: u64,
 }
 
+/// Compact, lock-free status snapshot fetched by the Android UI off the main
+/// thread. All counters are cumulative for the current or last route.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct EngineStatusSnapshot {
+    pub connection_state: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub uptime_secs: u64,
+    pub active_connections: u64,
+    pub last_error: String,
+}
+
+fn monotonic_ms() -> u64 {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    u64::try_from(ORIGIN.get_or_init(Instant::now).elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_add(1)
+}
+
+#[derive(Clone)]
+struct StatusStrings {
+    state: Arc<str>,
+    last_error: Arc<str>,
+}
+
+struct EngineStatus {
+    strings_tx: watch::Sender<StatusStrings>,
+    strings_rx: watch::Receiver<StatusStrings>,
+    connected_since_ms: AtomicU64,
+}
+
+impl EngineStatus {
+    fn new() -> Arc<Self> {
+        let (strings_tx, strings_rx) = watch::channel(StatusStrings {
+            state: Arc::from("disconnected"),
+            last_error: Arc::from(""),
+        });
+        Arc::new(Self {
+            strings_tx,
+            strings_rx,
+            connected_since_ms: AtomicU64::new(0),
+        })
+    }
+
+    fn set_state(&self, state: &str, error: Option<String>) {
+        let previous = self.strings_tx.borrow().clone();
+        let was_connected = previous.state.as_ref() == "connected";
+        let last_error = error.map_or(previous.last_error, Arc::from);
+        self.strings_tx.send_replace(StatusStrings {
+            state: Arc::from(state),
+            last_error,
+        });
+        if state == "connected" {
+            // `Connected` can be replayed by the event pump. Keep the first
+            // timestamp so the UI uptime does not jump back to zero.
+            if !was_connected || self.connected_since_ms.load(Ordering::Relaxed) == 0 {
+                self.connected_since_ms
+                    .store(monotonic_ms(), Ordering::Relaxed);
+            }
+        } else {
+            self.connected_since_ms.store(0, Ordering::Relaxed);
+        }
+    }
+
+    fn state_label(&self) -> String {
+        self.strings_tx.borrow().state.to_string()
+    }
+
+    fn uptime_secs(&self) -> u64 {
+        let since = self.connected_since_ms.load(Ordering::Relaxed);
+        if since == 0 {
+            0
+        } else {
+            monotonic_ms().saturating_sub(since) / 1000
+        }
+    }
+}
+
+/// Bounded native log ring. Producers drop the oldest line once full, so a
+/// backgrounded Android session never accumulates an unbounded backlog.
+struct LogRing {
+    entries: Mutex<VecDeque<String>>,
+}
+
+impl LogRing {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(VecDeque::with_capacity(LOG_RING_CAPACITY)),
+        }
+    }
+
+    fn push(&self, level: &str, tag: &str, message: &str) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if entries.len() >= LOG_RING_CAPACITY {
+            entries.pop_front();
+        }
+        entries.push_back(format!("[{level}] {tag}: {message}"));
+    }
+
+    fn tail(&self, max_lines: usize) -> Vec<String> {
+        let limit = max_lines.min(MAX_LOG_TAIL);
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let start = entries.len().saturating_sub(limit);
+        entries.iter().skip(start).cloned().collect()
+    }
+}
+
+/// Records every host-visible log line in the bounded ring before forwarding
+/// it asynchronously to the Android callback.
+struct ObservedHost {
+    inner: Arc<dyn AndroidVpnHost>,
+    logs: Arc<LogRing>,
+}
+
+impl AndroidVpnHost for ObservedHost {
+    fn protect_fd(&self, fd: i32) -> bool {
+        self.inner.protect_fd(fd)
+    }
+
+    fn on_log(&self, level: String, tag: String, message: String) {
+        self.logs.push(&level, &tag, &message);
+        self.inner.on_log(level, tag, message);
+    }
+
+    fn on_stats(&self, bytes_up: u64, bytes_down: u64, state: String) {
+        self.inner.on_stats(bytes_up, bytes_down, state);
+    }
+}
+
 /// Adapts the UniFFI callback object to the engine's process-wide protector.
 struct HostProtector(Arc<dyn AndroidVpnHost>);
 
@@ -401,6 +541,10 @@ pub struct NetRustEngine {
     hotspot: Mutex<Option<HotspotTunRuntime>>,
     /// Counters shared with the engine route; polled by the Android meter.
     traffic: Arc<TrafficCounters>,
+    /// Lock-free/shared status published by event pumps and stop/start.
+    status: Arc<EngineStatus>,
+    /// Fixed-size ring of the most recent host-visible log lines.
+    logs: Arc<LogRing>,
 }
 
 /// Resources owned by one running VPN session.
@@ -502,7 +646,12 @@ impl NetRustEngine {
     /// `VpnService.protect`.
     #[uniffi::constructor]
     pub fn new(host: Box<dyn AndroidVpnHost>) -> Arc<Self> {
-        let host: Arc<dyn AndroidVpnHost> = Arc::from(host);
+        let base: Arc<dyn AndroidVpnHost> = Arc::from(host);
+        let logs = Arc::new(LogRing::new());
+        let host: Arc<dyn AndroidVpnHost> = Arc::new(ObservedHost {
+            inner: base,
+            logs: Arc::clone(&logs),
+        });
         if !install_socket_protector(Arc::new(HostProtector(Arc::clone(&host)))) {
             host.on_log(
                 String::from("warn"),
@@ -522,6 +671,8 @@ impl NetRustEngine {
             active_port: AtomicU32::new(0),
             hotspot: Mutex::new(None),
             traffic: Arc::new(TrafficCounters::default()),
+            status: EngineStatus::new(),
+            logs,
         })
     }
 
@@ -532,6 +683,30 @@ impl NetRustEngine {
     pub fn traffic_snapshot(&self) -> EngineTrafficStats {
         let (tx_bytes, rx_bytes) = self.traffic.snapshot();
         EngineTrafficStats { tx_bytes, rx_bytes }
+    }
+
+    /// Compact lock-free status snapshot for Android resume/reopen.
+    ///
+    /// Reads only atomics and a dedicated watch channel: it never touches the
+    /// session, lifecycle, hotspot, engine, DNS, or forwarding locks, so it
+    /// returns immediately even under full tunnel throughput.
+    pub fn status_snapshot(&self) -> EngineStatusSnapshot {
+        let strings = self.status.strings_rx.borrow();
+        let (tx_bytes, rx_bytes) = self.traffic.snapshot();
+        EngineStatusSnapshot {
+            connection_state: strings.state.to_string(),
+            rx_bytes,
+            tx_bytes,
+            uptime_secs: self.status.uptime_secs(),
+            active_connections: self.traffic.active_connections(),
+            last_error: strings.last_error.to_string(),
+        }
+    }
+
+    /// Return at most the last 100 native log lines from a bounded 500-entry
+    /// ring. Never returns a session dump or unbounded backlog.
+    pub fn recent_logs(&self, max_lines: u32) -> Vec<String> {
+        self.logs.tail(max_lines as usize)
     }
 
     /// Port the live mixed listener is bound to, or `0` while stopped.
@@ -918,6 +1093,7 @@ impl NetRustEngine {
         // has not committed a Session yet. The blocking joins and route cleanup
         // run on a detached worker below.
         self.traffic.reset();
+        self.status.set_state("disconnected", Some(String::new()));
         self.host.on_stats(0, 0, String::from("disconnected"));
         if session.is_none() && hotspot.is_none() {
             // A startup that is still dialing observes `stop_requested` and
@@ -1193,6 +1369,7 @@ impl NetRustEngine {
         } else {
             free_loopback_port()?
         };
+        self.status.set_state("connecting", Some(String::new()));
         let mut engine = EngineHandle::spawn_with_traffic(Arc::clone(&self.traffic));
         let network = NetworkOptions {
             local_port: configured_port,
@@ -1207,12 +1384,18 @@ impl NetRustEngine {
         let routing_plan = Arc::new(CompiledRoutingPolicy::compile(&routing));
         if !engine.connect(profile, ConnectionMode::Proxy, network, routing_plan, None) {
             engine.shutdown();
+            self.status.set_state(
+                "error",
+                Some(String::from(
+                    "the engine rejected the profile before dialing",
+                )),
+            );
             return Err(FfiError::Engine {
                 message: String::from("the engine rejected the profile before dialing"),
             });
         }
         let (mut engine, local_port) =
-            match await_connected(engine, &self.host, &self.stop_requested) {
+            match await_connected(engine, &self.host, &self.stop_requested, &self.status) {
                 Ok(connected) => connected,
                 Err(error) => return Err(error),
             };
@@ -1226,13 +1409,19 @@ impl NetRustEngine {
         let pump_stop = Arc::new(AtomicBool::new(false));
         let pump_host = Arc::clone(&self.host);
         let pump_flag = Arc::clone(&pump_stop);
+        let pump_status = Arc::clone(&self.status);
         let (pump_done_tx, pump_done_rx) = std::sync::mpsc::channel();
-        let pump = std::thread::Builder::new()
+        let pump = match std::thread::Builder::new()
             .name(String::from("netrust-ffi-events"))
-            .spawn(move || pump_events(engine, pump_host, pump_flag, pump_done_tx))
-            .map_err(|error| FfiError::Engine {
-                message: format!("failed to spawn the engine event pump: {error}"),
-            })?;
+            .spawn(move || pump_events(engine, pump_host, pump_flag, pump_done_tx, pump_status))
+        {
+            Ok(pump) => pump,
+            Err(error) => {
+                let message = format!("failed to spawn the engine event pump: {error}");
+                self.status.set_state("error", Some(message.clone()));
+                return Err(FfiError::Engine { message });
+            }
+        };
 
         if self.stop_requested.load(Ordering::Acquire) {
             pump_stop.store(true, Ordering::Release);
@@ -1266,6 +1455,10 @@ impl NetRustEngine {
             Err(error) => {
                 pump_stop.store(true, Ordering::Release);
                 let _ = pump.join();
+                self.status.set_state(
+                    "error",
+                    Some(format!("failed to create the TUN runtime: {error}")),
+                );
                 return Err(FfiError::Engine {
                     message: format!("failed to create the TUN runtime: {error}"),
                 });
@@ -1283,12 +1476,14 @@ impl NetRustEngine {
             options,
             log_sink,
             Arc::clone(&self.host),
+            Arc::clone(&self.status),
             tun_stop_rx,
         )) {
             Ok(task) => task,
             Err(message) => {
                 pump_stop.store(true, Ordering::Release);
                 let _ = pump.join();
+                self.status.set_state("error", Some(message.clone()));
                 return Err(FfiError::Tun { message });
             }
         };
@@ -1349,6 +1544,7 @@ impl NetRustEngine {
             },
         );
         self.host.on_stats(0, 0, String::from("connected"));
+        self.status.set_state("connected", Some(String::new()));
         Ok(())
     }
 }
@@ -1397,9 +1593,9 @@ fn await_connected(
     mut engine: EngineHandle,
     host: &Arc<dyn AndroidVpnHost>,
     stop_requested: &AtomicBool,
+    status: &EngineStatus,
 ) -> Result<(EngineHandle, u16), FfiError> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
-    let mut state = String::from("connecting");
     loop {
         if stop_requested.load(Ordering::Acquire) {
             // The host already told the user the tunnel is going away; hand
@@ -1411,22 +1607,25 @@ fn await_connected(
         }
         while let Some(event) = engine.try_event() {
             match event {
-                EngineEvent::Connected { local_port } => return Ok((engine, local_port)),
+                EngineEvent::Connected { local_port } => {
+                    return Ok((engine, local_port));
+                }
                 EngineEvent::Failed(message) => {
+                    status.set_state("error", Some(message.clone()));
                     engine.shutdown();
                     return Err(FfiError::Engine { message });
                 }
-                event => forward_event(host, event, &mut state, &engine),
+                event => forward_event(host, event, status, &engine),
             }
         }
         if Instant::now() >= deadline {
             engine.shutdown_in_background();
-            return Err(FfiError::Timeout {
-                message: format!(
-                    "the engine did not connect within {} seconds",
-                    CONNECT_TIMEOUT.as_secs()
-                ),
-            });
+            let message = format!(
+                "the engine did not connect within {} seconds",
+                CONNECT_TIMEOUT.as_secs()
+            );
+            status.set_state("error", Some(message.clone()));
+            return Err(FfiError::Timeout { message });
         }
         std::thread::sleep(CONNECT_EVENT_POLL);
     }
@@ -1439,11 +1638,11 @@ fn pump_events(
     host: Arc<dyn AndroidVpnHost>,
     stop: Arc<AtomicBool>,
     done: std::sync::mpsc::Sender<()>,
+    status: Arc<EngineStatus>,
 ) {
-    let mut state = String::from("connected");
     while !stop.load(Ordering::Acquire) {
         while let Some(event) = engine.try_event() {
-            forward_event(&host, event, &mut state, &engine);
+            forward_event(&host, event, &status, &engine);
         }
         std::thread::sleep(EVENT_POLL);
     }
@@ -1459,25 +1658,25 @@ fn pump_events(
 fn forward_event(
     host: &Arc<dyn AndroidVpnHost>,
     event: EngineEvent,
-    state: &mut String,
+    status: &EngineStatus,
     engine: &EngineHandle,
 ) {
     match event {
         EngineEvent::Connecting => {
-            *state = String::from("connecting");
-            host.on_stats(0, 0, state.clone());
+            status.set_state("connecting", Some(String::new()));
+            host.on_stats(0, 0, status.state_label());
         }
         EngineEvent::Reconnecting => {
-            *state = String::from("reconnecting");
-            host.on_stats(0, 0, state.clone());
+            status.set_state("reconnecting", Some(String::new()));
+            host.on_stats(0, 0, status.state_label());
         }
         EngineEvent::Connected { .. } => {
-            *state = String::from("connected");
-            host.on_stats(0, 0, state.clone());
+            status.set_state("connected", Some(String::new()));
+            host.on_stats(0, 0, status.state_label());
         }
         EngineEvent::Disconnected => {
-            *state = String::from("disconnected");
-            host.on_stats(0, 0, state.clone());
+            status.set_state("disconnected", None);
+            host.on_stats(0, 0, status.state_label());
         }
         EngineEvent::Log {
             level,
@@ -1490,12 +1689,12 @@ fn forward_event(
         ),
         EngineEvent::Traffic { .. } => {
             let (uploaded, downloaded) = engine.traffic_snapshot();
-            host.on_stats(uploaded, downloaded, state.clone());
+            host.on_stats(uploaded, downloaded, status.state_label());
         }
         EngineEvent::Failed(message) => {
-            *state = String::from("error");
+            status.set_state("error", Some(message.clone()));
             host.on_log(String::from("error"), String::from("CORE"), message);
-            host.on_stats(0, 0, state.clone());
+            host.on_stats(0, 0, status.state_label());
         }
         EngineEvent::SudoAuthFailed => host.on_log(
             String::from("error"),
@@ -1516,6 +1715,7 @@ async fn attach_tun(
     options: TunOptions,
     logs: LogSink,
     host: Arc<dyn AndroidVpnHost>,
+    status: Arc<EngineStatus>,
     mut stop: watch::Receiver<bool>,
 ) -> Result<TaskJoinHandle<()>, String> {
     let tun = netrust_core::core::tun_mode::start_with_fd(fd, mtu, options, logs).await?;
@@ -1524,6 +1724,7 @@ async fn attach_tun(
         tokio::select! {
             _ = stop.wait_for(|value| *value) => {}
             message = wait_for_bridge_failure(&mut failure) => {
+                status.set_state("error", Some(message.clone()));
                 host.on_log(String::from("error"), String::from("TUN"), message);
                 host.on_stats(0, 0, String::from("error"));
             }
@@ -1541,6 +1742,7 @@ async fn attach_tun(
     _options: TunOptions,
     _logs: LogSink,
     _host: Arc<dyn AndroidVpnHost>,
+    _status: Arc<EngineStatus>,
     _stop: watch::Receiver<bool>,
 ) -> Result<TaskJoinHandle<()>, String> {
     Err(String::from(
@@ -1979,11 +2181,19 @@ mod tests {
             let _device = descriptor;
             std::future::pending::<()>().await;
         });
-        let (stop_tx, _stop_rx) = oneshot::channel();
+        let (engine_stop, _engine_stop_rx) = watch::channel(false);
+        let (tun_stop, _tun_stop_rx) = watch::channel(false);
+        let (pump_tx, pump_done) = std::sync::mpsc::channel();
+        drop(pump_tx);
         let mut session = Session {
-            pump_stop: Arc::new(AtomicBool::new(false)),
+            signals: SessionSignals {
+                pump_stop: Arc::new(AtomicBool::new(false)),
+                engine_stop,
+                engine_control: None,
+                tun_stop,
+            },
             pump: None,
-            tun_stop: Some(stop_tx),
+            pump_done: Some(pump_done),
             tun_task: Some(task),
             runtime: Some(runtime),
         };
@@ -2003,5 +2213,74 @@ mod tests {
             Ok(read) => panic!("the closed TUN descriptor still yielded {read} bytes"),
             Err(error) => panic!("the TUN descriptor was still open after teardown: {error}"),
         }
+    }
+
+    #[test]
+    fn status_snapshot_does_not_wait_for_session_or_lifecycle_locks() {
+        let engine = engine();
+        // Holding these guards on this thread would deadlock if a UI status
+        // read tried to take either lock.
+        let _session = engine
+            .session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _lifecycle = engine
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        engine
+            .status
+            .set_state("connected", Some(String::from("none")));
+
+        let snapshot = engine.status_snapshot();
+        assert_eq!(snapshot.connection_state, "connected");
+        assert_eq!(snapshot.rx_bytes, 0);
+        assert_eq!(snapshot.tx_bytes, 0);
+        assert_eq!(snapshot.active_connections, 0);
+        assert!(snapshot.uptime_secs < 60);
+        assert_eq!(snapshot.last_error, "none");
+    }
+
+    #[test]
+    fn replayed_connected_state_keeps_uptime_and_clears_last_error() {
+        let status = EngineStatus::new();
+        status.set_state("error", Some(String::from("upstream failed")));
+        status.set_state("connected", Some(String::new()));
+        let since = status.connected_since_ms.load(Ordering::Relaxed);
+        assert_ne!(since, 0);
+        assert_eq!(status.strings_tx.borrow().last_error.as_ref(), "");
+
+        status.set_state("connected", Some(String::new()));
+        assert_eq!(
+            status.connected_since_ms.load(Ordering::Relaxed),
+            since,
+            "a replayed Connected event must not reset UI uptime"
+        );
+
+        status.set_state("reconnecting", Some(String::new()));
+        assert_eq!(status.connected_since_ms.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn native_log_ring_drops_oldest_and_bounds_resume_tail() {
+        let ring = LogRing::new();
+        let total = LOG_RING_CAPACITY + 75;
+        for index in 0..total {
+            ring.push("info", "UI", &format!("line {index}"));
+        }
+
+        let retained = ring
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        assert_eq!(retained, LOG_RING_CAPACITY);
+
+        let tail = ring.tail(LOG_RING_CAPACITY);
+        assert_eq!(tail.len(), MAX_LOG_TAIL);
+        assert!(tail[0].contains(&format!("line {}", total - MAX_LOG_TAIL)));
+        assert!(tail[tail.len() - 1].contains(&format!("line {}", total - 1)));
+        assert!(!tail.iter().any(|line| line.ends_with("line 99")));
+        assert!(ring.tail(0).is_empty());
     }
 }

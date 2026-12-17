@@ -113,15 +113,11 @@ fun RoutingScreen() {
             }
         }
         profiles = withContext(Dispatchers.IO) { ProfileStore.all(context) }
-        secondaryStatus = withContext(Dispatchers.IO) {
-            runCatching { EngineHolder.engine().getSecondaryProxyStatus() }.getOrNull()
-        }
+        secondaryStatus = runEngineIo { it.getSecondaryProxyStatus() }?.getOrNull()
         loaded = true
         while (true) {
             delay(1500)
-            secondaryStatus = withContext(Dispatchers.IO) {
-                runCatching { EngineHolder.engine().getSecondaryProxyStatus() }.getOrNull()
-            }
+            secondaryStatus = runEngineIo { it.getSecondaryProxyStatus() }?.getOrNull()
         }
     }
 
@@ -151,9 +147,10 @@ fun RoutingScreen() {
         }
         val port = settings.secondaryPort
         secondaryBusy = true
-        scope.launch(Dispatchers.IO) {
-            val result = runCatching { EngineHolder.engine().startSecondaryProxy(profile.json, port.toUShort()) }
-            val status = runCatching { EngineHolder.engine().getSecondaryProxyStatus() }.getOrNull()
+        scope.launch {
+            val result = runEngineIo { it.startSecondaryProxy(profile.json, port.toUShort()) }
+                ?: Result.failure(IllegalStateException("The secondary proxy did not respond."))
+            val status = runEngineIo { it.getSecondaryProxyStatus() }?.getOrNull()
             withContext(Dispatchers.Main) {
                 secondaryBusy = false
                 secondaryStatus = status
@@ -167,9 +164,9 @@ fun RoutingScreen() {
 
     fun stopSecondary() {
         secondaryBusy = true
-        scope.launch(Dispatchers.IO) {
-            runCatching { EngineHolder.engine().stopSecondaryProxy() }
-            val status = runCatching { EngineHolder.engine().getSecondaryProxyStatus() }.getOrNull()
+        scope.launch {
+            runEngineIo { it.stopSecondaryProxy() }
+            val status = runEngineIo { it.getSecondaryProxyStatus() }?.getOrNull()
             withContext(Dispatchers.Main) {
                 secondaryBusy = false
                 secondaryStatus = status
@@ -182,7 +179,10 @@ fun RoutingScreen() {
         scope.launch {
             val array = try {
                 withContext(Dispatchers.IO) {
-                    JSONArray(EngineHolder.engine().defaultGeminiIpv4RulesJson())
+                    JSONArray(
+                        runEngineIo { it.defaultGeminiIpv4RulesJson() }?.getOrThrow()
+                            ?: error("The engine did not respond."),
+                    )
                 }
             } catch (error: Throwable) {
                 message = describeThrowable(error)
