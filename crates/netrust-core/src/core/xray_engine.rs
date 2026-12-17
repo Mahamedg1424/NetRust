@@ -7260,19 +7260,30 @@ mod tests {
             watchdog.check(start, 512, 0, 0),
             UpstreamWatchdogAction::None
         );
+        // The production route-health timer ticks every five seconds. Advance
+        // the clock in those same steps so this test exercises a TX stall
+        // rather than the wake-gap grace path.
+        assert_eq!(
+            watchdog.check(start + Duration::from_secs(5), 768, 0, 0),
+            UpstreamWatchdogAction::None
+        );
+        assert_eq!(
+            watchdog.check(start + Duration::from_secs(10), 1024, 0, 0),
+            UpstreamWatchdogAction::None
+        );
         let stalled = start + Duration::from_secs(15);
         assert_eq!(
-            watchdog.check(stalled, 1024, 0, 0),
+            watchdog.check(stalled, 1280, 0, 0),
             UpstreamWatchdogAction::ProbeRequired
         );
         watchdog.probe_started();
         assert!(
             watchdog
-                .on_probe_result(stalled, 1024, 0, 0, Ok(()))
+                .on_probe_result(stalled, 1280, 0, 0, Ok(()))
                 .is_none()
         );
         assert_eq!(
-            watchdog.check(stalled + Duration::from_secs(5), 1024, 0, 0),
+            watchdog.check(stalled + Duration::from_secs(5), 1280, 0, 0),
             UpstreamWatchdogAction::None
         );
     }
