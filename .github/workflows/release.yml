@@ -8,7 +8,7 @@ on:
       version:
         description: Version without the leading v
         required: true
-        default: '0.44.8'
+        default: '0.44.9'
 
 permissions:
   contents: write
@@ -420,7 +420,7 @@ jobs:
               "version": version,
               "android_version_code": parts[0] * 10000 + parts[1] * 100 + parts[2],
               "mandatory": False,
-              "changelog": f"NetRust {version} adds an AppImage and a Windows setup installer while improving Linux compatibility.",
+              "changelog": f"NetRust {version} improves lifecycle stability: resuming the app no longer restarts an active tunnel, and long-running sessions keep bounded diagnostics with background-safe reconnects.",
               "linux": {
                   "url": f"{base}/netrust-{version}-desktop-linux-x86_64.zip",
                   "sha256": hashlib.sha256(linux.read_bytes()).hexdigest(),
