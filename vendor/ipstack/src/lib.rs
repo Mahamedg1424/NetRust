@@ -320,10 +320,11 @@ fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let mut buffer = vec![0_u8; config.mtu as usize + offset];
     let (up_pkt_sender, mut up_pkt_receiver) = mpsc::unbounded_channel::<NetworkPacket>();
     let mut upstream_bytes = Vec::with_capacity(config.mtu as usize + 4);
-    let mut maintenance = tokio::time::interval(FLOW_MAINTENANCE_INTERVAL);
+    let mut maintenance = tokio::time::interval_at(
+        tokio::time::Instant::now() + FLOW_MAINTENANCE_INTERVAL,
+        FLOW_MAINTENANCE_INTERVAL,
+    );
     maintenance.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // The first tick is immediate; consume it so startup stays cheap.
-    maintenance.tick().await;
 
     tokio::spawn(async move {
         loop {
