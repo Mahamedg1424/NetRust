@@ -362,6 +362,9 @@ const SESSION_CACHE_CAP: usize = 64;
 /// tickets.
 struct SharedConnector {
     connector: boring::ssl::SslConnector,
+    /// The connector's `SSL_CTX` skips chain verification; per-connection
+    /// hostname verification must be disabled as well.
+    skip_cert_verify: bool,
     /// TLS 1.3 tickets are single-use — the server rotates them on every
     /// resume — so [`BoringInner::take_session`] *pops* the newest match
     /// rather than peeking; the next handshake's callback deposits fresh
@@ -703,6 +706,7 @@ impl BoringInner {
         Ok(SharedConnector {
             connector: b.build(),
             sessions,
+            skip_cert_verify: config.skip_cert_verify,
         })
     }
 
