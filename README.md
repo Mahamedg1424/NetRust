@@ -2,7 +2,7 @@
 
 **Cross-platform Rust proxy and VPN client: one protocol engine, a native egui desktop app for Windows and Linux, and a Kotlin / Jetpack Compose Android app.**
 
-![Version](https://img.shields.io/badge/version-v0.44.9-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-v0.45.0--nightly.1-2ea44f?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android-3b82f6?style=flat-square)
 ![Core](https://img.shields.io/badge/core-Rust-EA580C?style=flat-square)
 ![Android UI](https://img.shields.io/badge/Android%20UI-Kotlin%20%2F%20Jetpack%20Compose-7F52FF?style=flat-square)
@@ -89,6 +89,13 @@ Long sessions are supervised rather than assumed healthy. The desktop app keeps 
 - Downloads are hashed before use. Windows and Linux desktop builds replace their executable after the tunnel and system proxy stop; Android hands the verified APK to the system package installer.
 - Desktop checks shortly after the first frame and every 12 hours; both apps also expose a manual **Check for Updates** action.
 
+### Release channels and nightly builds
+
+- **Stable channel:** tags and manual releases that resolve to a stable `X.Y.Z` version publish the six platform artifacts plus `latest.json`. The in-app updaters continue to read only `latest.json`, and stable releases remain eligible to become GitHub's latest release.
+- **Nightly pre-releases:** `.github/workflows/nightly.yml` runs on tags matching `v*-nightly*` (for example `v0.45.0-nightly.1`) and on manual `workflow_dispatch` with optional `version` and `ref` inputs. It calls the shared `.github/workflows/release.yml` pipeline through `workflow_call` with `nightly: true`, so version resolution, builds, packaging, signing fallback, and publishing are not duplicated. A stable version supplied to the Nightly workflow is rejected before any build or publish.
+- Nightly runs publish with `prerelease: true` and `make_latest: false`. They upload the six versioned Linux, Windows, and Android artifacts plus a separate `nightly.json` containing `channel: "nightly"`, `prerelease: true`, `tag`, `android_version_code`, and the same URL/SHA-256 artifact entries as the stable manifest. Nightly runs never generate, upload, or delete `latest.json`, and the stable release line is never touched.
+- To publish a nightly manually, open **Actions → Nightly pre-release → Run workflow** and optionally provide a `version` (without the leading `v`) and a `ref` (branch, tag, or commit SHA). A blank `version` reads the workspace version from `Cargo.toml` at the selected ref; a blank `ref` builds the workflow ref. A nightly tag push such as `v0.45.0-nightly.1` uses the same pipeline automatically.
+
 ## Project Architecture
 
 | Path | Package or role | Responsibility |
@@ -101,7 +108,7 @@ Long sessions are supervised rather than assumed healthy. The desktop app keeps 
 | `vendor/ipstack` | Patched dependency | TUN userspace stack with the upstream Wintun packaging issue worked around. |
 | `release_builds/` | Build assets | `wintun.dll` for Windows TUN, plus local release artifacts. |
 | `packaging/` | Release packaging | Linux AppImage metadata and build/GLIBC scripts, plus the Windows Inno Setup script and installer build helper. |
-| `.github/workflows/` | CI | Desktop builds, Android debug APK, tagged releases, and `latest.json` generation. |
+| `.github/workflows/` | CI | Desktop builds, Android debug APK, reusable release pipeline, nightly pre-releases, and `latest.json`/`nightly.json` generation. |
 | `SPEC.md` | Contract | Detailed architecture, security boundaries, protocol behavior, and test expectations. |
 
 The workspace is Rust 2024, pinned to Rust 1.95 or newer, with three members. Vendored and patched crates are path dependencies behind the root `[patch]` table, not workspace members. `Cargo.lock` is committed.
@@ -114,7 +121,7 @@ The workspace is Rust 2024, pinned to Rust 1.95 or newer, with three members. Ve
 | **Linux** | x86-64, Ubuntu 22.04 / GLIBC 2.35 baseline or newer, X11 or Wayland desktop libraries. TUN mode uses a sudo worker unless the process already runs as root. | `netrust-<version>-desktop-linux-x86_64.AppImage` or `netrust-<version>-desktop-linux-x86_64.zip` from GitHub Releases. |
 | **Android** | Android 8.0+ (API 26), arm64-v8a, armeabi-v7a (32-bit ARM), or x86_64. Android 11+ for the Shizuku hotspot bridge. | `netrust-<version>-android-arm64.apk` or `netrust-<version>-android-armv7.apk` from GitHub Releases (both are the universal APK containing all three ABIs). |
 
-Current release: **NetRust 0.44.9**, Android `versionCode = 4409`, spec version **0.30**.
+Current build version: **NetRust 0.45.0-nightly.1** (pre-release), Android `versionCode = 4500`, spec version **0.30**.
 
 ## Installation and First Run
 
@@ -195,7 +202,7 @@ New-Item -ItemType Directory -Force staging | Out-Null
 Copy-Item target\release\netrust.exe staging\
 Copy-Item SPEC.md staging\
 Copy-Item release_builds\wintun.dll staging\
-$version = "0.44.9"
+$version = "0.45.0-nightly.1"
 Compress-Archive -Path staging\* -DestinationPath "netrust-$version-desktop-windows-x86_64.zip" -Force
 powershell -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 `
   -Version $version `
@@ -203,7 +210,7 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 `
   -OutputDir (Get-Location).Path
 ```
 
-Building the installer requires Inno Setup 6 (`ISCC.exe` on `PATH`); `build_installer.ps1` also looks in the standard install directory and tries Chocolatey when it is absent. The release workflow builds with `RUSTFLAGS="-C target-cpu=x86-64"` so the binary runs on pre-AVX2 CPUs.
+Building the installer requires Inno Setup 6 (`ISCC.exe` on `PATH`); `build_installer.ps1` also looks in the standard install directory and tries Chocolatey when it is absent. Pre-release versions such as `0.45.0-nightly.1` stay intact in the installer filename and display strings, while the helper passes only the numeric `0.45.0` core to Inno's fixed PE version fields. The release workflow builds with `RUSTFLAGS="-C target-cpu=x86-64"` so the binary runs on pre-AVX2 CPUs.
 
 ### Linux
 
@@ -274,8 +281,8 @@ Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `AND
 
 | Component | Value |
 |---|---|
-| NetRust application and workspace | 0.44.9 |
-| Android `versionCode` / `versionName` | 4409 / `0.44.9` |
+| NetRust application and workspace | 0.45.0-nightly.1 |
+| Android `versionCode` / `versionName` | 4500 / `0.45.0-nightly.1` |
 | Spec version | 0.30 |
 | Rust edition / minimum toolchain | 2024 / 1.95 |
 | Android min / target SDK | 26 / 35 |

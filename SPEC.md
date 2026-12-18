@@ -4,7 +4,7 @@
 |---|---|
 | Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that merges the built-in V2Nodes source with 563 curated subscription feeds and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, a two-phase steady-state RTT test for Profiles/Bulk, and a 2.5-second fail-fast Free Nodes Alive Check; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.40.2 release adds a lock-free native tunnel stop that signals the engine/TUN/event pump before any join, a 1.5-second Android JNI bound with a 2.5-second repository Disconnecting watchdog, and unconditional duplicate-stop state reset; the 0.41.0 release strips regional-indicator flags, pictographs, and broken leading bracket artifacts from node/profile display names, maps Cloudflare HTTP 520-526 origin failures to named diagnostics that fail free-node pings, persists a list of secondary-proxy launch apps in settings schema 8 (migrating the single `secondary_app_path`), and closes the remaining Android stop paths that could still block on a lock or join; the 0.41.1 release fixes right-edge horizontal clipping on Home and Free Nodes by bounding every selector and toolbar row to the available column width; the 0.41.2 release hard-clamps the Home dashboard to one shared page-width budget with explicit 31/26/43 column allocations and fixed-width ellipsized profile selectors; the 0.41.3 release aligns the Home control strip and LIVE TRAFFIC card to the exact same outer width with columns summing flush to the inner budget, fills the ENDPOINT column with a compact endpoint/gateway info block, and vertically centers the SESSION orb block; the 0.41.4 release removes a ~32 px right-edge overhang on the Home control strip caused by egui item spacing stacking on explicit column gaps; the 0.42.0 release adds bounded TCP keep-alive, a stale-while-revalidate DNS cache with a 25 ms primary/secondary resolver race, a 1380-byte TUN MTU with an MSS clamp, optional 256 KiB download sampling in Free Nodes and the Bulk Tester, and automatic loopback listener port fallback for WinNAT/address-in-use failures; the 0.43.6 release cuts Free Nodes memory with a process-wide interned source table and compact `u16` source ids, 48-way/192 KiB/120-node streaming inside the same 9.5-second network and 10-second Refresh cap, a top-2,500 score-and-country retention cap, a single UI node list, lazy tab unload, and immediate working-set trims; the 0.44.0 release removes fixed 200 ms TUN/hotspot startup sleeps in favor of a first-device-poll readiness signal, runs independent route, interface-index, and DNS commands concurrently with a 1.5-second disconnect cleanup bound, tags every TUN session with a monotonic epoch so a late stop cannot clear its replacement, serializes route-table install/teardown through a lifecycle gate so a timed-out cleanup cannot race a fast restart, and caps the per-country Free Nodes source cache at 8,000 retained nodes with shrink-on-clear; the 0.44.1 release adds a Host/SNI absence filter (All Host / SNI, No Host, No SNI, No Host & No SNI), restores V2Nodes in the desktop Refresh catalog and source picker, and resets every toolbar filter with Clear Filters; the 0.44.2 release gives V2Nodes a Wave-1 4.5-second browser-UA fetch with HTML inline-URI scraping and 300 guaranteed retention slots (plus 300 for custom feeds), logs empty V2Nodes fetches to Logs, and splits the Free Nodes protocol pills onto their own wrapped toolbar row at 1000x700; the 0.44.3 release scales V2Nodes from one 25-row subscription page to 12 concurrent server-list pages plus concurrent detail-page extraction (up to 300 nodes) inside the same Refresh budget; the 0.43.4 release adds exact technical-config deduplication that ignores only the display name, a 9.5-second network/10-second total refresh pipeline over one 128-way HTTP/2 pooled client with 1.2/2.2-second timeouts, 384 KiB bodies, 200 nodes per source, priority custom/verified/REALITY ordering, ETag conditional reuse, and a live elapsed timer with Stop; the 0.43.3 release ships 563 curated HTTPS URI feeds with canonical-URL deduplication, multi-source attribution that keeps every contributing feed id so per-source counts no longer show zero, and a searchable virtualized source picker with counts and greyed zero rows; the 0.43.2 release adds a 2.5-second two-stage fail-fast Alive Check with 48 concurrent streaming/cancellable probes, Recommended heuristic liveness ranking with Hide Dead and automatic top-48 probing, and availability-aware country pickers with disabled zero-count entries and automatic empty-country fallback; the 0.43.1 release adds an instant disk snapshot for Free Nodes, bounds catalog fetches to 10 concurrent 5-second requests with 1.5 MiB bodies and 350 nodes per source, memoizes filtered/sorted rows behind a filter fingerprint, and refetches only selected sources; the 0.43.0 release replaces the desktop source list with 25 curated GitHub URI feeds, adds a multi-select source filter with quick actions and per-source counts, and adds a separate Reality-only selector plus compound Reality/TLS transport filters with a distinct REALITY badge; the 0.40.1 release added a full task/socket and memory lifecycle audit, Android session uptime on Home and Server Details, and a notification speed/teardown path that shares the service StateFlow; the 0.40.0-era Secondary Proxy Outbound work adds the bounded V2Nodes source cache, and the independent Secondary Proxy Outbound listener with a parallel-exit TUN bypass and app launcher; the 0.39.0 release adds Free Nodes source badges and toggles on both hosts and accepts non-standard VLESS ids; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers; the 0.44.6 release adds a persistent sanitized `crash.log` panic hook, a 15-second session watchdog with a monotonic epoch and 2/5/15-second bounded recovery, Windows execution-state and Android wake/Wi-Fi locks, 45/30-second TCP keepalive, and automatic Android default-network session rebuilds; the 0.44.6 release stops the DNS cache from degrading a stored answer on a stale hit and releases an abandoned refresh slot so a name can be revalidated again, keeps a feed's cached Free Nodes rows when a `200 OK` arrives with an unparseable or empty body, decodes named and numeric HTML character references in feed payloads in one non-recursive left-to-right pass, and caches the wrapped log rows plus borrows the memoized Free Nodes view instead of re-wrapping or copying them on every repaint; the 0.44.7 release moves Android resume, status, stats, and log reads off the main thread onto bounded background coroutines, serves UI status from lock-free Rust atomics and watch snapshots with log tails capped at 100 lines, bounds the Rust and Android log rings, runs 60-second TUN/DNS maintenance with a 1,024-entry DNS cache cap and reusable TUN packet buffers, and restores fallback Android release signing with arm64/armv7 APK aliases; the 0.44.8 release builds Linux inside Ubuntu 22.04 with a verified GLIBC 2.35 ceiling and AppImage packaging, and adds a Windows Inno Setup installer with optional desktop shortcut and per-user scheduled-task autostart while preserving the existing ZIP updater targets. |
 | Spec version | 0.30 |
-| Application version | 0.44.9 |
+| Application version | 0.45.0-nightly.1 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -684,7 +684,7 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `v` + `BuildConfig.VERSION_NAME`, the `@net_rust` Telegram link (opened through
   an `ACTION_VIEW` intent), and the APK actions. Directly below **Check for Updates**, a
   successful check paints a green banner (`#163828` background, `#4ADE80` border/text)
-  reading `You are on the latest version (v0.44.9)`, or an amber banner (`#3A2E12`,
+  reading `You are on the latest version (v0.45.0-nightly.1)`, or an amber banner (`#3A2E12`,
   `#FACC15`) reading `Update available: v<new_version> — Please update to the latest
   release` with the changelog and **Update Now**; a failed check paints a red/amber error card
   with the reason. The card never renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
@@ -763,8 +763,8 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.44.9` (Android `versionCode = 4409`,
-`versionName = "0.44.9"`, with `buildConfig = true`) and expose only the project name
+Both applications report version `0.45.0-nightly.1` (Android `versionCode = 4500`,
+`versionName = "0.45.0-nightly.1"`, with `buildConfig = true`) and expose only the project name
 `NetRust`, that version, and the official Telegram channel
 `https://t.me/net_rust`. No repository URL is rendered in the desktop or
 Android UI, update dialog, error text, or user-visible log. The channel
@@ -1296,17 +1296,17 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
-  7. **About & Updates:** the project name `NetRust`, `Version v0.44.9` from
+  7. **About & Updates:** the project name `NetRust`, `Version v0.45.0-nightly.1` from
      `env!("CARGO_PKG_VERSION")`, the Telegram link `https://t.me/net_rust`, update status, release
      notes, download progress, and `Check for Updates` / `Update Now` /
      `Restart & Install` actions. A successful check paints a green
-      `You are on the latest version (v0.44.9)` banner; a newer release paints an amber
+      `You are on the latest version (v0.45.0-nightly.1)` banner; a newer release paints an amber
      `Update available: v<version> — Please update to the latest release` banner with the
      changelog and `Update Now`; a failed check paints a red error card with the reason.
      No GitHub or repository URL is rendered anywhere in this card.
 - The sidebar lists eight pages in this order: Home, Profiles, Free Nodes, Routing, Tools, Logs, Settings,
   Info. **Info** sits directly below Settings with the info glyph and renders the project name
-     `NetRust`, `v0.44.9` from `env!("CARGO_PKG_VERSION")`, the
+     `NetRust`, `v0.45.0-nightly.1` from `env!("CARGO_PKG_VERSION")`, the
   `https://t.me/net_rust` Telegram link, and the same green/yellow/red update banners and
   `Check for Updates` / `Update Now` / `Restart & Install` controls as the Settings card.
   No GitHub or repository URL appears on this page or anywhere in the UI.
@@ -2648,11 +2648,37 @@ dependencies), so the release runs on pre-AVX2 CPUs such as Intel Ivy Bridge.
 No `unsafe` is allowed without a `// SAFETY:` comment and a safe abstraction at the module
 boundary. Prefer `#[expect]` over `#[allow]` for any intentional lint suppression.
 
-### 11.4 Release workflow (`.github/workflows/release.yml`)
+### 11.4 Release and nightly workflows (`.github/workflows/release.yml`, `.github/workflows/nightly.yml`)
 
-The release workflow runs on a `v*` tag push and on manual dispatch with a
-`version` input. A `version` job validates the version once and exports it to
-every build job. It builds:
+`.github/workflows/release.yml` is both the stable release entry point and the
+reusable build/publish pipeline:
+
+- Direct pushes of `v*` tags run stable releases; `v*-nightly*` is excluded and
+  routed through `nightly.yml`.
+- Direct `workflow_dispatch` accepts optional `version` (default
+  `0.45.0-nightly.1`) and `ref` (branch, tag, or commit SHA) inputs.
+- `workflow_call` accepts optional `version` and `ref` inputs, a boolean
+  `nightly` gate (default `false`), and optional Android signing secrets;
+  `nightly.yml` calls it with `nightly: true` and `secrets: inherit`.
+
+`.github/workflows/nightly.yml` triggers on pushes of tags matching
+`v*-nightly*` and on manual `workflow_dispatch` with optional `version` and
+`ref` inputs. A blank version reads the workspace `Cargo.toml` at the selected
+ref; a blank ref uses the selected workflow ref. It has `contents: write`
+permission and reuses every build, package, and publish job from `release.yml`
+without copying build steps.
+
+The `version` job checks out the requested ref (or the triggering commit) and
+resolves the version in this order: on tag-push events, the tag ref with a
+leading `v` stripped; otherwise the explicit `version` input; otherwise workspace
+`Cargo.toml`. An `X.Y.Z` version resolves to `channel=stable` and
+`nightly=false`; a semantic pre-release of the form `X.Y.Z-...nightly...`
+resolves to `channel=nightly` and `nightly=true`; every other value fails the
+run. When the `nightly` workflow gate is `true`, a resolved stable version is
+rejected before any build or publish. It outputs `version`, `channel`,
+`nightly`, and the resolved `commit`; every build job and the publish job
+checks out that exact commit. All artifact names use the full resolved version,
+including any pre-release suffix:
 
 - `netrust-<version>-desktop-linux-x86_64.zip` and
   `netrust-<version>-desktop-linux-x86_64.AppImage` on an `ubuntu:22.04`
@@ -2667,41 +2693,66 @@ every build job. It builds:
   installer is compiled by `packaging/windows/build_installer.ps1` with Inno
   Setup 6 (installed through Chocolatey when it is absent).
 - `netrust-<version>-android-arm64.apk` on Ubuntu with JDK 17, NDK 27.2,
-  cargo-ndk, and `./gradlew assembleRelease`. The file name is retained for update
-  compatibility, but the APK contains `arm64-v8a`, `armeabi-v7a` (32-bit ARM), and
-  `x86_64` native libraries and the job verifies that each ABI has both
-  `libnetrust_ffi.so` and `libc++_shared.so`. The same universal APK is also staged
-  as `netrust-<version>-android-armv7.apk` so both ARM download names are always
-  present. The release build type uses `ANDROID_KEYSTORE_BASE64`,
-  `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD`
-  when all four GitHub Secrets are configured. If any is absent, the workflow
-  leaves the signing environment unset and Gradle signs with the repository's
-  tracked fallback keystore, so the ARM64 and ARMv7 APK assets still build and
-  publish without failing the pipeline. When provided, the secret keystore is
-  decoded into the runner's temporary directory with mode `0600`; secrets are
-  never written to tracked files.
+  cargo-ndk, and `./gradlew assembleRelease`. The file name is retained for
+  update compatibility, but the APK contains `arm64-v8a`, `armeabi-v7a`
+  (32-bit ARM), and `x86_64` native libraries, and the job verifies that each
+  ABI has both `libnetrust_ffi.so` and `libc++_shared.so`. The same universal
+  APK is also staged as `netrust-<version>-android-armv7.apk` so both ARM
+  download names are always present. The release build type uses
+  `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`,
+  and `ANDROID_KEY_PASSWORD` when all four GitHub Secrets are configured. If
+  any is absent, the workflow leaves the signing environment unset and Gradle
+  signs with the repository's tracked fallback keystore, so the ARM64 and
+  ARMv7 APK assets still build and publish without failing the pipeline. When
+  provided, the secret keystore is decoded into the runner's temporary
+  directory with mode `0600`; secrets are never written to tracked files.
 
-The publish job computes SHA-256 for all six artifacts, writes `latest.json`
-with the exact schema above plus the optional `linux_appimage` and
-`windows_setup` URL/digest entries, keeps `android_version_code` as
-`major*10000 + minor*100 + patch`, and publishes `latest.json` plus the six
-versioned artifacts with `softprops/action-gh-release@v2`. Version strings are
-read from `GITHUB_REF_NAME` with a leading `v` stripped.
+Pre-release version handling:
 
-The same job checks out full history (`fetch-depth: 0`) and runs
-`.github/scripts/generate_release_notes.py --output release_notes.md`.
-The script lists `v*` tags with `git tag --sort=-v:refname`, compares the
-current version with the next older tag, reads non-merge commit subjects in
-`previous..HEAD`, skips release/version/lockfile noise, and writes two
-bilingual sections (`What's New / ما الجديد` and
-`What's Fixed / الإصلاحات`) plus the Telegram footer. A
-`gh release view`/`gh release delete-asset` step removes every asset left
-by an earlier run of the same tag before the release action uploads the seven
-authoritative files. The release step uses `body_path: release_notes.md`.
-The fallback signing key in `android/app/build.gradle.kts` is also used by
-release builds when GitHub Secrets are absent; publishing production releases
-should set all four signing secrets, but their absence no longer fails the
-workflow.
+- Gradle uses the full pre-release `versionName` (currently
+  `0.45.0-nightly.1`) while `versionCode` stays numeric (`4500`; core formula
+  `major*10000 + minor*100 + patch`).
+- The Windows installer helper accepts `X.Y.Z` and `X.Y.Z-prerelease`.
+  `packaging/windows/netrust.iss` receives the full `AppVersion` for the
+  installer filename, `AppVerName`, and uninstall/display metadata, and a
+  numeric `NumericVersion` core for `VersionInfoVersion` (`X.Y.Z.0`) and
+  `VersionInfoProductVersion` (`X.Y.Z`) so Inno's fixed PE version resources
+  stay valid.
+- Linux and Windows ZIP names and the AppImage filename use
+  `netrust-<full version>-...`; `packaging/linux/build_appimage.sh` has no
+  stable-only version restriction.
+
+Channel isolation in the `publish` job:
+
+- **Stable** (`nightly != true`): computes SHA-256 for all six artifacts,
+  writes `latest.json` with the exact existing schema plus the optional
+  `linux_appimage` and `windows_setup` entries, generates bilingual release
+  notes via `.github/scripts/generate_release_notes.py --version`, prunes stale
+  assets on `v<VERSION>`, and publishes a non-prerelease release with
+  `make_latest: true` and `target_commitish` set to the resolved commit.
+- **Nightly** (`nightly == true`): computes the same six artifact URL/SHA-256
+  entries and writes only `nightly.json`, with `version`, `channel: "nightly"`,
+  `prerelease: true`, `tag: "v<VERSION>"`, `android_version_code`,
+  `mandatory: false`, `changelog`, and the six artifact entries (`linux`,
+  `linux_appimage`, `windows`, `windows_setup`, `android`, `android_armv7`).
+  No `latest.json` is generated, uploaded, or listed for upload by a nightly
+  run. The release is published with `prerelease: true`, `make_latest: false`,
+  a channel-specific nightly release note, and the six artifacts plus
+  `nightly.json`. Pruning targets only the nightly tag and explicitly refuses
+  to delete an asset named `latest.json` from a nightly run. Stable
+  `latest.json` is therefore never touched, and GitHub's latest release stays
+  on the stable channel.
+
+Stable releases keep the existing bilingual release notes behavior:
+`.github/scripts/generate_release_notes.py` lists stable `v*` tags, compares the
+current version with the next older stable tag, skips release/version/lockfile
+noise, and writes the `What's New / ما الجديد` and
+`What's Fixed / الإصلاحات` sections plus the Telegram footer. Pruning removes
+stale assets left on the target tag by an earlier attempt before the release
+action uploads the seven authoritative files. The fallback signing key in
+`android/app/build.gradle.kts` is also used by release builds when GitHub
+Secrets are absent; publishing production releases should set all four signing
+secrets, but their absence no longer fails the workflow.
 
 ### 11.5 Dependency policy
 

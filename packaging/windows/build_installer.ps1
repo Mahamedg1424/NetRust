@@ -1,7 +1,10 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
-    [ValidatePattern('^\d+\.\d+\.\d+$')]
+    # Output filenames and display strings keep the full pre-release version
+    # (for example 0.45.0-nightly.1), while Inno's fixed PE version fields use
+    # only the numeric core extracted below.
+    [ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?$')]
     [string]$Version,
 
     [string]$SourceDir = (Join-Path (Get-Location) 'staging'),
@@ -10,6 +13,21 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+$numericMatch = [regex]::Match($Version, '^(?<major>\d+)\.(?<minor>\d+)\.(?<patch>\d+)')
+if (-not $numericMatch.Success) {
+    throw "Version must start with a numeric X.Y.Z core: $Version"
+}
+$major = [int]$numericMatch.Groups['major'].Value
+$minor = [int]$numericMatch.Groups['minor'].Value
+$patch = [int]$numericMatch.Groups['patch'].Value
+foreach ($part in @($major, $minor, $patch)) {
+    if ($part -gt 65535) {
+        throw "Version component exceeds the Windows 16-bit version limit: $Version"
+    }
+}
+$numericVersion = "$major.$minor.$patch"
+
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $issPath = Join-Path $scriptDir 'netrust.iss'
 if (-not (Test-Path -LiteralPath $issPath)) {
@@ -69,7 +87,7 @@ if (-not $iscc) {
     throw 'ISCC.exe was not found after installing Inno Setup.'
 }
 
-& $iscc "/DAppVersion=$Version" "/DSourceDir=$sourcePath" "/DOutputDir=$outputPath" $issPath
+& $iscc "/DAppVersion=$Version" "/DNumericVersion=$numericVersion" "/DSourceDir=$sourcePath" "/DOutputDir=$outputPath" $issPath
 if ($LASTEXITCODE -ne 0) {
     throw "ISCC failed with exit code $LASTEXITCODE"
 }

@@ -2,13 +2,49 @@ name: Release
 
 on:
   push:
-    tags: ['v*']
+    tags:
+      # Stable tags run this workflow directly. Nightly tags are handled by
+      # nightly.yml, which calls this workflow through workflow_call.
+      - 'v*'
+      - '!v*-nightly*'
   workflow_dispatch:
     inputs:
       version:
-        description: Version without the leading v
-        required: true
-        default: '0.44.9'
+        description: 'Version without the leading v; blank reads workspace Cargo.toml at the selected ref'
+        required: false
+        default: '0.45.0-nightly.1'
+        type: string
+      ref:
+        description: 'Git ref (branch, tag, or commit SHA) to build; blank uses the workflow ref'
+        required: false
+        default: ''
+        type: string
+  workflow_call:
+    inputs:
+      version:
+        description: 'Version without the leading v; blank reads workspace Cargo.toml at the selected ref'
+        required: false
+        default: ''
+        type: string
+      ref:
+        description: 'Git ref to build; blank uses the caller ref'
+        required: false
+        default: ''
+        type: string
+      nightly:
+        description: 'Require a nightly pre-release version and never allow the stable channel'
+        required: false
+        default: false
+        type: boolean
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: false
+      ANDROID_KEYSTORE_PASSWORD:
+        required: false
+      ANDROID_KEY_ALIAS:
+        required: false
+      ANDROID_KEY_PASSWORD:
+        required: false
 
 permissions:
   contents: write
@@ -22,22 +58,51 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.resolve.outputs.version }}
+      channel: ${{ steps.resolve.outputs.channel }}
+      nightly: ${{ steps.resolve.outputs.nightly }}
+      commit: ${{ steps.resolve.outputs.commit }}
     steps:
+      - name: Checkout selected ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 1
+
       - name: Resolve release version
         id: resolve
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          EXPECT_NIGHTLY: ${{ inputs.nightly }}
         run: |
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
             VERSION=$(printf '%s' "$GITHUB_REF_NAME" | sed 's/^v//')
-          else
+          elif [ -n "$INPUT_VERSION" ]; then
             VERSION=$(printf '%s' "$INPUT_VERSION" | sed 's/^v//')
+          else
+            VERSION=$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)
           fi
-          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
-            echo "invalid release version: $VERSION" >&2
+          if printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            NIGHTLY=false
+            CHANNEL=stable
+          elif printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z][0-9A-Za-z.-]*$' && \
+               printf '%s' "$VERSION" | grep -q -- '-nightly'; then
+            NIGHTLY=true
+            CHANNEL=nightly
+          else
+            echo "invalid release version: $VERSION (expected X.Y.Z or X.Y.Z-nightly...)" >&2
             exit 1
           fi
+          if [ "${EXPECT_NIGHTLY:-false}" = "true" ] && [ "$NIGHTLY" != "true" ]; then
+            echo "the nightly workflow only accepts nightly pre-release versions; refusing stable version: $VERSION" >&2
+            exit 1
+          fi
+          COMMIT=$(git rev-parse HEAD)
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "channel=$CHANNEL" >> "$GITHUB_OUTPUT"
+          echo "nightly=$NIGHTLY" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "Resolved $CHANNEL version $VERSION at $COMMIT"
 
   build-windows:
     name: Build Windows desktop
@@ -48,6 +113,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
 
       - name: Disable Windows Defender real-time scanning
         # MSVC and cargo otherwise compete with antivirus I/O scanning
@@ -152,6 +219,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
 
       - name: Remove local host Cargo config
         run: rm -f .cargo/config.toml
@@ -268,6 +337,8 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
 
       - name: Remove host-specific Cargo config
         run: rm -f .cargo/config.toml
@@ -367,15 +438,17 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Publish release and latest.json
+    name: Publish release and channel manifest
     needs: [version, build-linux, build-windows, build-android]
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
+      NIGHTLY: ${{ needs.version.outputs.nightly }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.version.outputs.commit }}
           # The release notes generator needs the previous version tags and
           # the commit subjects between that tag and HEAD.
           fetch-depth: 0
@@ -398,7 +471,7 @@ jobs:
           name: android-package
           path: dist/android
 
-      - name: Generate latest.json
+      - name: Generate release manifest
         run: |
           python3 - <<'PY'
           import hashlib
@@ -407,6 +480,7 @@ jobs:
           from pathlib import Path
 
           version = os.environ["VERSION"]
+          nightly = os.environ["NIGHTLY"] == "true"
           linux = Path(f"dist/linux/netrust-{version}-desktop-linux-x86_64.zip")
           linux_appimage = Path(f"dist/linux/netrust-{version}-desktop-linux-x86_64.AppImage")
           windows = Path(f"dist/windows/netrust-{version}-desktop-windows-x86_64.zip")
@@ -415,12 +489,10 @@ jobs:
           android_armv7 = Path(f"dist/android/netrust-{version}-android-armv7.apk")
           repo = os.environ["GITHUB_REPOSITORY"]
           base = f"https://github.com/{repo}/releases/download/v{version}"
-          parts = [int(part) for part in version.split(".")]
-          manifest = {
-              "version": version,
-              "android_version_code": parts[0] * 10000 + parts[1] * 100 + parts[2],
-              "mandatory": False,
-              "changelog": f"NetRust {version} improves lifecycle stability: resuming the app no longer restarts an active tunnel, and long-running sessions keep bounded diagnostics with background-safe reconnects.",
+          core_version = version.split("-", 1)[0]
+          parts = [int(part) for part in core_version.split(".")]
+          android_version_code = parts[0] * 10000 + parts[1] * 100 + parts[2]
+          artifacts = {
               "linux": {
                   "url": f"{base}/netrust-{version}-desktop-linux-x86_64.zip",
                   "sha256": hashlib.sha256(linux.read_bytes()).hexdigest(),
@@ -446,21 +518,75 @@ jobs:
                   "sha256": hashlib.sha256(android_armv7.read_bytes()).hexdigest(),
               },
           }
-          Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          if nightly:
+              manifest = {
+                  "version": version,
+                  "channel": "nightly",
+                  "prerelease": True,
+                  "tag": f"v{version}",
+                  "android_version_code": android_version_code,
+                  "mandatory": False,
+                  "changelog": f"NetRust {version} nightly pre-release for testing; it is not the stable channel.",
+                  **artifacts,
+              }
+              output = Path("nightly.json")
+          else:
+              manifest = {
+                  "version": version,
+                  "android_version_code": android_version_code,
+                  "mandatory": False,
+                  "changelog": f"NetRust {version} improves lifecycle stability: resuming the app no longer restarts an active tunnel, and long-running sessions keep bounded diagnostics with background-safe reconnects.",
+                  **artifacts,
+              }
+              output = Path("latest.json")
+          output.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
           PY
-          cat latest.json
+          if [ "$NIGHTLY" = "true" ]; then
+            cat nightly.json
+          else
+            cat latest.json
+          fi
 
-      - name: Generate bilingual release notes
-        run: python3 .github/scripts/generate_release_notes.py --output release_notes.md
+      - name: Generate release notes
+        env:
+          COMMIT_SHA: ${{ needs.version.outputs.commit }}
+        run: |
+          set -euo pipefail
+          if [ "$NIGHTLY" = "true" ]; then
+            python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          version = os.environ["VERSION"]
+          commit = os.environ["COMMIT_SHA"]
+          lines = [
+              f"# NetRust Nightly v{version}",
+              "",
+              f"This is a **nightly pre-release** built from `{commit}`. It is not the stable channel and does not replace the latest stable release.",
+              "",
+              "- Stable update manifest: **not modified** (`latest.json` untouched)",
+              "- Nightly manifest with download URLs and SHA-256 checksums: `nightly.json`",
+              "- Artifacts: Linux ZIP and AppImage, Windows ZIP and Setup, Android arm64 and armv7 APKs",
+          ]
+          Path("release_notes.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+          else
+            python3 .github/scripts/generate_release_notes.py --version "$VERSION" --output release_notes.md
+          fi
 
       - name: Prune stale release assets
         # Tag re-runs can leave assets from an earlier attempt. Remove every
-        # existing asset for this tag before the release action uploads the
-        # seven authoritative files.
+        # asset on the target tag before the release action uploads the seven
+        # authoritative files. Nightly runs additionally refuse to delete
+        # latest.json even though they only ever target their own tag.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           tag="v${VERSION}"
+          if [ "$NIGHTLY" = "true" ]; then
+            echo "Nightly run: only prerelease tag $tag is eligible for pruning; stable releases and latest.json are never touched."
+          fi
           if ! gh release view "$tag" >/dev/null 2>&1; then
             echo "Release $tag does not exist yet; nothing to prune."
             exit 0
@@ -468,17 +594,25 @@ jobs:
           gh release view "$tag" --json assets --jq '.assets[].name' |
             while IFS= read -r asset; do
               if [ -n "$asset" ]; then
+                if [ "$NIGHTLY" = "true" ] && [ "$asset" = "latest.json" ]; then
+                  echo "Refusing to delete stable latest.json from a nightly run."
+                  continue
+                fi
                 echo "Deleting stale asset: $asset"
                 gh release delete-asset "$tag" "$asset" --yes
               fi
             done
 
-      - name: Publish GitHub release
+      - name: Publish stable GitHub release
+        if: needs.version.outputs.nightly != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ env.VERSION }}
+          target_commitish: ${{ needs.version.outputs.commit }}
           name: NetRust v${{ env.VERSION }}
           body_path: release_notes.md
+          prerelease: false
+          make_latest: true
           files: |
             dist/linux/netrust-${{ env.VERSION }}-desktop-linux-x86_64.zip
             dist/linux/netrust-${{ env.VERSION }}-desktop-linux-x86_64.AppImage
@@ -487,4 +621,24 @@ jobs:
             dist/android/netrust-${{ env.VERSION }}-android-arm64.apk
             dist/android/netrust-${{ env.VERSION }}-android-armv7.apk
             latest.json
+          fail_on_unmatched_files: true
+
+      - name: Publish nightly pre-release
+        if: needs.version.outputs.nightly == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.VERSION }}
+          target_commitish: ${{ needs.version.outputs.commit }}
+          name: NetRust Nightly v${{ env.VERSION }}
+          body_path: release_notes.md
+          prerelease: true
+          make_latest: false
+          files: |
+            dist/linux/netrust-${{ env.VERSION }}-desktop-linux-x86_64.zip
+            dist/linux/netrust-${{ env.VERSION }}-desktop-linux-x86_64.AppImage
+            dist/windows/netrust-${{ env.VERSION }}-desktop-windows-x86_64.zip
+            dist/windows/netrust-${{ env.VERSION }}-desktop-windows-x86_64-setup.exe
+            dist/android/netrust-${{ env.VERSION }}-android-arm64.apk
+            dist/android/netrust-${{ env.VERSION }}-android-armv7.apk
+            nightly.json
           fail_on_unmatched_files: true

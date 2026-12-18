@@ -1,0 +1,35 @@
+name: Nightly pre-release
+
+on:
+  push:
+    tags:
+      - 'v*-nightly*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Nightly version without the leading v; blank reads workspace Cargo.toml at the selected ref'
+        required: false
+        default: ''
+        type: string
+      ref:
+        description: 'Git ref (branch, tag, or commit SHA) to build; blank uses the selected workflow ref'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  nightly:
+    name: Build and publish nightly
+    # Reuse the complete version/build/package/publish pipeline from release.yml.
+    # The resolved version selects prerelease isolation; passing the optional
+    # ref and the four Android signing secrets keeps manual feature builds and
+    # fallback signing behaviour identical to stable releases.
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ inputs.version || '' }}
+      ref: ${{ inputs.ref || '' }}
+      nightly: true
+    secrets: inherit

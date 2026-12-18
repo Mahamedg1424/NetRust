@@ -2,6 +2,10 @@
   #error AppVersion must be defined via /DAppVersion=<version>
 #endif
 
+#ifndef NumericVersion
+  #define NumericVersion AppVersion
+#endif
+
 #ifndef SourceDir
   #define SourceDir "..\..\staging"
 #endif
@@ -37,8 +41,10 @@ WizardStyle=modern
 CloseApplications=yes
 RestartApplications=no
 UsePreviousTasks=yes
-VersionInfoVersion={#AppVersion}.0
-VersionInfoProductVersion={#AppVersion}
+; PE fixed version metadata is numeric; AppVersion keeps the full pre-release
+; string for filenames, display names, and Add/Remove Programs.
+VersionInfoVersion={#NumericVersion}.0
+VersionInfoProductVersion={#NumericVersion}
 VersionInfoProductName={#AppName}
 VersionInfoCompany={#AppPublisher}
 VersionInfoDescription={#AppName} Setup
