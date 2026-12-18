@@ -1529,8 +1529,10 @@ pub struct Profile {
     pub transport: Transport,
     pub security: Security,
     /// Skip TLS certificate and hostname verification for self-signed or
-    /// custom-SNI endpoints. Persisted with the profile.
-    #[serde(default)]
+    /// custom-SNI endpoints. Persisted with the profile. New and legacy
+    /// profiles default to tolerant TLS so IP-SNI endpoints work out of the
+    /// box; share links can explicitly opt out with `insecure=0`.
+    #[serde(default = "default_allow_insecure")]
     pub allow_insecure: bool,
     pub sni: String,
     pub fingerprint: String,
@@ -1582,6 +1584,13 @@ pub struct Profile {
 
 /// Group shown for profiles that are not assigned to a named group.
 pub const DEFAULT_PROFILE_GROUP: &str = "Default";
+
+/// Tolerant TLS is the product default. Profiles saved before the field
+/// existed and profiles created in an editor without an explicit TLS choice
+/// both start with certificate and hostname checks disabled.
+fn default_allow_insecure() -> bool {
+    true
+}
 
 /// Default concurrent streams for a mux session.
 pub const DEFAULT_MUX_CONCURRENCY: u16 = 8;
@@ -1653,7 +1662,7 @@ impl Profile {
             ssh_key_passphrase: String::new(),
             transport: Transport::Tcp,
             security: Security::None,
-            allow_insecure: false,
+            allow_insecure: default_allow_insecure(),
             sni: String::new(),
             fingerprint: String::new(),
             reality_public_key: String::new(),
@@ -4353,7 +4362,7 @@ mod tests {
 
         let parsed: Profile =
             serde_json::from_value(value).expect("legacy profile JSON should deserialize");
-        assert!(!parsed.allow_insecure);
+        assert!(parsed.allow_insecure);
         assert_eq!(parsed.ssh_username, "");
         assert_eq!(parsed.ssh_password, "");
         assert_eq!(parsed.ssh_private_key_path, "");

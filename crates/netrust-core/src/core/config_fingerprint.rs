@@ -353,4 +353,22 @@ mod tests {
         assert_eq!(base.profile, changed.profile);
         assert_eq!(base.routing, changed.routing);
     }
+
+    #[test]
+    fn toggling_allow_insecure_changes_the_canonical_profile_hash() {
+        let mut tolerant = profile();
+        tolerant.allow_insecure = true;
+        let mut strict = tolerant.clone();
+        strict.allow_insecure = false;
+        assert_ne!(
+            profile_fingerprint(&tolerant).expect("tolerant profile hash"),
+            profile_fingerprint(&strict).expect("strict profile hash"),
+            "allow_insecure must participate in the canonical profile fingerprint"
+        );
+        let hashes = tunnel_config_hashes(&tolerant, &policy(), &settings(true))
+            .expect("combined tunnel hashes");
+        let strict_hashes =
+            tunnel_config_hashes(&strict, &policy(), &settings(true)).expect("combined hashes");
+        assert_ne!(hashes.combined, strict_hashes.combined);
+    }
 }

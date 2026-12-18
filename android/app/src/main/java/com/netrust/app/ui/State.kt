@@ -195,10 +195,23 @@ object NetRustState {
             val keepSession = connected || state == "reconnecting"
             val uptimeMs = (uptimeSeconds ?: 0L).coerceAtLeast(0L) * 1_000L
             val nowElapsed = SystemClock.elapsedRealtime()
+            // Engine Traffic callbacks and the one-second meter can race.
+            // Never let a transient zero snapshot erase a live session total;
+            // totals are monotonic for the lifetime of one connected session.
+            val nextUp = if (keepSession) {
+                maxOf(previous.bytesUp, bytesUp.toLong().coerceAtLeast(0L))
+            } else {
+                bytesUp.toLong().coerceAtLeast(0L)
+            }
+            val nextDown = if (keepSession) {
+                maxOf(previous.bytesDown, bytesDown.toLong().coerceAtLeast(0L))
+            } else {
+                bytesDown.toLong().coerceAtLeast(0L)
+            }
             VpnSnapshot(
                 state = state,
-                bytesUp = bytesUp.toLong(),
-                bytesDown = bytesDown.toLong(),
+                bytesUp = nextUp,
+                bytesDown = nextDown,
                 uploadBytesPerSecond = if (connected) {
                     previous.uploadBytesPerSecond
                 } else {
@@ -251,8 +264,8 @@ object NetRustState {
     fun traffic(bytesUp: Long, bytesDown: Long, uploadBytesPerSecond: Long, downloadBytesPerSecond: Long) {
         _snapshot.update { previous ->
             previous.copy(
-                bytesUp = bytesUp.coerceAtLeast(0L),
-                bytesDown = bytesDown.coerceAtLeast(0L),
+                bytesUp = maxOf(previous.bytesUp, bytesUp.coerceAtLeast(0L)),
+                bytesDown = maxOf(previous.bytesDown, bytesDown.coerceAtLeast(0L)),
                 uploadBytesPerSecond = uploadBytesPerSecond.coerceAtLeast(0L),
                 downloadBytesPerSecond = downloadBytesPerSecond.coerceAtLeast(0L),
             )
@@ -1287,3 +1300,32 @@ fun humanBytes(value: Long): String {
 }
 
 fun humanRate(bytesPerSecond: Long): String = "${humanBytes(bytesPerSecond.coerceAtLeast(0L))}/s"
+
+/** Reduce the raw UniFFI diagnostic to something useful on the Home card. */
+fun friendlyPingError(error: Throwable): String {
+    val raw = generateSequence(error) { it.cause }
+        .mapNotNull { it.message }
+        .joinToString(" ")
+        .lowercase(Locale.US)
+    return when {
+        "hostname mismatch" in raw || "certificate_verify_failed" in raw ->
+            "TLS hostname mismatch — enable Insecure or check SNI"
+        "timed out" in raw || "timeout" in raw ->
+            "Probe timed out — check the server or network"
+        "connection refused" in raw ->
+            "Connection refused — check address and port"
+        "proxy handshake failed" in raw ->
+            "Tunnel handshake failed — check protocol and TLS settings"
+        else -> "Ping failed — open Logs for details"
+    }
+}
+
+/** Honor Android's Animator duration scale (0 = remove animations). */
+fun motionDurationMs(context: Context, requested: Int): Int = runCatching {
+    val scale = android.provider.Settings.Global.getFloat(
+        context.contentResolver,
+        android.provider.Settings.Global.ANIMATOR_DURATION_SCALE,
+        1f,
+    )
+    if (scale == 0f) 0 else requested
+}.getOrDefault(requested)

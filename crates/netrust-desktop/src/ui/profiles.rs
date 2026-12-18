@@ -1603,7 +1603,9 @@ fn editor_transport_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
     editor_section(ui, ARROW_CLOCKWISE, "TRANSPORT");
     let protocol = editor.profile.protocol;
     let transports: &[Transport] = match protocol {
-        Protocol::Shadowsocks => &[Transport::Tcp],
+        Protocol::Shadowsocks | Protocol::Ssh | Protocol::Socks5 | Protocol::Http => {
+            &[Transport::Tcp]
+        }
         Protocol::Trojan => &[Transport::Tcp, Transport::Xhttp],
         _ => &Transport::ALL,
     };
@@ -1695,6 +1697,8 @@ fn editor_transport_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
                     });
             },
         );
+        field_label(ui, "SERVICE NAME (OPTIONAL)");
+        text_input(ui, &mut editor.profile.path, "GunService");
         ui.add_space(8.0);
     }
 
@@ -1736,10 +1740,7 @@ fn editor_transport_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
         ui.add_space(8.0);
     }
 
-    if !matches!(
-        protocol,
-        Protocol::Socks5 | Protocol::Http | Protocol::Shadowsocks
-    ) {
+    if matches!(protocol, Protocol::Vless | Protocol::Vmess) {
         editor_section(ui, WRENCH, "HTTP PAYLOAD");
         field_label(ui, "CUSTOM CONNECT PAYLOAD");
         multiline_input(
@@ -1756,10 +1757,21 @@ fn editor_transport_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
 }
 
 fn editor_security_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
+    if matches!(
+        editor.profile.protocol,
+        Protocol::Ssh | Protocol::Socks5 | Protocol::Http | Protocol::Shadowsocks
+    ) {
+        editor_section(ui, CHECK, "SECURITY");
+        editor_hint(
+            ui,
+            "This protocol has no TLS/REALITY layer. Connection security is provided by the protocol itself.",
+        );
+        return;
+    }
     editor_section(ui, CHECK, "TLS / SECURITY");
-    let fixed_security = (editor.profile.protocol == Protocol::Trojan
-        && editor.profile.transport == Transport::Tcp)
-        || editor.profile.protocol == Protocol::Shadowsocks;
+    let fixed_security =
+        (editor.profile.protocol == Protocol::Trojan && editor.profile.transport == Transport::Tcp);
+    let security = editor.profile.security;
     two_columns(
         ui,
         gap,
@@ -1785,37 +1797,43 @@ fn editor_security_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
             }
         },
         |ui| {
-            field_label(ui, "SNI / SERVER NAME");
-            text_input(ui, &mut editor.profile.sni, "www.microsoft.com");
+            if security != Security::None {
+                field_label(ui, "SNI / SERVER NAME");
+                text_input(ui, &mut editor.profile.sni, "www.microsoft.com");
+            } else {
+                editor_hint(ui, "No TLS layer — SNI and certificate options are hidden.");
+            }
         },
     );
-    ui.add_space(8.0);
-    two_columns(
-        ui,
-        gap,
-        |ui| {
-            field_label(ui, "FINGERPRINT");
-            text_input(ui, &mut editor.profile.fingerprint, "chrome");
-        },
-        |ui| {
-            field_label(ui, "ALPN (COMMA-SEPARATED)");
-            text_input(ui, &mut editor.profile.alpn, "http/1.1");
-        },
-    );
+    if security != Security::None {
+        ui.add_space(8.0);
+        two_columns(
+            ui,
+            gap,
+            |ui| {
+                field_label(ui, "FINGERPRINT");
+                text_input(ui, &mut editor.profile.fingerprint, "chrome");
+            },
+            |ui| {
+                field_label(ui, "ALPN (COMMA-SEPARATED)");
+                text_input(ui, &mut editor.profile.alpn, "http/1.1");
+            },
+        );
+    }
     ui.add_space(8.0);
 
-    if editor.profile.security == Security::Tls {
+    if security == Security::Tls {
         ui.checkbox(
             &mut editor.profile.allow_insecure,
-            "Allow Insecure (skip certificate verification)",
+            "Insecure TLS (skip certificate & hostname verification)",
         );
         editor_hint(
             ui,
-            "Only use this for a self-signed certificate or a server you control.",
+            "On by default. Turn off to require a trusted certificate and matching hostname/SNI.",
         );
     }
 
-    if editor.profile.security == Security::Reality {
+    if security == Security::Reality {
         ui.add_space(6.0);
         editor_section(ui, GLOBE, "REALITY");
         two_columns(
@@ -1840,7 +1858,7 @@ fn editor_security_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
         text_input(ui, &mut editor.profile.reality_spider_x, "/");
     }
 
-    if editor.profile.security == Security::None && !fixed_security {
+    if security == Security::None && !fixed_security {
         ui.add_space(8.0);
         editor_hint(
             ui,
@@ -1881,22 +1899,38 @@ fn normalize_protocol_change(profile: &mut Profile, previous: Protocol) {
     if profile.port == previous.default_port() || profile.port == 0 {
         profile.port = profile.protocol.default_port();
     }
-    // Keep the transport selector and the saved model in sync when the new
-    // protocol only supports a subset of transports.
-    if profile.protocol == Protocol::Shadowsocks {
-        profile.transport = Transport::Tcp;
-    }
-    if profile.protocol == Protocol::Trojan
-        && !matches!(profile.transport, Transport::Tcp | Transport::Xhttp)
-    {
-        profile.transport = Transport::Tcp;
-    }
-    if profile.protocol == Protocol::Shadowsocks {
-        profile.security = Security::None;
-    }
-    if profile.protocol == Protocol::Trojan && profile.transport == Transport::Tcp {
-        profile.security = Security::Tls;
-    }
+    // Switching protocol preserves only shared identity/endpoint fields and
+    // the tolerant-TLS default. Clear every credential and transport field
+    // that belonged to the old protocol so stale VMess/Trojan/WS data cannot
+    // leak into the new profile JSON.
+    profile.credential.clear();
+    profile.username.clear();
+    profile.flow.clear();
+    profile.ssh_username.clear();
+    profile.ssh_password.clear();
+    profile.ssh_private_key_path.clear();
+    profile.ssh_key_passphrase.clear();
+    profile.sni.clear();
+    profile.host.clear();
+    profile.path.clear();
+    profile.fingerprint.clear();
+    profile.alpn.clear();
+    profile.reality_public_key.clear();
+    profile.reality_short_id.clear();
+    profile.reality_spider_x.clear();
+    profile.xhttp_mode = None;
+    profile.xhttp_extra = None;
+    profile.grpc_authority.clear();
+    profile.grpc_mode.clear();
+    profile.custom_payload.clear();
+    profile.mux_enabled = false;
+    profile.allow_insecure = true;
+    profile.transport = Transport::Tcp;
+    profile.security = match profile.protocol {
+        Protocol::Vless | Protocol::Vmess => Security::None,
+        Protocol::Trojan => Security::Tls,
+        Protocol::Shadowsocks | Protocol::Ssh | Protocol::Socks5 | Protocol::Http => Security::None,
+    };
 }
 
 fn validate_editor(editor: &mut ProfileEditor) -> Result<Profile, String> {
@@ -2000,6 +2034,59 @@ fn validate_editor(editor: &mut ProfileEditor) -> Result<Profile, String> {
         profile.ssh_password.clear();
         profile.ssh_private_key_path.clear();
         profile.ssh_key_passphrase.clear();
+    }
+    // Drop fields that the selected protocol/transport/security cannot use.
+    if matches!(
+        profile.protocol,
+        Protocol::Shadowsocks | Protocol::Ssh | Protocol::Socks5 | Protocol::Http
+    ) {
+        profile.transport = Transport::Tcp;
+        profile.security = Security::None;
+    }
+    if profile.security == Security::None {
+        profile.sni.clear();
+        profile.fingerprint.clear();
+        profile.alpn.clear();
+        profile.reality_public_key.clear();
+        profile.reality_short_id.clear();
+        profile.reality_spider_x.clear();
+    }
+    if profile.security != Security::Reality {
+        profile.reality_public_key.clear();
+        profile.reality_short_id.clear();
+        profile.reality_spider_x.clear();
+    }
+    if !matches!(
+        profile.transport,
+        Transport::Ws | Transport::Http2 | Transport::Xhttp
+    ) {
+        profile.host.clear();
+    }
+    if !matches!(
+        profile.transport,
+        Transport::Ws | Transport::Http2 | Transport::Xhttp | Transport::Grpc
+    ) {
+        profile.path.clear();
+    }
+    if profile.transport != Transport::Grpc {
+        profile.grpc_authority.clear();
+        profile.grpc_mode.clear();
+    }
+    if profile.transport != Transport::Xhttp {
+        profile.xhttp_mode = None;
+        profile.xhttp_extra = None;
+    }
+    if profile.protocol != Protocol::Vless {
+        profile.flow.clear();
+    }
+    if !matches!(profile.protocol, Protocol::Vless | Protocol::Vmess) {
+        profile.custom_payload.clear();
+    }
+    if !matches!(
+        profile.protocol,
+        Protocol::Shadowsocks | Protocol::Socks5 | Protocol::Http | Protocol::Ssh
+    ) {
+        profile.username.clear();
     }
     profile.mux_concurrency = profile
         .mux_concurrency
@@ -2564,6 +2651,32 @@ mod tests {
         assert!(saved.ssh_password.is_empty());
         assert!(saved.ssh_private_key_path.is_empty());
         assert!(saved.ssh_key_passphrase.is_empty());
+    }
+
+    #[test]
+    fn switching_to_trojan_drops_vmess_only_fields() {
+        let mut editor = ProfileEditor::existing(sample_profile(Protocol::Vmess));
+        editor.profile.flow = String::from("xtls-rprx-vision");
+        editor.profile.custom_payload = String::from("CONNECT legacy.example:443 HTTP/1.1");
+        editor.profile.reality_public_key = String::from("stale-reality-key");
+        editor.profile.transport = Transport::Ws;
+        editor.profile.host = String::from("cdn.example.com");
+        editor.profile.path = String::from("/ws");
+
+        editor.profile.protocol = Protocol::Trojan;
+        normalize_protocol_change(&mut editor.profile, Protocol::Vmess);
+        editor.profile.credential = String::from("secret");
+        let saved = validate_editor(&mut editor).expect("clean Trojan profile should validate");
+
+        assert_eq!(saved.protocol, Protocol::Trojan);
+        assert_eq!(saved.security, Security::Tls);
+        assert_eq!(saved.transport, Transport::Tcp);
+        assert_eq!(saved.credential, "secret");
+        assert!(saved.flow.is_empty());
+        assert!(saved.custom_payload.is_empty());
+        assert!(saved.reality_public_key.is_empty());
+        assert!(saved.host.is_empty());
+        assert!(saved.path.is_empty());
     }
 
     fn sample_profile(protocol: Protocol) -> Profile {

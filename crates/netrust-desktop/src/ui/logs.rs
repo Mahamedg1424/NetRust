@@ -140,6 +140,25 @@ pub fn show(ui: &mut Ui, state: &mut AppState, cache: &mut LogViewCache) {
     cache.sync(state, body_width, char_width);
     let visible = cache.len();
     let total = state.logs.len();
+    let profile = state
+        .selected_profile()
+        .map(|profile| {
+            format!(
+                "{} {} / {}",
+                profile.name,
+                profile.protocol.label(),
+                profile.transport.display()
+            )
+        })
+        .unwrap_or_else(|| String::from("No profile"));
+    let session_line = format!(
+        "NetRust v{}  ·  {}  ·  {}  ·  {}  ·  uptime {}s",
+        env!("CARGO_PKG_VERSION"),
+        state.status.label(),
+        state.mode.label(),
+        profile,
+        state.session_duration().as_secs(),
+    );
     ui.horizontal(|ui| {
         page_heading_with_icon(
             ui,
@@ -148,6 +167,14 @@ pub fn show(ui: &mut Ui, state: &mut AppState, cache: &mut LogViewCache) {
             "Live engine events, handshakes, probes, and policy decisions.",
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if secondary_button(ui, icon_text(COPY, "Copy diag"))
+                .on_hover_text("Copy the session summary together with the filtered log lines")
+                .clicked()
+            {
+                let text = format!("{session_line}\n\n{}", copy_text(state));
+                ui.ctx().copy_text(text);
+                state.notify(ToastKind::Success, "Diagnostic summary copied");
+            }
             ui.add_enabled_ui(visible > 0, |ui| {
                 let copy = secondary_button(ui, icon_text(COPY, "Copy Visible"));
                 let copy = if visible > 0 {
@@ -180,7 +207,27 @@ pub fn show(ui: &mut Ui, state: &mut AppState, cache: &mut LogViewCache) {
         });
     });
 
-    ui.add_space(12.0);
+    ui.add_space(8.0);
+    Frame::new()
+        .fill(crate::ui::CARD)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            field_label(ui, "SESSION INFO");
+            ui.add(
+                egui::Label::new(
+                    RichText::new(session_line.as_str())
+                        .monospace()
+                        .size(10.0)
+                        .color(TEXT),
+                )
+                .truncate(),
+            )
+            .on_hover_text(session_line.as_str());
+        });
+    ui.add_space(8.0);
 
     // Filter bar: level toggles, live search, and the visible line count.
     ui.horizontal(|ui| {

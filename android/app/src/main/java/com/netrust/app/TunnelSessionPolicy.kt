@@ -22,3 +22,13 @@ object TunnelSessionPolicy {
             previous.configHash == next.configHash &&
             previous.bypassPackages == next.bypassPackages
 }
+
+/** Product defaults shared by the profile editor and JVM unit tests. */
+object ProfileSecurityDefaults {
+    /** Missing/legacy toggle value means tolerant TLS. */
+    fun resolveAllowInsecure(raw: Boolean?): Boolean = raw ?: true
+
+    /** Insecure is only meaningful for proxy protocols with a TLS layer. */
+    fun supportsInsecure(tlsCapableProtocol: Boolean, security: String): Boolean =
+        tlsCapableProtocol && security.equals("Tls", ignoreCase = true)
+}

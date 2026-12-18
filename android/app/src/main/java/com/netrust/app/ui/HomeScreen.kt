@@ -2,6 +2,8 @@ package com.netrust.app.ui
 
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -36,6 +38,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -50,6 +53,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -57,6 +61,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import android.os.SystemClock
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -260,17 +266,19 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
                     pingResult = null
                     scope.launch {
                         try {
-                            val latency = withContext(Dispatchers.IO) {
-                                val millis = EngineHolder.engine().testProfilePing(profile.json)
-                                ProfileStore.setLatency(context, profile.id, millis.toInt())
-                                millis
+                            val outcome = runFfiIo(12_000L) {
+                                EngineHolder.engine().testProfilePing(profile.json)
+                            } ?: throw IllegalStateException("Ping timed out")
+                            val latency = outcome.getOrElse { throw it }
+                            withContext(Dispatchers.IO) {
+                                ProfileStore.setLatency(context, profile.id, latency.toInt())
                             }
                             selected = withContext(Dispatchers.IO) {
                                 ProfileStore.selected(context)
                             }
                             pingResult = "Latency: $latency ms"
                         } catch (error: Throwable) {
-                            pingResult = describeThrowable(error)
+                            pingResult = friendlyPingError(error)
                         } finally {
                             pinging = false
                         }
@@ -327,18 +335,48 @@ private fun Header(snapshot: VpnSnapshot) {
 
 @Composable
 private fun GlowPower(snapshot: VpnSnapshot, onToggle: () -> Unit) {
-    val transition = rememberInfiniteTransition(label = "glow")
-    val pulse by transition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1800, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse,
+    val context = LocalContext.current
+    val owner = LocalLifecycleOwner.current
+    var resumed by remember { mutableStateOf(false) }
+    var pulseTarget by remember { mutableStateOf(0.45f) }
+    DisposableEffect(owner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> resumed = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> resumed = false
+                else -> Unit
+            }
+        }
+        owner.lifecycle.addObserver(observer)
+        resumed = owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        onDispose { owner.lifecycle.removeObserver(observer) }
+    }
+    val active = snapshot.active
+    val accent = statusColor(snapshot)
+    LaunchedEffect(active, resumed, snapshot.state) {
+        val animate = active && resumed && (snapshot.connected || snapshot.busy)
+        if (!animate) {
+            pulseTarget = 0.45f
+            return@LaunchedEffect
+        }
+        val duration = motionDurationMs(context, 900)
+        if (duration == 0) {
+            pulseTarget = 0.45f
+            return@LaunchedEffect
+        }
+        while (true) {
+            pulseTarget = if (pulseTarget < 0.7f) 1f else 0.45f
+            delay(duration.toLong())
+        }
+    }
+    val pulse by animateFloatAsState(
+        targetValue = if (active) pulseTarget else 0.28f,
+        animationSpec = tween(
+            durationMillis = motionDurationMs(context, 220),
+            easing = FastOutSlowInEasing,
         ),
         label = "glowAlpha",
     )
-    val active = snapshot.active
-    val accent = statusColor(snapshot)
 
     Box(modifier = Modifier.size(248.dp), contentAlignment = Alignment.Center) {
         Canvas(modifier = Modifier.fillMaxSize()) {
@@ -386,12 +424,27 @@ private fun GlowPower(snapshot: VpnSnapshot, onToggle: () -> Unit) {
 
 @Composable
 private fun SessionUptime(snapshot: VpnSnapshot) {
-    // A one-second local tick keeps the label live across rotations and
-    // backgrounding; the baseline is monotonic and published by the service.
+    // Tick only while a session is connected AND the activity is resumed. A
+    // null session or a paused/backgrounded UI must schedule no work at all.
+    val owner = LocalLifecycleOwner.current
+    var resumed by remember { mutableStateOf(false) }
+    DisposableEffect(owner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> resumed = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> resumed = false
+                else -> Unit
+            }
+        }
+        owner.lifecycle.addObserver(observer)
+        resumed = owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        onDispose { owner.lifecycle.removeObserver(observer) }
+    }
     var now by remember(snapshot.connectedSinceElapsedMs) {
         mutableStateOf(SystemClock.elapsedRealtime())
     }
-    LaunchedEffect(snapshot.connectedSinceElapsedMs) {
+    LaunchedEffect(snapshot.connectedSinceElapsedMs, resumed) {
+        if (snapshot.connectedSinceElapsedMs == null || !resumed) return@LaunchedEffect
         while (true) {
             now = SystemClock.elapsedRealtime()
             delay(1_000L)

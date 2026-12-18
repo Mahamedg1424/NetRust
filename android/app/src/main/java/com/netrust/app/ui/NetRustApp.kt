@@ -1,5 +1,7 @@
 package com.netrust.app.ui
 
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -100,13 +102,20 @@ fun NetRustApp(snapshot: VpnSnapshot, onToggle: () -> Unit, onConnectFreeNode: (
                         .fillMaxWidth()
                         .weight(1f),
                 ) {
-                    when (selectedTab) {
-                        0 -> HomeScreen(snapshot = snapshot, onToggle = onToggle)
-                        1 -> ProfilesScreen()
-                        2 -> FreeNodesScreen(active = snapshot.active, onConnect = onConnectFreeNode)
-                        3 -> RoutingScreen()
-                        4 -> LogsScreen()
-                        else -> SettingsScreen()
+                    val motion = motionDurationMs(context, 180)
+                    Crossfade(
+                        targetState = selectedTab,
+                        animationSpec = tween(durationMillis = motion),
+                        label = "tabTransition",
+                    ) { tab ->
+                        when (tab) {
+                            0 -> HomeScreen(snapshot = snapshot, onToggle = onToggle)
+                            1 -> ProfilesScreen()
+                            2 -> FreeNodesScreen(active = snapshot.active, onConnect = onConnectFreeNode)
+                            3 -> RoutingScreen()
+                            4 -> LogsScreen()
+                            else -> SettingsScreen()
+                        }
                     }
                 }
             }

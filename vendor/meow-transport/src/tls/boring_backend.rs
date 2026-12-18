@@ -806,11 +806,14 @@ impl BoringInner {
             .map_err(ConnectTypedError::Transport)?;
 
         // SNI — omitted for IP literals (RFC 6066 §3), matching Go's
-        // crypto/tls.  Hostname
-        // verification still runs: `tokio_boring::connect` hands the
-        // literal to `X509_VERIFY_PARAM_set1_ip`, so a SAN `iPAddress`
-        // match is required unless `skip_cert_verify` is set.
+        // crypto/tls. Hostname verification runs unless the caller explicitly
+        // requested insecure TLS; `SSL_VERIFY_NONE` only disables chain
+        // verification, so the per-connection hostname seed must be disabled
+        // separately for `skip_cert_verify`.
         cfg.set_use_server_name_indication(self.server_name.parse::<std::net::IpAddr>().is_err());
+        if self.ctx.skip_cert_verify {
+            cfg.set_verify_hostname(false);
+        }
 
         // Version bounds — per-connection `ConnectConfiguration` state,
         // so they stay out of the connector cache key.  ECH's own
@@ -1912,6 +1915,17 @@ mod tests {
         assert!(
             s2.ssl().session_reused(),
             "second connect to the same SNI must resume via the cached ticket"
+        );
+    }
+
+    #[tokio::test]
+    async fn skip_cert_verify_accepts_a_mismatched_hostname() {
+        let addr = spawn_tls_echo_server("localhost").await;
+        let inner = skip_verify_inner("mismatched-hostname.test");
+        let stream = connect_pumped(&inner, addr).await;
+        assert!(
+            !stream.ssl().session_reused(),
+            "mismatched hostname must complete with skip_cert_verify enabled"
         );
     }
 

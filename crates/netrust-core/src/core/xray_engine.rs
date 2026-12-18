@@ -1544,7 +1544,9 @@ pub async fn probe_profile_latency_with_log(
     via_listener: Option<u16>,
     log: Option<crate::core::tun_mode::LogSink>,
 ) -> Result<u32, String> {
-    real_delay(profile, via_listener, log).await
+    real_delay(profile, via_listener, log)
+        .await
+        .map_err(|message| map_cloudflare_error(message.as_str()))
 }
 
 /// Latency plus the optional download sample returned by one probe run.
@@ -3503,6 +3505,13 @@ fn cloudflare_status_in(message: &str) -> Option<u16> {
 /// Map a probe/connect error through the Cloudflare diagnostic table when it
 /// carries a 520-526 status; otherwise return the message unchanged.
 fn map_cloudflare_error(message: &str) -> String {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("hostname mismatch")
+        || lower.contains("certificate_verify_failed")
+        || lower.contains("cert verification failed")
+    {
+        return String::from("TLS hostname mismatch — enable Insecure or check SNI");
+    }
     match cloudflare_status_in(message) {
         Some(code) => cloudflare_diagnostic(code).unwrap_or_else(|| message.to_owned()),
         None => message.to_owned(),

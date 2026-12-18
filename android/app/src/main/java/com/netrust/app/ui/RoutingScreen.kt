@@ -34,7 +34,9 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,12 +49,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -88,6 +93,21 @@ fun RoutingScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val writeLock = remember { Mutex() }
+    val snapshot by NetRustState.snapshot.collectAsState()
+    val owner = LocalLifecycleOwner.current
+    var resumed by remember { mutableStateOf(false) }
+    DisposableEffect(owner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> resumed = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> resumed = false
+                else -> Unit
+            }
+        }
+        owner.lifecycle.addObserver(observer)
+        resumed = owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        onDispose { owner.lifecycle.removeObserver(observer) }
+    }
     // Defaults render immediately; the persisted policy is parsed off the main
     // thread and swapped in once ready.
     var settings by remember { mutableStateOf(RoutingSettings()) }
@@ -115,6 +135,12 @@ fun RoutingScreen() {
         profiles = withContext(Dispatchers.IO) { ProfileStore.all(context) }
         secondaryStatus = runEngineIo { it.getSecondaryProxyStatus() }?.getOrNull()
         loaded = true
+    }
+
+    // Poll only while a tunnel is active and the screen is resumed; idle and
+    // backgrounded UIs must schedule no continuous work.
+    LaunchedEffect(snapshot.active, resumed) {
+        if (!snapshot.active || !resumed) return@LaunchedEffect
         while (true) {
             delay(1500)
             secondaryStatus = runEngineIo { it.getSecondaryProxyStatus() }?.getOrNull()

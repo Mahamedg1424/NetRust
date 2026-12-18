@@ -1308,7 +1308,14 @@ impl NetRustEngine {
             .await
             {
                 Ok(Ok(milliseconds)) => Ok(milliseconds),
-                Ok(Err(message)) => Err(FfiError::Probe { message }),
+                Ok(Err(message)) => {
+                    self.host.on_log(
+                        String::from("debug"),
+                        String::from("PROBE"),
+                        format!("latency probe failed: {message}"),
+                    );
+                    Err(FfiError::Probe { message })
+                }
                 Err(_) => Err(FfiError::Timeout {
                     message: format!(
                         "the latency probe did not finish within {} seconds",
@@ -2658,5 +2665,20 @@ mod tests {
         assert!(tail[tail.len() - 1].contains(&format!("line {}", total - 1)));
         assert!(!tail.iter().any(|line| line.ends_with("line 99")));
         assert!(ring.tail(0).is_empty());
+    }
+
+    #[test]
+    fn cumulative_traffic_totals_feed_both_android_snapshots() {
+        let engine = engine();
+        engine.traffic.record_host_traffic(1200, 3400);
+        engine.traffic.record_host_traffic(800, 600);
+
+        let polled = engine.traffic_snapshot();
+        assert_eq!(polled.tx_bytes, 2000, "upload total must accumulate");
+        assert_eq!(polled.rx_bytes, 4000, "download total must accumulate");
+
+        let status = engine.status_snapshot();
+        assert_eq!(status.tx_bytes, 2000);
+        assert_eq!(status.rx_bytes, 4000);
     }
 }

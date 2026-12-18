@@ -1,6 +1,7 @@
 package com.netrust.app.ui
 
 import android.util.Base64
+import com.netrust.app.ProfileSecurityDefaults
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -636,6 +637,7 @@ private class ProfileFormState(
     private val fallbackGroup: String = "",
 ) {
     val original: JSONObject? = source?.let { JSONObject(it.toString()) }
+    private var sourceProtocol by mutableStateOf<EditorProtocol?>(null)
 
     var protocol by mutableStateOf(EditorProtocol.Vless)
     var name by mutableStateOf("")
@@ -656,7 +658,7 @@ private class ProfileFormState(
     var path by mutableStateOf("")
     var xhttpMode by mutableStateOf("auto")
     var xhttpExtra by mutableStateOf("")
-    var allowInsecure by mutableStateOf(false)
+    var allowInsecure by mutableStateOf(true)
     var ssMethod by mutableStateOf(SHADOWSOCKS_METHODS[1])
     var error by mutableStateOf<String?>(null)
 
@@ -668,6 +670,7 @@ private class ProfileFormState(
     fun hydrate(root: JSONObject) {
         val rawProtocol = root.stringValue("protocol")
         protocol = parseEditorProtocol(rawProtocol)
+        sourceProtocol = protocol
         name = root.stringValue("name").ifBlank { fallbackName }
         group = root.stringValue("group").ifBlank { fallbackGroup }
         address = root.stringValue("address")
@@ -715,7 +718,9 @@ private class ProfileFormState(
         path = root.stringValue("path")
         xhttpMode = normalizeXhttpMode(root.stringValue("xhttp_mode"))
         xhttpExtra = root.stringValue("xhttp_extra")
-        allowInsecure = root.optBoolean("allow_insecure", false)
+        allowInsecure = ProfileSecurityDefaults.resolveAllowInsecure(
+            if (root.has("allow_insecure")) root.optBoolean("allow_insecure", true) else null,
+        )
 
         if (protocol == EditorProtocol.Shadowsocks) {
             val method = root.stringValue("username")
@@ -736,8 +741,35 @@ private class ProfileFormState(
         ) {
             transport = TRANSPORT_OPTIONS[0]
         }
-        if (next == EditorProtocol.Trojan) security = SECURITY_OPTIONS[1]
-        if (next == EditorProtocol.Shadowsocks) security = SECURITY_OPTIONS[0]
+        // Switching protocols keeps only shared identity/endpoint fields. Do
+        // not carry credentials, SNI, paths or transport settings from the
+        // previous protocol into the new profile.
+        credential = ""
+        proxyUsername = ""
+        sshUsername = ""
+        sshPassword = ""
+        sshKeyPath = ""
+        sshKeyPassphrase = ""
+        sni = ""
+        host = ""
+        path = ""
+        xhttpMode = "auto"
+        xhttpExtra = ""
+        allowInsecure = true
+        if (next == EditorProtocol.Trojan) {
+            security = SECURITY_OPTIONS[1]
+            if (transport.json != "Tcp" && transport.json != "Xhttp") {
+                transport = TRANSPORT_OPTIONS[0]
+            }
+        } else if (next == EditorProtocol.Shadowsocks ||
+            next == EditorProtocol.Socks5 || next == EditorProtocol.Http || next.ssh
+        ) {
+            transport = TRANSPORT_OPTIONS[0]
+            security = SECURITY_OPTIONS[0]
+        } else {
+            transport = TRANSPORT_OPTIONS[0]
+            security = SECURITY_OPTIONS[0]
+        }
         protocol = next
         error = null
     }
@@ -772,10 +804,7 @@ private class ProfileFormState(
             protocol != EditorProtocol.Http
 
     fun showsTlsFields(): Boolean =
-        !protocol.ssh &&
-            protocol != EditorProtocol.Shadowsocks &&
-            protocol != EditorProtocol.Socks5 &&
-            protocol != EditorProtocol.Http
+        showsTransportSecurity() && effectiveSecurity() != "None"
 
     private fun validationError(): String? {
         val endpoint = address.trim()
@@ -839,6 +868,21 @@ private class ProfileFormState(
     }
 
     private fun applyTo(root: JSONObject, endpoint: String, portValue: Int?) {
+        // A protocol switch must produce a clean object: remove every field
+        // owned by the previous protocol so stale VMess/Trojan/WS secrets can
+        // never survive in the saved JSON.
+        if (original != null && sourceProtocol != null && protocol != sourceProtocol) {
+            for (field in listOf(
+                "credential", "username", "ssh_username", "ssh_password",
+                "ssh_private_key_path", "ssh_key_passphrase", "transport", "security",
+                "allow_insecure", "sni", "fingerprint", "reality_public_key",
+                "reality_short_id", "reality_spider_x", "path", "host", "xhttp_mode",
+                "xhttp_extra", "grpc_authority", "grpc_mode", "flow", "alpn",
+                "custom_payload", "mux_enabled", "mux_concurrency",
+            )) {
+                root.remove(field)
+            }
+        }
         val normalizedGroup = normalizeGroupName(group)
         val resolvedName = name.trim().ifEmpty {
             fallbackName.ifBlank { "${protocol.label} | $endpoint" }
@@ -851,15 +895,10 @@ private class ProfileFormState(
         root.put("protocol", protocol.json)
         root.put("address", endpoint)
         portValue?.let { root.put("port", it) }
-        root.put("transport", effectiveTransport())
-        root.put("security", effectiveSecurity())
-        root.put(
-            "allow_insecure",
-            when {
-                showsTlsFields() -> allowInsecure
-                else -> root.optBoolean("allow_insecure", false)
-            },
-        )
+        val effectiveTransport = effectiveTransport()
+        val effectiveSecurity = effectiveSecurity()
+        root.put("transport", effectiveTransport)
+        root.put("security", effectiveSecurity)
         root.put(
             "credential",
             if (protocol == EditorProtocol.Ssh) sshPassword else credential,
@@ -886,14 +925,33 @@ private class ProfileFormState(
             root.put("ssh_private_key_path", "")
             root.put("ssh_key_passphrase", "")
         }
-        if (showsTlsFields()) {
-            root.put("sni", sni.trim())
-            root.put("host", host.trim())
-            root.put("path", path.trim())
+        if (showsTransportSecurity()) {
+            root.put("sni", if (effectiveSecurity == "Tls") sni.trim() else "")
+            if (effectiveSecurity == "Tls") {
+                root.put("allow_insecure", allowInsecure)
+            } else {
+                root.remove("allow_insecure")
+            }
+            root.put(
+                "host",
+                if (effectiveTransport == "Ws" || effectiveTransport == "Xhttp") host.trim() else "",
+            )
+            root.put(
+                "path",
+                if (effectiveTransport in listOf("Ws", "Xhttp", "Grpc", "Http2")) path.trim() else "",
+            )
+        } else {
+            root.put("sni", "")
+            root.put("host", "")
+            root.put("path", "")
+            root.remove("allow_insecure")
         }
-        if (effectiveTransport() == "Xhttp") {
+        if (effectiveTransport == "Xhttp") {
             root.put("xhttp_mode", normalizeXhttpMode(xhttpMode))
             root.put("xhttp_extra", xhttpExtra.trim())
+        } else {
+            root.remove("xhttp_mode")
+            root.remove("xhttp_extra")
         }
     }
 
@@ -912,7 +970,7 @@ private class ProfileFormState(
         .put("ssh_key_passphrase", "")
         .put("transport", "Tcp")
         .put("security", "None")
-        .put("allow_insecure", false)
+        .put("allow_insecure", true)
         .put("sni", "")
         .put("fingerprint", "")
         .put("reality_public_key", "")
@@ -1129,34 +1187,28 @@ private fun ProfileFormFields(
                 }
             }
         }
-    }
-
-    if (form.showsTlsFields()) {
-        OutlinedTextField(
-            value = form.sni,
-            onValueChange = { form.sni = it },
-            label = { Text("SNI (optional)") },
-            singleLine = true,
-            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = form.host,
-            onValueChange = { form.host = it },
-            label = { Text("Host / WS host (optional)") },
-            singleLine = true,
-            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        OutlinedTextField(
-            value = form.path,
-            onValueChange = { form.path = it },
-            label = { Text("Path (optional)") },
-            singleLine = true,
-            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        if (form.effectiveTransport() == "Xhttp") {
+        val transport = form.effectiveTransport()
+        if (transport == "Ws" || transport == "Xhttp") {
+            OutlinedTextField(
+                value = form.host,
+                onValueChange = { form.host = it },
+                label = { Text("WS Host header (optional)") },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (transport in listOf("Ws", "Xhttp", "Grpc", "Http2")) {
+            OutlinedTextField(
+                value = form.path,
+                onValueChange = { form.path = it },
+                label = { Text(if (transport == "Grpc") "gRPC service path" else "Path (optional)") },
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (transport == "Xhttp") {
             ChoicePicker(
                 label = "XHTTP mode",
                 selected = form.xhttpMode,
@@ -1172,12 +1224,25 @@ private fun ProfileFormFields(
                 modifier = Modifier.fillMaxWidth(),
             )
         }
-        ToggleRow(
-            title = "Allow insecure TLS",
-            detail = "Skip certificate and hostname verification",
-            checked = form.allowInsecure,
-            onCheckedChange = { form.allowInsecure = it },
+    }
+
+    if (form.showsTlsFields()) {
+        OutlinedTextField(
+            value = form.sni,
+            onValueChange = { form.sni = it },
+            label = { Text("SNI (optional)") },
+            singleLine = true,
+            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+            modifier = Modifier.fillMaxWidth(),
         )
+        if (ProfileSecurityDefaults.supportsInsecure(true, form.effectiveSecurity())) {
+            ToggleRow(
+                title = "Insecure TLS",
+                detail = "Skip TLS certificate & hostname verification",
+                checked = form.allowInsecure,
+                onCheckedChange = { form.allowInsecure = it },
+            )
+        }
     }
     form.error?.let {
         Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)

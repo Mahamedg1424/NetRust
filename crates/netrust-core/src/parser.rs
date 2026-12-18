@@ -251,7 +251,8 @@ fn parse_vless(url: Url, fragment: Option<&str>) -> Result<Profile, String> {
     profile.credential = credential;
     profile.transport = transport;
     profile.security = security;
-    profile.allow_insecure = query_flag(&query, &["insecure", "allowinsecure"]);
+    profile.allow_insecure =
+        optional_query_flag(&query, &["insecure", "allowinsecure"]).unwrap_or(true);
     profile.sni = sni;
     profile.fingerprint = first_query(&query, &["fp", "fingerprint"]);
     profile.reality_public_key = first_query(&query, &["pbk", "publickey", "public_key"]);
@@ -319,6 +320,8 @@ fn parse_trojan(url: Url, fragment: Option<&str>) -> Result<Profile, String> {
     profile.credential = credential;
     profile.transport = transport;
     profile.security = security;
+    profile.allow_insecure =
+        optional_query_flag(&query, &["insecure", "allowinsecure"]).unwrap_or(true);
     profile.sni = sni;
     profile.fingerprint = first_query(&query, &["fp", "fingerprint"]);
     profile.reality_public_key = first_query(&query, &["pbk", "publickey", "public_key"]);
@@ -462,7 +465,7 @@ fn parse_vmess(input: &str, fragment: Option<&str>) -> Result<Profile, String> {
     profile.credential = credential;
     profile.transport = transport;
     profile.security = security;
-    profile.allow_insecure = json_flag(&value, "allowInsecure");
+    profile.allow_insecure = optional_json_flag(&value, "allowInsecure").unwrap_or(true);
     profile.sni = sni;
     profile.fingerprint = json_string(&value, "fp").unwrap_or_default();
     profile.reality_public_key = json_string(&value, "pbk")
@@ -558,6 +561,13 @@ fn query_flag(query: &HashMap<String, String>, keys: &[&str]) -> bool {
     keys.iter()
         .filter_map(|key| query.get(*key))
         .any(|value| truthy_flag(value))
+}
+
+/// Tri-state share-link flag: absent means "use the product default", while an
+/// explicit `0`/`false` must remain an opt-out.
+fn optional_query_flag(query: &HashMap<String, String>, keys: &[&str]) -> Option<bool> {
+    keys.iter()
+        .find_map(|key| query.get(*key).map(|value| truthy_flag(value)))
 }
 
 fn truthy_flag(raw: &str) -> bool {
@@ -778,11 +788,15 @@ fn json_extra_string(value: &Value, key: &str) -> Option<String> {
 }
 
 fn json_flag(value: &Value, key: &str) -> bool {
+    optional_json_flag(value, key).unwrap_or(false)
+}
+
+fn optional_json_flag(value: &Value, key: &str) -> Option<bool> {
     match value.get(key) {
-        Some(Value::Bool(flag)) => *flag,
-        Some(Value::Number(number)) => number.as_i64() == Some(1),
-        Some(Value::String(text)) => truthy_flag(text),
-        _ => false,
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(Value::Number(number)) => Some(number.as_i64() == Some(1)),
+        Some(Value::String(text)) => Some(truthy_flag(text)),
+        _ => None,
     }
 }
 
@@ -1019,9 +1033,10 @@ pub fn export_uri(profile: &Profile) -> Result<String, String> {
                     json.insert(String::from("extra"), extra);
                 }
             }
-            if profile.allow_insecure {
-                json.insert(String::from("allowInsecure"), Value::Bool(true));
-            }
+            json.insert(
+                String::from("allowInsecure"),
+                Value::Bool(profile.allow_insecure),
+            );
             if profile.mux_enabled {
                 json.insert(String::from("mux"), Value::Bool(true));
                 json.insert(
@@ -1072,9 +1087,11 @@ pub fn export_uri(profile: &Profile) -> Result<String, String> {
             } else {
                 push_query(&mut query, "mode", profile.grpc_mode.trim());
             }
-            if profile.allow_insecure {
-                push_query(&mut query, "insecure", "1");
-            }
+            push_query(
+                &mut query,
+                "insecure",
+                if profile.allow_insecure { "1" } else { "0" },
+            );
             push_mux_query(&mut query, profile);
             Ok(format!(
                 "vless://{}@{host}:{}{query}{fragment}",
@@ -1116,9 +1133,11 @@ pub fn export_uri(profile: &Profile) -> Result<String, String> {
                     push_query(&mut query, "extra", extra.trim());
                 }
             }
-            if profile.allow_insecure {
-                push_query(&mut query, "insecure", "1");
-            }
+            push_query(
+                &mut query,
+                "insecure",
+                if profile.allow_insecure { "1" } else { "0" },
+            );
             push_mux_query(&mut query, profile);
             Ok(format!(
                 "trojan://{}@{host}:{}{query}{fragment}",
@@ -1312,6 +1331,74 @@ mod tests {
         let secure = parse_uri("vless://test@example.com:443?security=tls&insecure=0#Secure")
             .expect("VLESS secure URI should parse");
         assert!(!secure.allow_insecure);
+    }
+
+    #[test]
+    fn missing_insecure_flag_defaults_on_but_explicit_false_stays_off() {
+        let vless = parse_uri("vless://test@example.com:443?security=tls#Default")
+            .expect("VLESS without insecure flag should parse");
+        assert!(vless.allow_insecure);
+        let vless_off = parse_uri("vless://test@example.com:443?security=tls&insecure=false#Off")
+            .expect("VLESS explicit insecure=false should parse");
+        assert!(!vless_off.allow_insecure);
+
+        let trojan = parse_uri("trojan://secret@trojan.example.com:443?security=tls#Default")
+            .expect("Trojan without insecure flag should parse");
+        assert!(trojan.allow_insecure);
+        let trojan_off =
+            parse_uri("trojan://secret@trojan.example.com:443?security=tls&insecure=0#Off")
+                .expect("Trojan explicit insecure=0 should parse");
+        assert!(!trojan_off.allow_insecure);
+
+        let json = r#"{"add":"vmess.example.com","port":443,"id":"4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42","tls":"tls"}"#;
+        let vmess = parse_uri(&format!("vmess://{}", STANDARD.encode(json)))
+            .expect("VMess without allowInsecure should parse");
+        assert!(vmess.allow_insecure);
+        let json_off = r#"{"add":"vmess.example.com","port":443,"id":"4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42","tls":"tls","allowInsecure":false}"#;
+        let vmess_off = parse_uri(&format!("vmess://{}", STANDARD.encode(json_off)))
+            .expect("VMess explicit allowInsecure=false should parse");
+        assert!(!vmess_off.allow_insecure);
+    }
+
+    #[test]
+    fn exported_links_preserve_an_explicit_insecure_opt_out() {
+        let vless = parse_uri("vless://test@example.com:443?security=tls&insecure=0#Off")
+            .expect("VLESS opt-out should parse");
+        let uri = export_uri(&vless).expect("VLESS opt-out should export");
+        assert!(
+            uri.contains("insecure=0"),
+            "export must keep explicit opt-out: {uri}"
+        );
+        assert!(
+            !parse_uri(&uri)
+                .expect("exported VLESS should parse")
+                .allow_insecure
+        );
+
+        let trojan =
+            parse_uri("trojan://secret@trojan.example.com:443?security=tls&insecure=0#Off")
+                .expect("Trojan opt-out should parse");
+        let uri = export_uri(&trojan).expect("Trojan opt-out should export");
+        assert!(
+            uri.contains("insecure=0"),
+            "export must keep explicit opt-out: {uri}"
+        );
+        assert!(
+            !parse_uri(&uri)
+                .expect("exported Trojan should parse")
+                .allow_insecure
+        );
+
+        let mut vmess = Profile::new(1, Protocol::Vmess, "Off", "vmess.example.com", 443);
+        vmess.credential = String::from("4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42");
+        vmess.security = Security::Tls;
+        vmess.allow_insecure = false;
+        let uri = export_uri(&vmess).expect("VMess opt-out should export");
+        assert!(
+            !parse_uri(&uri)
+                .expect("exported VMess should parse")
+                .allow_insecure
+        );
     }
 
     #[test]

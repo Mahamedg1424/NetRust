@@ -856,7 +856,7 @@ required even if names evolve.
 | `grpc_authority` | Optional gRPC HTTP/2 `:authority` (`authority=` on a VLESS URI); `#[serde(default)]`, so old files load. Empty derives it from `sni`, then `address`. Any `:port` is stripped: Xray sends the bare hostname. |
 | `grpc_mode` | Xray gRPC `mode=`: empty/`gun` uses `/{serviceName}/Tun`, `multi` uses `/{serviceName}/TunMulti`; `#[serde(default)]`. |
 | `security` | None, TLS, or Reality with SNI/ALPN/fingerprint fields. |
-| `allow_insecure` | Skip TLS certificate and hostname verification; defaults to `false` and applies only to TLS. |
+| `allow_insecure` | Skip both TLS certificate-chain and hostname verification; defaults to `true` and applies only to TLS. |
 | `protocol_options` | Protocol-specific settings such as UUID, flow, encryption, or method. |
 | `tags` | User labels for filtering. |
 | `source` | Import source kind and optional sanitized URI, never raw credentials. |
@@ -864,7 +864,7 @@ required even if names evolve.
 
 Credentials are persisted with their profiles in `profiles.json` so saved VLESS, VMess, SSH,
 Trojan, SOCKS5, and HTTP profiles remain ready to connect after restart. Profiles saved before
-`allow_insecure` existed load with the field defaulted to `false`. SSH profiles saved before the
+`allow_insecure` existed load with the field defaulted to `true`. SSH profiles saved before the
 SSH-specific columns existed migrate `username` and `credential` into `ssh_username` and
 `ssh_password` in memory. The file is user-only:
 mode `0600` with a `0700` directory on Unix, and current-user ACLs where Windows allows. OS
@@ -1127,6 +1127,14 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
   Connect, and Connect stays disabled on other rows until the tunnel stops.
 - Editing the active profile does not hot-reload it; the UI explains that the connection must be
   restarted.
+- Both desktop and Android editors render protocol-adaptive fields: switching protocol, transport,
+  or security clears stale protocol/transport/TLS fields, irrelevant combinations never reach the
+  engine, and the insecure toggle is shown only for TLS with the default enabled. TLS connectors
+  and latency probes share the same transport builder; insecure mode disables both certificate-chain
+  and hostname verification. Android Home session totals are monotonic, and Home/Tab animations run
+  only while connected/busy and resumed, with system zero-animation-scale disabling motion. The
+  Android Logs/Info tab shows build/session diagnostics, severity filters, bounded logs, and copy
+  actions including a diagnostic lifecycle log.
 - Secrets are masked by default and never shown in list rows or error banners.
 
 ### 5.3 Routing
@@ -1469,9 +1477,9 @@ a round-trippable profile.
 
 | Scheme | Input shape | Notes |
 |---|---|---|
-| `vmess://` | Base64 of the v2rayN JSON object | URL-safe and standard base64, padded or unpadded; JSON field validation; `allowInsecure` accepts a boolean, `1`, or `"1"`/`"true"`. |
-| `vless://` | URL with relaxed id user info and query parameters | TLS/Reality, TCP/WebSocket/gRPC/H2/XHTTP, SNI, ALPN, fingerprint, `pbk`/`sid`/`spx` REALITY parameters, flow, and an explicit `insecure`/`allowInsecure` override. XHTTP accepts `type=xhttp`/`splithttp`, `mode`, `path` (default `/`), `host` (falling back to `sni`), and URL-decoded `extra` JSON. |
-| `trojan://` | URL with password user info and query parameters | `tcp` requires TLS and the adapter always performs that handshake; `xhttp` honors explicit `security` and accepts `mode`/`path`/`host`/`extra`. SNI, ALPN, and insecure override only when explicit. |
+| `vmess://` | Base64 of the v2rayN JSON object | URL-safe and standard base64, padded or unpadded; JSON field validation; `allowInsecure` accepts a boolean, `1`, or `"1"`/`"true"`; omitted defaults to `true`, explicit `false`/`0` stays off, and export always writes it. |
+| `vless://` | URL with relaxed id user info and query parameters | TLS/Reality, TCP/WebSocket/gRPC/H2/XHTTP, SNI, ALPN, fingerprint, `pbk`/`sid`/`spx` REALITY parameters, flow, and `insecure`/`allowInsecure` (default `true` when omitted, explicit false/0 honored, exported explicitly). XHTTP accepts `type=xhttp`/`splithttp`, `mode`, `path` (default `/`), `host` (falling back to `sni`), and URL-decoded `extra` JSON. |
+| `trojan://` | URL with password user info and query parameters | `tcp` requires TLS and the adapter always performs that handshake; `xhttp` honors explicit `security` and accepts `mode`/`path`/`host`/`extra`. SNI and ALPN apply when explicit; insecure defaults to `true` when omitted, honors explicit false/0, and is exported explicitly. |
 | `ss://` | `ss://base64(method:password)@host:port#name`, `ss://method:password@host:port#name`, or legacy `ss://base64(method:password@host:port)#name` | SIP002 userinfo and legacy bodies accept standard or URL-safe Base64, padded or unpadded, including percent-encoded and double-encoded padding; `?outline=1` is ignored. AEAD methods only (`aes-128-gcm`, `aes-256-gcm`, `chacha20-ietf-poly1305`, `xchacha20-ietf-poly1305`, all three `2022-blake3-*` ciphers); the method is stored in `username`, the password in `credential`, and an unknown cipher or SIP003 `plugin=` is rejected with a clear error. |
 | `mux query` | `mux=1&mux_concurrency=8` on any query-bearing scheme, or `mux`/`mux_concurrency` in the VMess JSON | Round-trips through `export_uri`; omitted while mux is disabled. |
 | `ssh://` | `ssh://user:password@host:port` or `ssh://user@host:port` | Imports an SSH outbound profile. The password is persisted with the profile; a private key path and optional passphrase are entered in the profile editor. |
