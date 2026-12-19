@@ -12,7 +12,7 @@ on:
       version:
         description: 'Version without the leading v; blank reads workspace Cargo.toml at the selected ref'
         required: false
-        default: '0.45.0-nightly.1'
+        default: '0.45.0-nightly.2'
         type: string
       ref:
         description: 'Git ref (branch, tag, or commit SHA) to build; blank uses the workflow ref'
@@ -477,6 +477,7 @@ jobs:
           import hashlib
           import json
           import os
+          import re
           from pathlib import Path
 
           version = os.environ["VERSION"]
@@ -489,9 +490,14 @@ jobs:
           android_armv7 = Path(f"dist/android/netrust-{version}-android-armv7.apk")
           repo = os.environ["GITHUB_REPOSITORY"]
           base = f"https://github.com/{repo}/releases/download/v{version}"
-          core_version = version.split("-", 1)[0]
-          parts = [int(part) for part in core_version.split(".")]
-          android_version_code = parts[0] * 10000 + parts[1] * 100 + parts[2]
+          # The manifest must advertise the same monotonic versionCode that
+          # Gradle bakes into the APK. Pre-releases bump this independently of
+          # the X.Y.Z core, so never derive it from the version string alone.
+          gradle = Path("android/app/build.gradle.kts").read_text(encoding="utf-8")
+          version_code_match = re.search(r"versionCode\s*=\s*(\d+)", gradle)
+          if version_code_match is None:
+              raise SystemExit("android/app/build.gradle.kts is missing versionCode")
+          android_version_code = int(version_code_match.group(1))
           artifacts = {
               "linux": {
                   "url": f"{base}/netrust-{version}-desktop-linux-x86_64.zip",

@@ -2734,7 +2734,9 @@ Pre-release version handling:
 
 - Gradle uses the full pre-release `versionName` (currently
    `0.45.0-nightly.2`) while `versionCode` stays numeric (`4501`; core formula
-  `major*10000 + minor*100 + patch`).
+  `major*10000 + minor*100 + patch`). The publish job reads the actual
+  `versionCode` from `android/app/build.gradle.kts` for `nightly.json` and
+  `latest.json`, so pre-release APKs and manifests never disagree.
 - The Windows installer helper accepts `X.Y.Z` and `X.Y.Z-prerelease`.
   `packaging/windows/netrust.iss` receives the full `AppVersion` for the
   installer filename, `AppVerName`, and uninstall/display metadata, and a
