@@ -737,7 +737,7 @@ private class ProfileFormState(
             port = next.defaultPort.toString()
         }
         if (next == EditorProtocol.Trojan &&
-            transport.json != "Tcp" && transport.json != "Xhttp"
+            transport.json != "Tcp" && transport.json != "Ws" && transport.json != "Xhttp"
         ) {
             transport = TRANSPORT_OPTIONS[0]
         }
@@ -758,7 +758,9 @@ private class ProfileFormState(
         allowInsecure = true
         if (next == EditorProtocol.Trojan) {
             security = SECURITY_OPTIONS[1]
-            if (transport.json != "Tcp" && transport.json != "Xhttp") {
+            if (transport.json != "Tcp" && transport.json != "Ws" &&
+                transport.json != "Xhttp"
+            ) {
                 transport = TRANSPORT_OPTIONS[0]
             }
         } else if (next == EditorProtocol.Shadowsocks ||
@@ -775,17 +777,15 @@ private class ProfileFormState(
     }
 
     fun transportChoices(): List<TransportOption> =
-        if (protocol == EditorProtocol.Trojan) {
-            TRANSPORT_OPTIONS.filter { it.json == "Tcp" || it.json == "Xhttp" }
-        } else {
-            TRANSPORT_OPTIONS
+        AdaptiveTransportPolicy.transportChoices(protocol.json).mapNotNull { json ->
+            TRANSPORT_OPTIONS.firstOrNull { it.json == json }
         }
 
     fun effectiveTransport(): String = when {
         protocol.ssh || protocol == EditorProtocol.Shadowsocks -> "Tcp"
         protocol == EditorProtocol.Socks5 || protocol == EditorProtocol.Http -> "Tcp"
         protocol == EditorProtocol.Trojan ->
-            if (transport.json == "Xhttp") "Xhttp" else "Tcp"
+            AdaptiveTransportPolicy.effectiveTransport(protocol.json, transport.json)
         else -> transport.json
     }
 
@@ -793,7 +793,11 @@ private class ProfileFormState(
         protocol.ssh || protocol == EditorProtocol.Shadowsocks ||
             protocol == EditorProtocol.Socks5 || protocol == EditorProtocol.Http -> "None"
         protocol == EditorProtocol.Trojan ->
-            if (transport.json == "Xhttp") security.json else "Tls"
+            AdaptiveTransportPolicy.effectiveSecurity(
+                protocol.json,
+                transport.json,
+                security.json,
+            )
         else -> security.json
     }
 
@@ -932,13 +936,25 @@ private class ProfileFormState(
             } else {
                 root.remove("allow_insecure")
             }
+            val wsFields = AdaptiveTransportPolicy.wsFieldsFor(effectiveTransport, host, path)
             root.put(
                 "host",
-                if (effectiveTransport == "Ws" || effectiveTransport == "Xhttp") host.trim() else "",
+                when (effectiveTransport) {
+                    "Ws" -> wsFields.host
+                    "Xhttp" -> host.trim()
+                    else -> ""
+                },
             )
             root.put(
                 "path",
-                if (effectiveTransport in listOf("Ws", "Xhttp", "Grpc", "Http2")) path.trim() else "",
+                when (effectiveTransport) {
+                    "Ws" -> wsFields.path
+                    else -> if (effectiveTransport in listOf("Xhttp", "Grpc", "Http2")) {
+                        path.trim()
+                    } else {
+                        ""
+                    }
+                },
             )
         } else {
             root.put("sni", "")
@@ -1174,9 +1190,21 @@ private fun ProfileFormFields(
             selected = form.transport.label,
             options = transportChoices.map { it.label },
         ) { selected ->
-            transportChoices.firstOrNull { it.label == selected }?.let { form.transport = it }
+            transportChoices.firstOrNull { it.label == selected }?.let { next ->
+                if (AdaptiveTransportPolicy.shouldClearWsFields(
+                        form.transport.json,
+                        next.json,
+                    )
+                ) {
+                    form.host = ""
+                    form.path = ""
+                }
+                form.transport = next
+            }
         }
-        if (form.protocol != EditorProtocol.Trojan || form.transport.json == "Xhttp") {
+        if (form.protocol != EditorProtocol.Trojan ||
+            form.transport.json == "Xhttp" || form.transport.json == "Ws"
+        ) {
             ChoicePicker(
                 label = "Security",
                 selected = form.security.label,
@@ -1192,7 +1220,9 @@ private fun ProfileFormFields(
             OutlinedTextField(
                 value = form.host,
                 onValueChange = { form.host = it },
-                label = { Text("WS Host header (optional)") },
+                label = {
+                    Text(if (transport == "Ws") "WS Host header (optional)" else "Host header (optional)")
+                },
                 singleLine = true,
                 textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
                 modifier = Modifier.fillMaxWidth(),
@@ -1202,7 +1232,15 @@ private fun ProfileFormFields(
             OutlinedTextField(
                 value = form.path,
                 onValueChange = { form.path = it },
-                label = { Text(if (transport == "Grpc") "gRPC service path" else "Path (optional)") },
+                label = {
+                    Text(
+                        when (transport) {
+                            "Grpc" -> "gRPC service path"
+                            "Ws" -> "WS Path (optional)"
+                            else -> "Path (optional)"
+                        },
+                    )
+                },
                 singleLine = true,
                 textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
                 modifier = Modifier.fillMaxWidth(),

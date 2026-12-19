@@ -1606,7 +1606,7 @@ fn editor_transport_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
         Protocol::Shadowsocks | Protocol::Ssh | Protocol::Socks5 | Protocol::Http => {
             &[Transport::Tcp]
         }
-        Protocol::Trojan => &[Transport::Tcp, Transport::Xhttp],
+        Protocol::Trojan => &[Transport::Tcp, Transport::Ws, Transport::Xhttp],
         _ => &Transport::ALL,
     };
     let transport_before = editor.profile.transport;
@@ -1645,6 +1645,10 @@ fn editor_transport_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
             editor_hint(ui, note);
         },
     );
+    if transport_before == Transport::Ws && editor.profile.transport != Transport::Ws {
+        editor.profile.host.clear();
+        editor.profile.path.clear();
+    }
     ui.add_space(8.0);
 
     let transport = editor.profile.transport;
@@ -1656,11 +1660,21 @@ fn editor_transport_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
             ui,
             gap,
             |ui| {
-                field_label(ui, "HOST HEADER");
+                let label = if transport == Transport::Ws {
+                    "WS HOST"
+                } else {
+                    "HOST HEADER"
+                };
+                field_label(ui, label);
                 text_input(ui, &mut editor.profile.host, "cdn.example.com");
             },
             |ui| {
-                field_label(ui, "PATH");
+                let label = if transport == Transport::Ws {
+                    "WS PATH"
+                } else {
+                    "PATH"
+                };
+                field_label(ui, label);
                 text_input(ui, &mut editor.profile.path, "/ws");
             },
         );
@@ -1946,16 +1960,19 @@ fn validate_editor(editor: &mut ProfileEditor) -> Result<Profile, String> {
         return Err(String::from("Port must be between 1 and 65535"));
     }
     // Shadowsocks is tcp-only. Trojan supports tcp through its adapter and
-    // xhttp through the chain-backed route; imports and hand-edited JSON must
-    // pass the same check as the editor selector.
+    // ws/xhttp through the shared chain-backed route; imports and hand-edited
+    // JSON must pass the same check as the editor selector.
     if profile.protocol == Protocol::Shadowsocks && profile.transport != Transport::Tcp {
         return Err(String::from("Shadowsocks only supports the tcp transport"));
     }
     if profile.protocol == Protocol::Trojan
-        && !matches!(profile.transport, Transport::Tcp | Transport::Xhttp)
+        && !matches!(
+            profile.transport,
+            Transport::Tcp | Transport::Ws | Transport::Xhttp
+        )
     {
         return Err(format!(
-            "Trojan only supports the tcp or xhttp transport; {} is not supported",
+            "Trojan only supports the tcp, ws, or xhttp transport; {} is not supported",
             profile.transport.label()
         ));
     }
@@ -2005,8 +2022,8 @@ fn validate_editor(editor: &mut ProfileEditor) -> Result<Profile, String> {
         }
     }
     if profile.protocol == Protocol::Trojan && profile.transport == Transport::Tcp {
-        // The Trojan adapter always performs a TLS handshake. XHTTP keeps the
-        // selected security so plain HTTP/1.1 and REALITY remain available.
+        // The Trojan adapter always performs a TLS handshake. WS and XHTTP keep
+        // the selected security so plain and TLS transports remain available.
         profile.security = Security::Tls;
     }
     if matches!(profile.protocol, Protocol::Vless | Protocol::Vmess) {
@@ -3059,6 +3076,28 @@ mod tests {
         let mut editor = ProfileEditor::existing(trojan);
         let saved = validate_editor(&mut editor).expect("trojan saves");
         assert_eq!(saved.security, Security::Tls, "trojan is always TLS");
+
+        let mut trojan_ws = Profile::new(25, Protocol::Trojan, "T", "t.example.com", 443);
+        trojan_ws.credential = String::from("secret");
+        trojan_ws.transport = Transport::Ws;
+        trojan_ws.security = Security::None;
+        trojan_ws.host = String::from("cdn.example.com");
+        trojan_ws.path = String::from("/ws?ed=2048");
+        let mut editor = ProfileEditor::existing(trojan_ws);
+        let saved = validate_editor(&mut editor).expect("trojan over ws saves");
+        assert_eq!(saved.security, Security::None, "WS keeps plaintext option");
+        assert_eq!(saved.host, "cdn.example.com");
+        assert_eq!(saved.path, "/ws?ed=2048");
+
+        let mut trojan_ws_tls = Profile::new(26, Protocol::Trojan, "T", "t.example.com", 443);
+        trojan_ws_tls.credential = String::from("secret");
+        trojan_ws_tls.transport = Transport::Ws;
+        trojan_ws_tls.security = Security::Tls;
+        trojan_ws_tls.sni = String::from("cdn.example.com");
+        let mut editor = ProfileEditor::existing(trojan_ws_tls);
+        let saved = validate_editor(&mut editor).expect("trojan ws tls saves");
+        assert_eq!(saved.security, Security::Tls);
+        assert!(saved.allow_insecure);
 
         let mut ss = Profile::new(23, Protocol::Shadowsocks, "S", "s.example.com", 8388);
         ss.username = String::from("AES-256-GCM");

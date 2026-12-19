@@ -585,7 +585,9 @@ fn truthy_flag(raw: &str) -> bool {
 ///
 /// Only transports that send an HTTP request path are normalized; `grpc` uses
 /// its `serviceName`. XHTTP always needs at least `/` because the server
-/// matches requests against that path prefix.
+/// matches requests against that path prefix. Decode only the path portion:
+/// query values (including `?ed=2048` and opaque tokens) stay byte-for-byte so
+/// the WebSocket request target matches the share link.
 fn normalize_http_path(profile: &mut Profile) {
     if !matches!(
         profile.transport,
@@ -593,12 +595,17 @@ fn normalize_http_path(profile: &mut Profile) {
     ) {
         return;
     }
-    // The URL query layer already decodes one layer. Decode up to two more so
-    // `path=%252f` (query `%2f`) and a literal double-encoded path both
-    // collapse to `/` without touching an ordinary path.
-    let path = decode_percent_layers(&profile.path, 2);
-    let path = path.trim();
-    profile.path = if path.is_empty() {
+    // The URL query layer already decoded the share-link value once. Decode
+    // up to two legacy layers on the path component only; never decode the
+    // query string or strip its `ed` early-data hint.
+    let raw = profile.path.trim();
+    let (raw_path, query) = match raw.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (raw, None),
+    };
+    let decoded = decode_percent_layers(raw_path, 2);
+    let path = decoded.trim();
+    let mut normalized = if path.is_empty() {
         if profile.transport == Transport::Xhttp {
             String::from("/")
         } else {
@@ -609,6 +616,16 @@ fn normalize_http_path(profile: &mut Profile) {
     } else {
         format!("/{path}")
     };
+    while normalized.starts_with("//") {
+        normalized.remove(0);
+    }
+    if let Some(query) = query
+        && !query.is_empty()
+    {
+        normalized.push('?');
+        normalized.push_str(query);
+    }
+    profile.path = normalized;
 }
 
 /// Decode up to `passes` percent-encoding layers, stopping when a pass makes no
@@ -1772,6 +1789,42 @@ mod tests {
         assert_eq!(reparsed.alpn, profile.alpn);
         assert_eq!(reparsed.allow_insecure, profile.allow_insecure);
         assert_eq!(reparsed.name, profile.name);
+    }
+
+    #[test]
+    fn trojan_websocket_links_round_trip_tls_plaintext_and_early_data_path() {
+        let uri = "trojan://secret@trojan.example.com:443?security=tls&type=ws&sni=cdn.example.com&host=ws.example.com&path=%2Fws%3Fed%3D2048%26token%3Dabc%252Fdef&alpn=h2%2Chttp%2F1.1#Trojan%20WS";
+        let profile = parse_uri(uri).expect("Trojan WS TLS link parses");
+        assert_eq!(profile.protocol, Protocol::Trojan);
+        assert_eq!(profile.transport, Transport::Ws);
+        assert_eq!(profile.security, Security::Tls);
+        assert_eq!(profile.sni, "cdn.example.com");
+        assert_eq!(profile.host, "ws.example.com");
+        assert_eq!(profile.path, "/ws?ed=2048&token=abc%2Fdef");
+        assert!(profile.allow_insecure);
+
+        let exported = export_uri(&profile).expect("Trojan WS exports");
+        assert!(exported.contains("type=ws"), "{exported}");
+        let reparsed = parse_uri(&exported).expect("exported Trojan WS parses again");
+        assert_eq!(reparsed.transport, Transport::Ws);
+        assert_eq!(reparsed.security, Security::Tls);
+        assert_eq!(reparsed.host, profile.host);
+        assert_eq!(reparsed.path, profile.path);
+        assert_eq!(reparsed.allow_insecure, profile.allow_insecure);
+
+        let plain = parse_uri(
+            "trojan://secret@trojan.example.com:80?security=none&type=ws&path=%2Fplain%3Fed%3D256&insecure=0#Plain",
+        )
+        .expect("plain Trojan WS link parses");
+        assert_eq!(plain.transport, Transport::Ws);
+        assert_eq!(plain.security, Security::None);
+        assert_eq!(plain.path, "/plain?ed=256");
+        assert!(!plain.allow_insecure);
+        let exported_plain = export_uri(&plain).expect("plain Trojan WS exports");
+        let reparsed_plain = parse_uri(&exported_plain).expect("plain export reparses");
+        assert_eq!(reparsed_plain.security, Security::None);
+        assert_eq!(reparsed_plain.path, "/plain?ed=256");
+        assert!(!reparsed_plain.allow_insecure);
     }
 
     #[test]

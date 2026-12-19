@@ -76,6 +76,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         private const val EXTRA_ROUTING_JSON = "routing_json"
         private const val EXTRA_IPV6_BLOCK = "ipv6_block"
         private const val EXTRA_BLOCK_QUIC = "block_quic"
+        private const val EXTRA_START_REASON = "start_reason"
+        private const val EXTRA_CONNECTION_MODE = "connection_mode"
 
         private const val CHANNEL_ID = "netrust-vpn"
         private const val NOTIFICATION_ID = 27
@@ -160,7 +162,11 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             private set
 
         /** Intent that starts the service from the current persisted settings. */
-        fun startIntent(context: Context): Intent {
+        fun startIntent(
+            context: Context,
+            reason: String = "UserStart",
+            mode: BootMode = BootPreferences.lastMode(context),
+        ): Intent {
             val routing = RoutingStore.load(context)
             val selected = ProfileStore.selected(context)
             return Intent(context, NetRustVpnService::class.java)
@@ -170,6 +176,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 .putExtra(EXTRA_ROUTING_JSON, routing.policy.toJson())
                 .putExtra(EXTRA_IPV6_BLOCK, routing.blockIpv6)
                 .putExtra(EXTRA_BLOCK_QUIC, routing.blockQuic)
+                .putExtra(EXTRA_START_REASON, reason)
+                .putExtra(EXTRA_CONNECTION_MODE, mode.name)
         }
 
         fun stopIntent(context: Context): Intent =
@@ -781,6 +789,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
      * scope; the epoch check prevents a slow start from reviving after STOP.
      */
     private suspend fun handleStartCommand(extras: Intent?, commandToken: Long) {
+        val requestedReason = extras?.getStringExtra(EXTRA_START_REASON)
+            ?.takeIf { it.isNotBlank() } ?: "UserStart"
+        val requestedMode = extras?.getStringExtra(EXTRA_CONNECTION_MODE)
         val routing = RoutingStore.load(this)
         val settings = SettingsStore.load(this)
         val selectedProfile = ProfileStore.selected(this)
@@ -905,9 +916,11 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                         }
                     }
                 }
-                acceptedReason = if (live) "ConfigChanged" else "UserStart"
+                acceptedReason = if (live) "ConfigChanged" else requestedReason
                 acceptedDetail = if (live) {
                     "changed=" + changed.joinToString(",").ifBlank { "config_hash" }
+                } else if (requestedReason == "AutoConnectOnBoot") {
+                    "boot_auto_connect"
                 } else {
                     "session_start"
                 }
@@ -936,6 +949,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 lastSettingsHash = hashes.settings
                 currentSessionId = candidateSessionId
                 activeNetworkHandle = networkHandle
+                BootPreferences.setLastMode(this, BootMode.fromStored(requestedMode))
                 NetRustState.stats(0uL, 0uL, "connecting")
                 // Publish the foreground notification while the epoch check and
                 // lifecycle state are still serialized. A concurrent STOP then

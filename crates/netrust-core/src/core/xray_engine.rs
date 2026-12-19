@@ -3512,6 +3512,11 @@ fn map_cloudflare_error(message: &str) -> String {
     {
         return String::from("TLS hostname mismatch — enable Insecure or check SNI");
     }
+    if lower.contains("502 bad gateway") || lower.contains("http error: 502") {
+        return String::from(
+            "Server/proxy returned 502 Bad Gateway — check WS Host/Path or server status",
+        );
+    }
     match cloudflare_status_in(message) {
         Some(code) => cloudflare_diagnostic(code).unwrap_or_else(|| message.to_owned()),
         None => message.to_owned(),
@@ -3534,18 +3539,18 @@ fn probe_failure_message(label: &str, message: String) -> String {
     }
 }
 
-/// Trojan owns its TLS handshake inside the adapter, so only `tcp` is valid
-/// there. XHTTP uses a transport chain and a hand-built Trojan header.
+/// Trojan owns its TLS handshake inside the adapter for plain `tcp`. XHTTP and
+/// WebSocket use the shared transport chain plus a hand-built Trojan header.
 fn build_trojan_connector(
     profile: &Profile,
     bind_ip: Option<Ipv4Addr>,
 ) -> Result<Arc<dyn OutboundConnector>, String> {
-    if profile.transport == Transport::Xhttp {
+    if matches!(profile.transport, Transport::Xhttp | Transport::Ws) {
         return build_trojan_xhttp_connector(profile, bind_ip);
     }
     if profile.transport != Transport::Tcp {
         return Err(format!(
-            "Trojan only supports the tcp or xhttp transport; {} is not supported",
+            "Trojan only supports the tcp, ws, or xhttp transport; {} is not supported",
             profile.transport.label()
         ));
     }
@@ -3586,8 +3591,9 @@ fn build_trojan_connector(
     }))
 }
 
-/// Trojan over XHTTP. The adapter has no pluggable transport chain, so this
-/// route dials the server, applies TLS/REALITY plus XHTTP, then writes the
+/// Trojan over XHTTP or WebSocket. The adapter has no pluggable transport chain,
+/// so this route dials the server, applies TLS/REALITY plus the shared HTTP
+/// transport layer, then writes the
 /// standard Trojan request header (SHA-224 password hex, CRLF, SOCKS5 target).
 fn build_trojan_xhttp_connector(
     profile: &Profile,
@@ -4026,6 +4032,12 @@ fn build_transport_chain(profile: &Profile) -> Result<TransportChain, String> {
             config.skip_cert_verify = true;
         }
         config.alpn = parse_alpn(&profile.alpn)?;
+        // WebSocket uses an HTTP/1.1 Upgrade request. Offering h2 here lets a
+        // CDN select HTTP/2 at the ALPN layer, after which the HTTP/1.1
+        // upgrade is rejected with 502. The WS layer is HTTP/1.1-only.
+        if profile.transport == Transport::Ws {
+            config.alpn = vec![String::from("http/1.1")];
+        }
         // Xray's XHTTP client offers h2 first and falls back to HTTP/1.1;
         // without an explicit ALPN list the TLS layer advertises nothing and
         // the h2 handshake would fail even though both peers support it.
@@ -4083,10 +4095,10 @@ fn build_transport_chain(profile: &Profile) -> Result<TransportChain, String> {
     }
 
     if profile.transport == Transport::Ws {
-        // Early-data query parameters are stripped from the request path and
-        // early data stays disabled: CDN fronts that reject a
+        // Early data stays disabled: CDN fronts that reject a
         // `Sec-WebSocket-Protocol` early-data header accept the upgrade and
-        // then drop the VLESS stream after `101 Switching Protocols`.
+        // then drop the stream after `101 Switching Protocols`. The request
+        // path and its query (including Xray's `?ed=` hint) are preserved.
         let layer = WsLayer::new(WsConfig {
             path: normalize_ws_path(&profile.path),
             host_header: Some(ws_host_header(profile)),
@@ -4098,6 +4110,13 @@ fn build_transport_chain(profile: &Profile) -> Result<TransportChain, String> {
             )],
             // Never prepend early data to the upgrade request.
             max_early_data: 0,
+            diagnostic_alpn: Some(
+                if matches!(profile.security, Security::Tls | Security::Reality) {
+                    String::from("http/1.1")
+                } else {
+                    String::from("none")
+                },
+            ),
             ..WsConfig::default()
         })
         .map_err(|error| format!("WS layer: {error}"))?;
@@ -5359,33 +5378,22 @@ fn parse_alpn(raw: &str) -> Result<Vec<String>, String> {
         .collect()
 }
 
-/// Normalize the HTTP request path for WebSocket-style transports.
+/// Normalize the HTTP request path for WebSocket transports.
 ///
-/// Importers are inconsistent: a plain share link carries `path=%2Fasta`,
-/// which the URI query parser already decodes once, while a double-encoded
-/// link (`%252Fasta`) used to leave the literal `%2F` in the stored profile
-/// and made the WebSocket Upgrade request a 404. Decoding again here heals
-/// profiles saved before that fix; well-formed paths pass through unchanged.
-/// A residual `%2f` after the first pass (`%252fvless` -> `%2fvless`) is
-/// decoded a second time so the request is `/vless`, not `/%2fvless`; the
-/// query string is never decoded a second time.
-/// Xray `?ed=<n>` early-data hints are removed because NetRust never sends
-/// early data: several CDN edges accept the upgrade and then reset the stream
-/// when a `Sec-WebSocket-Protocol` payload is attached. Other query pairs are
-/// preserved.
+/// Decode the path component once (the URI query parser has already decoded
+/// the share-link value once) while preserving the query string byte-for-byte,
+/// including Xray's `?ed=<n>` early-data hint. Early data itself stays disabled,
+/// but stripping `ed` changes CDN cache keys and can trigger 502 responses.
+/// Ensure a leading slash and no surrounding whitespace or repeated leading
+/// slashes; never decode the query as part of path normalization.
 fn normalize_ws_path(raw: &str) -> String {
-    let decoded = percent_decode_str(raw).decode_utf8_lossy().into_owned();
-    let trimmed = decoded.trim();
+    let trimmed = raw.trim();
     let (path, query) = match trimmed.split_once('?') {
         Some((path, query)) => (path, Some(query)),
         None => (trimmed, None),
     };
-    let path = if starts_with_encoded_slash(path) {
-        percent_decode_str(path).decode_utf8_lossy().into_owned()
-    } else {
-        path.to_owned()
-    };
-    let path = path.trim();
+    let decoded = percent_decode_str(path).decode_utf8_lossy().into_owned();
+    let path = decoded.trim();
     let mut normalized = if path.is_empty() {
         String::from("/")
     } else if path.starts_with('/') {
@@ -5393,34 +5401,16 @@ fn normalize_ws_path(raw: &str) -> String {
     } else {
         format!("/{path}")
     };
+    while normalized.starts_with("//") {
+        normalized.remove(0);
+    }
     if let Some(query) = query {
-        // Drop Xray early-data hints (`?ed=2048`). The upgrade request must
-        // not advertise early data: several CDN edges answer 101 and then
-        // reset the stream when the first WebSocket frame is prepended to the
-        // upgrade. Other query pairs are passed through unchanged.
-        let kept: Vec<&str> = query
-            .split('&')
-            .filter(|pair| !pair.is_empty())
-            .filter(|pair| {
-                let key = pair.split_once('=').map_or(*pair, |(key, _)| key);
-                !key.eq_ignore_ascii_case("ed")
-            })
-            .collect();
-        if !kept.is_empty() {
+        if !query.is_empty() {
             normalized.push('?');
-            normalized.push_str(&kept.join("&"));
+            normalized.push_str(query);
         }
     }
     normalized
-}
-
-/// True when a path still starts with a literal percent-encoded slash after
-/// the first decode layer.
-fn starts_with_encoded_slash(value: &str) -> bool {
-    value
-        .as_bytes()
-        .get(..3)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"%2f"))
 }
 
 /// Resolve a VLESS/VMess id to the 16-byte value used on the wire.
@@ -5756,19 +5746,30 @@ mod tests {
     fn websocket_paths_are_normalized() {
         assert_eq!(normalize_ws_path(""), "/");
         assert_eq!(normalize_ws_path("ws"), "/ws");
-        assert_eq!(normalize_ws_path("/ws?ed=2048"), "/ws");
-        assert_eq!(normalize_ws_path("/ws?ED=2048"), "/ws");
-        assert_eq!(normalize_ws_path("/ws?ed=2048&token=abc"), "/ws?token=abc");
-        assert_eq!(normalize_ws_path("/ws?token=abc&ed=1"), "/ws?token=abc");
-        // A stored double-encoded path keeps one literal layer after the first
-        // decode; the second pass must not touch the query string.
-        assert_eq!(normalize_ws_path("%252fvless"), "/vless");
-        assert_eq!(normalize_ws_path("%252Fvless"), "/vless");
-        assert_eq!(normalize_ws_path("%252Fws%3Fed%3D2048"), "/ws");
+        assert_eq!(normalize_ws_path("/ws?ed=2048"), "/ws?ed=2048");
+        assert_eq!(normalize_ws_path("/ws?ED=2048"), "/ws?ED=2048");
+        assert_eq!(
+            normalize_ws_path("/ws?ed=2048&token=abc"),
+            "/ws?ed=2048&token=abc"
+        );
+        assert_eq!(
+            normalize_ws_path("/ws?token=abc&ed=1"),
+            "/ws?token=abc&ed=1"
+        );
+        assert_eq!(
+            normalize_ws_path("/ws?token=%252Fdef"),
+            "/ws?token=%252Fdef"
+        );
+        assert_eq!(normalize_ws_path("//ws"), "/ws");
+        // The path is decoded exactly once; query bytes are never decoded.
+        assert_eq!(normalize_ws_path("%2Fvless"), "/vless");
+        assert_eq!(normalize_ws_path("%252fvless"), "/%2fvless");
+        assert_eq!(normalize_ws_path("%252Fvless"), "/%2Fvless");
         assert_eq!(
             normalize_ws_path("%252fvless?token=%252f"),
-            "/vless?token=%2f"
+            "/%2fvless?token=%252f"
         );
+        assert_eq!(normalize_ws_path("%2Fws%3Fed%3D2048"), "/ws?ed=2048");
     }
 
     #[test]
@@ -5888,10 +5889,10 @@ mod tests {
 
     #[test]
     fn websocket_path_percent_escapes_are_decoded() {
-        // A share link can arrive percent-encoded twice (`%252Fasta`); the
-        // stored profile must still request `/asta`, not the literal `%2Fasta`.
+        // The path is decoded once; the share-link query parser handles the
+        // outer layer. Query strings stay byte-for-byte intact.
         assert_eq!(normalize_ws_path("%2Fasta"), "/asta");
-        assert_eq!(normalize_ws_path("%2Fws%3Fed%3D2048"), "/ws");
+        assert_eq!(normalize_ws_path("%2Fws%3Fed%3D2048"), "/ws?ed=2048");
         assert_eq!(normalize_ws_path("/asta"), "/asta");
         assert_eq!(normalize_ws_path("asta"), "/asta");
         assert_eq!(normalize_ws_path(""), "/");
@@ -6285,11 +6286,17 @@ mod tests {
     fn trojan_and_shadowsocks_reject_unsupported_configurations() {
         let mut trojan = Profile::new(13, Protocol::Trojan, "Trojan", "trojan.example.com", 443);
         trojan.credential = String::from("secret");
-        trojan.transport = Transport::Ws;
+        trojan.transport = Transport::Grpc;
         let error = build_connector(&trojan, None)
             .err()
-            .expect("trojan over ws must be rejected");
+            .expect("trojan over grpc must be rejected");
         assert!(error.contains("tcp"), "{error}");
+        assert!(error.contains("ws"), "{error}");
+
+        trojan.transport = Transport::Ws;
+        trojan.security = Security::None;
+        let ws = build_connector(&trojan, None).expect("trojan over ws must be supported");
+        assert!(ws.describe().contains("Trojan"), "{}", ws.describe());
 
         trojan.transport = Transport::Tcp;
         trojan.credential.clear();
@@ -7834,5 +7841,394 @@ mod tests {
             1,
             "dropping the mux pool must close its physical connection within 1 s"
         );
+    }
+
+    use base64::Engine as _;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use std::io::{Read as StdRead, Write as StdWrite};
+    use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
+
+    const WS_TEST_CERT_DER_B64: &str = "MIIC4jCCAcqgAwIBAgIUT6FzwUhAAz7mFa7Mb4ZAe8BA8SEwDQYJKoZIhvcNAQELBQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIxODA3MTI0MFoXDTM2MTIxNjA3MTI0MFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArW2uPaUtZZ0p3Zmo6rNGRG9Lou55N0SgROjmD+pPwMRFggPMgAv4UnYa+KwHZJm79WRWCI/pXliGvFJychsOHdEuMOef+Mevvf2LJUs1irAUUzM2LgGh7EHWeXGPNR4OeYIugUHD2y1EMjU/FVzjZb76+RdH28j5dD3Dqhs/TvOT46yJn38i7ioIqPCF+FNjibdXkZPG31ObqZbN81R808aDQBmunmmhc0q7A/T08b0+JNK7Vfq8Z/vyQFXMTpFdM0MBXQRTBcA3TVCd17clt7cO9LbrpRVklUrt1ErQwPTG9h6jxT9RNBb+Lz74HKmTav//sA5kTWnatKB3d6N5mQIDAQABoywwKjAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwDAYDVR0TAQH/BAIwADANBgkqhkiG9w0BAQsFAAOCAQEALwwTJe3GTjau+Hkf9BfhyZfZrwUHhkruRDm1iLl5Fk/Kq2l6svXNtQ7zdl/C0u4e8pHt8k49iSUoNV6fDZf6rciMKSQZxsq60UG/5TI+sBubPub0H68xoa4+aEvJclKYtjiz72/wPCVNXrEbtrcqsIwm7F6SAETpj/4DnYA8t27r/36zeXzN1o5gayX75roHkP5BP8ZbPSvZhZ/MAuIE1nSqZGe5wT9vkEUAAoFF4mtioZ1NYeWbtbKqDFyO6KxxWDXm8A12YKx2flFxrFqN7fuiR+jXlqRqakBRByn5aECTgsRp9b10lZbjpC03z2wANdIPWskkbEKpZee3mKUI4g==";
+    const WS_TEST_KEY_PKCS8_B64: &str = "MIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKYwggSiAgEAAoIBAQCtba49pS1lnSndmajqs0ZEb0ui7nk3RKBE6OYP6k/AxEWCA8yAC/hSdhr4rAdkmbv1ZFYIj+leWIa8UnJyGw4d0S4w55/4x6+9/YslSzWKsBRTMzYuAaHsQdZ5cY81Hg55gi6BQcPbLUQyNT8VXONlvvr5F0fbyPl0PcOqGz9O85PjrImffyLuKgio8IX4U2OJt1eRk8bfU5upls3zVHzTxoNAGa6eaaFzSrsD9PTxvT4k0rtV+rxn+/JAVcxOkV0zQwFdBFMFwDdNUJ3XtyW3tw70tuulFWSVSu3UStDA9Mb2HqPFP1E0Fv4vPvgcqZNq//+wDmRNadq0oHd3o3mZAgMBAAECggEAAnBn/88zG3T0Rfz0y0Hkn46v/JgYGEBEykSlxAHJPRvC4qnDw6XCHcPHjD7cIZddar2OYwiwxn5I0nzM21YOKDpyc5GLC7b1kxQYqRhnkH5P4jMr+bCVcB2QGFgR5JRPgw3jB6JEMJtl1Fhwx+UXwCJeryfmCh087+b0pGTwH8pnLWLOopYUSNri1jJw8By8Ih359mT9tGuWRMxpqmSb6dD/JDESuO29crQAt0QM1VnnV022u9qZ+f5hiYbnWByKDCMQxpPVnT15b4YbISa2rGXr+RqxYNILo+ofkaQ7z5k20Cxy5Qi6W1kL8HOgSQyGF4tW+MJI8mLdT8myYIaVUQKBgQDbPAdIVMAI3RrsdY4pKtUiypp8ourTptC0yBgQbSlTZUsz9bZX8x9UXeNC5+54BoHZexhzAKvb16V4bS+NSgi8dhQa9uipA+FGwc99aVgo9jTEh+Z841I6ThEBcRaA/4zkeVsU9p/8JxlzbccmkPey03oAdKIAhelXMVVum6cZMQKBgQDKgyZF/EI4yYzUQ8leU7kusxHctzF7BDbW/RSPIAtMTy3pXRlyjxAxrAxbRtQPrT2VvkEGXI1WABymZ8JrxtlKt2N8ze5WoNr3uHPtCOMggfixNOgXlmW/4NO9rQkFB+Nj3ePuT1Wzw5Cwue14aQqQ8O4W0CR6RoHQEgFl3YNM6QKBgGm3DoPwahFcHQl8vipXvyLhs5D6NmYNAILMId555P2T0KmjiGPslmTmSRoQIMu7x42JcAa0giqmV+I0NEPbOU83WQaPnS0y88Rc3KLK03odDuDd72S1cQcwcb7SO1nE4LmjUypOqmK6r+kbPHb6XJbcpu3lT+EUsaob3ehSIkdhAoGAFW+GaJgIBmzHHFzEftiL3HaV6G/3q9bJWz5Uo8W3jG9BI9d37xlXlHpqoGrB3Zrvzt7hkSPQzg6a+b435SKaM39v53EAzmieZORAWRG8wN8hDNjVzFFeGc5Ze1VKhB7Ooe6Fxt7c6ndD5ID5suojdS4bdYy4n7zA1t5hCYBF+qkCgYBiHglvH/cuEMAsJKHRc8PiS5qNAyxx+LX4e5jCTrZDOriOpt+jQL+j6qHmhUwjT1te1mbWjqBhtyZrDoEBHKiCnHD2lEGaW6EN41uDC96N7EpSxeykCFk8kVAllBtEd8GJBOSlpqAN7rlfBFyJRetSUkrNMImr34S5/vxdkjej/Q==";
+
+    #[derive(Debug)]
+    struct WsMockCapture {
+        request_line: String,
+        headers: Vec<(String, String)>,
+        alpn: String,
+    }
+
+    impl WsMockCapture {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        }
+
+        fn header_count(&self, name: &str) -> usize {
+            self.headers
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name))
+                .count()
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum WsMockReply {
+        Upgrade,
+        BadGateway,
+    }
+
+    fn ws_test_server_config() -> rustls::ServerConfig {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert = base64::engine::general_purpose::STANDARD
+            .decode(WS_TEST_CERT_DER_B64)
+            .expect("test cert DER");
+        let key = base64::engine::general_purpose::STANDARD
+            .decode(WS_TEST_KEY_PKCS8_B64)
+            .expect("test key DER");
+        let mut config = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(cert)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key)),
+            )
+            .expect("test server config");
+        // Server preference is h2 first: a buggy client advertising h2 will
+        // negotiate HTTP/2 and be caught by the captured ALPN assertion.
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        config
+    }
+
+    fn ws_mock_request(
+        tls: &mut rustls::StreamOwned<rustls::ServerConnection, StdTcpStream>,
+    ) -> Option<(String, Vec<(String, String)>)> {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 2048];
+        while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = tls.read(&mut buf).ok()?;
+            if read == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&buf[..read]);
+            if raw.len() > 32 * 1024 {
+                return None;
+            }
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let mut lines = text.split("\r\n");
+        let request_line = lines.next()?.to_owned();
+        let headers = lines
+            .take_while(|line| !line.is_empty())
+            .filter_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                Some((name.trim().to_ascii_lowercase(), value.trim().to_owned()))
+            })
+            .collect();
+        Some((request_line, headers))
+    }
+
+    fn spawn_ws_tls_mock(
+        reply: WsMockReply,
+    ) -> (u16, tokio::sync::oneshot::Receiver<WsMockCapture>) {
+        let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind mock TLS listener");
+        let port = listener.local_addr().expect("mock addr").port();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let Ok((tcp, _)) = listener.accept() else {
+                return;
+            };
+            let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(8)));
+            let _ = tcp.set_write_timeout(Some(std::time::Duration::from_secs(8)));
+            let Ok(connection) = rustls::ServerConnection::new(Arc::new(ws_test_server_config()))
+            else {
+                return;
+            };
+            let mut tls = rustls::StreamOwned::new(connection, tcp);
+            let Some((request_line, headers)) = ws_mock_request(&mut tls) else {
+                return;
+            };
+            let alpn = tls
+                .conn
+                .alpn_protocol()
+                .map(|value| String::from_utf8_lossy(value).into_owned())
+                .unwrap_or_default();
+            let capture = WsMockCapture {
+                request_line,
+                headers: headers.clone(),
+                alpn,
+            };
+            let _ = sender.send(capture);
+
+            if matches!(reply, WsMockReply::BadGateway) {
+                let response = "HTTP/1.1 502 Bad Gateway\r\nServer: cloudflare\r\nCF-RAY: 8abc1234-LOCAL\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = tls.write_all(response.as_bytes());
+                let _ = tls.flush();
+                return;
+            }
+
+            let Some(key) = headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))
+                .map(|(_, value)| value.as_str())
+            else {
+                return;
+            };
+            use sha1::Digest as _;
+            let mut hasher = sha1::Sha1::new();
+            hasher.update(key.as_bytes());
+            hasher.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let accept = base64::engine::general_purpose::STANDARD.encode(hasher.finalize());
+            let response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            if tls.write_all(response.as_bytes()).is_err() || tls.flush().is_err() {
+                return;
+            }
+            for _ in 0..24 {
+                let mut head = [0u8; 2];
+                if tls.read_exact(&mut head).is_err() {
+                    break;
+                }
+                let opcode = head[0] & 0x0f;
+                let masked = head[1] & 0x80 != 0;
+                let mut length = usize::from(head[1] & 0x7f);
+                if length == 126 {
+                    let mut extended = [0u8; 2];
+                    if tls.read_exact(&mut extended).is_err() {
+                        break;
+                    }
+                    length = usize::from(u16::from_be_bytes(extended));
+                } else if length == 127 {
+                    let mut extended = [0u8; 8];
+                    if tls.read_exact(&mut extended).is_err() {
+                        break;
+                    }
+                    let Ok(parsed) = usize::try_from(u64::from_be_bytes(extended)) else {
+                        break;
+                    };
+                    length = parsed;
+                }
+                if length > 1024 * 1024 {
+                    break;
+                }
+                let mut mask = [0u8; 4];
+                if masked && tls.read_exact(&mut mask).is_err() {
+                    break;
+                }
+                let mut payload = vec![0u8; length];
+                if length > 0 && tls.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                if masked {
+                    for (index, byte) in payload.iter_mut().enumerate() {
+                        *byte ^= mask[index % 4];
+                    }
+                }
+                if opcode == 0x8 {
+                    break;
+                }
+                if opcode == 0x2 {
+                    let reply = b"HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n";
+                    let mut frame = Vec::with_capacity(reply.len() + 2);
+                    frame.push(0x82);
+                    frame.push(reply.len() as u8);
+                    frame.extend_from_slice(reply);
+                    if tls.write_all(&frame).is_err() || tls.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        (port, receiver)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trojan_ws_tls_live_and_probe_share_http11_transport_with_insecure_tls() {
+        let (port, capture) = spawn_ws_tls_mock(WsMockReply::Upgrade);
+        let mut profile = Profile::new(901, Protocol::Trojan, "Trojan WS", "127.0.0.1", port);
+        profile.credential = String::from("secret-password");
+        profile.transport = Transport::Ws;
+        profile.security = Security::Tls;
+        profile.sni = String::from("wrong.example.test");
+        profile.host = String::from("ws.example.test");
+        profile.path = String::from("/trojan?ed=2048");
+        profile.allow_insecure = true;
+
+        let connector = build_connector(&profile, None).expect("Trojan WS TLS connector");
+        let target = Target::new("example.com", 80).expect("target");
+        let mut stream = match timeout(Duration::from_secs(5), connector.connect(&target)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => panic!("Trojan WS TLS live connect failed: {error}"),
+            Err(_) => panic!("Trojan WS TLS live connect timed out"),
+        };
+        stream
+            .write_all(b"hello trojan")
+            .await
+            .expect("write through Trojan WS");
+        let captured = timeout(Duration::from_secs(2), capture)
+            .await
+            .expect("capture timeout")
+            .expect("capture dropped");
+        assert_eq!(captured.alpn, "http/1.1");
+        assert_eq!(captured.request_line, "GET /trojan?ed=2048 HTTP/1.1");
+        let expected_host = format!("ws.example.test:{port}");
+        assert_eq!(captured.header("host"), Some(expected_host.as_str()));
+        assert_eq!(captured.header_count("host"), 1);
+        assert_eq!(captured.header("sec-websocket-protocol"), None);
+        drop(stream);
+
+        let (probe_port, probe_capture) = spawn_ws_tls_mock(WsMockReply::Upgrade);
+        profile.port = probe_port;
+        let latency = match timeout(
+            Duration::from_secs(8),
+            probe_profile_latency_with_log(&profile, None, None),
+        )
+        .await
+        {
+            Ok(Ok(latency)) => latency,
+            Ok(Err(error)) => panic!("Trojan WS TLS probe failed: {error}"),
+            Err(_) => panic!("Trojan WS TLS probe timed out"),
+        };
+        assert!(latency < 5_000, "unexpected probe latency {latency}");
+        let probe_capture = timeout(Duration::from_secs(2), probe_capture)
+            .await
+            .expect("probe capture timeout")
+            .expect("probe capture dropped");
+        assert_eq!(probe_capture.alpn, "http/1.1");
+        assert_eq!(probe_capture.request_line, "GET /trojan?ed=2048 HTTP/1.1");
+        let expected_probe_host = format!("ws.example.test:{probe_port}");
+        assert_eq!(
+            probe_capture.header("host"),
+            Some(expected_probe_host.as_str())
+        );
+        assert_eq!(probe_capture.header_count("host"), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn vless_ws_tls_forces_http11_preserves_query_and_uses_single_host() {
+        let (port, capture) = spawn_ws_tls_mock(WsMockReply::Upgrade);
+        let mut profile = Profile::new(902, Protocol::Vless, "VLESS WS", "127.0.0.1", port);
+        profile.credential = String::from("b831381d-6324-4d53-ad4f-8cda48b30811");
+        profile.transport = Transport::Ws;
+        profile.security = Security::Tls;
+        profile.sni = String::from("wrong.example.test");
+        profile.host = format!(" ws.example.test:{port} ");
+        profile.path = String::from("/ws?ed=2048&token=super-secret-token");
+        profile.alpn = String::from("h2,http/1.1");
+        profile.allow_insecure = true;
+
+        let mut header_probe = profile.clone();
+        header_probe.port = 443;
+        header_probe.host = String::from(" ws.example.test:443 ");
+        assert_eq!(ws_host_header(&header_probe), "ws.example.test");
+        header_probe.host.clear();
+        assert_eq!(ws_host_header(&header_probe), "wrong.example.test");
+        header_probe.sni.clear();
+        assert_eq!(ws_host_header(&header_probe), "127.0.0.1");
+
+        let chain = build_transport_chain(&profile).expect("VLESS WS TLS chain");
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect mock WS TLS server");
+        let raw: BoxedStream = Box::new(tcp);
+        let mut stream = chain
+            .connect(raw)
+            .await
+            .expect("VLESS WS TLS chain connect");
+        let captured = timeout(Duration::from_secs(2), capture)
+            .await
+            .expect("capture timeout")
+            .expect("capture dropped");
+        assert_eq!(
+            captured.alpn, "http/1.1",
+            "WS over TLS must never negotiate h2 from profile.alpn"
+        );
+        assert_eq!(
+            captured.request_line,
+            "GET /ws?ed=2048&token=super-secret-token HTTP/1.1"
+        );
+        let expected_host = format!("ws.example.test:{port}");
+        assert_eq!(captured.header("host"), Some(expected_host.as_str()));
+        assert_eq!(captured.header_count("host"), 1);
+        assert_eq!(captured.header("connection"), Some("Upgrade"));
+        assert_eq!(captured.header("upgrade"), Some("websocket"));
+        assert_eq!(captured.header("sec-websocket-version"), Some("13"));
+        assert!(captured.header("sec-websocket-key").is_some());
+        assert_eq!(captured.header("sec-websocket-protocol"), None);
+        let _ = stream.write_all(b"ping").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_tls_502_reports_safe_context_and_maps_to_actionable_hint() {
+        let (port, capture) = spawn_ws_tls_mock(WsMockReply::BadGateway);
+        let mut profile = Profile::new(903, Protocol::Vless, "VLESS WS", "127.0.0.1", port);
+        profile.credential = String::from("b831381d-6324-4d53-ad4f-8cda48b30811");
+        profile.transport = Transport::Ws;
+        profile.security = Security::Tls;
+        profile.sni = String::from("wrong.example.test");
+        profile.host = String::from("ws.example.test");
+        profile.path = String::from("/ws?ed=2048&token=super-secret-token");
+        profile.alpn = String::from("h2,http/1.1");
+        profile.allow_insecure = true;
+
+        let chain = build_transport_chain(&profile).expect("VLESS WS TLS chain");
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect 502 mock server");
+        let raw: BoxedStream = Box::new(tcp);
+        let error = match chain.connect(raw).await {
+            Ok(_) => panic!("502 upgrade unexpectedly succeeded"),
+            Err(error) => error.to_string(),
+        };
+        let captured = timeout(Duration::from_secs(2), capture)
+            .await
+            .expect("capture timeout")
+            .expect("capture dropped");
+        assert!(
+            captured
+                .request_line
+                .contains("GET /ws?ed=2048&token=super-secret-token HTTP/1.1"),
+            "request target was not preserved: {}",
+            captured.request_line
+        );
+        assert_eq!(captured.alpn, "http/1.1");
+        assert!(error.contains("HTTP error: 502 Bad Gateway"), "{error}");
+        assert!(
+            error.contains(&format!("host_header=ws.example.test:{port}")),
+            "{error}"
+        );
+        assert!(
+            error.contains("path=/ws?ed=2048&token=<redacted>"),
+            "{error}"
+        );
+        assert!(error.contains("alpn=http/1.1"), "{error}");
+        assert!(error.contains("server=cloudflare"), "{error}");
+        assert!(error.contains("cf-ray=present"), "{error}");
+        assert!(!error.contains("super-secret-token"), "{error}");
+        assert!(
+            !error.contains("b831381d-6324-4d53-ad4f-8cda48b30811"),
+            "{error}"
+        );
+
+        let hint = String::from(
+            "Server/proxy returned 502 Bad Gateway — check WS Host/Path or server status",
+        );
+        assert_eq!(map_cloudflare_error(&error), hint);
+
+        let (probe_port, _) = spawn_ws_tls_mock(WsMockReply::BadGateway);
+        profile.port = probe_port;
+        let probe_error = match timeout(
+            Duration::from_secs(8),
+            probe_profile_latency_with_log(&profile, None, None),
+        )
+        .await
+        {
+            Ok(Err(error)) => error,
+            Ok(Ok(_)) => panic!("502 probe unexpectedly succeeded"),
+            Err(_) => panic!("502 probe timed out"),
+        };
+        assert_eq!(probe_error, hint);
     }
 }

@@ -890,6 +890,19 @@ object ProfileStore {
         return profiles.firstOrNull { it.id == id } ?: profiles.firstOrNull()
     }
 
+    /**
+     * Resolve only an explicitly remembered profile for boot auto-connect.
+     * Unlike [selected], never fall back to an arbitrary first row: after a
+     * profile is deleted, boot must skip instead of connecting somewhere new.
+     */
+    fun bootSelected(context: Context): SavedProfile? {
+        val id = sequenceOf(
+            SelectionStore.selected(context),
+            SelectionStore.lastConnected(context),
+        ).filterNotNull().firstOrNull() ?: return null
+        return all(context).firstOrNull { it.id == id }
+    }
+
     fun selectedJson(context: Context): String? = selected(context)?.json
 }
 
@@ -1310,6 +1323,8 @@ fun friendlyPingError(error: Throwable): String {
     return when {
         "hostname mismatch" in raw || "certificate_verify_failed" in raw ->
             "TLS hostname mismatch — enable Insecure or check SNI"
+        "502 bad gateway" in raw || "server/proxy returned 502" in raw ->
+            "Server/proxy returned 502 Bad Gateway — check WS Host/Path or server status"
         "timed out" in raw || "timeout" in raw ->
             "Probe timed out — check the server or network"
         "connection refused" in raw ->

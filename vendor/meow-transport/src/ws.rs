@@ -105,6 +105,9 @@ pub struct WsConfig {
     /// HTTP header name for the early data value.
     /// Defaults to `"Sec-WebSocket-Protocol"` (upstream convention).
     pub early_data_header_name: Option<String>,
+    /// ALPN protocol configured on the inner TLS layer. Used only to add a
+    /// safe diagnostic to non-101 upgrade failures; never sent on the wire.
+    pub diagnostic_alpn: Option<String>,
 }
 
 impl Default for WsConfig {
@@ -115,7 +118,117 @@ impl Default for WsConfig {
             extra_headers: Vec::new(),
             max_early_data: 0,
             early_data_header_name: None,
+            diagnostic_alpn: None,
         }
+    }
+}
+
+fn safe_diagnostic_text(raw: &str, limit: usize) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .take(limit)
+        .collect();
+    if cleaned.is_empty() {
+        String::from("none")
+    } else {
+        cleaned
+    }
+}
+
+/// Keep only the request path plus safe query shape. Non-`ed` values are
+/// always redacted so tokens embedded in paths cannot leak into logs.
+fn sanitized_diagnostic_path(path: &str) -> String {
+    let trimmed = path.trim();
+    let (base, query) = match trimmed.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (trimmed, None),
+    };
+    let mut out = if base.is_empty() {
+        String::from("/")
+    } else if base.starts_with('/') {
+        base.to_owned()
+    } else {
+        format!("/{base}")
+    };
+    if let Some(query) = query {
+        let mut kept = Vec::new();
+        for pair in query.split('&').filter(|pair| !pair.is_empty()).take(16) {
+            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if key.is_empty() {
+                continue;
+            }
+            if key.eq_ignore_ascii_case("ed")
+                && !value.is_empty()
+                && value.len() <= 16
+                && value
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+            {
+                kept.push(format!("{key}={value}"));
+            } else {
+                kept.push(format!("{key}=<redacted>"));
+            }
+        }
+        if !kept.is_empty() {
+            out.push('?');
+            out.push_str(&kept.join("&"));
+        }
+    }
+    safe_diagnostic_text(&out, 240)
+}
+
+/// Format a failed WebSocket upgrade with allow-listed diagnostic context.
+fn upgrade_error_message(
+    error: &tokio_tungstenite::tungstenite::Error,
+    host: &str,
+    path: &str,
+    diagnostic_alpn: Option<&str>,
+) -> String {
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(response) => {
+            let code = response.status().as_u16();
+            let reason = response.status().canonical_reason().unwrap_or("");
+            let server = response
+                .headers()
+                .get("server")
+                .and_then(|value| value.to_str().ok())
+                .map(|value| safe_diagnostic_text(value, 80))
+                .unwrap_or_else(|| String::from("none"));
+            let cf_ray = if response.headers().contains_key("cf-ray") {
+                "present"
+            } else {
+                "absent"
+            };
+            format!(
+                "websocket handshake: HTTP error: {code} {reason} \
+                 [host_header={} path={} alpn={} server={} cf-ray={}]",
+                safe_diagnostic_text(host, 120),
+                sanitized_diagnostic_path(path),
+                safe_diagnostic_text(diagnostic_alpn.unwrap_or("unknown"), 40),
+                server,
+                cf_ray,
+            )
+        }
+        other => format!("websocket handshake: {other}"),
+    }
+}
+
+fn upgrade_error_to_io(
+    error: tokio_tungstenite::tungstenite::Error,
+    host: &str,
+    path: &str,
+    diagnostic_alpn: Option<&str>,
+) -> io::Error {
+    match error {
+        tokio_tungstenite::tungstenite::Error::Io(io) => io,
+        other => io::Error::other(upgrade_error_message(
+            &other,
+            host,
+            path,
+            diagnostic_alpn,
+        )),
     }
 }
 
@@ -242,7 +355,12 @@ impl Transport for WsLayer {
             })?
             .map_err(|e| match e {
                 tokio_tungstenite::tungstenite::Error::Io(io) => TransportError::Io(io),
-                e => TransportError::WebSocket(e.to_string()),
+                e => TransportError::WebSocket(upgrade_error_message(
+                    &e,
+                    &host,
+                    &self.config.path,
+                    self.config.diagnostic_alpn.as_deref(),
+                )),
             })?;
             Ok(Box::new(WsStream::connected(ws)))
         } else {
@@ -254,6 +372,7 @@ impl Transport for WsLayer {
                 extra,
                 max_early_data,
                 early_header,
+                self.config.diagnostic_alpn.clone(),
             )))
         }
     }
@@ -352,6 +471,7 @@ struct PendingState {
     early_buf: Vec<u8>,
     max_early_data: usize,
     early_header_name: String,
+    diagnostic_alpn: Option<String>,
 }
 
 struct ConnectedState {
@@ -391,6 +511,7 @@ impl WsStream {
         extra_headers: Vec<(String, String)>,
         max_early_data: usize,
         early_header_name: String,
+        diagnostic_alpn: Option<String>,
     ) -> Self {
         Self {
             inner: WsInner::Pending(Box::new(PendingState {
@@ -401,6 +522,7 @@ impl WsStream {
                 early_buf: Vec::new(),
                 max_early_data,
                 early_header_name,
+                diagnostic_alpn,
             })),
         }
     }
@@ -423,6 +545,9 @@ fn begin_upgrade(state: &mut PendingState) -> UpgradeTask {
     )
     .expect("WsConfig produces a valid HTTP upgrade request");
 
+    let host = state.host.clone();
+    let path = state.uri.clone();
+    let diagnostic_alpn = state.diagnostic_alpn.clone();
     let handle = tokio::spawn(async move {
         match tokio::time::timeout(
             UPGRADE_TIMEOUT,
@@ -431,7 +556,14 @@ fn begin_upgrade(state: &mut PendingState) -> UpgradeTask {
         .await
         {
             Ok(Ok((ws, _))) => Ok(ws),
-            Ok(Err(e)) => Err(tung_to_io(e)),
+            Ok(Err(e)) => Err(upgrade_error_to_io(
+                e,
+                &host,
+                path.strip_prefix("ws://")
+                    .and_then(|rest| rest.find('/').map(|index| &rest[index..]))
+                    .unwrap_or("/"),
+                diagnostic_alpn.as_deref(),
+            )),
             Err(_) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("ws upgrade timed out after {UPGRADE_TIMEOUT:?}"),
@@ -674,6 +806,7 @@ mod tests {
             extra_headers: Vec::new(),
             max_early_data: 0,
             early_data_header_name: None,
+            diagnostic_alpn: None,
         }
     }
 
@@ -769,6 +902,7 @@ mod io_preserve_tests {
             extra_headers: Vec::new(),
             max_early_data: 0,
             early_data_header_name: None,
+            diagnostic_alpn: None,
         })
         .expect("config");
         let Err(err) = layer.connect(Box::new(ErrnoStream(105))).await else {

@@ -3,6 +3,9 @@ package com.netrust.app.ui
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.net.VpnService
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -59,6 +62,9 @@ import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.netrust.app.BuildConfig
+import com.netrust.app.BootMode
+import com.netrust.app.BootNotifications
+import com.netrust.app.BootPreferences
 import com.netrust.app.NetRustVpnService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -88,6 +94,7 @@ fun SettingsScreen() {
     var bypass by remember { mutableStateOf<Set<String>>(emptySet()) }
     var logLevel by remember { mutableStateOf("info") }
     var autoReconnect by remember { mutableStateOf(true) }
+    var autoBoot by remember { mutableStateOf(false) }
     var allowLan by remember { mutableStateOf(false) }
     var lanPort by remember { mutableStateOf(SettingsStore.DEFAULT_LAN_PORT.toString()) }
     var lanUsername by remember { mutableStateOf("") }
@@ -105,9 +112,13 @@ fun SettingsScreen() {
     var message by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     val updateState by UpdateManager.state.collectAsState()
+    val vpnConsentLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { }
 
     LaunchedEffect(Unit) {
         val initial = withContext(Dispatchers.IO) { SettingsStore.load(context) }
+        autoBoot = withContext(Dispatchers.IO) { BootPreferences.enabled(context) }
         primaryDns = initial.primaryDns
         secondaryDns = initial.secondaryDns
         mtu = initial.mtu.toString()
@@ -366,6 +377,23 @@ fun SettingsScreen() {
         scope.launch {
             withContext(Dispatchers.IO) { SettingsStore.save(context, snapshot) }
             message = "Saved. Restart the tunnel to apply MTU, DNS, bypass apps, and LAN sharing."
+        }
+    }
+
+    fun updateAutoBoot(checked: Boolean) {
+        autoBoot = checked
+        scope.launch {
+            withContext(Dispatchers.IO) { BootPreferences.setEnabled(context, checked) }
+            if (!checked) return@launch
+            val consent = withContext(Dispatchers.IO) {
+                if (BootPreferences.lastMode(context) != BootMode.TUN) {
+                    null
+                } else {
+                    runCatching { VpnService.prepare(context) }.getOrNull()
+                }
+            } ?: return@launch
+            runCatching { vpnConsentLauncher.launch(consent) }
+                .onFailure { BootNotifications.showVpnConsentNeeded(context) }
         }
     }
 
@@ -722,6 +750,32 @@ fun SettingsScreen() {
                     Switch(
                         checked = autoReconnect,
                         onCheckedChange = { autoReconnect = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                            checkedTrackColor = NetRustBlue,
+                            uncheckedTrackColor = NetRustSurfaceHigh,
+                            uncheckedBorderColor = MaterialTheme.colorScheme.outline,
+                        ),
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Auto-connect on boot", fontSize = 14.sp)
+                        Text(
+                            "Reconnect to the last selected profile automatically after restarting this device",
+                            fontSize = 11.sp,
+                            color = NetRustMuted,
+                        )
+                        Text(
+                            "Some device vendors also need NetRust allowed in Auto-start and set to Unrestricted battery.",
+                            fontSize = 10.sp,
+                            color = NetRustMuted,
+                        )
+                    }
+                    Switch(
+                        checked = autoBoot,
+                        onCheckedChange = { updateAutoBoot(it) },
+                        enabled = loaded,
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
                             checkedTrackColor = NetRustBlue,
