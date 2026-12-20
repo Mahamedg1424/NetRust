@@ -547,9 +547,9 @@ fn validate_profile(profile: &Profile) -> Result<(), NrError> {
         profile.country_code.as_deref(),
         profile.xhttp_mode.as_deref(),
         profile.xhttp_extra.as_deref(),
-        profile.grpc_authority.as_str(),
-        profile.grpc_mode.as_str(),
-        profile.flow.as_str(),
+        profile.grpc_authority.as_deref(),
+        profile.grpc_mode.as_deref(),
+        profile.flow.as_deref(),
     ];
     if fields.iter().any(|field| field.len() > MAX_FIELD_BYTES)
         || optional
