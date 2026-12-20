@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use netrust_core::core::config_fingerprint::TunnelSettingsFingerprint;
 use netrust_core::core::hotspot::HotspotTunRuntime;
 use netrust_core::core::lifecycle::LifecycleReason;
+use netrust_core::core::profile_file;
 use netrust_core::core::socket_protect::SocketProtector;
 use netrust_core::core::tun_mode::{LogSink, TUN_MTU, TunOptions};
 use netrust_core::core::xray_engine::{
@@ -183,6 +184,19 @@ pub struct TunnelConfigHashes {
     pub combined: String,
 }
 
+/// Decoded `.nr` archive handed to the Android preview/import flow.
+///
+/// `profiles_json` contains credentials and must stay in app-private storage;
+/// it is never logged. Display previews can read names, protocols and
+/// endpoints from the array without persisting the raw document.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ProfileFileImport {
+    pub encrypted: bool,
+    pub exported_at: u64,
+    pub app_version: String,
+    pub profiles_json: String,
+}
+
 /// One available release reported to the Android host.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct UpdateCheck {
@@ -295,6 +309,67 @@ pub struct FreeNodeCountryInfo {
 pub trait DownloadProgress: Send + Sync {
     /// Bytes written so far and the expected total, or zero when unknown.
     fn on_progress(&self, downloaded: u64, total: u64);
+}
+
+/// Export normalized profile JSON records as a versioned `.nr` archive.
+///
+/// An empty or absent password produces an unlocked archive. A non-empty
+/// password enables Argon2id + AES-256-GCM encryption. This is a bounded,
+/// pure computation over the supplied JSON and may run on the UI I/O pool.
+#[uniffi::export]
+pub fn export_profile_file(
+    profiles_json: String,
+    password: Option<String>,
+) -> Result<Vec<u8>, FfiError> {
+    let profiles: Vec<Profile> =
+        serde_json::from_str(&profiles_json).map_err(|_| FfiError::InvalidProfile {
+            message: String::from("profile export JSON must be an array of profiles"),
+        })?;
+    profile_file::export_profiles(&profiles, password.as_deref()).map_err(|error| {
+        FfiError::InvalidProfile {
+            message: error.to_string(),
+        }
+    })
+}
+
+/// Decrypt and validate a `.nr` archive without touching the live VPN.
+///
+/// The returned profile array is normalized JSON for a preview and save path;
+/// the app must allocate fresh IDs before persisting imported records.
+#[uniffi::export]
+pub fn import_profile_file(
+    bytes: Vec<u8>,
+    password: Option<String>,
+) -> Result<ProfileFileImport, FfiError> {
+    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        profile_file::import_profiles(&bytes, password.as_deref())
+    }))
+    .map_err(|_| FfiError::InvalidProfile {
+        message: String::from("the profile file parser rejected malformed input"),
+    })?
+    .map_err(|error| FfiError::InvalidProfile {
+        message: error.to_string(),
+    })?;
+    let profiles_json =
+        serde_json::to_string(&parsed.profiles).map_err(|_| FfiError::InvalidProfile {
+            message: String::from("could not prepare imported profiles"),
+        })?;
+    Ok(ProfileFileImport {
+        encrypted: parsed.encrypted,
+        exported_at: parsed.exported_at,
+        app_version: parsed.app_version,
+        profiles_json,
+    })
+}
+
+/// Export a normalized profile as the canonical share URI for QR codes.
+///
+/// The returned string contains credentials; hosts must only render it in a
+/// trusted QR sheet and must never log it.
+#[uniffi::export]
+pub fn export_profile_uri(profile_json: String) -> Result<String, FfiError> {
+    let profile = parse_profile(&profile_json)?;
+    parser::export_uri(&profile).map_err(|message| FfiError::InvalidProfile { message })
 }
 
 /// Compute canonical hashes for the tunnel-affecting subset of one start

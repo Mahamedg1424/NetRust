@@ -124,8 +124,20 @@ fn main() -> eframe::Result<()> {
 
     // Claim the single-instance endpoint before any engine or listener exists.
     // A second launch only asks the running window to come forward.
+    // `.nr` archives and QR PNGs supplied as arguments are forwarded to the
+    // live window instead of spawning a second engine.
+    let open_file = std::env::args_os().skip(1).find_map(|argument| {
+        let path = std::path::PathBuf::from(argument);
+        let supported = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                extension.eq_ignore_ascii_case("nr") || extension.eq_ignore_ascii_case("png")
+            });
+        (supported && path.is_file()).then(|| std::fs::canonicalize(&path).unwrap_or(path))
+    });
     let instance = match crate::storage::config_dir() {
-        Ok(dir) => match crate::core::instance::claim_in(&dir) {
+        Ok(dir) => match crate::core::instance::claim_in_with_file(&dir, open_file.as_deref()) {
             crate::core::instance::Claim::Primary(guard) => Some(guard),
             crate::core::instance::Claim::Secondary => {
                 println!("netrust: already running; asked the existing window to show");
@@ -159,7 +171,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
-            Ok(Box::new(ui::NetrustApp::new(cc, instance)))
+            Ok(Box::new(ui::NetrustApp::new(cc, instance, open_file)))
         }),
     );
     if let Err(error) = &result {

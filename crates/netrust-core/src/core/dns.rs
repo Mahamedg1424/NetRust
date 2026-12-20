@@ -26,13 +26,13 @@ use tokio::time::timeout;
 use crate::core::socket_protect;
 
 const DNS_PORT: u16 = 53;
-const DNS_TIMEOUT: Duration = Duration::from_secs(2);
-const SYSTEM_TIMEOUT: Duration = Duration::from_millis(750);
+const DNS_TIMEOUT: Duration = Duration::from_millis(1_200);
+const SYSTEM_TIMEOUT: Duration = Duration::from_millis(400);
 const DNS_SERVERS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)];
 /// Hard deadline around the parallel explicit-resolver race.
-const DNS_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
+const DNS_TOTAL_TIMEOUT: Duration = Duration::from_millis(2_500);
 const DNS_LOOKUP_CACHE_CAPACITY: usize = 1024;
-const DNS_LOOKUP_CACHE_TTL: Duration = Duration::from_secs(30);
+const DNS_LOOKUP_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_RESOLVED_ADDRESSES: usize = 16;
 
 static NEXT_ID: AtomicU16 = AtomicU16::new(1);

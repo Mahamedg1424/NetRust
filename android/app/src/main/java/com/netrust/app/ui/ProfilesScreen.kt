@@ -1,11 +1,20 @@
 package com.netrust.app.ui
 
+import android.content.Intent
+import android.net.Uri
 import android.util.Base64
 import com.netrust.app.ProfileSecurityDefaults
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -29,7 +38,9 @@ import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -49,11 +60,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -70,6 +85,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import uniffi.netrust_ffi.exportProfileUri
 
 private val PROFILE_SCHEMES = listOf(
     "vless://", "vmess://", "trojan://", "ss://", "socks5://",
@@ -77,7 +93,10 @@ private val PROFILE_SCHEMES = listOf(
 
 /** Profiles tab: batch import, select, ping, edit, and delete. */
 @Composable
-fun ProfilesScreen() {
+fun ProfilesScreen(
+    pendingFile: Uri? = null,
+    onFileConsumed: () -> Unit = {},
+) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
@@ -96,6 +115,19 @@ fun ProfilesScreen() {
     var showNewGroup by remember { mutableStateOf(false) }
     var showRenameGroup by remember { mutableStateOf(false) }
     var showDeleteGroup by remember { mutableStateOf(false) }
+    var showExport by remember { mutableStateOf(false) }
+    var exportPassword by remember { mutableStateOf("") }
+    var exportConfirm by remember { mutableStateOf("") }
+    var exportError by remember { mutableStateOf<String?>(null) }
+    var pendingExportPassword by remember { mutableStateOf<String?>(null) }
+    var showImport by remember { mutableStateOf(false) }
+    var importPreview by remember { mutableStateOf<ProfileFilePreview?>(null) }
+    var importLockedBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var importSource by remember { mutableStateOf("") }
+    var importPassword by remember { mutableStateOf("") }
+    var importError by remember { mutableStateOf<String?>(null) }
+    var importBusy by remember { mutableStateOf(false) }
+    var qrProfile by remember { mutableStateOf<SavedProfile?>(null) }
 
     suspend fun refresh() {
         val loaded = withContext(Dispatchers.IO) {
@@ -263,6 +295,245 @@ fun ProfilesScreen() {
         }
     }
 
+    /** Decode/decrypt one bounded archive or QR image entirely off the UI thread. */
+    suspend fun loadPreview(bytes: ByteArray, source: String, password: String? = null) {
+        importBusy = true
+        busy = true
+        try {
+            val preview = ProfileFileTransfer.decodeArchive(bytes, source, password)
+            importPreview = preview
+            importLockedBytes = null
+            importError = null
+            importSource = source
+            showImport = true
+        } catch (error: Throwable) {
+            val needsPassword = password == null && generateSequence<Throwable>(error) { it.cause }
+                .any { it.message.orEmpty().contains("profile file is locked", ignoreCase = true) }
+            if (needsPassword) {
+                importLockedBytes = bytes
+                importPreview = null
+                importError = null
+                importSource = source
+                showImport = true
+            } else {
+                importPreview = null
+                importError = describeThrowable(error)
+                showImport = true
+            }
+        } finally {
+            importBusy = false
+            busy = false
+        }
+    }
+
+    fun openArchiveBytes(bytes: ByteArray, source: String) {
+        if (importBusy) return
+        scope.launch { loadPreview(bytes, source) }
+    }
+
+    // A system document picker keeps exports inside scoped storage. The cache
+    // provider path is only used for transient QR share images.
+    val createArchive = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream"),
+    ) { uri ->
+        val password = pendingExportPassword
+        pendingExportPassword = null
+        if (uri == null) return@rememberLauncherForActivityResult
+        if (busy) return@rememberLauncherForActivityResult
+        busy = true
+        scope.launch {
+            try {
+                val profilesJson = JSONArray(profiles.map { it.json }).toString()
+                val count = withContext(Dispatchers.IO) {
+                    ProfileFileTransfer.exportArchive(context, uri, profilesJson, password)
+                }
+                showExport = false
+                exportPassword = ""
+                exportConfirm = ""
+                exportError = null
+                report(
+                    "Exported $count ${if (count == 1) "profile" else "profiles"} " +
+                        if (password.isNullOrEmpty()) "(unlocked .nr)." else "(password-protected .nr).",
+                    false,
+                )
+            } catch (error: Throwable) {
+                exportError = describeThrowable(error)
+            } finally {
+                busy = false
+            }
+        }
+    }
+    val openArchive = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null || importBusy) return@rememberLauncherForActivityResult
+        scope.launch {
+            try {
+                val bytes = withContext(Dispatchers.IO) {
+                    ProfileFileTransfer.readBounded(
+                        context,
+                        uri,
+                        ProfileFileTransfer.MAX_ARCHIVE_BYTES,
+                    )
+                }
+                val name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null }
+                    ?: "Imported profile file"
+                loadPreview(bytes, name)
+            } catch (error: Throwable) {
+                importPreview = null
+                importLockedBytes = null
+                importError = describeThrowable(error)
+                showImport = true
+            }
+        }
+    }
+    val scanQr = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val contents = result.contents
+        if (!contents.isNullOrBlank() && !importBusy) {
+            scope.launch {
+                importBusy = true
+                busy = true
+                try {
+                    importPreview = ProfileFileTransfer.decodeScannedText(contents)
+                    importLockedBytes = null
+                    importError = null
+                    importSource = "Camera QR"
+                    showImport = true
+                } catch (error: Throwable) {
+                    importPreview = null
+                    importError = describeThrowable(error)
+                    showImport = true
+                } finally {
+                    importBusy = false
+                    busy = false
+                }
+            }
+        }
+    }
+    val scanQrFromImage = rememberLauncherForActivityResult(
+        ActivityResultContracts.GetContent(),
+    ) { uri ->
+        if (uri == null || importBusy) return@rememberLauncherForActivityResult
+        scope.launch {
+            try {
+                val bytes = withContext(Dispatchers.IO) {
+                    ProfileFileTransfer.readBounded(
+                        context,
+                        uri,
+                        ProfileFileTransfer.MAX_QR_FILE_BYTES,
+                    )
+                }
+                val name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null }
+                    ?: "QR image"
+                loadPreview(bytes, name)
+            } catch (error: Throwable) {
+                importPreview = null
+                importLockedBytes = null
+                importError = describeThrowable(error)
+                showImport = true
+            }
+        }
+    }
+
+    LaunchedEffect(pendingFile) {
+        val uri = pendingFile ?: return@LaunchedEffect
+        try {
+            if (!importBusy) {
+                val bytes = withContext(Dispatchers.IO) {
+                    ProfileFileTransfer.readBounded(
+                        context,
+                        uri,
+                        ProfileFileTransfer.MAX_ARCHIVE_BYTES,
+                    )
+                }
+                val name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null }
+                    ?: "Shared profile file"
+                loadPreview(bytes, name)
+            }
+        } catch (error: Throwable) {
+            importPreview = null
+            importLockedBytes = null
+            importError = describeThrowable(error)
+            showImport = true
+        } finally {
+            onFileConsumed()
+        }
+    }
+
+    fun startExport() {
+        if (profiles.isEmpty()) {
+            exportError = "There are no saved profiles to export."
+            return
+        }
+        if (exportPassword != exportConfirm) {
+            exportError = "The passwords do not match."
+            return
+        }
+        if (exportPassword.toByteArray(Charsets.UTF_8).size > 1024) {
+            exportError = "The password must be at most 1024 UTF-8 bytes."
+            return
+        }
+        exportError = null
+        pendingExportPassword = exportPassword
+        try {
+            createArchive.launch("netrust-profiles.nr")
+        } catch (error: Throwable) {
+            pendingExportPassword = null
+            exportError = "Could not open the file picker: ${describeThrowable(error)}"
+        }
+    }
+
+    fun confirmImport() {
+        val preview = importPreview ?: return
+        if (importBusy) return
+        importBusy = true
+        scope.launch {
+            try {
+                val count = withContext(Dispatchers.IO) {
+                    ProfileFileTransfer.savePreview(context, preview)
+                }
+                refresh()
+                showImport = false
+                importPreview = null
+                importLockedBytes = null
+                importPassword = ""
+                importError = null
+                report("Imported $count ${if (count == 1) "profile" else "profiles"}.", false)
+            } catch (error: Throwable) {
+                importError = describeThrowable(error)
+            } finally {
+                importBusy = false
+            }
+        }
+    }
+
+    fun unlockPreview() {
+        val bytes = importLockedBytes ?: return
+        val password = importPassword
+        if (password.isEmpty()) {
+            importError = "Enter the archive password."
+            return
+        }
+        if (importBusy) return
+        importPassword = ""
+        scope.launch { loadPreview(bytes, importSource, password) }
+    }
+
+    fun launchCameraScanner() {
+        try {
+            scanQr.launch(
+                ScanOptions()
+                    .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                    .setPrompt("Scan a NetRust profile QR")
+                    .setBeepEnabled(false)
+                    .setOrientationLocked(true)
+                    .setBarcodeImageEnabled(false),
+            )
+        } catch (error: Throwable) {
+            report("Could not open the camera scanner: ${describeThrowable(error)}", true)
+        }
+    }
+
     val visibleProfiles = profiles.filter { it.group.equals(activeGroup, ignoreCase = true) }
 
     Column(
@@ -316,6 +587,52 @@ fun ProfilesScreen() {
             Spacer(Modifier.width(4.dp))
             Text("Import URI / batch subscription", fontSize = 12.sp)
         }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = {
+                    if (profiles.isEmpty()) report("There are no saved profiles to export.", true)
+                    else {
+                        exportError = null
+                        showExport = true
+                    }
+                },
+                enabled = !busy,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("Export .nr", fontSize = 12.sp, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = { openArchive.launch(arrayOf("application/x-netrust-profile", "application/octet-stream")) },
+                enabled = !busy && !importBusy,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("Import .nr", fontSize = 12.sp, maxLines = 1)
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            TextButton(
+                onClick = { launchCameraScanner() },
+                enabled = !busy && !importBusy,
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Scan QR", fontSize = 12.sp, maxLines = 1)
+            }
+            TextButton(
+                onClick = { scanQrFromImage.launch("image/*") },
+                enabled = !busy && !importBusy,
+                modifier = Modifier.weight(1f),
+            ) {
+                Text("QR image file", fontSize = 12.sp, maxLines = 1)
+            }
+        }
         Text(
             text = "Supported links: ${ltr(PROFILE_SCHEMES.joinToString(" "))}",
             fontSize = 11.sp,
@@ -360,6 +677,7 @@ fun ProfilesScreen() {
                             }
                         },
                         onPing = { testLatency(profile) },
+                        onQr = { qrProfile = profile },
                         onEdit = { editing = profile },
                         onDelete = {
                             scope.launch {
@@ -476,6 +794,296 @@ fun ProfilesScreen() {
             },
         )
     }
+    if (showExport) {
+        AlertDialog(
+            onDismissRequest = {
+                if (!busy) {
+                    showExport = false
+                    exportPassword = ""
+                    exportConfirm = ""
+                    exportError = null
+                }
+            },
+            title = { Text("Export profiles") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Saves ${profiles.size} saved ${if (profiles.size == 1) "profile" else "profiles"} " +
+                            "as a versioned .nr archive. Leave both fields empty for an unlocked file, " +
+                            "or set a password for Argon2id + AES-256-GCM encryption.",
+                        fontSize = 12.sp,
+                    )
+                    OutlinedTextField(
+                        value = exportPassword,
+                        onValueChange = {
+                            exportPassword = it
+                            exportError = null
+                        },
+                        label = { Text("Password (optional)") },
+                        singleLine = true,
+                        enabled = !busy,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = exportConfirm,
+                        onValueChange = {
+                            exportConfirm = it
+                            exportError = null
+                        },
+                        label = { Text("Confirm password") },
+                        singleLine = true,
+                        enabled = !busy,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    exportError?.let {
+                        Text(it, color = MaterialTheme.colorScheme.error, fontSize = 11.sp)
+                    }
+                    Text(
+                        "Profiles include connection credentials. Store the archive privately.",
+                        color = NetRustMuted,
+                        fontSize = 11.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { startExport() }, enabled = !busy) {
+                    Text(if (busy) "Exporting…" else "Choose file…")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        if (!busy) {
+                            showExport = false
+                            exportPassword = ""
+                            exportConfirm = ""
+                            exportError = null
+                        }
+                    },
+                    enabled = !busy,
+                ) { Text("Cancel") }
+            },
+        )
+    }
+    if (showImport) {
+        val preview = importPreview
+        val locked = importLockedBytes != null
+        fun dismissImport() {
+            if (importBusy) return
+            showImport = false
+            importPreview = null
+            importLockedBytes = null
+            importPassword = ""
+            importError = null
+        }
+        AlertDialog(
+            onDismissRequest = { dismissImport() },
+            title = {
+                Text(
+                    when {
+                        preview != null -> "Import ${preview.count} ${if (preview.count == 1) "profile" else "profiles"}?"
+                        locked -> "Unlock profile archive"
+                        else -> "Could not import"
+                    },
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (preview != null) {
+                        Text(
+                            ltr(
+                                "${preview.source} · " +
+                                    (if (preview.encrypted) "password-protected" else "unlocked") +
+                                    if (preview.appVersion.isNotBlank()) " · exported by ${preview.appVersion}" else "",
+                            ),
+                            fontSize = 11.sp,
+                            color = NetRustMuted,
+                        )
+                    } else if (locked) {
+                        Text(
+                            ltr("${importSource.ifBlank { "This archive" }} is password-protected. " +
+                                "The password is used only to decrypt it in memory."),
+                            fontSize = 12.sp,
+                        )
+                    }
+                    preview?.items?.forEach { item ->
+                        Column {
+                            Text(item.name, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                ltr("${item.protocol} · ${item.endpoint}"),
+                                fontSize = 11.sp,
+                                color = NetRustMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (preview != null && preview.count > preview.items.size) {
+                        Text(
+                            "+ ${preview.count - preview.items.size} more profiles",
+                            fontSize = 11.sp,
+                            color = NetRustMuted,
+                        )
+                    }
+                    if (locked) {
+                        OutlinedTextField(
+                            value = importPassword,
+                            onValueChange = {
+                                importPassword = it
+                                importError = null
+                            },
+                            label = { Text("Archive password") },
+                            singleLine = true,
+                            enabled = !importBusy,
+                            visualTransformation = PasswordVisualTransformation(),
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                    importError?.let {
+                        Text(it, color = MaterialTheme.colorScheme.error, fontSize = 11.sp)
+                    }
+                    if (preview != null) {
+                        Text(
+                            "Preview only: nothing connects or changes in the active tunnel. " +
+                                "Importing keeps existing profiles and assigns new IDs.",
+                            fontSize = 11.sp,
+                            color = NetRustMuted,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                when {
+                    preview != null -> TextButton(
+                        onClick = { confirmImport() },
+                        enabled = !importBusy,
+                    ) { Text(if (importBusy) "Importing…" else "Import ${preview.count}") }
+                    locked -> TextButton(
+                        onClick = { unlockPreview() },
+                        enabled = !importBusy,
+                    ) { Text(if (importBusy) "Unlocking…" else "Unlock") }
+                    else -> TextButton(
+                        onClick = { dismissImport() },
+                        enabled = !importBusy,
+                    ) { Text("Close") }
+                }
+            },
+            dismissButton = {
+                if (locked || preview != null) {
+                    TextButton(onClick = { dismissImport() }, enabled = !importBusy) { Text("Cancel") }
+                }
+            },
+        )
+    }
+    qrProfile?.let { profile ->
+        ProfileQrDialog(
+            profile = profile,
+            onDismiss = { qrProfile = null },
+            onShare = { matrix ->
+                scope.launch {
+                    try {
+                        val uri = withContext(Dispatchers.IO) {
+                            QrCodec.writePng(context.applicationContext, matrix)
+                        }
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "image/png"
+                            putExtra(Intent.EXTRA_STREAM, uri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        context.startActivity(Intent.createChooser(send, "Share profile QR"))
+                    } catch (error: Throwable) {
+                        report("Could not share QR image: ${describeThrowable(error)}", true)
+                    }
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun ProfileQrDialog(
+    profile: SavedProfile,
+    onDismiss: () -> Unit,
+    onShare: (QrCodec.Matrix) -> Unit,
+) {
+    val encoded by produceState<Result<QrCodec.Matrix>?>(
+        initialValue = null,
+        key1 = profile.id,
+        key2 = profile.json,
+    ) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { QrCodec.encode(exportProfileUri(profile.json)) }
+        }
+    }
+    val matrix = encoded?.getOrNull()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("QR · ${profile.name}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                when {
+                    matrix != null -> {
+                        Canvas(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(1f)
+                                .background(Color.White)
+                                .padding(12.dp),
+                        ) {
+                            val width = matrix.width
+                            val cell = minOf(size.width, size.height) / width
+                            drawRect(Color.White, size = size)
+                            for (y in 0 until width) {
+                                for (x in 0 until width) {
+                                    if (matrix.isDark(x, y)) {
+                                        drawRect(
+                                            color = Color.Black,
+                                            topLeft = Offset(x * cell, y * cell),
+                                            size = Size(cell + 0.5f, cell + 0.5f),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    encoded == null -> Text("Generating QR…", fontSize = 12.sp, color = NetRustMuted)
+                    else -> Text(
+                        "Could not create QR: ${describeThrowable(encoded!!.exceptionOrNull() ?: IllegalStateException())}",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+                if (matrix != null) {
+                    Text(
+                        ltr("Scan from NetRust → Profiles → Scan QR. Treat this code like a password: " +
+                            "it contains connection credentials."),
+                        fontSize = 11.sp,
+                        color = NetRustMuted,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (matrix != null) {
+                TextButton(onClick = { onShare(matrix) }) {
+                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Share PNG")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    )
 }
 
 /** Base64 subscriptions are decoded transparently; ordinary links pass through. */
@@ -1484,6 +2092,7 @@ private fun ProfileCard(
     busy: Boolean,
     onSelect: () -> Unit,
     onPing: () -> Unit,
+    onQr: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -1540,6 +2149,9 @@ private fun ProfileCard(
                 Spacer(Modifier.weight(1f))
                 IconButton(onClick = onPing, enabled = !busy) {
                     Icon(Icons.Default.Refresh, contentDescription = "Test latency", tint = NetRustMuted)
+                }
+                IconButton(onClick = onQr, enabled = !busy) {
+                    Icon(Icons.Default.QrCode2, contentDescription = "Show QR for ${profile.name}", tint = NetRustMuted)
                 }
                 IconButton(onClick = onEdit, enabled = !busy) {
                     Icon(Icons.Default.Edit, contentDescription = "Edit ${profile.name}", tint = NetRustMuted)

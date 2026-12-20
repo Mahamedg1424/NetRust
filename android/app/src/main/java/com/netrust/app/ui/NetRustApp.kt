@@ -23,6 +23,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -52,6 +53,10 @@ private val tabs = listOf(
 fun NetRustApp(snapshot: VpnSnapshot, onToggle: () -> Unit, onConnectFreeNode: () -> Unit) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val context = LocalContext.current
+    val incomingFile by NetRustState.incomingProfileFile.collectAsState()
+    LaunchedEffect(incomingFile) {
+        if (incomingFile != null) selectedTab = 1
+    }
 
     // Warm the JNA/UniFFI bridge off the main thread after the first frame so
     // the first connect tap does not pay the native library load. The silent
@@ -110,7 +115,10 @@ fun NetRustApp(snapshot: VpnSnapshot, onToggle: () -> Unit, onConnectFreeNode: (
                     ) { tab ->
                         when (tab) {
                             0 -> HomeScreen(snapshot = snapshot, onToggle = onToggle)
-                            1 -> ProfilesScreen()
+                            1 -> ProfilesScreen(
+                                pendingFile = incomingFile,
+                                onFileConsumed = { NetRustState.consumeProfileFile() },
+                            )
                             2 -> FreeNodesScreen(active = snapshot.active, onConnect = onConnectFreeNode)
                             3 -> RoutingScreen()
                             4 -> LogsScreen()

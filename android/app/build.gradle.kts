@@ -14,8 +14,8 @@ android {
         applicationId = "com.netrust.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4501
-        versionName = "0.45.0-nightly.2"
+        versionCode = 4502
+        versionName = "0.45.0-nightly.3"
 
         ndk {
             // Ship a single universal APK with 64-bit and 32-bit ARM plus the
@@ -99,6 +99,10 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.compose.material:material-icons-extended")
+    // QR generation and the bounded still-image decoder use ZXing core; the
+    // embedded scanner supplies the camera CaptureActivity and permission flow.
+    implementation("com.google.zxing:core:3.5.3")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 
     testImplementation("junit:junit:4.13.2")
 

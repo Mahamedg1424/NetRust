@@ -3,4 +3,7 @@
     <!-- The verified APK is downloaded into cacheDir/updates and shared with
          the system package installer through the app's FileProvider. -->
     <cache-path name="updates" path="updates/" />
+    <!-- Generated QR PNGs only. Archives are written through the user's SAF
+         destination and never need a provider path. -->
+    <cache-path name="profile_exports" path="profile_exports/" />
 </paths>

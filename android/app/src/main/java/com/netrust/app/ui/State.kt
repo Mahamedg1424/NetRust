@@ -5,6 +5,7 @@ import android.content.ComponentCallbacks2
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
@@ -150,6 +151,11 @@ object NetRustState {
 
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
+
+    // Set by MainActivity for ACTION_VIEW content URIs. Compose collects it,
+    // switches to Profiles, reads the archive off-main, then consumes it.
+    private val _incomingProfileFile = MutableStateFlow<Uri?>(null)
+    val incomingProfileFile: StateFlow<Uri?> = _incomingProfileFile.asStateFlow()
 
     // Native callbacks only enqueue here. When the UI is foregrounded a single
     // drainer publishes at most 200 lines; while backgrounded the bounded
@@ -321,6 +327,14 @@ object NetRustState {
 
     fun publishHotspot(active: Boolean, detail: String = "") {
         _hotspot.value = HotspotBridgeState(active = active, detail = detail)
+    }
+
+    fun openProfileFile(uri: Uri?) {
+        if (uri != null) _incomingProfileFile.value = uri
+    }
+
+    fun consumeProfileFile() {
+        _incomingProfileFile.value = null
     }
 
     /**

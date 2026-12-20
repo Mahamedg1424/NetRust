@@ -22,13 +22,23 @@ use crate::ui::{
     search_input, secondary_button, secret_input, text_input,
 };
 
-pub fn show(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
+pub fn show(
+    ui: &mut Ui,
+    state: &mut AppState,
+    secondary: &mut SecondaryProxyUi,
+    files: &mut super::files::ProfileFilesUi,
+) {
     // The page header stays fixed; only the saved-profile list scrolls. The
     // list renders just the rows intersecting the viewport.
-    show_inner(ui, state, secondary);
+    show_inner(ui, state, secondary, files);
 }
 
-fn show_inner(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
+fn show_inner(
+    ui: &mut Ui,
+    state: &mut AppState,
+    secondary: &mut SecondaryProxyUi,
+    files: &mut super::files::ProfileFilesUi,
+) {
     page_heading_with_icon(
         ui,
         GLOBE,
@@ -62,6 +72,33 @@ fn show_inner(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyU
         {
             state.open_bulk_import();
         }
+        ui.add_enabled_ui(!files.is_busy(), |ui| {
+            if secondary_button(ui, icon_text(FOLDER, "Import .nr / QR"))
+                .on_hover_text(
+                    "Open a versioned .nr profile archive or a PNG QR code. You can also drop a file on the window.",
+                )
+                .clicked()
+            {
+                files.pick_import(ui.ctx());
+            }
+            if secondary_button(ui, icon_text(ARROW_UP, "Export .nr"))
+                .on_hover_text(
+                    "Export every saved profile to one versioned archive, optionally locked with a password",
+                )
+                .clicked()
+            {
+                files.open_export();
+            }
+            if secondary_button(ui, icon_text(QR_CODE, "Scan QR PNG"))
+                .on_hover_text("Decode a QR code from a PNG image and preview the profile")
+                .clicked()
+            {
+                files.pick_qr(ui.ctx());
+            }
+            if files.is_busy() {
+                ui.spinner();
+            }
+        });
         let label = if busy {
             icon_text(X, "Cancel Ping")
         } else {
@@ -2221,7 +2258,7 @@ fn field_col<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) {
     ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), add);
 }
 
-/// Render the profile QR modal: the exported URI as a scannable matrix plus
+/// Render the profile QR modal: the exported URI as a crisp scannable matrix plus
 /// the profile title and `Copy URI` / `Close` actions.
 pub fn show_qr_modal(ctx: &egui::Context, state: &mut AppState) {
     let Some(request) = state.qr_request.clone() else {
@@ -2289,11 +2326,10 @@ pub fn show_qr_modal(ctx: &egui::Context, state: &mut AppState) {
     }
 }
 
-/// Paint the QR matrix for `uri` into a square of at most `max_size` pixels.
-///
-/// The module matrix is cached in egui temp data, so repainting the modal does
-/// not re-encode the URI, and it is painted with `ui.painter()` instead of an
-/// image texture.
+/// Paint the pure black-on-white QR matrix for `uri` into a square of at most
+/// `max_size` pixels. Core adds the four-module light quiet zone and enforces
+/// the symbol capacity; the cached result is painted directly with egui, so
+/// no texture allocation or filtering blurs the module edges.
 fn qr_matrix(ui: &mut Ui, uri: &str, max_size: f32) {
     let size = max_size.min(ui.available_width()).max(96.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), size), Sense::hover());
@@ -2313,8 +2349,8 @@ fn qr_matrix(ui: &mut Ui, uri: &str, max_size: f32) {
     });
 
     let painter = ui.painter();
-    painter.rect_filled(square, CornerRadius::same(10), Color32::WHITE);
-    if let Some(matrix) = matrix.matrix.as_ref() {
+    painter.rect_filled(square, CornerRadius::same(4), Color32::WHITE);
+    if let Ok(matrix) = matrix.matrix.as_ref() {
         let cell = side / matrix.width as f32;
         for (index, dark) in matrix.modules.iter().enumerate() {
             if !dark {
@@ -2325,55 +2361,38 @@ fn qr_matrix(ui: &mut Ui, uri: &str, max_size: f32) {
             painter.rect_filled(
                 egui::Rect::from_min_size(pos2(x, y), vec2(cell, cell)),
                 0.0,
-                Color32::from_rgb(12, 16, 24),
+                Color32::BLACK,
             );
         }
     } else {
+        let message = matrix
+            .matrix
+            .as_ref()
+            .err()
+            .map(String::as_str)
+            .unwrap_or("QR unavailable");
         painter.text(
             square.center(),
             Align2::CENTER_CENTER,
-            "QR unavailable",
+            format!("QR unavailable\n{message}"),
             FontId::proportional(13.0),
             RED,
         );
     }
 }
 
-/// Cached QR payload: the encoded URI plus its module matrix.
+/// Cached QR payload: the encoded URI plus its bounded module matrix.
 struct QrMatrix {
     uri: String,
-    matrix: Option<EncodedMatrix>,
-}
-
-struct EncodedMatrix {
-    width: usize,
-    modules: Vec<bool>,
+    matrix: Result<crate::core::qr::QrMatrix, String>,
 }
 
 impl QrMatrix {
     fn encode(uri: &str) -> Self {
         Self {
             uri: uri.to_owned(),
-            matrix: EncodedMatrix::encode(uri),
+            matrix: crate::core::qr::generate_qr(uri).map_err(|error| error.to_string()),
         }
-    }
-}
-
-impl EncodedMatrix {
-    /// Encode `data` as a QR matrix. A QR code holds at most ~2.9 KB, so a
-    /// long profile URI can legitimately fail; the modal says so instead of
-    /// panicking.
-    fn encode(data: &str) -> Option<Self> {
-        let code = qrcode::QrCode::new(data.as_bytes()).ok()?;
-        let width = code.width();
-        let colors = code.to_colors();
-        Some(Self {
-            width,
-            modules: colors
-                .into_iter()
-                .map(|color| color == qrcode::Color::Dark)
-                .collect(),
-        })
     }
 }
 
@@ -2809,7 +2828,8 @@ mod tests {
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
                     let mut secondary = SecondaryProxyUi::default();
-                    show_inner(ui, &mut state, &mut secondary)
+                    let mut files = super::files::ProfileFilesUi::default();
+                    show_inner(ui, &mut state, &mut secondary, &mut files)
                 });
         });
         let mut textures = output.textures_delta;
@@ -3041,8 +3061,9 @@ mod tests {
             let uri = crate::parser::export_uri(profile).unwrap_or_else(|error| {
                 panic!("{} export failed: {error}", profile.protocol.label())
             });
-            let matrix = EncodedMatrix::encode(&uri)
-                .unwrap_or_else(|| panic!("{} QR encoding failed", profile.protocol.label()));
+            let matrix = crate::core::qr::generate_qr(&uri).unwrap_or_else(|error| {
+                panic!("{} QR encoding failed: {error}", profile.protocol.label())
+            });
             assert!(
                 matrix.width > 0,
                 "{} QR has no modules",

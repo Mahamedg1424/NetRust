@@ -35,6 +35,7 @@ use crate::core::xray_engine::{EngineEvent, EngineHandle};
 use crate::models::{AppState, ConnectionStatus, LogLevel, Page, Protocol, ToastKind};
 
 pub mod dashboard;
+pub mod files;
 pub mod flags;
 pub mod free_nodes;
 pub mod icon;
@@ -143,6 +144,8 @@ pub struct NetrustApp {
     free_nodes: free_nodes::FreeNodesUi,
     /// Independent secondary proxy controls and status worker.
     secondary: routing::SecondaryProxyUi,
+    /// `.nr` export/import, QR image scanning, and drop/command-line opens.
+    profile_files: files::ProfileFilesUi,
     /// Cached log filter output and wrapped-row geometry.
     log_view: logs::LogViewCache,
     /// Background update check, download progress, and verified installer.
@@ -166,6 +169,7 @@ impl NetrustApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         instance: Option<crate::core::instance::InstanceGuard>,
+        initial_open: Option<PathBuf>,
     ) -> Self {
         configure_style(&cc.egui_ctx);
         let mut state = AppState::new();
@@ -304,6 +308,13 @@ impl NetrustApp {
             bulk_tools: tools::BulkToolsUi::default(),
             free_nodes: free_nodes::FreeNodesUi::default(),
             secondary: routing::SecondaryProxyUi::default(),
+            profile_files: {
+                let mut profile_files = files::ProfileFilesUi::default();
+                if let Some(path) = initial_open {
+                    profile_files.submit_path(path, &cc.egui_ctx);
+                }
+                profile_files
+            },
             log_view: logs::LogViewCache::default(),
             update: crate::updater::UpdateUi::default(),
             pending_install: None,
@@ -994,16 +1005,33 @@ impl eframe::App for NetrustApp {
         }
         self.bulk_tools.poll();
         self.secondary.poll(&mut self.state, &ctx);
+        self.profile_files.poll(&mut self.state);
         self.state.tick();
         self.dispatch_pending();
         self.consume_clipboard_paste(&ctx);
 
-        if self
+        let (show_requested, opened_files) = self
             .instance
             .as_ref()
-            .is_some_and(|guard| guard.take_show_window())
-        {
+            .map(|guard| (guard.take_show_window(), guard.take_open_paths()))
+            .unwrap_or_default();
+        if show_requested {
             self.show_window(&ctx);
+        }
+        for path in opened_files {
+            self.profile_files.submit_path(path, &ctx);
+            ctx.request_repaint();
+        }
+        let dropped: Vec<PathBuf> = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|file| file.path.clone())
+                .collect()
+        });
+        for path in dropped {
+            self.profile_files.submit_path(path, &ctx);
         }
         self.pump_restore_nudges(&ctx);
         self.handle_close_request(&ctx);
@@ -1052,9 +1080,12 @@ impl eframe::App for NetrustApp {
                         crate::updater::show_banner(ui, &mut self.update);
                         match self.state.page {
                             Page::Home => dashboard::show(ui, &mut self.state, &mut self.secondary),
-                            Page::Profiles => {
-                                profiles::show(ui, &mut self.state, &mut self.secondary)
-                            }
+                            Page::Profiles => profiles::show(
+                                ui,
+                                &mut self.state,
+                                &mut self.secondary,
+                                &mut self.profile_files,
+                            ),
                             Page::FreeNodes => {
                                 free_nodes::show(ui, &mut self.state, &mut self.free_nodes)
                             }
@@ -1073,6 +1104,7 @@ impl eframe::App for NetrustApp {
         profiles::show_editor_modal(&ctx, &mut self.state);
         profiles::show_import_modal(&ctx, &mut self.state);
         profiles::show_qr_modal(&ctx, &mut self.state);
+        self.profile_files.show_modals(&ctx, &mut self.state);
         profiles::show_delete_modal(&ctx, &mut self.state);
         profiles::show_group_delete_modal(&ctx, &mut self.state);
         profiles::show_group_rename_modal(&ctx, &mut self.state);

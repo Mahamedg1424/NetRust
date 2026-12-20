@@ -18,8 +18,8 @@
 use std::io::ErrorKind;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 /// Socket file name inside the config directory (Unix only).
@@ -31,7 +31,9 @@ pub const PORT_FILE: &str = "instance.port";
 const SHOW_WINDOW: &str = "SHOW_WINDOW\n";
 const PING: &str = "PING\n";
 const REPLY: &[u8] = b"OK\n";
-const MAX_REQUEST: usize = 64;
+const MAX_REQUEST: usize = 4096;
+/// Longest path accepted by the secondary → primary `OPEN` message.
+const MAX_OPEN_PATH: usize = 2048;
 
 /// Outcome of claiming the instance endpoint.
 pub enum Claim {
@@ -48,6 +50,8 @@ pub enum Claim {
 pub struct InstanceGuard {
     wake: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    /// Validated `.nr`/`.png` files forwarded by a later invocation.
+    open_paths: Arc<Mutex<Vec<PathBuf>>>,
     thread: Option<JoinHandle<()>>,
     path: Option<PathBuf>,
     #[cfg(windows)]
@@ -58,6 +62,16 @@ impl InstanceGuard {
     /// True once another process (or a tray activation) asked for the window.
     pub fn take_show_window(&self) -> bool {
         self.wake.swap(false, Ordering::SeqCst)
+    }
+
+    /// Drain files forwarded by a secondary launch that opened a `.nr` or QR
+    /// image. The caller imports them after raising the window.
+    pub fn take_open_paths(&self) -> Vec<PathBuf> {
+        let mut paths = self
+            .open_paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *paths)
     }
 }
 
@@ -84,14 +98,20 @@ impl Drop for InstanceGuard {
 
 /// Claim the instance endpoint inside `dir`.
 pub fn claim_in(dir: &Path) -> Claim {
+    claim_in_with_file(dir, None)
+}
+
+/// Claim the instance endpoint and, when this process is secondary, ask the
+/// primary to raise its window and open `open_file` (`.nr` or `.png`).
+pub fn claim_in_with_file(dir: &Path, open_file: Option<&Path>) -> Claim {
     let _ = std::fs::create_dir_all(dir);
     #[cfg(unix)]
     {
-        claim_unix(dir)
+        claim_unix(dir, open_file)
     }
     #[cfg(windows)]
     {
-        claim_windows(dir)
+        claim_windows(dir, open_file)
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -103,14 +123,14 @@ pub fn claim_in(dir: &Path) -> Claim {
 }
 
 #[cfg(unix)]
-fn claim_unix(dir: &Path) -> Claim {
+fn claim_unix(dir: &Path, open_file: Option<&Path>) -> Claim {
     use std::os::unix::net::UnixListener;
 
     let path = dir.join(SOCKET_FILE);
     let listener = match UnixListener::bind(&path) {
         Ok(listener) => listener,
         Err(error) if error.kind() == ErrorKind::AddrInUse => {
-            if signal_unix(&path) {
+            if signal_unix(&path, open_file) {
                 return Claim::Secondary;
             }
             // Stale socket from a crashed process: remove and reclaim.
@@ -129,17 +149,20 @@ fn claim_unix(dir: &Path) -> Claim {
 
     let wake = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(AtomicBool::new(false));
+    let open_paths = Arc::new(Mutex::new(Vec::new()));
     let thread = {
         let wake = Arc::clone(&wake);
         let shutdown = Arc::clone(&shutdown);
+        let open_paths = Arc::clone(&open_paths);
         std::thread::Builder::new()
             .name(String::from("netrust-instance"))
-            .spawn(move || serve_unix(listener, &wake, &shutdown))
+            .spawn(move || serve_unix(listener, &wake, &shutdown, &open_paths))
             .ok()
     };
     Claim::Primary(InstanceGuard {
         wake,
         shutdown,
+        open_paths,
         thread,
         path: Some(path),
         #[cfg(windows)]
@@ -148,14 +171,14 @@ fn claim_unix(dir: &Path) -> Claim {
 }
 
 #[cfg(unix)]
-fn signal_unix(path: &Path) -> bool {
+fn signal_unix(path: &Path, open_file: Option<&Path>) -> bool {
     use std::os::unix::net::UnixStream;
 
     let Ok(mut stream) = UnixStream::connect(path) else {
         return false;
     };
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
-    if stream.write_all(SHOW_WINDOW.as_bytes()).is_err() {
+    if stream.write_all(&request_bytes(open_file)).is_err() {
         return false;
     }
     expects_reply(&mut stream)
@@ -166,6 +189,7 @@ fn serve_unix(
     listener: std::os::unix::net::UnixListener,
     wake: &AtomicBool,
     shutdown: &AtomicBool,
+    open_paths: &Mutex<Vec<PathBuf>>,
 ) {
     for stream in listener.incoming() {
         if shutdown.load(Ordering::SeqCst) {
@@ -176,19 +200,19 @@ fn serve_unix(
         };
         let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
         let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
-        if handle_request(&mut stream, wake) {
+        if handle_request(&mut stream, wake, open_paths) {
             let _ = stream.write_all(REPLY);
         }
     }
 }
 
 #[cfg(windows)]
-fn claim_windows(dir: &Path) -> Claim {
+fn claim_windows(dir: &Path, open_file: Option<&Path>) -> Claim {
     use std::net::{Ipv4Addr, TcpListener};
 
     let path = dir.join(PORT_FILE);
     if let Some(port) = read_port(&path)
-        && signal_windows(port)
+        && signal_windows(port, open_file)
     {
         return Claim::Secondary;
     }
@@ -212,9 +236,11 @@ fn claim_windows(dir: &Path) -> Claim {
 
     let wake = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(AtomicBool::new(false));
+    let open_paths = Arc::new(Mutex::new(Vec::new()));
     let thread = {
         let wake = Arc::clone(&wake);
         let shutdown = Arc::clone(&shutdown);
+        let open_paths = Arc::clone(&open_paths);
         std::thread::Builder::new()
             .name(String::from("netrust-instance"))
             .spawn(move || {
@@ -225,7 +251,7 @@ fn claim_windows(dir: &Path) -> Claim {
                     let Ok(mut stream) = stream else {
                         continue;
                     };
-                    let _ = handle_request(&mut stream, &wake);
+                    let _ = handle_request(&mut stream, &wake, &open_paths);
                     let _ = stream.write_all(REPLY);
                 }
             })
@@ -234,6 +260,7 @@ fn claim_windows(dir: &Path) -> Claim {
     Claim::Primary(InstanceGuard {
         wake,
         shutdown,
+        open_paths,
         thread,
         path: Some(path),
         #[cfg(windows)]
@@ -248,7 +275,7 @@ fn read_port(path: &Path) -> Option<u16> {
 }
 
 #[cfg(windows)]
-fn signal_windows(port: u16) -> bool {
+fn signal_windows(port: u16, open_file: Option<&Path>) -> bool {
     let address = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
     let Ok(mut stream) =
         std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(500))
@@ -256,14 +283,50 @@ fn signal_windows(port: u16) -> bool {
         return false;
     };
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
-    if stream.write_all(SHOW_WINDOW.as_bytes()).is_err() {
+    if stream.write_all(&request_bytes(open_file)).is_err() {
         return false;
     }
     expects_reply(&mut stream)
 }
 
 /// Read the request line and raise the wake flag for `SHOW_WINDOW`.
-fn handle_request(stream: &mut impl Read, wake: &AtomicBool) -> bool {
+fn request_bytes(open_file: Option<&Path>) -> Vec<u8> {
+    let Some(path) = open_file.and_then(forwardable_open_path) else {
+        return SHOW_WINDOW.as_bytes().to_vec();
+    };
+    let line = format!("OPEN {}\n", path.to_string_lossy());
+    if line.len() > MAX_REQUEST - 1 {
+        SHOW_WINDOW.as_bytes().to_vec()
+    } else {
+        line.into_bytes()
+    }
+}
+
+fn forwardable_open_path(path: &Path) -> Option<&Path> {
+    let text = path.to_str()?;
+    if text.is_empty() || text.len() > MAX_OPEN_PATH || text.contains(['\n', '\r']) {
+        return None;
+    }
+    if is_forwardable_extension(path) {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+fn is_forwardable_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("nr") || extension.eq_ignore_ascii_case("png")
+        })
+}
+
+fn handle_request(
+    stream: &mut impl Read,
+    wake: &AtomicBool,
+    open_paths: &Mutex<Vec<PathBuf>>,
+) -> bool {
     let mut request = [0u8; MAX_REQUEST];
     let Ok(read) = stream.read(&mut request) else {
         return false;
@@ -271,6 +334,18 @@ fn handle_request(stream: &mut impl Read, wake: &AtomicBool) -> bool {
     let text = String::from_utf8_lossy(&request[..read]);
     let text = text.trim();
     if text == SHOW_WINDOW.trim() {
+        wake.store(true, Ordering::SeqCst);
+        return true;
+    }
+    if let Some(path) = text.strip_prefix("OPEN ") {
+        let path = PathBuf::from(path);
+        if forwardable_open_path(&path).is_none() {
+            return false;
+        }
+        open_paths
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(path);
         wake.store(true, Ordering::SeqCst);
         return true;
     }
@@ -364,19 +439,46 @@ mod tests {
     #[test]
     fn requests_are_parsed_and_wake_only_for_show_window() {
         let wake = AtomicBool::new(false);
+        let open_paths = Mutex::new(Vec::new());
         let mut show = &b"SHOW_WINDOW\n"[..];
-        assert!(handle_request(&mut show, &wake));
+        assert!(handle_request(&mut show, &wake, &open_paths));
         assert!(wake.swap(false, Ordering::SeqCst));
 
         let mut ping = &b"PING\n"[..];
-        assert!(handle_request(&mut ping, &wake));
+        assert!(handle_request(&mut ping, &wake, &open_paths));
         assert!(
             !wake.load(Ordering::SeqCst),
             "PING must not raise the window"
         );
 
         let mut unknown = &b"HELLO\n"[..];
-        assert!(!handle_request(&mut unknown, &wake));
+        assert!(!handle_request(&mut unknown, &wake, &open_paths));
         assert_eq!(PING, "PING\n");
+    }
+
+    #[test]
+    fn open_requests_forward_only_profile_or_png_paths() {
+        let wake = AtomicBool::new(false);
+        let open_paths = Mutex::new(Vec::new());
+        let mut valid = &b"OPEN C:\\profiles\\trip.nr\n"[..];
+        assert!(handle_request(&mut valid, &wake, &open_paths));
+        assert!(wake.swap(false, Ordering::SeqCst));
+        assert_eq!(
+            open_paths.lock().expect("lock").as_slice(),
+            &[PathBuf::from(r"C:\profiles\trip.nr")]
+        );
+
+        let mut other = &b"OPEN C:\\Windows\\System32\\cmd.exe\n"[..];
+        assert!(!handle_request(&mut other, &wake, &open_paths));
+        assert!(!wake.load(Ordering::SeqCst));
+        assert_eq!(open_paths.lock().expect("lock").len(), 1);
+        assert_eq!(
+            request_bytes(Some(Path::new("scan.PNG"))),
+            b"OPEN scan.PNG\n".to_vec()
+        );
+        assert_eq!(
+            request_bytes(Some(Path::new("ignored.exe"))),
+            SHOW_WINDOW.as_bytes()
+        );
     }
 }

@@ -55,24 +55,24 @@ use crate::models::{
     Security, Transport, normalize_connection_id, normalize_vless_flow, standard_uuid_bytes,
 };
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Per-address budget for one TCP attempt. A blocked or throttled CDN edge
 /// falls over to the next A record instead of consuming the caller's 20-25 s
 /// timeout.
-const DIAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
+const DIAL_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(2_500);
 /// Budget for the only candidate, or for the final fallback when several
 /// addresses were resolved. A single-IP server on a throttled ISP link needs
 /// more than the fast failover budget, but racing candidates should still
 /// abandon a blocked edge after four seconds.
-const DIAL_FINAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(12);
+const DIAL_FINAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(8);
 /// Delay before starting the next resolved address, so the first IPv4 edge
 /// gets the first chance while a blackholed edge is still being tried.
-const DIAL_STAGGER: Duration = Duration::from_millis(250);
+const DIAL_STAGGER: Duration = Duration::from_millis(150);
 /// Maximum number of simultaneous outbound protocol handshakes. Startup can
 /// queue hundreds of browser connections; pacing the TCP+TLS+WebSocket
 /// handshakes avoids the upstream TLS EOF / WSAECONNRESET storm.
 const HANDSHAKE_CONCURRENCY: usize = 16;
-const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(25);
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(12);
 /// Steady-state latency probe target: the smallest reliable "the tunnel works"
 /// reply. Only the response head is read, so no body is downloaded.
 const LATENCY_PROBE_HOST: &str = "www.gstatic.com";
@@ -80,7 +80,7 @@ const LATENCY_PROBE_PORT: u16 = 80;
 const LATENCY_PROBE_PATH: &str = "/generate_204";
 /// Upper bound for building the probe transport (TCP + TLS + protocol
 /// setup). Handshake time is setup cost and is never part of the reported RTT.
-const DELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(3_500);
+const DELAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(3_000);
 /// Upper bound for the warm-up plus the timed request/response exchange.
 const DELAY_RTT_TIMEOUT: Duration = Duration::from_millis(2_500);
 /// Fast liveness probe: TCP reachability gets 1.5 s and the whole check,
@@ -2761,6 +2761,7 @@ fn spawn_preflight_probe(
     events: EventSender,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let probe_started = Instant::now();
         log(
             &events,
             LogLevel::Info,
@@ -2775,7 +2776,11 @@ fn spawn_preflight_probe(
                         &events,
                         LogLevel::Success,
                         "CORE",
-                        format!("{} handshake succeeded.", connector.describe()),
+                        format!(
+                            "{} handshake succeeded (stage=preflight elapsed_ms={}).",
+                            connector.describe(),
+                            probe_started.elapsed().as_millis()
+                        ),
                     );
                 }
                 Ok(Err(error)) => log(
@@ -2792,9 +2797,10 @@ fn spawn_preflight_probe(
                     LogLevel::Warn,
                     "CORE",
                     format!(
-                        "{} handshake probe to {endpoint} timed out after {}s. The listener remains available; the first proxied connection may fail.",
+                        "{} handshake probe to {endpoint} timed out after {}s (stage=preflight elapsed_ms={}). The listener remains available; the first proxied connection may fail.",
                         connector.describe(),
-                        PREFLIGHT_TIMEOUT.as_secs()
+                        PREFLIGHT_TIMEOUT.as_secs(),
+                        probe_started.elapsed().as_millis()
                     ),
                 ),
             },
@@ -2851,6 +2857,11 @@ async fn prepare_route(
     events: &EventSender,
     allow_listener_fallback: bool,
 ) -> Result<PreparedRoute, PrepareError> {
+    // Stage timings are debug evidence only; they never include credentials.
+    // The local listener is published before the advisory upstream probe, so
+    // these marks measure what a user waits for before any proxy traffic can
+    // start rather than the background server handshake.
+    let startup_started = Instant::now();
     let original_summary = profile.summary();
     let mut network = network;
     // A previous TUN session may have pinned upstream sockets to a NIC that is
@@ -3028,6 +3039,15 @@ async fn prepare_route(
     }
     let connector = build_connector_with(&profile, outbound_bind, Arc::clone(&traffic), ssh_log)?;
     let probe_connector = Arc::clone(&connector);
+    log(
+        events,
+        LogLevel::Debug,
+        "TIMING",
+        format!(
+            "stage=connector_ready elapsed_ms={}",
+            startup_started.elapsed().as_millis()
+        ),
+    );
     let probe_target = Target::new(profile.address.clone(), profile.port);
     let probe_endpoint = profile.endpoint();
     if profile.security == Security::Tls && profile.allow_insecure {
@@ -3097,6 +3117,15 @@ async fn prepare_route(
     // The TUN bridge, Android host, system-proxy setter, and status UI all
     // consume the actual port, never the configured port that failed.
     network.local_port = local_port;
+    log(
+        events,
+        LogLevel::Debug,
+        "TIMING",
+        format!(
+            "stage=listener elapsed_ms={}",
+            startup_started.elapsed().as_millis()
+        ),
+    );
     let listener = bound.listener;
     if network.allow_lan {
         let addresses = crate::core::lan::detect_lan_ipv4_addresses();
@@ -3211,6 +3240,15 @@ async fn prepare_route(
     if let Some(pin) = interface_pin.as_mut() {
         pin.commit();
     }
+    log(
+        events,
+        LogLevel::Debug,
+        "TIMING",
+        format!(
+            "stage=local_ready elapsed_ms={}",
+            startup_started.elapsed().as_millis()
+        ),
+    );
     Ok(PreparedRoute {
         connector,
         probe_connector,

@@ -3969,10 +3969,13 @@ dependencies = [
 
 [[package]]
 name = "netrust-core"
-version = "0.45.0-nightly.2"
+version = "0.45.0-nightly.3"
 dependencies = [
+ "aes-gcm 0.10.3",
+ "argon2",
  "async-trait",
  "base64 0.22.1",
+ "flate2",
  "futures",
  "h2",
  "http",
@@ -3981,6 +3984,8 @@ dependencies = [
  "meow-proxy",
  "meow-transport",
  "percent-encoding",
+ "qrcode",
+ "rand 0.8.8",
  "reqwest",
  "ring",
  "russh-extra",
@@ -3997,11 +4002,12 @@ dependencies = [
  "url",
  "webpki-roots",
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]
 name = "netrust-desktop"
-version = "0.45.0-nightly.2"
+version = "0.45.0-nightly.3"
 dependencies = [
  "base64 0.22.1",
  "eframe",
@@ -4018,7 +4024,7 @@ dependencies = [
 
 [[package]]
 name = "netrust-ffi"
-version = "0.45.0-nightly.2"
+version = "0.45.0-nightly.3"
 dependencies = [
  "netrust-core",
  "serde",

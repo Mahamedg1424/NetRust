@@ -1,0 +1,215 @@
+package com.netrust.app.ui
+
+import android.content.Context
+import android.net.Uri
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import uniffi.netrust_ffi.ProfileFileImport
+import uniffi.netrust_ffi.exportProfileFile
+import uniffi.netrust_ffi.importProfileFile
+import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.nio.charset.StandardCharsets
+
+/** Safe display projection of one imported profile; never contains credentials. */
+data class ProfileFilePreviewItem(
+    val name: String,
+    val protocol: String,
+    val endpoint: String,
+)
+
+/** Decrypted archive ready for the confirmation dialog. */
+data class ProfileFilePreview(
+    val encrypted: Boolean,
+    val exportedAt: ULong,
+    val appVersion: String,
+    val profilesJson: String,
+    val items: List<ProfileFilePreviewItem>,
+    val totalCount: Int,
+    val source: String,
+) {
+    val count: Int get() = totalCount
+}
+
+/**
+ * Android file boundary for `.nr` archives and QR images.
+ *
+ * Every read is bounded before parsing, Argon2/AES work runs off the main
+ * thread with a user-action timeout, and archive bytes are never logged.
+ */
+object ProfileFileTransfer {
+    const val MAX_ARCHIVE_BYTES = 4 * 1024 * 1024
+    const val MAX_QR_FILE_BYTES = 16 * 1024 * 1024
+    const val TRANSFER_TIMEOUT_MS = 15_000L
+
+    private const val MAX_PREVIEW_ITEMS = 12
+
+    /** Read a content URI with a hard byte ceiling; no unbounded readBytes(). */
+    fun readBounded(context: Context, uri: Uri, maxBytes: Int): ByteArray {
+        val input = context.contentResolver.openInputStream(uri)
+            ?: throw IOException("The selected file could not be opened.")
+        input.use { stream ->
+            val output = ByteArrayOutputStream()
+            val buffer = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val read = stream.read(buffer)
+                if (read < 0) break
+                total += read
+                if (total > maxBytes) {
+                    throw IOException("The selected file is larger than ${maxBytes / (1024 * 1024)} MiB.")
+                }
+                output.write(buffer, 0, read)
+            }
+            return output.toByteArray()
+        }
+    }
+
+    private fun isPng(bytes: ByteArray): Boolean =
+        bytes.size >= 8 &&
+            bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() &&
+            bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte() &&
+            bytes[4] == 0x0D.toByte() && bytes[5] == 0x0A.toByte() &&
+            bytes[6] == 0x1A.toByte() && bytes[7] == 0x0A.toByte()
+
+    private fun isImage(bytes: ByteArray): Boolean =
+        isPng(bytes) ||
+            (bytes.size >= 3 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()) ||
+            (bytes.size >= 12 && String(bytes, 0, 4, StandardCharsets.ISO_8859_1) == "RIFF" &&
+                String(bytes, 8, 4, StandardCharsets.ISO_8859_1) == "WEBP")
+
+    private fun isNrText(text: String): Boolean {
+        val trimmed = text.trimStart()
+        return trimmed.startsWith("{") && trimmed.contains("\"netrust-profile-file\"")
+    }
+
+    private fun protocolLabel(raw: String): String = when (raw.trim().lowercase()) {
+        "vless" -> "VLESS"
+        "vmess" -> "VMESS"
+        "trojan" -> "TROJAN"
+        "shadowsocks" -> "SHADOWSOCKS"
+        "socks5" -> "SOCKS5"
+        "http" -> "HTTP"
+        "ssh" -> "SSH"
+        else -> raw.trim().uppercase().ifEmpty { "PROXY" }
+    }
+
+    private fun previewFromImport(imported: ProfileFileImport, source: String): ProfileFilePreview {
+        val array = JSONArray(imported.profilesJson)
+        val items = ArrayList<ProfileFilePreviewItem>(minOf(array.length(), MAX_PREVIEW_ITEMS))
+        for (index in 0 until minOf(array.length(), MAX_PREVIEW_ITEMS)) {
+            val profile = array.optJSONObject(index) ?: continue
+            val protocol = protocolLabel(profile.optString("protocol"))
+            val address = profile.optString("address")
+            val port = profile.optInt("port", 0)
+            items += ProfileFilePreviewItem(
+                name = profile.optString("name").trim().ifEmpty { "Imported profile" },
+                protocol = protocol,
+                endpoint = if (port > 0) "$address:$port" else address,
+            )
+        }
+        return ProfileFilePreview(
+            encrypted = imported.encrypted,
+            exportedAt = imported.exportedAt,
+            appVersion = imported.appVersion,
+            profilesJson = imported.profilesJson,
+            items = items,
+            totalCount = array.length(),
+            source = source,
+        )
+    }
+
+    private suspend fun importText(text: String, source: String, password: String?): ProfileFilePreview {
+        if (!isNrText(text)) {
+            // A scanned share link is normalized by the same native parser as
+            // clipboard import, so its protocol fields are guaranteed current.
+            val normalized = runFfiIo(TRANSFER_TIMEOUT_MS) {
+                EngineHolder.engine().parseProfileUri(text)
+            }?.getOrThrow() ?: throw IOException("Timed out while reading the QR code.")
+            val profile = JSONObject(normalized)
+            val address = profile.optString("address")
+            val port = profile.optInt("port", 0)
+            val item = ProfileFilePreviewItem(
+                name = profile.optString("name").ifBlank { "Scanned profile" },
+                protocol = protocolLabel(profile.optString("protocol")),
+                endpoint = if (port > 0) "$address:$port" else address,
+            )
+            return ProfileFilePreview(
+                encrypted = false,
+                exportedAt = 0uL,
+                appVersion = "",
+                profilesJson = "[$normalized]",
+                items = listOf(item),
+                totalCount = 1,
+                source = source,
+            )
+        }
+        val imported = profileCall { importProfileFile(text.toByteArray(StandardCharsets.UTF_8), password) }
+        return previewFromImport(imported, source)
+    }
+
+    /**
+     * Decode/decrypt an opened `.nr` or QR image. Throws the FFI exception for
+     * a wrong/missing password so the caller can distinguish a locked archive
+     * and show the password prompt without guessing from arbitrary errors.
+     */
+    suspend fun decodeArchive(
+        bytes: ByteArray,
+        source: String,
+        password: String? = null,
+    ): ProfileFilePreview = withContext(Dispatchers.Default) {
+        if (isImage(bytes)) {
+            val text = QrCodec.decodeImage(bytes)
+                ?: throw IOException("No readable QR code was found in this image.")
+            return@withContext importText(text, source, password)
+        }
+        if (bytes.isEmpty()) throw IOException("The selected profile file is empty.")
+        val imported = profileCall { importProfileFile(bytes, password) }
+        previewFromImport(imported, source)
+    }
+
+    /** Parse a camera-scanned QR string into an import preview. */
+    suspend fun decodeScannedText(text: String): ProfileFilePreview =
+        importText(text.trim(), "Camera QR", null)
+
+    private suspend fun profileCall(block: () -> ProfileFileImport): ProfileFileImport {
+        val outcome = runFfiIo(TRANSFER_TIMEOUT_MS) { block() }
+            ?: throw IOException("Timed out while opening the profile archive.")
+        return outcome.getOrThrow()
+    }
+
+    /** Persist an encrypted or unlocked `.nr` archive to the user's SAF URI. */
+    suspend fun exportArchive(
+        context: Context,
+        uri: Uri,
+        profilesJson: String,
+        password: String?,
+    ): Int {
+        val outcome = runFfiIo(TRANSFER_TIMEOUT_MS) {
+            exportProfileFile(profilesJson, password?.takeIf { it.isNotEmpty() })
+        } ?: throw IOException("Timed out while exporting profiles.")
+        val bytes = outcome.getOrThrow()
+        try {
+            withContext(Dispatchers.IO) {
+                val output = context.contentResolver.openOutputStream(uri, "wt")
+                    ?: throw IOException("The export destination could not be opened.")
+                output.use { stream -> stream.write(bytes) }
+            }
+            return JSONArray(profilesJson).length()
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    /** Import a previewed archive into app-private storage with fresh IDs. */
+    fun savePreview(context: Context, preview: ProfileFilePreview): Int {
+        val array = JSONArray(preview.profilesJson)
+        val profiles = ArrayList<String>(array.length())
+        for (index in 0 until array.length()) {
+            array.optJSONObject(index)?.let { profiles += it.toString() }
+        }
+        return ProfileStore.addAll(context, profiles).size
+    }
+}

@@ -3005,6 +3005,32 @@ impl AppState {
         count
     }
 
+    /// Append profiles from a validated `.nr` archive or scanned QR payload.
+    ///
+    /// Exchange files never get to choose a live ID: each record receives a
+    /// fresh local ID while its display name, saved group and every connection
+    /// field round-trip unchanged. Returns the number of records added.
+    pub fn add_imported_profiles(&mut self, mut profiles: Vec<Profile>) -> usize {
+        if profiles.is_empty() {
+            return 0;
+        }
+        for profile in &mut profiles {
+            profile.id = self.allocate_profile_id();
+        }
+        let count = profiles.len();
+        let first_id = profiles[0].id;
+        self.selected_profile_id = Some(first_id);
+        self.profiles.extend(profiles);
+        self.sync_selection_setting();
+        self.bump_profile_revision();
+        self.push_log(
+            LogLevel::Success,
+            "PROFILES",
+            format!("Imported {count} profile(s) from a NetRust profile file"),
+        );
+        count
+    }
+
     /// Open the QR export modal for a profile, replacing any previous one.
     pub fn show_qr(&mut self, profile_id: u64, title: String, uri: String) {
         self.qr_request = Some(QrRequest {

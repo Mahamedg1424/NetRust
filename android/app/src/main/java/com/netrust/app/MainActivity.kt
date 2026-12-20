@@ -3,6 +3,7 @@ package com.netrust.app
 import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
+import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
@@ -69,6 +70,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        receiveProfileFileIntent(intent)
         enableEdgeToEdge()
         // Settings are only needed once the UI is up: SharedPreferences and
         // JSON parsing stay off the first-frame path.
@@ -85,6 +87,19 @@ class MainActivity : ComponentActivity() {
                     onConnectFreeNode = { connectSelectedProfile() },
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        receiveProfileFileIntent(intent)
+    }
+
+    /** ACTION_VIEW `.nr` content URIs open in the Profiles import preview. */
+    private fun receiveProfileFileIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_VIEW) {
+            NetRustState.openProfileFile(intent.data)
         }
     }
 

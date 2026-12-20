@@ -10,8 +10,11 @@ description = "NetRust engine: protocols, tunneling, routing, and platform netwo
 name = "netrust_core"
 
 [dependencies]
+aes-gcm = "0.10.3"
+argon2 = "0.5.3"
 async-trait = "0.1"
 base64 = { workspace = true }
+flate2 = "1.1"
 futures = { workspace = true }
 meow-common = "0.30"
 meow-proxy = { version = "0.30", default-features = false, features = [
@@ -31,6 +34,9 @@ meow-transport = { version = "0.30", default-features = false, features = [
     "xhttp",
 ] }
 percent-encoding = "2.3"
+qrcode = { version = "0.14", default-features = false }
+rand = "0.8"
+rqrr = { version = "0.11", default-features = false }
 reqwest = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = [
     "ring",
@@ -55,6 +61,7 @@ tun = { version = "0.8.14", default-features = false, features = ["async"] }
 tun2proxy = { version = "0.8.7", default-features = false }
 tokio = { workspace = true }
 url = "2.5"
+zeroize = "1.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
