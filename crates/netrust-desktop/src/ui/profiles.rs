@@ -2885,7 +2885,6 @@ mod tests {
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
                     let mut secondary = SecondaryProxyUi::default();
-                    let mut files = super::files::ProfileFilesUi::default();
                     let mut files = crate::ui::files::ProfileFilesUi::default();
                     show_inner(ui, &mut state, &mut secondary, &mut files)
                 });
@@ -3000,6 +2999,7 @@ mod tests {
                         .inner_margin(Margin::symmetric(14, 0))
                         .show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
+                            let mut files = crate::ui::files::ProfileFilesUi::default();
                             for row in &rows {
                                 layouts.push(profile_row(
                                     ui,
