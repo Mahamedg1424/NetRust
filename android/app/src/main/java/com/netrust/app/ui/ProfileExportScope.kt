@@ -41,11 +41,11 @@ object ProfileExportFiles {
         var gap = false
         for (ch in label.trim()) {
             when {
+                ch.isISOControl() -> Unit
                 ch == '/' || ch == '\\' || ch in "<>:\"|?*" || ch.isWhitespace() ||
-                    ch == '.' || ch == '-' || ch == '_' || (!ch.isLetterOrDigit() && !ch.isControl()) -> {
+                    ch == '.' || ch == '-' || ch == '_' || !ch.isLetterOrDigit() -> {
                     gap = out.isNotEmpty()
                 }
-                ch.isControl() -> Unit
                 else -> {
                     if (gap && out.isNotEmpty() && out.last() != '-') out.append('-')
                     out.append(ch)
