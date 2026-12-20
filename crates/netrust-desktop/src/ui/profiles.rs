@@ -14,10 +14,10 @@ use crate::models::{
 };
 use crate::ui::routing::SecondaryProxyUi;
 use crate::ui::{
-    ACCENT, ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, ARROW_DOWN, BORDER, CARD, CARD_ALT, CARET_DOWN,
-    CARET_RIGHT, CHECK, CLIPBOARD_TEXT, COPY, CYAN, FAINT, FLAG_HEIGHT, FLAG_WIDTH, FOLDER, GLOBE,
-    GREEN, MUTED, PLUS, POWER, PURPLE, QR_CODE, RED, SHIELD_CHECK, TEXT, TRASH, WRENCH, X, card,
-    chip, danger_button, empty_state, field_label, icon_text, multiline_input,
+    ACCENT, ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, ARROW_DOWN, ARROW_UP, BORDER, CARD, CARD_ALT,
+    CARET_DOWN, CARET_RIGHT, CHECK, CLIPBOARD_TEXT, COPY, CYAN, FAINT, FLAG_HEIGHT, FLAG_WIDTH,
+    FOLDER, GLOBE, GREEN, MUTED, PLUS, POWER, PURPLE, QR_CODE, RED, SHIELD_CHECK, TEXT, TRASH,
+    WRENCH, X, card, chip, danger_button, empty_state, field_label, icon_text, multiline_input,
     page_heading_with_icon, paint_country_flag, persist_settings, primary_button, protocol_badge,
     search_input, secondary_button, secret_input, text_input,
 };

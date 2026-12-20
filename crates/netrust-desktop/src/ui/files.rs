@@ -8,7 +8,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use eframe::egui::{self, Align, CornerRadius, Frame, Id, Layout, Margin, RichText, Stroke, Ui};
+use eframe::egui::{self, Align, CornerRadius, Frame, Id, Layout, Margin, RichText, Stroke};
 
 use crate::core::profile_file::{self, NrError};
 use crate::models::{AppState, Profile, ToastKind};
@@ -147,7 +147,9 @@ impl ProfileFilesUi {
                     "PNG images (*.png)|*.png|All files|*.*",
                 ) {
                     Ok(Some(path)) => match read_bounded_file(&path, MAX_QR_FILE_BYTES) {
-                        Ok(bytes) => deliver_loaded(&tx, &wake, display_name(&path), &bytes),
+                        Ok(bytes) => {
+                            return deliver_loaded(&tx, &wake, display_name(&path), &bytes);
+                        }
                         Err(error) => FileMessage::ImportFailed(error),
                     },
                     Ok(None) => FileMessage::Idle,

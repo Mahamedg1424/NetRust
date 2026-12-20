@@ -1027,7 +1027,7 @@ impl eframe::App for NetrustApp {
                 .raw
                 .dropped_files
                 .iter()
-                .filter_map(|file| file.path.clone())
+                .map(|file| file.path().to_path_buf())
                 .collect()
         });
         for path in dropped {
@@ -1612,8 +1612,8 @@ pub fn page_heading_with_icon(ui: &mut Ui, icon: &str, title: &str, subtitle: &s
 }
 
 /// Compose an icon and label for a regular egui button.
-pub fn icon_text(icon: &str, text: &str) -> String {
-    format!("{icon}  {text}")
+pub fn icon_text(icon: &str, text: impl AsRef<str>) -> String {
+    format!("{icon}  {}", text.as_ref())
 }
 
 pub fn field_label(ui: &mut Ui, text: &str) {
