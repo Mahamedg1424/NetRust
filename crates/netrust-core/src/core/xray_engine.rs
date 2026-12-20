@@ -8170,8 +8170,9 @@ mod tests {
         let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .expect("connect mock WS TLS server");
-        let raw: BoxedStream = Box::new(tcp);
-        let mut stream = OutboundConnector::connect(&chain, raw)
+        let raw: Box<dyn Stream> = Box::new(tcp);
+        let mut stream = chain
+            .connect(raw)
             .await
             .expect("VLESS WS TLS chain connect");
         let captured = timeout(Duration::from_secs(2), capture)
@@ -8214,8 +8215,8 @@ mod tests {
         let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .expect("connect 502 mock server");
-        let raw: BoxedStream = Box::new(tcp);
-        let error = match OutboundConnector::connect(&chain, raw).await {
+        let raw: Box<dyn Stream> = Box::new(tcp);
+        let error = match chain.connect(raw).await {
             Ok(_) => panic!("502 upgrade unexpectedly succeeded"),
             Err(error) => error.to_string(),
         };
