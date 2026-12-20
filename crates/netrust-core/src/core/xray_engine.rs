@@ -8171,8 +8171,7 @@ mod tests {
             .await
             .expect("connect mock WS TLS server");
         let raw: BoxedStream = Box::new(tcp);
-        let mut stream = chain
-            .connect(raw)
+        let mut stream = OutboundConnector::connect(&chain, raw)
             .await
             .expect("VLESS WS TLS chain connect");
         let captured = timeout(Duration::from_secs(2), capture)
@@ -8216,7 +8215,7 @@ mod tests {
             .await
             .expect("connect 502 mock server");
         let raw: BoxedStream = Box::new(tcp);
-        let error = match chain.connect(raw).await {
+        let error = match OutboundConnector::connect(&chain, raw).await {
             Ok(_) => panic!("502 upgrade unexpectedly succeeded"),
             Err(error) => error.to_string(),
         };

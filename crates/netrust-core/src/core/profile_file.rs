@@ -580,8 +580,8 @@ mod tests {
         profile
     }
 
-    fn fast_export(profiles: &[Profile], password: Option<&str>) -> Vec<u8> {
-        export_with_kdf(profiles, password, (8 * 1024, 1, 1)).expect("fast export")
+    fn fast_export(profiles: &[Profile], password: Option<&str>) -> Result<Vec<u8>, NrError> {
+        export_with_kdf(profiles, password, (8 * 1024, 1, 1))
     }
 
     #[test]
