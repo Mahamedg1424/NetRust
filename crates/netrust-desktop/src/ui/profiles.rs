@@ -87,7 +87,7 @@ fn show_inner(
                 )
                 .clicked()
             {
-                files.open_export();
+                files.open_export(&state.profiles, crate::ui::files::ExportScope::All);
             }
             if secondary_button(ui, icon_text(QR_CODE, "Scan QR PNG"))
                 .on_hover_text("Decode a QR code from a PNG image and preview the profile")
@@ -270,7 +270,7 @@ fn show_inner(
                                     vec2(width, PROFILE_GROUP_HEADER_HEIGHT),
                                     Layout::top_down(Align::Min),
                                     |ui| {
-                                        group_header(ui, state, group, *count, *collapsed);
+                                        group_header(ui, state, files, group, *count, *collapsed);
                                     },
                                 );
                                 viewport_ui.add_space(PROFILE_GROUP_GAP);
@@ -287,7 +287,7 @@ fn show_inner(
                                         // firing the wrong row.
                                         let row = ui
                                             .push_id(profile.id, |ui| {
-                                                profile_row(ui, state, secondary, profile)
+                                                profile_row(ui, state, secondary, files, profile)
                                             })
                                             .inner;
                                         debug_assert!(
@@ -325,7 +325,14 @@ fn grouped_rows(rows: &[ProfileRow]) -> Vec<(String, Vec<&ProfileRow>)> {
 }
 
 /// One collapsible group header with the per-group bulk actions.
-fn group_header(ui: &mut Ui, state: &mut AppState, group: &str, count: usize, collapsed: bool) {
+fn group_header(
+    ui: &mut Ui,
+    state: &mut AppState,
+    files: &mut super::files::ProfileFilesUi,
+    group: &str,
+    count: usize,
+    collapsed: bool,
+) {
     Frame::new()
         .fill(CARD_ALT.gamma_multiply(0.6))
         .stroke(Stroke::new(1.0, BORDER))
@@ -356,6 +363,16 @@ fn group_header(ui: &mut Ui, state: &mut AppState, group: &str, count: usize, co
                 }
                 chip(ui, &format!("{count}"), FAINT);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let group_scope = crate::ui::files::ExportScope::Group(group.to_owned());
+                    let group_count =
+                        super::files::ProfileFilesUi::scope_count(&state.profiles, &group_scope);
+                    if secondary_button(ui, icon_text(ARROW_UP, "Export"))
+                        .on_hover_text("Export this group as a .nr file")
+                        .clicked()
+                        && group_count > 0
+                    {
+                        files.open_export(&state.profiles, group_scope);
+                    }
                     if danger_button(ui, icon_text(TRASH, "Delete"))
                         .on_hover_text(format!("Delete every profile in {group}"))
                         .clicked()
@@ -405,7 +422,7 @@ const PROFILE_CARD_GAP: f32 = 10.0;
 /// Height shared by every row action and the latency pill.
 const ROW_ACTION_HEIGHT: f32 = 28.0;
 /// Horizontal space reserved for the right-hand action zone.
-const PROFILE_ROW_ACTIONS_WIDTH: f32 = 430.0;
+const PROFILE_ROW_ACTIONS_WIDTH: f32 = 492.0;
 /// Minimum width the identity zone keeps before the action zone shrinks.
 const PROFILE_ROW_MIN_IDENTITY: f32 = 220.0;
 /// Gap between the identity and action zones.
@@ -641,6 +658,7 @@ fn profile_row(
     ui: &mut Ui,
     state: &mut AppState,
     secondary: &mut SecondaryProxyUi,
+    files: &mut super::files::ProfileFilesUi,
     profile: &ProfileRow,
 ) -> RowLayout {
     let active = state.active_profile_id() == Some(profile.id);
@@ -688,7 +706,7 @@ fn profile_row(
                 identity_rect = identity.response.rect;
                 let actions = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.set_min_height(PROFILE_ROW_CONTENT_HEIGHT);
-                    actions_zone(ui, state, secondary, profile, active);
+                    actions_zone(ui, state, secondary, files, profile, active);
                     ui.min_rect()
                 });
                 actions_rect = actions.inner;
@@ -767,6 +785,7 @@ fn actions_zone(
     ui: &mut Ui,
     state: &mut AppState,
     secondary: &mut SecondaryProxyUi,
+    files: &mut super::files::ProfileFilesUi,
     profile: &ProfileRow,
     active: bool,
 ) {
@@ -835,6 +854,20 @@ fn actions_zone(
     }
     if row_action(ui, COPY, None, "Copy URI", ButtonTone::Neutral).clicked() {
         copy = true;
+    }
+    if row_action(
+        ui,
+        ARROW_UP,
+        Some(".nr"),
+        "Export this server as a .nr file",
+        ButtonTone::Neutral,
+    )
+    .clicked()
+    {
+        files.open_export(
+            &state.profiles,
+            crate::ui::files::ExportScope::Profile(profile.id),
+        );
     }
     // `2nd` quick-assign: route the independent secondary listener through
     // this profile. Clicking the already-active assignment stops it;

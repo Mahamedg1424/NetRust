@@ -4,6 +4,7 @@
 //! all run on worker threads. The egui thread only renders previews and merges
 //! an already validated profile array into `AppState`.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -14,12 +15,21 @@ use crate::core::profile_file::{self, NrError};
 use crate::models::{AppState, Profile, ToastKind};
 use crate::ui::{
     ACCENT_BRIGHT, AMBER, BORDER, CARD, CHECK, FAINT, FOLDER, GREEN, MUTED, RED, TEXT, X, chip,
-    icon_text, primary_button, protocol_badge, secondary_button, secret_input,
+    icon_text, primary_button, protocol_badge, secondary_button, secret_input, text_input,
 };
 
 /// PNG files are decoded before the grayscale pixel cap is applied; keep the
 /// compressed input bounded as well so a small file cannot be a disk bomb.
 const MAX_QR_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Initial selection for a scoped `.nr` export. Once opened, the candidate
+/// IDs are snapshotted so later list changes cannot widen the scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExportScope {
+    All,
+    Profile(u64),
+    Group(String),
+}
 
 struct PreviewData {
     source: String,
@@ -46,6 +56,11 @@ pub struct ProfileFilesUi {
     export_show: bool,
     export_busy: bool,
     export_notice: Option<(bool, String)>,
+    export_scope_title: String,
+    export_filename: String,
+    export_note: String,
+    export_candidates: Vec<(u64, String)>,
+    export_selected: HashSet<u64>,
     import_open: bool,
     import_source: String,
     import_password: String,
@@ -69,6 +84,11 @@ impl Default for ProfileFilesUi {
             export_show: false,
             export_busy: false,
             export_notice: None,
+            export_scope_title: String::new(),
+            export_filename: String::from("netrust-profiles.nr"),
+            export_note: String::new(),
+            export_candidates: Vec::new(),
+            export_selected: HashSet::new(),
             import_open: false,
             import_source: String::new(),
             import_password: String::new(),
@@ -87,13 +107,89 @@ impl ProfileFilesUi {
         self.picker_busy || self.export_busy || self.import_busy
     }
 
-    pub fn open_export(&mut self) {
+    /// Number of profiles the requested scope resolves to in the live store.
+    pub fn scope_count(profiles: &[Profile], scope: &ExportScope) -> usize {
+        match scope {
+            ExportScope::All => profiles.len(),
+            ExportScope::Profile(id) => profiles.iter().filter(|profile| profile.id == *id).count(),
+            ExportScope::Group(group) => profiles
+                .iter()
+                .filter(|profile| profile.group_name().eq_ignore_ascii_case(group.trim()))
+                .count(),
+        }
+    }
+
+    /// Open the export modal pre-scoped to all, one server, or one group.
+    /// Returns false for an empty scope (the caller disables/shows a notice).
+    pub fn open_export(&mut self, profiles: &[Profile], scope: ExportScope) -> bool {
+        let selected: Vec<&Profile> = match &scope {
+            ExportScope::All => profiles.iter().collect(),
+            ExportScope::Profile(id) => profiles.iter().filter(|p| p.id == *id).collect(),
+            ExportScope::Group(group) => profiles
+                .iter()
+                .filter(|p| p.group_name().eq_ignore_ascii_case(group.trim()))
+                .collect(),
+        };
+        if selected.is_empty() {
+            return false;
+        }
+        self.export_candidates = selected
+            .iter()
+            .map(|profile| {
+                let label = if profile.name.trim().is_empty() {
+                    profile.endpoint()
+                } else {
+                    profile.name.clone()
+                };
+                (profile.id, label)
+            })
+            .collect();
+        self.export_selected = selected.iter().map(|profile| profile.id).collect();
+        self.export_scope_title = match &scope {
+            ExportScope::All => format!(
+                "All profiles ({} {})",
+                selected.len(),
+                if selected.len() == 1 {
+                    "server"
+                } else {
+                    "servers"
+                }
+            ),
+            ExportScope::Profile(_) => format!(
+                "1 server: {}",
+                self.export_candidates
+                    .first()
+                    .map(|(_, name)| name.as_str())
+                    .unwrap_or("profile")
+            ),
+            ExportScope::Group(group) => format!(
+                "Group: {group} ({} {})",
+                selected.len(),
+                if selected.len() == 1 {
+                    "server"
+                } else {
+                    "servers"
+                }
+            ),
+        };
+        let label = match &scope {
+            ExportScope::All => String::from("netrust-profiles"),
+            ExportScope::Profile(_) => self
+                .export_candidates
+                .first()
+                .map(|(_, name)| name.clone())
+                .unwrap_or_else(|| String::from("profile")),
+            ExportScope::Group(group) => group.clone(),
+        };
+        self.export_filename = profile_file::export_file_name(&label);
+        self.export_note.clear();
         self.export_open = true;
         self.export_password.clear();
         self.export_confirm.clear();
         self.export_show = false;
         self.export_busy = false;
         self.export_notice = None;
+        true
     }
 
     /// Pick a `.nr` or PNG QR image and decode it on a worker thread.
@@ -252,6 +348,11 @@ impl ProfileFilesUi {
         self.export_confirm.clear();
         self.export_busy = false;
         self.export_notice = None;
+        self.export_note.clear();
+        self.export_password.clear();
+        self.export_confirm.clear();
+        self.export_selected.clear();
+        self.export_candidates.clear();
     }
 
     fn reset_import(&mut self) {
@@ -270,6 +371,8 @@ impl ProfileFilesUi {
         } else {
             Some(self.export_password.clone())
         };
+        let note = self.export_note.trim().to_owned();
+        let filename = self.export_filename.clone();
         self.export_busy = true;
         self.export_notice = None;
         let tx = self.tx.clone();
@@ -277,10 +380,14 @@ impl ProfileFilesUi {
         let spawned = std::thread::Builder::new()
             .name(String::from("netrust-profile-export"))
             .spawn(move || {
-                let message = match pick_save_file("Export NetRust profiles", &profiles) {
+                let message = match pick_save_file("Export NetRust profiles", &filename) {
                     Ok(None) => FileMessage::Idle,
                     Ok(Some(path)) => {
-                        match profile_file::export_profiles(&profiles, password.as_deref()) {
+                        match profile_file::export_profiles_with_note(
+                            &profiles,
+                            password.as_deref(),
+                            (!note.is_empty()).then_some(note.as_str()),
+                        ) {
                             Ok(bytes) => match write_export(&path, &bytes) {
                                 Ok(()) => FileMessage::Exported(Ok((path, profiles.len()))),
                                 Err(error) => FileMessage::Exported(Err(error)),
@@ -359,13 +466,44 @@ impl ProfileFilesUi {
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(format!(
-                        "{} saved profile(s) will be packed into one versioned file.",
-                        state.profiles.len()
+                        "Export scope: {}  ·  default file {}",
+                        self.export_scope_title, self.export_filename
                     ))
                     .size(11.5)
-                    .color(MUTED),
+                    .strong()
+                    .color(TEXT),
                 );
-                ui.add_space(12.0);
+                ui.add_space(8.0);
+                let candidates = self.export_candidates.clone();
+                if candidates.len() > 1 {
+                    ui.label(RichText::new("Included profiles (check or uncheck)").size(11.0).color(MUTED));
+                    Frame::new()
+                        .fill(CARD_ALT)
+                        .stroke(Stroke::new(1.0, BORDER))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                                for (id, name) in &candidates {
+                                    let mut checked = self.export_selected.contains(id);
+                                    if ui.checkbox(&mut checked, name).on_hover_text(name).changed() {
+                                        if checked { self.export_selected.insert(*id); }
+                                        else { self.export_selected.remove(id); }
+                                    }
+                                }
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+                ui.add_enabled_ui(!self.export_busy, |ui| {
+                    ui.label(RichText::new("Note (optional, stored inside the archive)").size(11.0).color(MUTED));
+                    if text_input(ui, &mut self.export_note, "Optional note").changed() {
+                        if self.export_note.len() > 512 {
+                            self.export_note = self.export_note.chars().take(512).collect();
+                        }
+                    }
+                });
+                ui.add_space(10.0);
                 ui.add_enabled_ui(!self.export_busy, |ui| {
                     ui.label(
                         RichText::new("Password (optional)")
@@ -399,6 +537,26 @@ impl ProfileFilesUi {
                     )
                     .size(10.5)
                     .color(FAINT),
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(if self.export_password.is_empty() {
+                        "PLAINTEXT WARNING: no password set. Profiles and credentials are compressed/encoded, not encrypted."
+                    } else {
+                        "Password lock enabled: Argon2id + AES-256-GCM."
+                    })
+                    .size(10.5)
+                    .color(if self.export_password.is_empty() { RED } else { GREEN }),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "{} of {} checked profile(s) will be written. Other profiles never enter the archive.",
+                        self.export_selected.len(),
+                        self.export_candidates.len()
+                    ))
+                    .size(10.5)
+                    .color(MUTED),
                 );
                 if let Some((ok, message)) = &self.export_notice {
                     ui.add_space(8.0);
@@ -438,9 +596,11 @@ impl ProfileFilesUi {
             return;
         }
         if start {
-            if state.profiles.is_empty() {
-                self.export_notice =
-                    Some((false, String::from("There are no profiles to export.")));
+            if self.export_selected.is_empty() {
+                self.export_notice = Some((
+                    false,
+                    String::from("Select at least one profile to export."),
+                ));
                 return;
             }
             if self.export_password != self.export_confirm {
@@ -457,7 +617,25 @@ impl ProfileFilesUi {
                 ));
                 return;
             }
-            let profiles = state.profiles.clone();
+            if self.export_note.len() > profile_file::MAX_NR_NOTE_BYTES {
+                self.export_notice = Some((false, String::from("The note is too long.")));
+                return;
+            }
+            // Snapshot only checked candidates from the scoped snapshot.
+            let selected_ids = self.export_selected.clone();
+            let profiles: Vec<Profile> = state
+                .profiles
+                .iter()
+                .filter(|profile| selected_ids.contains(&profile.id))
+                .cloned()
+                .collect();
+            if profiles.is_empty() {
+                self.export_notice = Some((
+                    false,
+                    String::from("The selected profiles no longer exist."),
+                ));
+                return;
+            }
             self.export_password.clear();
             self.export_confirm.clear();
             self.start_export(ctx, profiles);
@@ -882,8 +1060,10 @@ fn pick_open_file(title: &str, filter: &str) -> Result<Option<PathBuf>, String> 
     }
 }
 
-fn pick_save_file(title: &str, profiles: &[Profile]) -> Result<Option<PathBuf>, String> {
-    let _ = profiles;
+fn pick_save_file(title: &str, filename: &str) -> Result<Option<PathBuf>, String> {
+    let filename = profile_file::export_file_name(filename.trim_end_matches(".nr"));
+    let title = title.replace(['\'', '\n', '\r'], " ");
+    let filename_ps = filename.replace(['\'', '\n', '\r'], " ");
     #[cfg(windows)]
     {
         let script = format!(
@@ -893,7 +1073,7 @@ fn pick_save_file(title: &str, profiles: &[Profile]) -> Result<Option<PathBuf>, 
             $d.Filter = 'NetRust profile archive (*.nr)|*.nr'; \
             $d.DefaultExt = 'nr'; \
             $d.AddExtension = $true; \
-            $d.FileName = 'netrust-profiles.nr'; \
+            $d.FileName = '{filename_ps}'; \
             if ($d.ShowDialog() -eq 'OK') {{ $d.FileName }}"
         );
         let mut command = std::process::Command::new("powershell.exe");
@@ -916,7 +1096,7 @@ fn pick_save_file(title: &str, profiles: &[Profile]) -> Result<Option<PathBuf>, 
                 "--save",
                 "--confirm-overwrite",
                 &format!("--title={title}"),
-                "--filename=netrust-profiles.nr",
+                &format!("--filename={filename}"),
                 "--file-filter=NetRust profile archive (*.nr) | *.nr",
             ])
             .output()

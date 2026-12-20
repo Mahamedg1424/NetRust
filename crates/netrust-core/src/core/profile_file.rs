@@ -45,6 +45,8 @@ pub const MAX_NR_PROFILES: usize = 500;
 pub const MAX_NR_PASSWORD_BYTES: usize = 1024;
 /// Single string field ceiling, generous for private-key blobs but bounded.
 const MAX_FIELD_BYTES: usize = 256 * 1024;
+/// Largest optional human-readable archive note (never used as a credential).
+pub const MAX_NR_NOTE_BYTES: usize = 1024;
 /// Default interactive KDF memory (19 MiB, the OWASP minimum) for mobile and
 /// desktop clients. Tests use the private low-cost parameters instead.
 const KDF_MEMORY_KIB: u32 = 19 * 1024;
@@ -171,6 +173,8 @@ struct NrPayloadRef<'a> {
     version: u32,
     exported_at: u64,
     app_version: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<&'a str>,
     profiles: &'a [Profile],
 }
 
@@ -182,6 +186,8 @@ struct NrPayload {
     exported_at: u64,
     #[serde(default)]
     app_version: String,
+    #[serde(default)]
+    note: String,
     profiles: Vec<Profile>,
 }
 
@@ -195,6 +201,7 @@ pub struct NrImport {
     pub encrypted: bool,
     pub exported_at: u64,
     pub app_version: String,
+    pub note: String,
     pub profiles: Vec<Profile>,
 }
 
@@ -282,6 +289,15 @@ fn export_with_kdf(
     password: Option<&str>,
     params: (u32, u32, u32),
 ) -> Result<Vec<u8>, NrError> {
+    export_with_note_and_kdf(profiles, password, None, params)
+}
+
+fn export_with_note_and_kdf(
+    profiles: &[Profile],
+    password: Option<&str>,
+    note: Option<&str>,
+    params: (u32, u32, u32),
+) -> Result<Vec<u8>, NrError> {
     if profiles.is_empty() {
         return Err(NrError::InvalidData(String::from(
             "there are no profiles to export",
@@ -303,12 +319,21 @@ fn export_with_kdf(
             "password is longer than {MAX_NR_PASSWORD_BYTES} bytes"
         )));
     }
+    let note = note.map(str::trim).filter(|value| !value.is_empty());
+    if let Some(note) = note
+        && note.len() > MAX_NR_NOTE_BYTES
+    {
+        return Err(NrError::LimitExceeded(format!(
+            "the archive note is longer than {MAX_NR_NOTE_BYTES} bytes"
+        )));
+    }
 
     let payload = NrPayloadRef {
         format: NR_PAYLOAD_FORMAT,
         version: NR_VERSION,
         exported_at: now_unix_seconds(),
         app_version: env!("CARGO_PKG_VERSION"),
+        note,
         profiles,
     };
     let encoded = Zeroizing::new(
@@ -390,11 +415,120 @@ fn export_with_kdf(
 /// an authenticated, AES-256-GCM encrypted file; `None` or an empty password
 /// produces an unlocked file and never emits a fake ciphertext.
 pub fn export_profiles(profiles: &[Profile], password: Option<&str>) -> Result<Vec<u8>, NrError> {
-    export_with_kdf(
+    export_profiles_with_note(profiles, password, None)
+}
+
+/// Export profiles with an optional, bounded note stored inside the payload
+/// (encrypted when a password is supplied).
+pub fn export_profiles_with_note(
+    profiles: &[Profile],
+    password: Option<&str>,
+    note: Option<&str>,
+) -> Result<Vec<u8>, NrError> {
+    export_with_note_and_kdf(
         profiles,
         password,
+        note,
         (KDF_MEMORY_KIB, KDF_ITERATIONS, KDF_PARALLELISM),
     )
+}
+
+/// Export exactly one profile. Sibling profiles are never consulted.
+pub fn export_single_profile(
+    profile: &Profile,
+    password: Option<&str>,
+    note: Option<&str>,
+) -> Result<Vec<u8>, NrError> {
+    export_profiles_with_note(std::slice::from_ref(profile), password, note)
+}
+
+/// Export only profiles whose normalized group matches `group`. An empty
+/// selection is rejected rather than silently exporting every other group.
+pub fn export_profile_group(
+    profiles: &[Profile],
+    group: &str,
+    password: Option<&str>,
+    note: Option<&str>,
+) -> Result<Vec<u8>, NrError> {
+    let selected: Vec<Profile> = profiles
+        .iter()
+        .filter(|profile| profile.group_name().eq_ignore_ascii_case(group.trim()))
+        .cloned()
+        .collect();
+    if selected.is_empty() {
+        return Err(NrError::InvalidData(String::from(
+            "the selected group has no profiles to export",
+        )));
+    }
+    export_profiles_with_note(&selected, password, note)
+}
+
+/// Turn a profile/group label into a single portable filename stem.
+///
+/// Unicode letters (including Arabic) are preserved. Path separators,
+/// Windows-reserved punctuation, control characters and device names are
+/// neutralized, leading/trailing dots and spaces cannot form traversal names,
+/// and the result is capped to 80 characters / 180 UTF-8 bytes plus `.nr`.
+pub fn export_file_name(label: &str) -> String {
+    let mut cleaned = String::new();
+    let mut pending_gap = false;
+    let mut last_dash = false;
+    for ch in label.chars() {
+        if ch == '/' || ch == '\\' || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*') {
+            if !last_dash && !cleaned.is_empty() {
+                cleaned.push('-');
+                last_dash = true;
+            }
+            pending_gap = false;
+            continue;
+        }
+        if ch.is_whitespace() || ch == '.' || ch == '-' || ch == '_' {
+            pending_gap = true;
+            continue;
+        }
+        if !ch.is_alphanumeric() && ch != '\u{0660}' && !ch.is_control() {
+            // Keep harmless non-ASCII marks, replace symbols/control with '-'.
+            if !ch.is_alphabetic() {
+                if !last_dash && !cleaned.is_empty() {
+                    cleaned.push('-');
+                    last_dash = true;
+                }
+                continue;
+            }
+        }
+        if ch.is_control() {
+            continue;
+        }
+        if pending_gap && !cleaned.is_empty() && !last_dash {
+            cleaned.push('-');
+        }
+        cleaned.push(ch);
+        pending_gap = false;
+        last_dash = false;
+    }
+    let mut stem: String = cleaned
+        .trim_matches(|ch| matches!(ch, '-' | '.' | ' '))
+        .chars()
+        .take(80)
+        .collect();
+    // The byte ceiling matters on filesystems that count UTF-8 bytes.
+    while stem.len() > 180 {
+        stem.pop();
+    }
+    let base = stem.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(base.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((base.starts_with("COM") || base.starts_with("LPT"))
+            && base.len() == 4
+            && base.as_bytes()[3].is_ascii_digit()
+            && base.as_bytes()[3] != b'0');
+    if reserved {
+        stem.insert(0, '_');
+    }
+    if stem.is_empty() {
+        String::from("netrust-export.nr")
+    } else {
+        format!("{stem}.nr")
+    }
 }
 
 /// Cheaply recognize a `.nr` envelope by its identifier without decrypting it.
@@ -505,6 +639,11 @@ pub fn import_profiles(bytes: &[u8], password: Option<&str>) -> Result<NrImport,
             "file contains more than {MAX_NR_PROFILES} profiles"
         )));
     }
+    if payload.note.len() > MAX_NR_NOTE_BYTES {
+        return Err(NrError::LimitExceeded(format!(
+            "the archive note is longer than {MAX_NR_NOTE_BYTES} bytes"
+        )));
+    }
     for profile in &payload.profiles {
         validate_profile(profile)?;
     }
@@ -513,6 +652,7 @@ pub fn import_profiles(bytes: &[u8], password: Option<&str>) -> Result<NrImport,
         encrypted: envelope.locked,
         exported_at: payload.exported_at,
         app_version: payload.app_version,
+        note: payload.note,
         profiles: payload.profiles,
     })
 }
@@ -697,5 +837,94 @@ mod tests {
             import_profiles(&bytes, None),
             Err(NrError::LimitExceeded(_))
         ));
+    }
+
+    #[test]
+    fn scoped_single_profile_export_never_leaks_siblings() {
+        let mut chosen = profile();
+        chosen.id = 41;
+        chosen.name = String::from("سيرفر الرياض");
+        chosen.allow_insecure = false;
+        let mut sibling = profile();
+        sibling.id = 42;
+        sibling.name = String::from("Sibling");
+        sibling.credential = String::from("must-not-leak");
+        for locked in [false, true] {
+            let password = locked.then_some("scoped-passphrase");
+            let bytes =
+                export_single_profile(&chosen, password, Some("  سفر  ")).expect("scoped export");
+            if locked {
+                assert!(matches!(
+                    import_profiles(&bytes, None),
+                    Err(NrError::PasswordRequired)
+                ));
+                assert!(matches!(
+                    import_profiles(&bytes, Some("wrong")),
+                    Err(NrError::WrongPasswordOrCorrupt)
+                ));
+            }
+            let imported = import_profiles(&bytes, password).expect("import scoped");
+            assert_eq!(imported.profiles.len(), 1);
+            assert_eq!(imported.profiles[0].id, 41);
+            assert_eq!(imported.profiles[0].name, "سيرفر الرياض");
+            assert!(!imported.profiles[0].allow_insecure);
+            assert_eq!(imported.note, "سفر");
+            assert!(!String::from_utf8_lossy(&bytes).contains("must-not-leak"));
+        }
+    }
+
+    #[test]
+    fn group_export_filters_case_insensitively_and_rejects_empty() {
+        let mut one = profile();
+        one.id = 1;
+        one.name = String::from("One");
+        one.group = Some(String::from("فريق العمل"));
+        let mut two = profile();
+        two.id = 2;
+        two.name = String::from("Two");
+        two.group = Some(String::from("فريق العمل"));
+        let mut other = profile();
+        other.id = 3;
+        other.name = String::from("Other");
+        other.group = Some(String::from("Personal"));
+        let all = vec![one.clone(), two.clone(), other];
+        let bytes = export_profile_group(&all, "فريق العمل", None, None).expect("group export");
+        let imported = import_profiles(&bytes, None).expect("import group");
+        let ids: Vec<u64> = imported.profiles.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![1, 2]);
+        assert!(matches!(
+            export_profile_group(&all, "Does Not Exist", None, None),
+            Err(NrError::InvalidData(_))
+        ));
+        assert!(matches!(
+            export_profile_group(&[], "فريق العمل", None, None),
+            Err(NrError::InvalidData(_))
+        ));
+    }
+
+    #[test]
+    fn filename_sanitizer_preserves_unicode_and_blocks_traversal_and_devices() {
+        assert_eq!(export_file_name("سيرفر الرياض"), "سيرفر-الرياض.nr");
+        for hostile in [
+            "../../etc/passwd",
+            "..\\..\\Windows\\system32",
+            "a<b>c:d\"e|f?g*h",
+            " ... ",
+        ] {
+            let name = export_file_name(hostile);
+            assert!(
+                !name.contains('/') && !name.contains('\\') && !name.contains(".."),
+                "{name}"
+            );
+            assert!(
+                !name.contains(|ch| matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*')),
+                "{name}"
+            );
+            assert!(name.ends_with(".nr"));
+        }
+        assert_eq!(export_file_name("CON"), "_CON.nr");
+        assert_eq!(export_file_name("nul"), "_nul.nr");
+        assert_eq!(export_file_name(""), "netrust-export.nr");
+        assert!(export_file_name(&"اسم-".repeat(120)).len() <= 183);
     }
 }

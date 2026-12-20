@@ -194,6 +194,8 @@ pub struct ProfileFileImport {
     pub encrypted: bool,
     pub exported_at: u64,
     pub app_version: String,
+    /// Optional user note that was sealed with the archive payload.
+    pub note: String,
     pub profiles_json: String,
 }
 
@@ -321,15 +323,25 @@ pub fn export_profile_file(
     profiles_json: String,
     password: Option<String>,
 ) -> Result<Vec<u8>, FfiError> {
+    export_profile_file_with_note(profiles_json, password, None)
+}
+
+/// Export an explicit profile array with an optional note. This free function
+/// is used by scoped host exports; it never reads the app's global profile list.
+#[uniffi::export]
+pub fn export_profile_file_with_note(
+    profiles_json: String,
+    password: Option<String>,
+    note: Option<String>,
+) -> Result<Vec<u8>, FfiError> {
     let profiles: Vec<Profile> =
         serde_json::from_str(&profiles_json).map_err(|_| FfiError::InvalidProfile {
             message: String::from("profile export JSON must be an array of profiles"),
         })?;
-    profile_file::export_profiles(&profiles, password.as_deref()).map_err(|error| {
-        FfiError::InvalidProfile {
+    profile_file::export_profiles_with_note(&profiles, password.as_deref(), note.as_deref())
+        .map_err(|error| FfiError::InvalidProfile {
             message: error.to_string(),
-        }
-    })
+        })
 }
 
 /// Decrypt and validate a `.nr` archive without touching the live VPN.
@@ -358,8 +370,15 @@ pub fn import_profile_file(
         encrypted: parsed.encrypted,
         exported_at: parsed.exported_at,
         app_version: parsed.app_version,
+        note: parsed.note,
         profiles_json,
     })
+}
+
+/// Sanitize a group/profile label for the native Save dialog's default name.
+#[uniffi::export]
+pub fn profile_export_file_name(label: String) -> String {
+    profile_file::export_file_name(&label)
 }
 
 /// Export a normalized profile as the canonical share URI for QR codes.

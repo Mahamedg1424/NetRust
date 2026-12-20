@@ -8,9 +8,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.netrust_ffi.ProfileFileImport
 import uniffi.netrust_ffi.exportProfileFile
+import uniffi.netrust_ffi.exportProfileFileWithNote
 import uniffi.netrust_ffi.importProfileFile
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.File
 import java.nio.charset.StandardCharsets
 
 /** Safe display projection of one imported profile; never contains credentials. */
@@ -186,9 +188,14 @@ object ProfileFileTransfer {
         uri: Uri,
         profilesJson: String,
         password: String?,
+        note: String? = null,
     ): Int {
         val outcome = runFfiIo(TRANSFER_TIMEOUT_MS) {
-            exportProfileFile(profilesJson, password?.takeIf { it.isNotEmpty() })
+            exportProfileFileWithNote(
+                profilesJson,
+                password?.takeIf { it.isNotEmpty() },
+                note?.trim()?.takeIf { it.isNotEmpty() },
+            )
         } ?: throw IOException("Timed out while exporting profiles.")
         val bytes = outcome.getOrThrow()
         try {
@@ -198,6 +205,44 @@ object ProfileFileTransfer {
                 output.use { stream -> stream.write(bytes) }
             }
             return JSONArray(profilesJson).length()
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    /**
+     * Build a cache-only `.nr` for an explicit user-initiated Android share.
+     * The share URI is read-granted per intent and the cache retains one file.
+     */
+    suspend fun writeSharedArchive(
+        context: Context,
+        fileName: String,
+        profilesJson: String,
+        password: String?,
+        note: String?,
+    ): Uri {
+        val outcome = runFfiIo(TRANSFER_TIMEOUT_MS) {
+            exportProfileFileWithNote(
+                profilesJson,
+                password?.takeIf { it.isNotEmpty() },
+                note?.trim()?.takeIf { it.isNotEmpty() },
+            )
+        } ?: throw IOException("Timed out while preparing the shared archive.")
+        val bytes = outcome.getOrThrow()
+        try {
+            return withContext(Dispatchers.IO) {
+                val safeName = ProfileExportFiles.fileName(fileName.removeSuffix(".nr"))
+                val directory = File(context.cacheDir, "profile_exports").apply { mkdirs() }
+                // Keep only the most recent transient archive.
+                directory.listFiles()?.filter { it.name.endsWith(".nr") }?.forEach { it.delete() }
+                val file = File(directory, safeName)
+                file.outputStream().use { it.write(bytes) }
+                androidx.core.content.FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.fileprovider",
+                    file,
+                )
+            }
         } finally {
             bytes.fill(0)
         }

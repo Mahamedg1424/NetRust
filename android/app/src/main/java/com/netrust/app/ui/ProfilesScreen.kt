@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -120,6 +122,14 @@ fun ProfilesScreen(
     var exportConfirm by remember { mutableStateOf("") }
     var exportError by remember { mutableStateOf<String?>(null) }
     var pendingExportPassword by remember { mutableStateOf<String?>(null) }
+    var pendingExportNote by remember { mutableStateOf<String?>(null) }
+    var pendingExportFileName by remember { mutableStateOf("netrust-profiles.nr") }
+    var pendingExportJson by remember { mutableStateOf<String?>(null) }
+    var exportCandidates by remember { mutableStateOf<List<SavedProfile>>(emptyList()) }
+    var exportSelectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var exportScopeTitle by remember { mutableStateOf("") }
+    var exportFileName by remember { mutableStateOf("netrust-profiles.nr") }
+    var exportNote by remember { mutableStateOf("") }
     var showImport by remember { mutableStateOf(false) }
     var importPreview by remember { mutableStateOf<ProfileFilePreview?>(null) }
     var importLockedBytes by remember { mutableStateOf<ByteArray?>(null) }
@@ -337,15 +347,19 @@ fun ProfilesScreen(
         ActivityResultContracts.CreateDocument("application/octet-stream"),
     ) { uri ->
         val password = pendingExportPassword
+        val note = pendingExportNote
+        val profilesJson = pendingExportJson
         pendingExportPassword = null
+        pendingExportNote = null
+        pendingExportJson = null
         if (uri == null) return@rememberLauncherForActivityResult
+        if (profilesJson == null) return@rememberLauncherForActivityResult
         if (busy) return@rememberLauncherForActivityResult
         busy = true
         scope.launch {
             try {
-                val profilesJson = JSONArray(profiles.map { it.json }).toString()
                 val count = withContext(Dispatchers.IO) {
-                    ProfileFileTransfer.exportArchive(context, uri, profilesJson, password)
+                    ProfileFileTransfer.exportArchive(context, uri, profilesJson, password, note)
                 }
                 showExport = false
                 exportPassword = ""
@@ -460,26 +474,92 @@ fun ProfilesScreen(
         }
     }
 
-    fun startExport() {
-        if (profiles.isEmpty()) {
-            exportError = "There are no saved profiles to export."
+    fun openExport(selection: ProfileExportScope) {
+        val selected = selection.select(profiles)
+        if (selected.isEmpty()) {
+            report("This selection has no profiles to export.", true)
             return
+        }
+        exportCandidates = selected
+        exportSelectedIds = selected.map { it.id }.toSet()
+        exportScopeTitle = selection.title(profiles)
+        exportFileName = selection.suggestedFileName(profiles)
+        exportNote = ""
+        exportPassword = ""
+        exportConfirm = ""
+        exportError = null
+        showExport = true
+    }
+
+    fun prepareExport(): Pair<String, List<SavedProfile>>? {
+        val selected = ProfileExportFiles.selected(exportCandidates, exportSelectedIds)
+        if (selected.isEmpty()) {
+            exportError = "Select at least one profile to export."
+            return null
         }
         if (exportPassword != exportConfirm) {
             exportError = "The passwords do not match."
-            return
+            return null
         }
         if (exportPassword.toByteArray(Charsets.UTF_8).size > 1024) {
             exportError = "The password must be at most 1024 UTF-8 bytes."
-            return
+            return null
+        }
+        if (exportNote.toByteArray(Charsets.UTF_8).size > 1024) {
+            exportError = "The note must be at most 1024 UTF-8 bytes."
+            return null
         }
         exportError = null
+        return JSONArray(selected.map { it.json }).toString() to selected
+    }
+
+    fun startExport() {
+        val prepared = prepareExport() ?: return
         pendingExportPassword = exportPassword
+        pendingExportNote = exportNote
+        pendingExportJson = prepared.first
+        pendingExportFileName = exportFileName
         try {
-            createArchive.launch("netrust-profiles.nr")
+            createArchive.launch(exportFileName)
         } catch (error: Throwable) {
             pendingExportPassword = null
+            pendingExportNote = null
+            pendingExportJson = null
             exportError = "Could not open the file picker: ${describeThrowable(error)}"
+        }
+    }
+
+    fun shareExport() {
+        val prepared = prepareExport() ?: return
+        val password = exportPassword.takeIf { it.isNotEmpty() }
+        val note = exportNote.takeIf { it.isNotBlank() }
+        val fileName = exportFileName
+        exportPassword = ""
+        exportConfirm = ""
+        busy = true
+        scope.launch {
+            try {
+                val uri = withContext(Dispatchers.IO) {
+                    ProfileFileTransfer.writeSharedArchive(
+                        context.applicationContext,
+                        fileName,
+                        prepared.first,
+                        password,
+                        note,
+                    )
+                }
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = "application/x-netrust-profile"
+                    putExtra(Intent.EXTRA_STREAM, uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(send, "Share NetRust archive"))
+                showExport = false
+            } catch (error: Throwable) {
+                exportError = describeThrowable(error)
+            } finally {
+                busy = false
+            }
         }
     }
 
@@ -558,6 +638,7 @@ fun ProfilesScreen(
             onNewGroup = { showNewGroup = true },
             onRename = { showRenameGroup = true },
             onDelete = { showDeleteGroup = true },
+            onExportGroup = { group -> openExport(ProfileExportScope.Group(group)) },
         )
 
         Spacer(Modifier.height(12.dp))
@@ -592,13 +673,7 @@ fun ProfilesScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             OutlinedButton(
-                onClick = {
-                    if (profiles.isEmpty()) report("There are no saved profiles to export.", true)
-                    else {
-                        exportError = null
-                        showExport = true
-                    }
-                },
+                onClick = { openExport(ProfileExportScope.All) },
                 enabled = !busy,
                 modifier = Modifier.weight(1f),
             ) {
@@ -659,6 +734,28 @@ fun ProfilesScreen(
         if (visibleProfiles.isEmpty()) {
             EmptyProfiles(activeGroup)
         } else {
+            Surface(
+                color = NetRustSurface,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, NetRustMuted.copy(alpha = 0.22f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text(ltr(activeGroup), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text("${visibleProfiles.size} ${if (visibleProfiles.size == 1) "server" else "servers"}", fontSize = 10.sp, color = NetRustMuted)
+                    }
+                    TextButton(onClick = { openExport(ProfileExportScope.Group(activeGroup)) }, enabled = !busy) {
+                        Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Export Group .nr", fontSize = 11.sp, maxLines = 1)
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
             LazyColumn(
                 modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -678,6 +775,7 @@ fun ProfilesScreen(
                         },
                         onPing = { testLatency(profile) },
                         onQr = { qrProfile = profile },
+                        onExport = { openExport(ProfileExportScope.Single(profile.id)) },
                         onEdit = { editing = profile },
                         onDelete = {
                             scope.launch {
@@ -802,16 +900,46 @@ fun ProfilesScreen(
                     exportPassword = ""
                     exportConfirm = ""
                     exportError = null
+                    exportNote = ""
                 }
             },
-            title = { Text("Export profiles") },
+            title = { Text("Export .nr", maxLines = 1) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(color = NetRustBlue.copy(alpha = 0.10f), shape = RoundedCornerShape(10.dp)) {
+                        Column(Modifier.fillMaxWidth().padding(10.dp)) {
+                            Text(exportScopeTitle, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text(exportFileName, fontSize = 10.sp, color = NetRustMuted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
                     Text(
-                        "Saves ${profiles.size} saved ${if (profiles.size == 1) "profile" else "profiles"} " +
-                            "as a versioned .nr archive. Leave both fields empty for an unlocked file, " +
-                            "or set a password for Argon2id + AES-256-GCM encryption.",
+                        "Choose exactly which profiles to include. Archive work runs off the UI thread and never restarts the VPN.",
                         fontSize = 12.sp,
+                    )
+                    exportCandidates.forEach { candidate ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = candidate.id in exportSelectedIds,
+                                onCheckedChange = { checked ->
+                                    exportSelectedIds = if (checked) exportSelectedIds + candidate.id
+                                    else exportSelectedIds - candidate.id
+                                    exportError = null
+                                },
+                                enabled = !busy,
+                            )
+                            Text(candidate.name.ifBlank { "Unnamed server" }, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    OutlinedTextField(
+                        value = exportNote,
+                        onValueChange = { exportNote = it.take(512); exportError = null },
+                        label = { Text("Note (optional)") },
+                        enabled = !busy,
+                        maxLines = 2,
+                        modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         value = exportPassword,
@@ -843,15 +971,24 @@ fun ProfilesScreen(
                         Text(it, color = MaterialTheme.colorScheme.error, fontSize = 11.sp)
                     }
                     Text(
-                        "Profiles include connection credentials. Store the archive privately.",
-                        color = NetRustMuted,
+                        if (exportPassword.isEmpty()) {
+                            "PLAINTEXT WARNING: no password set. Profiles and credentials are only compressed/encoded, not encrypted. Store the file privately."
+                        } else {
+                            "Password lock: Argon2id derives a fresh AES-256-GCM key. The password is never stored."
+                        },
+                        color = if (exportPassword.isEmpty()) MaterialTheme.colorScheme.error else NetRustMuted,
                         fontSize = 11.sp,
                     )
                 }
             },
             confirmButton = {
-                TextButton(onClick = { startExport() }, enabled = !busy) {
-                    Text(if (busy) "Exporting…" else "Choose file…")
+                Row {
+                    TextButton(onClick = { shareExport() }, enabled = !busy && exportSelectedIds.isNotEmpty()) {
+                        Text("Share .nr")
+                    }
+                    TextButton(onClick = { startExport() }, enabled = !busy && exportSelectedIds.isNotEmpty()) {
+                        Text(if (busy) "Exporting…" else "Save .nr")
+                    }
                 }
             },
             dismissButton = {
@@ -862,6 +999,7 @@ fun ProfilesScreen(
                             exportPassword = ""
                             exportConfirm = ""
                             exportError = null
+                            exportNote = ""
                         }
                     },
                     enabled = !busy,
@@ -1978,6 +2116,7 @@ private fun GroupSelector(
     onNewGroup: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
+    onExportGroup: (String) -> Unit,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(
@@ -1991,16 +2130,32 @@ private fun GroupSelector(
                     color = if (selected) NetRustBlue else NetRustSurface,
                     shape = RoundedCornerShape(50),
                     border = if (selected) null else BorderStroke(1.dp, NetRustMuted.copy(alpha = 0.35f)),
-                    modifier = Modifier.clickable(enabled = !busy) { onSelect(group) },
+                    modifier = Modifier,
                 ) {
-                    Text(
-                        text = ltr(group),
-                        fontSize = 11.sp,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        color = if (selected) MaterialTheme.colorScheme.onPrimary else NetRustMuted,
-                        maxLines = 1,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = ltr(group),
+                            fontSize = 11.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (selected) MaterialTheme.colorScheme.onPrimary else NetRustMuted,
+                            maxLines = 1,
+                            modifier = Modifier
+                                .clickable(enabled = !busy) { onSelect(group) }
+                                .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                        )
+                        IconButton(
+                            onClick = { onExportGroup(group) },
+                            enabled = !busy,
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(
+                                Icons.Default.FileDownload,
+                                contentDescription = "Export group $group as a .nr file",
+                                tint = if (selected) MaterialTheme.colorScheme.onPrimary else NetRustBlue,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                    }
                 }
             }
             OutlinedButton(onClick = onNewGroup, enabled = !busy) {
@@ -2093,6 +2248,7 @@ private fun ProfileCard(
     onSelect: () -> Unit,
     onPing: () -> Unit,
     onQr: () -> Unit,
+    onExport: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -2152,6 +2308,9 @@ private fun ProfileCard(
                 }
                 IconButton(onClick = onQr, enabled = !busy) {
                     Icon(Icons.Default.QrCode2, contentDescription = "Show QR for ${profile.name}", tint = NetRustMuted)
+                }
+                IconButton(onClick = onExport, enabled = !busy) {
+                    Icon(Icons.Default.FileDownload, contentDescription = "Export ${profile.name} as a .nr file", tint = NetRustMuted)
                 }
                 IconButton(onClick = onEdit, enabled = !busy) {
                     Icon(Icons.Default.Edit, contentDescription = "Edit ${profile.name}", tint = NetRustMuted)
