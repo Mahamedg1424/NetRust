@@ -14,8 +14,8 @@ use eframe::egui::{self, Align, CornerRadius, Frame, Id, Layout, Margin, RichTex
 use crate::core::profile_file::{self, NrError};
 use crate::models::{AppState, Profile, ToastKind};
 use crate::ui::{
-    ACCENT_BRIGHT, AMBER, BORDER, CARD, CHECK, FAINT, FOLDER, GREEN, MUTED, RED, TEXT, X, chip,
-    icon_text, primary_button, protocol_badge, secondary_button, secret_input, text_input,
+    ACCENT_BRIGHT, AMBER, BORDER, CARD, CARD_ALT, CHECK, FAINT, FOLDER, GREEN, MUTED, RED, TEXT, X,
+    chip, icon_text, primary_button, protocol_badge, secondary_button, secret_input, text_input,
 };
 
 /// PNG files are decoded before the grayscale pixel cap is applied; keep the
