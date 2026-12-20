@@ -298,6 +298,9 @@ impl ProfileFilesUi {
                     self.export_open = false;
                     self.export_password.clear();
                     self.export_confirm.clear();
+                    self.export_note.clear();
+                    self.export_selected.clear();
+                    self.export_candidates.clear();
                     state.notify(
                         ToastKind::Success,
                         format!("Exported {count} profile(s) to {}", display_name(&path)),

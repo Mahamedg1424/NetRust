@@ -50,7 +50,8 @@ Long sessions are supervised rather than assumed healthy. The desktop app keeps 
 - **Automatic listener fallback:** a configured loopback/LAN port blocked by WinNAT (Windows os error 10013) or already in use falls back to nearby high ports and then an OS ephemeral port; the actual port is passed to TUN, system proxy, Android, and status output. Listeners stay loopback-only unless LAN sharing is explicitly enabled.
 - **LAN / hotspot sharing:** the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5 and HTTP Basic auth.
 - **Shadowsocks URI import:** SIP002 and legacy Base64 forms, standard/URL-safe and padded/unpadded alphabets, percent-encoded padding, Outline links, and the supported AEAD/2022 cipher set; unknown ciphers are rejected instead of falling back.
-- **Profile import and export:** URI paste, batch import, Android Base64 subscription decoding, and desktop QR export.
+- **Profile import and export:** URI paste, batch import, Android Base64 subscription decoding, and versioned `.nr` archives (unlocked or Argon2id + AES-256-GCM locked) with redacted previews and fresh IDs. Desktop profile cards/group headers and Android profile cards/group filters open a scoped export modal for one server, one group, or all profiles, with candidate checkboxes, sanitized filenames, optional notes, password confirmation, and an explicit plaintext warning. `.nr` sharing never touches the running tunnel.
+- **QR sharing:** canonical profile QR sheets on desktop and Android, camera scan plus gallery import on Android, bounded PNG/JPEG/WebP still-image decoding, a four-module quiet zone that stays pure white in dark themes, nearest-neighbor integer module rendering, a Copy URI fallback when a profile exceeds QR capacity, and Android camera callback debounce.
 - **Persistent profiles and settings** in JSON with atomic writes, fail-closed schema handling, and user-only permissions on Unix.
 
 ### Desktop app (`netrust-desktop`)
@@ -64,14 +65,14 @@ Long sessions are supervised rather than assumed healthy. The desktop app keeps 
 - **System tray** quick-hide and restore: native Win32 notification area on Windows, StatusNotifierItem over D-Bus on Linux. Windows tray and menu events call the shared egui context directly, so icon clicks wake the UI immediately.
 - **Windows physical-NIC pinning** with `IP_UNICAST_IF` / `IPV6_UNICAST_IF` and an explicit bind to the physical LAN IPv4, preventing Wintun's metric-1 `198.19.255.1` from being selected as the source for upstream packets.
 - **Clean Windows TUN teardown:** DNS and split routes are removed while the Wintun adapter is still open, and already-gone-interface `netsh` errors are benign debug lines instead of warnings.
-- **Single-instance guard**, optional system-proxy control, QR export, profile editor, and a live traffic chart.
+- **Single-instance guard**, optional system-proxy control, QR export/import, scoped `.nr` export, profile editor, and a live traffic chart.
 - **Automatic update banner:** a background manifest check starts one second after launch and every 12 hours; a newer release paints a global top bar with **Update Now** and **Dismiss**, plus an amber dot beside Info in the sidebar. Download progress, SHA-256 verification, replacement, and restart stay in the existing verified updater flow.
-- **Multi-hour session supervision:** a 15-second watchdog checks the engine thread, loopback listener, and wall-clock continuity after sleep; it rebuilds a stalled route with 2/5/15-second backoff while preserving the user's connect intent, and a capped redacted `crash.log` records panics and `run_native` failures. Windows holds `ES_SYSTEM_REQUIRED` only while Connected, and every engine TCP stream uses a 45 s idle / 30 s keepalive interval.
+- **Multi-hour session supervision:** a 15-second engine watchdog checks the engine thread and loopback listener, while an active probe plus bounded route-health handler tolerates suspend/wake gaps without restarting on desktop wall-clock jumps. Stalled connections rebuild with 2/5/15-second backoff while preserving the user's connect intent; a capped redacted `crash.log` records panics and `run_native` failures. Windows holds `ES_SYSTEM_REQUIRED` only while Connected, and every engine TCP stream uses a 45 s idle / 30 s keepalive interval.
 - **Idle working-set trimming** while the window sits in the tray, deferred five seconds after hiding so a quick restore stays warm and then re-trimmed every 30 seconds.
 
 ### Android app (`android/`)
 
-- **Jetpack Compose** interface with Material 3 styling, a foreground VPN service, a Quick Settings tile, and six single-line bottom navigation labels (`Home`, `Profiles`, `Nodes`, `Routing`, `Logs`, `Settings`).
+- **Jetpack Compose** interface with Material 3 styling, responsive status crossfades, animated selected-profile cards, a foreground VPN service, a Quick Settings tile, and six single-line bottom navigation labels (`Home`, `Profiles`, `Nodes`, `Routing`, `Logs`, `Settings`). Android also has scoped `.nr` export from profile cards and group filters, QR display/share, and bounded gallery/camera import.
 - **`VpnService` L3 TUN** with per-socket `protect(fd)` callbacks into the Rust engine, so proxy traffic cannot loop back into the tunnel.
 - **Binder-first Shizuku / Nightzuku integration** for the Android 11+ hidden test-network hotspot bridge; standard VPN use needs no root or Shizuku.
 - **Free Nodes screen** backed by the built-in V2Nodes source and per-country cache, a two-row control header, protocol chips, source badges, local ping, Connect Fastest, one-tap Save, and a ModalBottomSheet Server Details inspector. Refresh clears both the UI and engine caches; the Sources dialog manages enabled feeds and custom entries.
@@ -79,7 +80,7 @@ Long sessions are supervised rather than assumed healthy. The desktop app keeps 
 - **Session uptime and synchronized notification:** Home and the Server Details sheet tick `HH:MM:SS` from a monotonic connected-since baseline, while the foreground notification publishes the same `StateFlow` speeds, server name, and session duration once per second. Disconnect/Cancel removes the shade entry first, closes the TUN descriptor, and bounds native teardown on `Dispatchers.IO`.
 - **Long-session survival:** the service is sticky across task removal, posts its foreground notification immediately, holds reference-counted partial CPU and high-performance Wi-Fi locks while connected, isolates background failures with `SupervisorJob`, and rebuilds the route when Android switches the default physical network.
 - **Automatic update banner:** a silent launch check paints a top banner above every tab with **Update Now** and **Later**; manual checks still open the detailed update dialog.
-- **Base64 subscription import**, routing editor, live logs, and in-app APK updates.
+- **Base64 subscription import**, routing editor, severity-filtered Info & Logs with Copy diag, profile archive/QR sharing, and in-app APK updates.
 
 ### Built-in updater
 
@@ -92,9 +93,9 @@ Long sessions are supervised rather than assumed healthy. The desktop app keeps 
 ### Release channels and nightly builds
 
 - **Stable channel:** tags and manual releases that resolve to a stable `X.Y.Z` version publish the six platform artifacts plus `latest.json`. The in-app updaters continue to read only `latest.json`, and stable releases remain eligible to become GitHub's latest release.
-- **Nightly pre-releases:** `.github/workflows/nightly.yml` runs on tags matching `v*-nightly*` (for example `v0.45.0-nightly.3`) and on manual `workflow_dispatch` with optional `version` and `ref` inputs. It calls the shared `.github/workflows/release.yml` pipeline through `workflow_call` with `nightly: true`, so version resolution, builds, packaging, signing fallback, and publishing are not duplicated. A stable version supplied to the Nightly workflow is rejected before any build or publish.
+- **Nightly pre-releases:** `.github/workflows/nightly.yml` runs on tags matching `v*-nightly*` (for example `v0.45.0-nightly.4`) and on manual `workflow_dispatch` with optional `version` and `ref` inputs. It calls the shared `.github/workflows/release.yml` pipeline through `workflow_call` with `nightly: true`, so version resolution, builds, packaging, signing fallback, and publishing are not duplicated. A stable version supplied to the Nightly workflow is rejected before any build or publish.
 - Nightly runs publish with `prerelease: true` and `make_latest: false`. They upload the six versioned Linux, Windows, and Android artifacts plus a separate `nightly.json` containing `channel: "nightly"`, `prerelease: true`, `tag`, `android_version_code`, and the same URL/SHA-256 artifact entries as the stable manifest. Nightly runs never generate, upload, or delete `latest.json`, and the stable release line is never touched.
-- To publish a nightly manually, open **Actions → Nightly pre-release → Run workflow** and optionally provide a `version` (without the leading `v`) and a `ref` (branch, tag, or commit SHA). A blank `version` reads the workspace version from `Cargo.toml` at the selected ref; a blank `ref` builds the workflow ref. A nightly tag push such as `v0.45.0-nightly.3` uses the same pipeline automatically.
+- To publish a nightly manually, open **Actions → Nightly pre-release → Run workflow** and optionally provide a `version` (without the leading `v`) and a `ref` (branch, tag, or commit SHA). A blank `version` reads the workspace version from `Cargo.toml` at the selected ref; a blank `ref` builds the workflow ref. A nightly tag push such as `v0.45.0-nightly.4` uses the same pipeline automatically.
 
 ## Project Architecture
 
@@ -121,7 +122,7 @@ The workspace is Rust 2024, pinned to Rust 1.95 or newer, with three members. Ve
 | **Linux** | x86-64, Ubuntu 22.04 / GLIBC 2.35 baseline or newer, X11 or Wayland desktop libraries. TUN mode uses a sudo worker unless the process already runs as root. | `netrust-<version>-desktop-linux-x86_64.AppImage` or `netrust-<version>-desktop-linux-x86_64.zip` from GitHub Releases. |
 | **Android** | Android 8.0+ (API 26), arm64-v8a, armeabi-v7a (32-bit ARM), or x86_64. Android 11+ for the Shizuku hotspot bridge. | `netrust-<version>-android-arm64.apk` or `netrust-<version>-android-armv7.apk` from GitHub Releases (both are the universal APK containing all three ABIs). |
 
-Current build version: **NetRust 0.45.0-nightly.3** (pre-release), Android `versionCode = 4502`, spec version **0.30**.
+Current build version: **NetRust 0.45.0-nightly.4** (pre-release), Android `versionCode = 4503`, spec version **0.30**.
 
 ## Installation and First Run
 
@@ -202,7 +203,7 @@ New-Item -ItemType Directory -Force staging | Out-Null
 Copy-Item target\release\netrust.exe staging\
 Copy-Item SPEC.md staging\
 Copy-Item release_builds\wintun.dll staging\
-$version = "0.45.0-nightly.3"
+$version = "0.45.0-nightly.4"
 Compress-Archive -Path staging\* -DestinationPath "netrust-$version-desktop-windows-x86_64.zip" -Force
 powershell -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 `
   -Version $version `
@@ -210,7 +211,7 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 `
   -OutputDir (Get-Location).Path
 ```
 
-Building the installer requires Inno Setup 6 (`ISCC.exe` on `PATH`); `build_installer.ps1` also looks in the standard install directory and tries Chocolatey when it is absent. Pre-release versions such as `0.45.0-nightly.3` stay intact in the installer filename and display strings, while the helper passes only the numeric `0.45.0` core to Inno's fixed PE version fields. The release workflow builds with `RUSTFLAGS="-C target-cpu=x86-64"` so the binary runs on pre-AVX2 CPUs.
+Building the installer requires Inno Setup 6 (`ISCC.exe` on `PATH`); `build_installer.ps1` also looks in the standard install directory and tries Chocolatey when it is absent. Pre-release versions such as `0.45.0-nightly.4` stay intact in the installer filename and display strings, while the helper passes only the numeric `0.45.0` core to Inno's fixed PE version fields. The release workflow builds with `RUSTFLAGS="-C target-cpu=x86-64"` so the binary runs on pre-AVX2 CPUs.
 
 ### Linux
 
@@ -281,8 +282,8 @@ Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `AND
 
 | Component | Value |
 |---|---|
-| NetRust application and workspace | 0.45.0-nightly.3 |
-| Android `versionCode` / `versionName` | 4502 / `0.45.0-nightly.3` |
+| NetRust application and workspace | 0.45.0-nightly.4 |
+| Android `versionCode` / `versionName` | 4503 / `0.45.0-nightly.4` |
 | Spec version | 0.30 |
 | Rust edition / minimum toolchain | 2024 / 1.95 |
 | Android min / target SDK | 26 / 35 |

@@ -1,5 +1,6 @@
 package com.netrust.app.ui
 
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -122,19 +123,34 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
         Spacer(Modifier.height(20.dp))
         GlowPower(snapshot = snapshot, onToggle = onToggle)
         Spacer(Modifier.height(10.dp))
-        Text(
-            text = statusTitle(snapshot),
-            fontSize = 20.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = statusColor(snapshot),
-        )
-        Text(
-            text = ltr(statusHint(snapshot)),
-            fontSize = 12.sp,
-            color = NetRustMuted,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.padding(top = 4.dp),
-        )
+        Crossfade(
+            targetState = Triple(
+                statusTitle(snapshot),
+                ltr(statusHint(snapshot)),
+                statusColor(snapshot),
+            ),
+            animationSpec = tween(
+                durationMillis = motionDurationMs(context, 220),
+                easing = FastOutSlowInEasing,
+            ),
+            label = "homeStatus",
+        ) { (title, hint, color) ->
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(
+                    text = title,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = color,
+                )
+                Text(
+                    text = hint,
+                    fontSize = 12.sp,
+                    color = NetRustMuted,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+            }
+        }
         Spacer(Modifier.height(24.dp))
         StatsRow(snapshot)
         if (snapshot.connected) {

@@ -4,7 +4,7 @@
 |---|---|
 | Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that merges the built-in V2Nodes source with 563 curated subscription feeds and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, a two-phase steady-state RTT test for Profiles/Bulk, and a 2.5-second fail-fast Free Nodes Alive Check; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.40.2 release adds a lock-free native tunnel stop that signals the engine/TUN/event pump before any join, a 1.5-second Android JNI bound with a 2.5-second repository Disconnecting watchdog, and unconditional duplicate-stop state reset; the 0.41.0 release strips regional-indicator flags, pictographs, and broken leading bracket artifacts from node/profile display names, maps Cloudflare HTTP 520-526 origin failures to named diagnostics that fail free-node pings, persists a list of secondary-proxy launch apps in settings schema 8 (migrating the single `secondary_app_path`), and closes the remaining Android stop paths that could still block on a lock or join; the 0.41.1 release fixes right-edge horizontal clipping on Home and Free Nodes by bounding every selector and toolbar row to the available column width; the 0.41.2 release hard-clamps the Home dashboard to one shared page-width budget with explicit 31/26/43 column allocations and fixed-width ellipsized profile selectors; the 0.41.3 release aligns the Home control strip and LIVE TRAFFIC card to the exact same outer width with columns summing flush to the inner budget, fills the ENDPOINT column with a compact endpoint/gateway info block, and vertically centers the SESSION orb block; the 0.41.4 release removes a ~32 px right-edge overhang on the Home control strip caused by egui item spacing stacking on explicit column gaps; the 0.42.0 release adds bounded TCP keep-alive, a stale-while-revalidate DNS cache with a 25 ms primary/secondary resolver race, a 1380-byte TUN MTU with an MSS clamp, optional 256 KiB download sampling in Free Nodes and the Bulk Tester, and automatic loopback listener port fallback for WinNAT/address-in-use failures; the 0.43.6 release cuts Free Nodes memory with a process-wide interned source table and compact `u16` source ids, 48-way/192 KiB/120-node streaming inside the same 9.5-second network and 10-second Refresh cap, a top-2,500 score-and-country retention cap, a single UI node list, lazy tab unload, and immediate working-set trims; the 0.44.0 release removes fixed 200 ms TUN/hotspot startup sleeps in favor of a first-device-poll readiness signal, runs independent route, interface-index, and DNS commands concurrently with a 1.5-second disconnect cleanup bound, tags every TUN session with a monotonic epoch so a late stop cannot clear its replacement, serializes route-table install/teardown through a lifecycle gate so a timed-out cleanup cannot race a fast restart, and caps the per-country Free Nodes source cache at 8,000 retained nodes with shrink-on-clear; the 0.44.1 release adds a Host/SNI absence filter (All Host / SNI, No Host, No SNI, No Host & No SNI), restores V2Nodes in the desktop Refresh catalog and source picker, and resets every toolbar filter with Clear Filters; the 0.44.2 release gives V2Nodes a Wave-1 4.5-second browser-UA fetch with HTML inline-URI scraping and 300 guaranteed retention slots (plus 300 for custom feeds), logs empty V2Nodes fetches to Logs, and splits the Free Nodes protocol pills onto their own wrapped toolbar row at 1000x700; the 0.44.3 release scales V2Nodes from one 25-row subscription page to 12 concurrent server-list pages plus concurrent detail-page extraction (up to 300 nodes) inside the same Refresh budget; the 0.43.4 release adds exact technical-config deduplication that ignores only the display name, a 9.5-second network/10-second total refresh pipeline over one 128-way HTTP/2 pooled client with 1.2/2.2-second timeouts, 384 KiB bodies, 200 nodes per source, priority custom/verified/REALITY ordering, ETag conditional reuse, and a live elapsed timer with Stop; the 0.43.3 release ships 563 curated HTTPS URI feeds with canonical-URL deduplication, multi-source attribution that keeps every contributing feed id so per-source counts no longer show zero, and a searchable virtualized source picker with counts and greyed zero rows; the 0.43.2 release adds a 2.5-second two-stage fail-fast Alive Check with 48 concurrent streaming/cancellable probes, Recommended heuristic liveness ranking with Hide Dead and automatic top-48 probing, and availability-aware country pickers with disabled zero-count entries and automatic empty-country fallback; the 0.43.1 release adds an instant disk snapshot for Free Nodes, bounds catalog fetches to 10 concurrent 5-second requests with 1.5 MiB bodies and 350 nodes per source, memoizes filtered/sorted rows behind a filter fingerprint, and refetches only selected sources; the 0.43.0 release replaces the desktop source list with 25 curated GitHub URI feeds, adds a multi-select source filter with quick actions and per-source counts, and adds a separate Reality-only selector plus compound Reality/TLS transport filters with a distinct REALITY badge; the 0.40.1 release added a full task/socket and memory lifecycle audit, Android session uptime on Home and Server Details, and a notification speed/teardown path that shares the service StateFlow; the 0.40.0-era Secondary Proxy Outbound work adds the bounded V2Nodes source cache, and the independent Secondary Proxy Outbound listener with a parallel-exit TUN bypass and app launcher; the 0.39.0 release adds Free Nodes source badges and toggles on both hosts and accepts non-standard VLESS ids; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers; the 0.44.6 release adds a persistent sanitized `crash.log` panic hook, a 15-second session watchdog with a monotonic epoch and 2/5/15-second bounded recovery, Windows execution-state and Android wake/Wi-Fi locks, 45/30-second TCP keepalive, and automatic Android default-network session rebuilds; the 0.44.6 release stops the DNS cache from degrading a stored answer on a stale hit and releases an abandoned refresh slot so a name can be revalidated again, keeps a feed's cached Free Nodes rows when a `200 OK` arrives with an unparseable or empty body, decodes named and numeric HTML character references in feed payloads in one non-recursive left-to-right pass, and caches the wrapped log rows plus borrows the memoized Free Nodes view instead of re-wrapping or copying them on every repaint; the 0.44.7 release moves Android resume, status, stats, and log reads off the main thread onto bounded background coroutines, serves UI status from lock-free Rust atomics and watch snapshots with log tails capped at 100 lines, bounds the Rust and Android log rings, runs 60-second TUN/DNS maintenance with a 1,024-entry DNS cache cap and reusable TUN packet buffers, and restores fallback Android release signing with arm64/armv7 APK aliases; the 0.44.8 release builds Linux inside Ubuntu 22.04 with a verified GLIBC 2.35 ceiling and AppImage packaging, and adds a Windows Inno Setup installer with optional desktop shortcut and per-user scheduled-task autostart while preserving the existing ZIP updater targets. |
 | Spec version | 0.30 |
-| Application version | 0.45.0-nightly.3 |
+| Application version | 0.45.0-nightly.4 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -693,7 +693,7 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `v` + `BuildConfig.VERSION_NAME`, the `@net_rust` Telegram link (opened through
   an `ACTION_VIEW` intent), and the APK actions. Directly below **Check for Updates**, a
   successful check paints a green banner (`#163828` background, `#4ADE80` border/text)
-  reading `You are on the latest version (v0.45.0-nightly.3)`, or an amber banner (`#3A2E12`,
+  reading `You are on the latest version (v0.45.0-nightly.4)`, or an amber banner (`#3A2E12`,
   `#FACC15`) reading `Update available: v<new_version> — Please update to the latest
   release` with the changelog and **Update Now**; a failed check paints a red/amber error card
   with the reason. The card never renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
@@ -772,8 +772,8 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.45.0-nightly.3` (Android `versionCode = 4502`,
-`versionName = "0.45.0-nightly.3"`, with `buildConfig = true`) and expose only the project name
+Both applications report version `0.45.0-nightly.4` (Android `versionCode = 4503`,
+`versionName = "0.45.0-nightly.4"`, with `buildConfig = true`) and expose only the project name
 `NetRust`, that version, and the official Telegram channel
 `https://t.me/net_rust`. No repository URL is rendered in the desktop or
 Android UI, update dialog, error text, or user-visible log. The channel
@@ -890,7 +890,8 @@ fails the whole file.
 `crates/netrust-core/src/core/profile_file.rs`; hosts never invent their own
 wire format. The JSON envelope carries `format = "netrust-profile-file"`,
 `version = 1`, a compression marker, and a base64 raw-DEFLATE payload containing
-`{ "format": "netrust-profiles", "version": 1, "profiles": [...] }`. Inputs are
+`{ "format": "netrust-profiles", "version": 1, "note": "...", "profiles": [...] }`
+(`note` is optional and capped at 1024 UTF-8 bytes). Inputs are
 bounded before allocation and again after inflation: 4 MiB file, 8 MiB expanded
 payload, 500 profiles, 256 KiB per string field, and 1024 UTF-8 password bytes.
 Malformed JSON, unknown versions, unexpected fields in the wrong mode, invalid
@@ -908,27 +909,46 @@ locked file, and reports a wrong password or tamper as one failure. Plaintext
 keys and payload buffers are zeroized on drop. Archives contain credentials:
 neither archive bytes nor passwords are logged.
 
+Exports may be scoped to all profiles, one server, or one group. The core helpers
+`export_single_profile` and `export_profile_group` serialize only the selected
+slices; desktop profiles and group headers and Android profile cards and group
+filters open a scoped modal before packing. Desktop and Android snapshot the
+candidate IDs when the modal opens, preselect them, allow unchecking, show the
+scope and sanitized filename, and accept an optional bounded note. Submitting a
+scoped export re-checks only the selected IDs against the snapshot, so profiles
+outside the scope never enter the archive.
+
 Profiles are always previewed (name, protocol, endpoint, count, lock state,
 exporting version) before an explicit import confirmation. Imported profiles
 receive fresh IDs and are appended without overwriting existing entries or
 changing the active tunnel. Hosts write archives only to a user-selected
 document destination. Android binds `ACTION_VIEW` content URIs for
 `application/x-netrust-profile` and `.nr`, uses scoped-storage create/open
-pickers, and reads at most 4 MiB. No archive is exposed through `FileProvider`.
+pickers, and reads at most 4 MiB. Explicit Android sharing writes only the
+current transient archive or QR PNG under cache `profile_exports/` and grants a
+read-only `FileProvider` URI to the receiving app; the cache is trimmed so old
+artifacts do not accumulate.
 
 QR codes are generated from the same canonical `parser::export_uri` output as
 other share links and decoded from bounded UTF-8 text in
 `crates/netrust-core/src/core/qr.rs`. Symbols use error correction M, UTF-8,
-a four-module white quiet zone, and at most 2953 bytes; oversized links fail
-with a UI-safe error rather than a clipped code. Still-image decoding accepts
-at most 4096 pixels per side and 16 Mi pixels and caps the scan at 8 symbols.
+a four-module white quiet zone, and at most 2331 bytes (version-40-M byte-mode
+capacity); oversized links fail with a UI-safe error and a Copy URI fallback
+rather than a clipped code. Still-image decoding accepts
+at most 4096 pixels per side and 16 Mi pixels and caps the scan at 8 symbols;
+Android additionally decodes with power-of-two `inSampleSize` so the decoded
+bitmap fits within 2048 px per side on memory-constrained devices.
 Desktop accepts a picked or dropped `.png` (bounded to 16 MiB compressed);
 Android uses the native camera scanner or a bounded gallery image. An image
 may contain either a share URI or an unlocked `.nr` text envelope; a locked
 archive requires its password. QR sheets are treated as secrets: credentials
 are never logged, the Android sheet is pure black/white on white, and its
 transient share PNG lives only under cache `profile_exports/` with a read-only
-content-URI grant. A QR import always shows the preview dialog before saving.
+content-URI grant. Both hosts render with integer, nearest-neighbor modules and
+keep the quiet zone square (no rounded corners) in dark themes. Android camera
+scanning has a 700 ms callback debounce and opens with the embedded scanner's
+torch control off; gallery QR import remains available. A QR import always
+shows the preview dialog before saving.
 
 ### 4.2 SSH tunnel profile
 
@@ -1079,8 +1099,10 @@ the first status update and calls `request_repaint()` as soon as a menu item or 
 handled. That wakes `eframe` even when the compositor throttled rendering for a minimized window,
 so `SHOW_WINDOW` is applied within one frame instead of waiting for the next incidental repaint.
 
-While `hidden_in_tray` is set the app builds no widgets, runs no animation, and schedules no
-foreground repaint. On the hide transition it keeps the egui GPU image cache and the cached
+While `hidden_in_tray` is set, or the viewport reports `minimized`, the app takes the same
+off-screen branch: it builds no widgets, runs no animation, and schedules no foreground
+repaint. A minimized window therefore cannot keep a 50 ms connected dashboard loop alive.
+On the hide transition it keeps the egui GPU image cache and the cached
 brand texture resident, so restoring never re-decodes the embedded icon or re-uploads a
 texture; `forget_all_images` and the former `drop_brand_texture` call are deliberately gone.
 It shrinks the log ring, search boxes, traffic chart, and bulk-tester buffers with
@@ -1118,6 +1140,10 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
 - The analytics card fills the remaining vertical space with a `LIVE TRAFFIC` header, download
   and upload speed plus session totals, the sample interval, and a full-height chart whose
   bottom time axis and padding are always visible. No fixed chart height may overflow the card.
+  Its header carries a state chip (`OFFLINE`, `CONNECTING`, `STREAMING`, `STOPPING`). The
+  connecting orb eases hover and connected emphasis over 140–200 ms and keeps its breathing
+  halo/rotating arc, so state changes feel continuous without introducing an idle loop while
+  disconnected or off-screen.
 - In Proxy mode, a `Set System Proxy` toggle persists the preference and applies or reverts the
   desktop proxy immediately, including while connected. The desktop setting is restored on STOP
   and on application exit; the preference remains for the next connection.
@@ -1131,13 +1157,15 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
 ### 5.2 Profiles
 
 - List, search, tag-filter, create, edit, duplicate, delete, import, and export profiles. Rows
-  render from the lightweight `ProfileRow` cache in two balanced zones with 14x12 padding: the
+  render from the lightweight `ProfileRow` cache in two balanced zones with 12x10 padding: the
   left zone shows the protocol pill, an 18x12 painted vector flag when
   `profile.country_code` is present, the title, and the `ACTIVE`/`SELECTED` badge on row
   one, and `host:port` plus transport/security tags on row two; the right zone is right-aligned and
   vertically centred and holds a steady-state RTT pill (`-- ms`, `32 ms`, `timeout`, or
   `error`, coloured by result) followed by
-  fixed 28 px actions: Ping, Copy URI, QR, Connect/Disconnect, Edit, and Delete. Hovering an
+  fixed 28 px actions: Ping, Copy URI, QR, `.nr`, Connect/Disconnect, Edit, and Delete. Rows also
+  carry a slim left status rail (active green, selected accent, neutral) and a hover outline
+  without changing the 50 px content/action height. Hovering an
   `error` latency badge shows the exact probe failure reason. Long titles and endpoints truncate
   inside their zone, so a row can never widen the list or overlap its
   neighbour. Every row is scoped by ui.push_id(profile.id), so identical action labels never
@@ -1155,7 +1183,12 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
   and keep the full name and expand/collapse affordance in the tooltip.
 - **QR** opens a modal that renders the exported URI as a QR matrix with the profile title and
   `Copy URI` / `Close` actions. The matrix is drawn with `ui.painter()`; no image codec or
-  external encoder is involved in the QR path.
+  external encoder is involved in the QR path. The backing square uses square corners and
+  pure white so the four-module quiet zone survives dark themes. A profile row's `.nr` action
+  and each group header's **Export** action open the scoped export modal for only that server
+  or group; the toolbar **Export .nr** remains the all-profiles scope. The modal snapshots
+  candidate IDs, shows scope/filename, lets the user uncheck candidates, accepts a bounded
+  note and optional password, and warns explicitly when the archive is plaintext.
 - The empty list shows an onboarding card with **Import from Clipboard** and **Create Profile**
   instead of a "no matches" message.
 - The add/edit modal has a sticky header (profile name, group, live protocol/security pills,
@@ -1359,17 +1392,17 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
-  7. **About & Updates:** the project name `NetRust`, `Version v0.45.0-nightly.3` from
+  7. **About & Updates:** the project name `NetRust`, `Version v0.45.0-nightly.4` from
      `env!("CARGO_PKG_VERSION")`, the Telegram link `https://t.me/net_rust`, update status, release
      notes, download progress, and `Check for Updates` / `Update Now` /
      `Restart & Install` actions. A successful check paints a green
-      `You are on the latest version (v0.45.0-nightly.3)` banner; a newer release paints an amber
+      `You are on the latest version (v0.45.0-nightly.4)` banner; a newer release paints an amber
      `Update available: v<version> — Please update to the latest release` banner with the
      changelog and `Update Now`; a failed check paints a red error card with the reason.
      No GitHub or repository URL is rendered anywhere in this card.
 - The sidebar lists eight pages in this order: Home, Profiles, Free Nodes, Routing, Tools, Logs, Settings,
   Info. **Info** sits directly below Settings with the info glyph and renders the project name
-     `NetRust`, `v0.45.0-nightly.3` from `env!("CARGO_PKG_VERSION")`, the
+     `NetRust`, `v0.45.0-nightly.4` from `env!("CARGO_PKG_VERSION")`, the
   `https://t.me/net_rust` Telegram link, and the same green/yellow/red update banners and
   `Check for Updates` / `Update Now` / `Restart & Install` controls as the Settings card.
   No GitHub or repository URL appears on this page or anywhere in the UI.
@@ -2725,7 +2758,7 @@ reusable build/publish pipeline:
 - Direct pushes of `v*` tags run stable releases; `v*-nightly*` is excluded and
   routed through `nightly.yml`.
 - Direct `workflow_dispatch` accepts optional `version` (default
-   `0.45.0-nightly.3`) and `ref` (branch, tag, or commit SHA) inputs.
+   `0.45.0-nightly.4`) and `ref` (branch, tag, or commit SHA) inputs.
 - `workflow_call` accepts optional `version` and `ref` inputs, a boolean
   `nightly` gate (default `false`), and optional Android signing secrets;
   `nightly.yml` calls it with `nightly: true` and `secrets: inherit`.
@@ -2779,7 +2812,7 @@ including any pre-release suffix:
 Pre-release version handling:
 
 - Gradle uses the full pre-release `versionName` (currently
-   `0.45.0-nightly.3`) while `versionCode` stays numeric (`4502`; core formula
+   `0.45.0-nightly.4`) while `versionCode` stays numeric (`4503`; core formula
   `major*10000 + minor*100 + patch`). The publish job reads the actual
   `versionCode` from `android/app/build.gradle.kts` for `nightly.json` and
   `latest.json`, so pre-release APKs and manifests never disagree.

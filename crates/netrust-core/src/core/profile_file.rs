@@ -563,9 +563,13 @@ pub fn import_profiles(bytes: &[u8], password: Option<&str>) -> Result<NrImport,
         return Err(NrError::UnsupportedVersion(envelope.version));
     }
 
-    let decoded = STANDARD
-        .decode(envelope.payload.as_bytes())
-        .map_err(|_| NrError::InvalidData(String::from("payload is not valid base64")))?;
+    // Keep the decoded payload in the zeroizing wrapper too: an unlocked file
+    // still contains compressed credentials until validation finishes.
+    let decoded = Zeroizing::new(
+        STANDARD
+            .decode(envelope.payload.as_bytes())
+            .map_err(|_| NrError::InvalidData(String::from("payload is not valid base64")))?,
+    );
 
     let expanded = if envelope.locked {
         let password = password
@@ -626,7 +630,12 @@ pub fn import_profiles(bytes: &[u8], password: Option<&str>) -> Result<NrImport,
 
     let payload: NrPayload = serde_json::from_slice(&expanded)
         .map_err(|_| NrError::InvalidData(String::from("payload JSON is invalid")))?;
-    if payload.format != NR_PAYLOAD_FORMAT || payload.version != NR_VERSION {
+    if payload.format != NR_PAYLOAD_FORMAT {
+        return Err(NrError::InvalidData(String::from(
+            "payload has an unexpected format identifier",
+        )));
+    }
+    if payload.version != NR_VERSION {
         return Err(NrError::UnsupportedVersion(payload.version));
     }
     if payload.profiles.is_empty() {

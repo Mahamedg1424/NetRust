@@ -1038,9 +1038,12 @@ impl eframe::App for NetrustApp {
         for action in self.tray.drain() {
             self.apply_tray_action(action, &ctx);
         }
-        if self.hidden_in_tray {
-            // Tray actions can queue a connect/disconnect or change the proxy
-            // mode; flush them before returning to the 30 s timer.
+        let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
+        if should_suspend_ui_rendering(self.hidden_in_tray, minimized) {
+            // A minimized window is just as invisible as a tray-hidden one.
+            // Keep applying lifecycle/tray state, but do not lay out or animate
+            // an off-screen UI. Tray actions can queue a connect/disconnect or
+            // change the proxy mode; flush them before returning to the timer.
             self.dispatch_pending();
             // Apply lifecycle events even while hidden, otherwise a tray
             // Connect/Disconnect leaves the icon and tooltip on Starting or
@@ -1207,6 +1210,12 @@ pub(crate) fn close_decision(
     } else {
         CloseAction::HideToTray
     }
+}
+
+/// True when the window cannot be seen, whether hidden in the tray or
+/// minimized. Off-screen frames must not schedule animation/traffic repaints.
+pub(crate) fn should_suspend_ui_rendering(hidden_in_tray: bool, minimized: bool) -> bool {
+    hidden_in_tray || minimized
 }
 
 /// Install the dark desktop palette once, before the first frame.
@@ -1865,6 +1874,14 @@ mod tests {
         assert_eq!(close_decision(false, true, true, false), CloseAction::Quit);
         assert_eq!(close_decision(false, true, false, true), CloseAction::Quit);
         assert_eq!(close_decision(false, false, true, true), CloseAction::Quit);
+    }
+
+    #[test]
+    fn off_screen_windows_suspend_ui_repaints_even_when_connected() {
+        assert!(should_suspend_ui_rendering(true, false));
+        assert!(should_suspend_ui_rendering(false, true));
+        assert!(should_suspend_ui_rendering(true, true));
+        assert!(!should_suspend_ui_rendering(false, false));
     }
 
     #[test]

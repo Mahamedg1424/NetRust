@@ -460,6 +460,23 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
     let hovered = response.hovered();
     let pressed = response.is_pointer_button_down_on();
     let time = ui.input(|input| input.time) as f32;
+    // Ease the affordance instead of snapping between hover/rest or tunnel
+    // states. The interpolation is driven by events on visible frames only;
+    // minimized/tray-hidden windows return before this page is built.
+    let hover_t = ui.ctx().animate_value_with_time(
+        Id::new("home_connect_hover"),
+        if hovered { 1.0 } else { 0.0 },
+        0.14,
+    );
+    let active_t = ui.ctx().animate_value_with_time(
+        Id::new("home_connect_active"),
+        if status == ConnectionStatus::Connected {
+            1.0
+        } else {
+            0.0
+        },
+        0.20,
+    );
 
     let (fill, ring, foreground, label) = match status {
         ConnectionStatus::Disconnected => {
@@ -477,19 +494,19 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
         }
     };
 
-    let radius = ORB_SIZE * 0.5 - 8.0;
+    let radius = ORB_SIZE * 0.5 - 8.0 + hover_t * 1.2 + active_t * 0.8;
     let painter = ui.painter();
     match status {
         ConnectionStatus::Connected => {
             let breath = 0.5 + 0.5 * (time * 2.1).sin();
             painter.circle_filled(
                 center,
-                radius + 10.0 + breath * 2.5,
+                radius + 10.0 + breath * 2.5 + hover_t * 1.2,
                 RED.gamma_multiply(0.06),
             );
             painter.circle_stroke(
                 center,
-                radius + 6.0 + breath * 3.0,
+                radius + 6.0 + breath * 3.0 + hover_t * 1.2,
                 Stroke::new(1.0, RED.gamma_multiply(0.18 + 0.12 * breath)),
             );
         }
@@ -510,6 +527,13 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
     }
     painter.circle_filled(center, radius, fill);
     painter.circle_stroke(center, radius, Stroke::new(1.0, ring.gamma_multiply(0.45)));
+    if hover_t > 0.001 && status == ConnectionStatus::Disconnected {
+        painter.circle_stroke(
+            center,
+            radius + 3.0 + hover_t * 2.0,
+            Stroke::new(1.0, ACCENT_BRIGHT.gamma_multiply(0.22 * hover_t)),
+        );
+    }
 
     let icon_center = center + vec2(0.0, -6.0);
     match status {
@@ -919,6 +943,14 @@ fn analytics_card(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) {
                 field_label(ui, "LIVE TRAFFIC");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     chip(ui, "1 S SAMPLE", FAINT);
+                    ui.add_space(5.0);
+                    let (status_text, status_color) = match state.status {
+                        ConnectionStatus::Disconnected => ("OFFLINE", FAINT),
+                        ConnectionStatus::Connecting => ("CONNECTING", AMBER),
+                        ConnectionStatus::Connected => ("STREAMING", GREEN),
+                        ConnectionStatus::Disconnecting => ("STOPPING", AMBER),
+                    };
+                    chip(ui, status_text, status_color);
                 });
             });
             ui.add_space(6.0);

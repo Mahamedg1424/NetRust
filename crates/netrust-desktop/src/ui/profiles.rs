@@ -679,7 +679,7 @@ fn profile_row(
 
     let mut identity_rect = Rect::NOTHING;
     let mut actions_rect = Rect::NOTHING;
-    let card = Frame::new()
+    let frame_response = Frame::new()
         .fill(fill)
         .stroke(stroke)
         .corner_radius(CornerRadius::same(10))
@@ -711,9 +711,31 @@ fn profile_row(
                 });
                 actions_rect = actions.inner;
             });
-        })
-        .response
-        .rect;
+        });
+    let card = frame_response.response.rect;
+    let painter = ui.painter();
+    // A slim status rail gives the row a scannable left edge (active green,
+    // selected accent, neutral otherwise) without spending action width.
+    let rail_color = if active {
+        GREEN
+    } else if selected {
+        ACCENT_BRIGHT
+    } else {
+        BORDER
+    };
+    let rail = Rect::from_min_size(
+        pos2(card.left() + 1.0, card.top() + 10.0),
+        vec2(3.0, (card.height() - 20.0).max(0.0)),
+    );
+    painter.rect_filled(rail, CornerRadius::same(2), rail_color.gamma_multiply(0.9));
+    if frame_response.response.hovered() && !active && !selected {
+        painter.rect_stroke(
+            card,
+            CornerRadius::same(10),
+            Stroke::new(1.0, ACCENT.gamma_multiply(0.32)),
+            StrokeKind::Inside,
+        );
+    }
     RowLayout {
         card,
         identity: identity_rect,
@@ -2382,7 +2404,9 @@ fn qr_matrix(ui: &mut Ui, uri: &str, max_size: f32) {
     });
 
     let painter = ui.painter();
-    painter.rect_filled(square, CornerRadius::same(4), Color32::WHITE);
+    // Keep square corners: core's four-module quiet zone must stay pure white
+    // all the way to the outer edge, including in dark themes.
+    painter.rect_filled(square, CornerRadius::ZERO, Color32::WHITE);
     if let Ok(matrix) = matrix.matrix.as_ref() {
         let cell = side / matrix.width as f32;
         for (index, dark) in matrix.modules.iter().enumerate() {

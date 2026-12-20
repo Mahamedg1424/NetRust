@@ -11,7 +11,7 @@ name = "netrust"
 path = "src/main.rs"
 
 [dependencies]
-netrust-core = { path = "../netrust-core", version = "0.45.0-nightly.3" }
+netrust-core = { path = "../netrust-core", version = "0.45.0-nightly.4" }
 base64 = { workspace = true }
 serde_json = { workspace = true }
 eframe = { version = "0.37", default-features = false, features = [

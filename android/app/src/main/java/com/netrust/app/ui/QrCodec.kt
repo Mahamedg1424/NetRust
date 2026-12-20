@@ -27,10 +27,12 @@ import java.nio.charset.StandardCharsets
  */
 object QrCodec {
     const val QUIET_ZONE = 4
-    const val MAX_TEXT_BYTES = 2953
+    // Version-40-M byte-mode capacity (including mode/count headers).
+    const val MAX_TEXT_BYTES = 2331
     const val MAX_IMAGE_SIDE = 4096
     const val MAX_IMAGE_PIXELS = 16 * 1024 * 1024
     private const val EXPORT_DIR = "profile_exports"
+    private const val MAX_DECODED_IMAGE_SIDE = 2048
 
     data class Matrix(val width: Int, val modules: BooleanArray) {
         fun isDark(x: Int, y: Int): Boolean =
@@ -67,13 +69,7 @@ object QrCodec {
      * its FileProvider URI. Only this app's `profile_exports/` path is shared.
      */
     fun writePng(context: Context, matrix: Matrix, fileName: String = "netrust-profile-qr.png"): Uri {
-        val scale = maxOf(4, 512 / matrix.width)
-        val side = matrix.width * scale
-        val pixels = IntArray(side * side) { index ->
-            val module = matrix.modules[(index / side / scale) * matrix.width + (index % side) / scale]
-            if (module) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
-        }
-        val bitmap = Bitmap.createBitmap(pixels, side, side, Bitmap.Config.ARGB_8888)
+        val bitmap = renderBitmap(matrix)
         val directory = File(context.cacheDir, EXPORT_DIR).apply { mkdirs() }
         // Remove stale QR images so the cache cannot grow across long sessions.
         directory.listFiles()?.filter { it.name.endsWith(".png") }?.forEach { it.delete() }
@@ -95,6 +91,21 @@ object QrCodec {
     }
 
     /**
+     * Expand each module into an integer pixel block (nearest-neighbor, no
+     * interpolation) with pure black/white ARGB values. Four-quiet-zone white
+     * modules remain white even when the surrounding app is in dark mode.
+     */
+    fun renderBitmap(matrix: Matrix, targetPx: Int = 512): Bitmap {
+        val scale = maxOf(4, targetPx / matrix.width)
+        val side = matrix.width * scale
+        val pixels = IntArray(side * side) { index ->
+            val module = matrix.modules[(index / side / scale) * matrix.width + (index % side) / scale]
+            if (module) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+        }
+        return Bitmap.createBitmap(pixels, side, side, Bitmap.Config.ARGB_8888)
+    }
+
+    /**
      * Decode the first QR code in a bounded PNG/JPEG/WebP byte array.
      * Supersized images are rejected from their bounds before pixel allocation.
      */
@@ -108,7 +119,19 @@ object QrCodec {
         ) {
             return null
         }
-        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        // Decode large photos with inSampleSize power-of-two subsampling. The
+        // original bounds are already capped above; capping the decoded side at
+        // 2048 keeps bitmap + luminance buffers bounded to a few MiB on
+        // low-RAM phones instead of allocating ~3x a 4096px ARGB bitmap.
+        var sample = 1
+        while (width / sample > MAX_DECODED_IMAGE_SIDE || height / sample > MAX_DECODED_IMAGE_SIDE) {
+            sample *= 2
+        }
+        val decodeOptions = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOptions)
             ?: return null
         try {
             val pixels = IntArray(bitmap.width * bitmap.height)

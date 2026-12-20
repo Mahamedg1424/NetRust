@@ -10,9 +10,11 @@ use std::fmt;
 /// ISO/IEC 18004 quiet-zone minimum and keeps the finder patterns detectable
 /// when the code is photographed from a screen.
 pub const QR_QUIET_ZONE: usize = 4;
-/// Largest text payload accepted for QR generation. This is below the binary
-/// capacity of a version-40-M symbol, so oversized profile URIs fail cleanly.
-pub const MAX_QR_TEXT_BYTES: usize = 2953;
+/// Largest byte-mode payload guaranteed to fit a version-40-M symbol
+/// (2,331 bytes including mode and length headers). Keeping this lower bound
+/// makes the "holds at most" error truthful for arbitrary UTF-8 byte content;
+/// mixed-mode encoders can sometimes pack shorter strings past this bound.
+pub const MAX_QR_TEXT_BYTES: usize = 2331;
 /// Decoding dimensions and pixel caps prevent a compressed image from
 /// expanding into an unbounded grayscale allocation.
 pub const MAX_QR_IMAGE_SIDE: u32 = 4096;

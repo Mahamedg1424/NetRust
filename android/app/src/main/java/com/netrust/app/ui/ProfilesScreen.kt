@@ -2,14 +2,19 @@ package com.netrust.app.ui
 
 import android.content.Intent
 import android.net.Uri
+import android.os.SystemClock
 import android.util.Base64
 import com.netrust.app.ProfileSecurityDefaults
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Canvas
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -68,11 +73,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -341,8 +348,9 @@ fun ProfilesScreen(
         scope.launch { loadPreview(bytes, source) }
     }
 
-    // A system document picker keeps exports inside scoped storage. The cache
-    // provider path is only used for transient QR share images.
+    // A system document picker keeps saved exports inside scoped storage.
+    // The cache provider path is only used for explicit transient QR and
+    // archive shares, never for persistent archive storage.
     val createArchive = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream"),
     ) { uri ->
@@ -401,9 +409,14 @@ fun ProfilesScreen(
             }
         }
     }
+    var lastCameraScanAt by remember { mutableStateOf(0L) }
     val scanQr = rememberLauncherForActivityResult(ScanContract()) { result ->
         val contents = result.contents
-        if (!contents.isNullOrBlank() && !importBusy) {
+        val now = SystemClock.elapsedRealtime()
+        // CameraX can deliver the same decoded frame more than once. Coalesce
+        // rapid callbacks before launching a second import coroutine.
+        if (!contents.isNullOrBlank() && !importBusy && now - lastCameraScanAt >= 700L) {
+            lastCameraScanAt = now
             scope.launch {
                 importBusy = true
                 busy = true
@@ -606,6 +619,7 @@ fun ProfilesScreen(
                     .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
                     .setPrompt("Scan a NetRust profile QR")
                     .setBeepEnabled(false)
+                    .setTorchEnabled(false)
                     .setOrientationLocked(true)
                     .setBarcodeImageEnabled(false),
             )
@@ -1146,60 +1160,76 @@ fun ProfilesScreen(
     }
 }
 
+private data class RenderedProfileQr(
+    val uri: String,
+    val matrix: QrCodec.Matrix?,
+    val bitmap: android.graphics.Bitmap?,
+    val encodeError: String?,
+)
+
 @Composable
 private fun ProfileQrDialog(
     profile: SavedProfile,
     onDismiss: () -> Unit,
     onShare: (QrCodec.Matrix) -> Unit,
 ) {
-    val encoded by produceState<Result<QrCodec.Matrix>?>(
+    val clipboard = LocalClipboardManager.current
+    var copied by remember(profile.id) { mutableStateOf(false) }
+    val encoded by produceState<Result<RenderedProfileQr>?>(
         initialValue = null,
         key1 = profile.id,
         key2 = profile.json,
     ) {
         value = withContext(Dispatchers.IO) {
-            runCatching { QrCodec.encode(exportProfileUri(profile.json)) }
+            runCatching {
+                val uri = exportProfileUri(profile.json)
+                val matrixResult = runCatching { QrCodec.encode(uri) }
+                val matrix = matrixResult.getOrNull()
+                RenderedProfileQr(
+                    uri = uri,
+                    matrix = matrix,
+                    bitmap = matrix?.let { QrCodec.renderBitmap(it) },
+                    encodeError = matrixResult.exceptionOrNull()?.let { describeThrowable(it) },
+                )
+            }
         }
     }
-    val matrix = encoded?.getOrNull()
+    val rendered = encoded?.getOrNull()
+    val matrix = rendered?.matrix
+    val qrBitmap = rendered?.bitmap
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("QR · ${profile.name}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 when {
-                    matrix != null -> {
-                        Canvas(
+                    qrBitmap != null -> {
+                        Image(
+                            bitmap = qrBitmap.asImageBitmap(),
+                            contentDescription = "QR code for ${profile.name}",
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .aspectRatio(1f)
                                 .background(Color.White)
                                 .padding(12.dp),
-                        ) {
-                            val width = matrix.width
-                            val cell = minOf(size.width, size.height) / width
-                            drawRect(Color.White, size = size)
-                            for (y in 0 until width) {
-                                for (x in 0 until width) {
-                                    if (matrix.isDark(x, y)) {
-                                        drawRect(
-                                            color = Color.Black,
-                                            topLeft = Offset(x * cell, y * cell),
-                                            size = Size(cell + 0.5f, cell + 0.5f),
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                            contentScale = ContentScale.Fit,
+                            filterQuality = FilterQuality.None,
+                        )
                     }
                     encoded == null -> Text("Generating QR…", fontSize = 12.sp, color = NetRustMuted)
+                    rendered != null -> Text(
+                        "QR unavailable: ${rendered.encodeError ?: "unknown error"}. " +
+                            "Use Copy URI instead; the profile data is complete.",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.error,
+                    )
                     else -> Text(
                         "Could not create QR: ${describeThrowable(encoded!!.exceptionOrNull() ?: IllegalStateException())}",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
-                if (matrix != null) {
+                if (rendered != null) {
                     Text(
                         ltr("Scan from NetRust → Profiles → Scan QR. Treat this code like a password: " +
                             "it contains connection credentials."),
@@ -1210,11 +1240,19 @@ private fun ProfileQrDialog(
             }
         },
         confirmButton = {
-            if (matrix != null) {
-                TextButton(onClick = { onShare(matrix) }) {
-                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Share PNG")
+            if (rendered != null) {
+                Row {
+                    TextButton(onClick = {
+                        clipboard.setText(AnnotatedString(rendered.uri))
+                        copied = true
+                    }) { Text(if (copied) "Copied" else "Copy URI") }
+                    if (matrix != null) {
+                        TextButton(onClick = { onShare(matrix) }) {
+                            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Share PNG")
+                        }
+                    }
                 }
             }
         },
@@ -2252,11 +2290,26 @@ private fun ProfileCard(
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val motion = motionDurationMs(context, 160)
+    val containerColor by animateColorAsState(
+        targetValue = if (selected) NetRustBlue.copy(alpha = 0.10f) else NetRustSurface,
+        animationSpec = tween(durationMillis = motion, easing = FastOutSlowInEasing),
+        label = "profileCardFill",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (selected) NetRustBlue.copy(alpha = 0.65f) else Color.Transparent,
+        animationSpec = tween(durationMillis = motion, easing = FastOutSlowInEasing),
+        label = "profileCardBorder",
+    )
     Surface(
-        color = if (selected) NetRustBlue.copy(alpha = 0.10f) else NetRustSurface,
+        color = containerColor,
         shape = RoundedCornerShape(18.dp),
-        border = if (selected) BorderStroke(1.dp, NetRustBlue.copy(alpha = 0.65f)) else null,
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onSelect),
+        border = BorderStroke(1.dp, borderColor),
+        modifier = Modifier
+            .fillMaxWidth()
+            .animateContentSize(tween(durationMillis = motion, easing = FastOutSlowInEasing))
+            .clickable(onClick = onSelect),
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
