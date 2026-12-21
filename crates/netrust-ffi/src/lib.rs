@@ -527,6 +527,21 @@ pub struct EngineTrafficStats {
     pub rx_bytes: u64,
 }
 
+/// Non-secret stability counters for Copy diagnostics and lifecycle telemetry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct EngineStabilitySnapshot {
+    pub protect_fail: u64,
+    pub dns_err: u64,
+    pub ws_ping_timeout: u64,
+    pub stream_timeout: u64,
+    pub half_open_reset: u64,
+    pub active_flows: u64,
+    pub dropped_flows_full: u64,
+    pub reconnect_count: u64,
+    pub backoff_ms: u64,
+    pub mtu: u16,
+}
+
 /// Compact, lock-free status snapshot fetched by the Android UI off the main
 /// thread. All counters are cumulative for the current or last route.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
@@ -853,6 +868,24 @@ impl NetRustEngine {
     pub fn traffic_snapshot(&self) -> EngineTrafficStats {
         let (tx_bytes, rx_bytes) = self.traffic.snapshot();
         EngineTrafficStats { tx_bytes, rx_bytes }
+    }
+
+    /// Bounded, lock-free health counters for diagnostics. Contains no
+    /// endpoints, credentials, or payload data.
+    pub fn stability_snapshot(&self) -> EngineStabilitySnapshot {
+        let snapshot = self.traffic.stability_snapshot();
+        EngineStabilitySnapshot {
+            protect_fail: snapshot.protect_fail,
+            dns_err: snapshot.dns_err,
+            ws_ping_timeout: snapshot.ws_ping_timeout,
+            stream_timeout: snapshot.stream_timeout,
+            half_open_reset: snapshot.half_open_reset,
+            active_flows: snapshot.active_flows,
+            dropped_flows_full: snapshot.dropped_flows_full,
+            reconnect_count: snapshot.reconnect_count,
+            backoff_ms: snapshot.backoff_ms,
+            mtu: snapshot.mtu,
+        }
     }
 
     /// Compact lock-free status snapshot for Android resume/reopen.
@@ -2774,5 +2807,15 @@ mod tests {
         let status = engine.status_snapshot();
         assert_eq!(status.tx_bytes, 2000);
         assert_eq!(status.rx_bytes, 4000);
+    }
+
+    #[test]
+    fn stability_snapshot_exposes_bounded_health_fields_without_a_session() {
+        let engine = engine();
+        let health = engine.stability_snapshot();
+        assert_eq!(health.mtu, 1380);
+        assert_eq!(health.active_flows, 0);
+        assert_eq!(health.stream_timeout, 0);
+        assert_eq!(health.reconnect_count, 0);
     }
 }

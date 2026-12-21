@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -36,6 +36,12 @@ const DNS_LOOKUP_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_RESOLVED_ADDRESSES: usize = 16;
 
 static NEXT_ID: AtomicU16 = AtomicU16::new(1);
+static DNS_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// Failed endpoint lookups in this process (diagnostics only; never cached).
+pub fn resolution_error_count() -> u64 {
+    DNS_ERRORS.load(Ordering::Relaxed)
+}
 static LOOKUP_CACHE: OnceLock<Mutex<AddressCache>> = OnceLock::new();
 
 struct CachedAddresses {
@@ -186,6 +192,7 @@ pub(crate) async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>
             Ok(_) => {}
             Err(error) => {
                 if addresses.is_empty() {
+                    DNS_ERRORS.fetch_add(1, Ordering::Relaxed);
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,
                         format!(
@@ -198,6 +205,7 @@ pub(crate) async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>
     }
 
     if addresses.is_empty() {
+        DNS_ERRORS.fetch_add(1, Ordering::Relaxed);
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("{host} resolved to no addresses"),

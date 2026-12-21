@@ -655,7 +655,8 @@ async fn handle_socks5_udp_associate(
     );
 
     let socket = Arc::new(socket);
-    let mut sessions: HashMap<Target, mpsc::Sender<Vec<u8>>> = HashMap::new();
+    let mut sessions: HashMap<Target, UdpSessionEntry> = HashMap::new();
+    let mut next_session_id = 0u64;
     let mut failures: HashMap<Target, Instant> = HashMap::new();
     let mut tasks: JoinSet<UdpSessionEnd> = JoinSet::new();
     let mut buffer = vec![0u8; UDP_BUFFER_SIZE];
@@ -676,7 +677,12 @@ async fn handle_socks5_udp_associate(
             }
             Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
                 if let Ok(end) = joined {
-                    sessions.remove(&end.target);
+                    if sessions
+                        .get(&end.target)
+                        .is_some_and(|entry| entry.id == end.id)
+                    {
+                        sessions.remove(&end.target);
+                    }
                     if end.failed {
                         failures.insert(end.target, Instant::now());
                     }
@@ -734,8 +740,12 @@ async fn handle_socks5_udp_associate(
                     // oversized datagram is not copied into a queue.
                     continue;
                 }
-                if let Some(sender) = sessions.get(&target) {
-                    match sender.try_send(payload.to_vec()) {
+                let existing = sessions.get_mut(&target).map(|entry| {
+                    entry.last_active = Instant::now();
+                    entry.sender.try_send(payload.to_vec())
+                });
+                if let Some(send_result) = existing {
+                    match send_result {
                         Ok(()) => {}
                         Err(mpsc::error::TrySendError::Full(_)) => {
                             log(
@@ -770,16 +780,25 @@ async fn handle_socks5_udp_associate(
                     continue;
                 }
                 if sessions.len() >= MAX_UDP_TARGETS {
-                    if !limit_logged {
-                        limit_logged = true;
-                        log(
-                            events,
-                            LogLevel::Debug,
-                            "PROXY",
-                            format!("UDP target limit ({MAX_UDP_TARGETS}) reached; dropping new flows."),
-                        );
+                    let oldest = sessions
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.last_active)
+                        .map(|(oldest, _)| oldest.clone());
+                    if let Some(oldest) = oldest {
+                        sessions.remove(&oldest);
+                        traffic.note_dropped_flow_full();
+                        if !limit_logged {
+                            limit_logged = true;
+                            log(
+                                events,
+                                LogLevel::Debug,
+                                "PROXY",
+                                format!(
+                                    "UDP target limit ({MAX_UDP_TARGETS}) reached; evicting the oldest-idle flow."
+                                ),
+                            );
+                        }
                     }
-                    continue;
                 }
                 if failures.len() >= MAX_UDP_TARGETS * 2 {
                     failures.retain(|_, failed_at| {
@@ -788,7 +807,10 @@ async fn handle_socks5_udp_associate(
                 }
 
                 let (sender, receiver) = mpsc::channel(UDP_QUEUE_CAPACITY);
+                next_session_id = next_session_id.wrapping_add(1);
+                let session_id = next_session_id;
                 tasks.spawn(run_udp_session(
+                    session_id,
                     target.clone(),
                     receiver,
                     Arc::clone(&socket),
@@ -798,7 +820,14 @@ async fn handle_socks5_udp_associate(
                     Arc::clone(traffic),
                 ));
                 if sender.try_send(payload.to_vec()).is_ok() {
-                    sessions.insert(target, sender);
+                    sessions.insert(
+                        target,
+                        UdpSessionEntry {
+                            id: session_id,
+                            sender,
+                            last_active: Instant::now(),
+                        },
+                    );
                 }
             }
         }
@@ -816,11 +845,19 @@ async fn handle_socks5_udp_associate(
 }
 
 struct UdpSessionEnd {
+    id: u64,
     target: Target,
     failed: bool,
 }
 
+struct UdpSessionEntry {
+    id: u64,
+    sender: mpsc::Sender<Vec<u8>>,
+    last_active: Instant,
+}
+
 async fn run_udp_session(
+    id: u64,
     target: Target,
     mut receiver: mpsc::Receiver<Vec<u8>>,
     socket: Arc<UdpSocket>,
@@ -913,7 +950,7 @@ async fn run_udp_session(
             ),
         );
     }
-    UdpSessionEnd { target, failed }
+    UdpSessionEnd { id, target, failed }
 }
 
 fn udp_client_hint(host: &str, port: u16) -> Option<SocketAddr> {
@@ -1810,6 +1847,17 @@ async fn bridge(
     // copy_bidirectional half-closes each side as the peer reaches EOF. If the
     // tunnel errored mid-transfer, still close the local write side gracefully
     // instead of leaving a reset to be inferred by the browser/OS.
+    if let Some(error) = copy_result.as_ref().err() {
+        match error.kind() {
+            std::io::ErrorKind::TimedOut => traffic.note_stream_timeout(),
+            std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::NotConnected => traffic.note_half_open_reset(),
+            _ => {}
+        }
+    }
     if copy_result.is_err() {
         let _ = local.shutdown().await;
     }

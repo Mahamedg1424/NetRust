@@ -86,6 +86,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
         private const val MAX_RECONNECT_ATTEMPTS = 5
         private const val MAX_RECONNECT_DELAY_MS = 30_000L
+        /** Cadence for compact non-secret stability counters in lifecycle_diag.log. */
+        private const val STABILITY_LOG_INTERVAL_MS = 30_000L
         /** Let a physical handoff settle before rebuilding its upstream sockets. */
         private const val NETWORK_SETTLE_MS = 800L
         /** Do not treat one transient network loss as a dead route. */
@@ -179,6 +181,16 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 .putExtra(EXTRA_START_REASON, reason)
                 .putExtra(EXTRA_CONNECTION_MODE, mode.name)
         }
+
+        /**
+         * Minimal receiver-to-service handoff. No SharedPreferences, profile,
+         * routing, or consent work happens on the broadcast main thread: the
+         * service gates and loads everything on its IO scope.
+         */
+        fun autoConnectIntent(context: Context, reason: String): Intent =
+            Intent(context, NetRustVpnService::class.java)
+                .setAction(ACTION_START)
+                .putExtra(EXTRA_START_REASON, reason)
 
         fun stopIntent(context: Context): Intent =
             Intent(context, NetRustVpnService::class.java).setAction(ACTION_STOP)
@@ -335,6 +347,14 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     @Volatile
     private var lastIgnoredNetworkLogAt = 0L
 
+    /** Reason of an automatic boot/Always-on start parked until a network exists. */
+    @Volatile
+    private var waitingForNetworkReason: String? = null
+
+    /** Selects the short boot backoff ramp and boot timing diagnostics. */
+    @Volatile
+    private var bootInitiatedStart = false
+
     /** One-second meter that publishes live rates and cumulative totals. */
     private var meterJob: Job? = null
     private var meterPrevTx = 0L
@@ -342,6 +362,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     private var meterPrevAt = 0L
     private var meterUploadBps = 0L
     private var meterDownloadBps = 0L
+    private var lastStabilityLogAt = 0L
     private var lastNotificationAt = 0L
 
     /**
@@ -365,8 +386,12 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             val manager = getSystemService(ConnectivityManager::class.java) ?: return
             val capabilities = manager.getNetworkCapabilities(network)
             val identity = physicalIdentity(network, capabilities) ?: return
+            val now = SystemClock.elapsedRealtime()
+            recordFirstNetworkIfNeeded(now)
+            reconnectAttempts = 0
+            resumeWaitingAutomaticStart()
             dispatchNetworkDecision(
-                networkTracker.onAvailable(identity, SystemClock.elapsedRealtime()),
+                networkTracker.onAvailable(identity, now),
             )
         }
 
@@ -504,7 +529,59 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         val capabilities = manager.getNetworkCapabilities(network)
         val identity = physicalIdentity(network, capabilities) ?: return 0L
         networkTracker.observeInitial(identity)
+        recordFirstNetworkIfNeeded(SystemClock.elapsedRealtime())
         return identity.handle
+    }
+
+    /** A physical network with INTERNET capability; VALIDATED may arrive later. */
+    private fun hasUsablePhysicalNetwork(): Boolean {
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return false
+        val network = manager.activeNetwork ?: return false
+        val capabilities = manager.getNetworkCapabilities(network) ?: return false
+        if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
+        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            (
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH)
+                )
+    }
+
+    private fun recordFirstNetworkIfNeeded(now: Long) {
+        if (BootTiming.onFirstNetwork(now) &&
+            (BootTiming.hasReceiver() || bootInitiatedStart)
+        ) {
+            LifecycleDiag.record(
+                this,
+                "boot",
+                "FirstNetworkAvailable",
+                BootTiming.detail(now),
+                currentSessionId,
+            )
+        }
+    }
+
+    /**
+     * A boot/Always-on start parked before Wi-Fi/cellular was available starts
+     * immediately on the first physical onAvailable callback. No retry budget
+     * was spent while waiting, and the backoff counter is reset here.
+     */
+    private fun resumeWaitingAutomaticStart() {
+        val (reason, epoch) = synchronized(lifecycleLock) {
+            val pending = waitingForNetworkReason ?: return
+            waitingForNetworkReason = null
+            reconnectAttempts = 0
+            pending to commandEpoch.get()
+        }
+        LifecycleDiag.record(
+            this,
+            "boot",
+            "NetworkAvailableResume",
+            "reason=$reason waiting_for_network=cleared backoff_ms=0",
+            currentSessionId,
+        )
+        launchStartCommand(autoConnectIntent(this, reason), epoch)
     }
 
     private fun dispatchNetworkDecision(decision: NetworkDecision) {
@@ -577,6 +654,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         }.getOrDefault(false)
         if (accepted) {
             activeNetworkHandle = handle
+            reconnectAttempts = 0
             LifecycleDiag.record(
                 this,
                 "network",
@@ -663,6 +741,29 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         val action = intent?.action
+        val requestedReason = VpnStartIntentPolicy.startReasonFor(
+            action,
+            intent?.getStringExtra(EXTRA_START_REASON),
+        )
+        if (action != null && VpnStartIntentPolicy.isAutomaticStartReason(requestedReason)) {
+            val now = SystemClock.elapsedRealtime()
+            BootTiming.onServiceStart(now)
+            LifecycleDiag.record(
+                this,
+                "boot",
+                "ServiceOnStartCommand",
+                "reason=$requestedReason ${BootTiming.detail(now)}",
+                currentSessionId,
+            )
+        }
+        if (VpnStartIntentPolicy.isAlwaysOnSystemIntent(action)) {
+            // Android's built-in Always-on VPN launches with the framework
+            // action and no NetRust extras. This is an explicit policy start,
+            // not an unknown sticky intent; the IO command decides from the
+            // remembered profile and user-stop suppression.
+            launchStartCommand(intent!!)
+            return Service.START_STICKY
+        }
         if (action == null) {
             // A null intent is what Android redelivers for START_STICKY. It is
             // not a user start and must never rebuild a live tunnel.
@@ -693,7 +794,11 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 // Notification, Quick Settings tile, and in-app Disconnect all
                 // land here: run the one teardown path that always releases the
                 // TUN descriptor, so Android removes the status-bar VPN key.
-                commandEpoch.incrementAndGet()
+                BootPreferences.setAutoStartSuppressed(this, true)
+                synchronized(lifecycleLock) {
+                    waitingForNetworkReason = null
+                    commandEpoch.incrementAndGet()
+                }
                 commandJob?.cancel()
                 scope.launch { stopVpnAndService("UserStop", "ACTION_STOP") }
                 return Service.START_NOT_STICKY
@@ -759,12 +864,11 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
      * stop epoch. Duplicate starts must not cancel an in-flight start before
      * the canonical-hash check can prove it is a no-op.
      */
-    private fun launchStartCommand(intent: Intent) {
-        val epoch = commandEpoch.get()
+    private fun launchStartCommand(intent: Intent, expectedEpoch: Long = commandEpoch.get()) {
         commandJob = scope.launch {
             commandMutex.withLock {
-                if (epoch != commandEpoch.get()) return@withLock
-                handleStartCommand(intent, epoch)
+                if (expectedEpoch != commandEpoch.get()) return@withLock
+                handleStartCommand(intent, expectedEpoch)
             }
         }
     }
@@ -789,12 +893,114 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
      * scope; the epoch check prevents a slow start from reviving after STOP.
      */
     private suspend fun handleStartCommand(extras: Intent?, commandToken: Long) {
-        val requestedReason = extras?.getStringExtra(EXTRA_START_REASON)
-            ?.takeIf { it.isNotBlank() } ?: "UserStart"
+        val requestedReason = VpnStartIntentPolicy.startReasonFor(
+            extras?.action,
+            extras?.getStringExtra(EXTRA_START_REASON),
+        )
+        val automaticStart = VpnStartIntentPolicy.isAutomaticStartReason(requestedReason)
         val requestedMode = extras?.getStringExtra(EXTRA_CONNECTION_MODE)
+        val requestedBootMode = requestedMode?.let { BootMode.fromStored(it) }
+            ?: BootPreferences.lastMode(this)
+        if (requestedReason == VpnStartIntentPolicy.AUTO_CONNECT_ON_BOOT) {
+            // A real device boot starts a fresh auto-connect cycle. Always-on
+            // starts keep the explicit user Stop suppression from this boot.
+            BootPreferences.setAutoStartSuppressed(this, false)
+        }
+        if (requestedReason == VpnStartIntentPolicy.AUTO_CONNECT_ON_BOOT &&
+            !BootPreferences.enabled(this)
+        ) {
+            finishSkippedAutomaticStart(
+                "AutoConnectSkipped",
+                "disabled; boot receiver dispatched without waiting",
+            )
+            return
+        }
+        val selectedProfile = if (automaticStart) {
+            ProfileStore.bootSelected(this)
+        } else {
+            ProfileStore.selected(this)
+        }
+        if (automaticStart) {
+            if (requestedReason == VpnStartIntentPolicy.ALWAYS_ON_VPN_START) {
+                when (
+                    AlwaysOnVpnPolicy.decide(
+                        selectedProfile != null,
+                        BootPreferences.autoStartSuppressed(this),
+                    )
+                ) {
+                    AlwaysOnVpnAction.START -> {}
+                    AlwaysOnVpnAction.SKIP_NO_PROFILE -> {
+                        finishSkippedAutomaticStart(
+                            "AlwaysOnVpnSkipped",
+                            "no explicitly remembered profile",
+                        )
+                        return
+                    }
+                    AlwaysOnVpnAction.SKIP_USER_STOPPED -> {
+                        finishSkippedAutomaticStart(
+                            "AlwaysOnVpnSkipped",
+                            "user pressed Stop in this boot; waiting for an explicit start",
+                        )
+                        return
+                    }
+                }
+            }
+            if (selectedProfile == null) {
+                finishSkippedAutomaticStart(
+                    "AutoConnectSkipped",
+                    "no explicitly remembered profile",
+                )
+                return
+            }
+            if (requestedBootMode == BootMode.TUN && runCatching {
+                    VpnService.prepare(this) != null
+                }.getOrDefault(true)
+            ) {
+                LifecycleDiag.record(
+                    this,
+                    "boot",
+                    "AutoConnectNeedsVpnConsent",
+                    "reason=$requestedReason TUN needs VPN permission before automatic start",
+                    currentSessionId,
+                )
+                BootNotifications.showVpnConsentNeeded(this)
+                startForeground(
+                    NOTIFICATION_ID,
+                    buildNotification("NetRust · Disconnected", "VPN permission required"),
+                )
+                finishStop()
+                return
+            }
+            bootInitiatedStart = true
+            var waitForNetwork = false
+            synchronized(lifecycleLock) {
+                if (commandToken == commandEpoch.get() && !hasUsablePhysicalNetwork()) {
+                    waitingForNetworkReason = requestedReason
+                    waitForNetwork = true
+                }
+            }
+            if (waitForNetwork) {
+                LifecycleDiag.record(
+                    this,
+                    "boot",
+                    "BootWaitingForNetwork",
+                    "reason=$requestedReason no internet-capable physical network; waiting for onAvailable without backoff",
+                    currentSessionId,
+                )
+                NetRustState.stats(0uL, 0uL, "connecting")
+                updateNotification("Waiting for network…", allowWhileStopping = true)
+                return
+            }
+            recordFirstNetworkIfNeeded(SystemClock.elapsedRealtime())
+        } else {
+            bootInitiatedStart = false
+            if (requestedReason == "UserStart") {
+                BootPreferences.setAutoStartSuppressed(this, false)
+            }
+        }
+        if (commandToken != commandEpoch.get()) return
         val routing = RoutingStore.load(this)
         val settings = SettingsStore.load(this)
-        val selectedProfile = ProfileStore.selected(this)
         if (commandToken != commandEpoch.get()) return
         val profileJson = extras?.getStringExtra(EXTRA_PROFILE_JSON)?.takeIf { it.isNotBlank() }
             ?: selectedProfile?.json
@@ -919,8 +1125,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 acceptedReason = if (live) "ConfigChanged" else requestedReason
                 acceptedDetail = if (live) {
                     "changed=" + changed.joinToString(",").ifBlank { "config_hash" }
-                } else if (requestedReason == "AutoConnectOnBoot") {
+                } else if (requestedReason == VpnStartIntentPolicy.AUTO_CONNECT_ON_BOOT) {
                     "boot_auto_connect"
+                } else if (requestedReason == VpnStartIntentPolicy.ALWAYS_ON_VPN_START) {
+                    "always_on_vpn_start"
                 } else {
                     "session_start"
                 }
@@ -949,7 +1157,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 lastSettingsHash = hashes.settings
                 currentSessionId = candidateSessionId
                 activeNetworkHandle = networkHandle
-                BootPreferences.setLastMode(this, BootMode.fromStored(requestedMode))
+                BootPreferences.setLastMode(this, requestedBootMode)
                 NetRustState.stats(0uL, 0uL, "connecting")
                 // Publish the foreground notification while the epoch check and
                 // lifecycle state are still serialized. A concurrent STOP then
@@ -1003,6 +1211,20 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             return Service.START_NOT_STICKY
         }
         return Service.START_STICKY
+    }
+
+    /** Leave no foreground notification or stale engine state after an automatic skip. */
+    private fun finishSkippedAutomaticStart(reason: String, detail: String) {
+        waitingForNetworkReason = null
+        LifecycleDiag.record(this, "boot", reason, detail, currentSessionId)
+        NetRustState.log("info", "BOOT", "$reason: $detail")
+        // The receiver/system may have launched us with startForegroundService;
+        // satisfy that contract before stopping even though no tunnel started.
+        startForeground(
+            NOTIFICATION_ID,
+            buildNotification("NetRust · Disconnected", detail),
+        )
+        finishStop()
     }
 
     /** Build the descriptor, then hand it and the selected policy to Rust. */
@@ -1378,6 +1600,25 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 if (token != generation.get() || stopping) break
                 if (NetRustState.snapshot.value.state != "connected") break
                 NetRustState.traffic(tx, rx, meterUploadBps, meterDownloadBps)
+                if (now - lastStabilityLogAt >= STABILITY_LOG_INTERVAL_MS) {
+                    lastStabilityLogAt = now
+                    runEngineIo { it.stabilitySnapshot() }?.getOrNull()?.let { health ->
+                        LifecycleDiag.record(
+                            this@NetRustVpnService,
+                            "stability",
+                            "PeriodicHealth",
+                            "protect_fail=${health.protectFail} dns_err=${health.dnsErr} " +
+                                "ws_ping_timeout=${health.wsPingTimeout} " +
+                                "stream_timeout=${health.streamTimeout} " +
+                                "half_open_reset=${health.halfOpenReset} " +
+                                "active_flows=${health.activeFlows} " +
+                                "dropped_flows_full=${health.droppedFlowsFull} " +
+                                "reconnect_count=${health.reconnectCount} " +
+                                "backoff_ms=${health.backoffMs} mtu=${health.mtu}",
+                            currentSessionId,
+                        )
+                    }
+                }
                 // The meter and Compose read the same StateFlow; publish the
                 // shade entry on the same 1 s cadence as the on-screen rates.
                 updateNotification(speedUpdate = true)
@@ -1502,6 +1743,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         reason: String = "UserStop",
         detail: String = "",
     ) {
+        waitingForNetworkReason = null
         LifecycleDiag.record(
             this,
             "service",
@@ -1620,6 +1862,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         lastSettingsHash = ""
         activeNetworkHandle = 0L
         currentSessionId = 0L
+        waitingForNetworkReason = null
+        bootInitiatedStart = false
         networkJob?.cancel()
         networkJob = null
         NetRustTileService.requestTileRefresh(this)
@@ -2041,6 +2285,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         lastSettingsHash = ""
         activeNetworkHandle = 0L
         currentSessionId = 0L
+        waitingForNetworkReason = null
+        bootInitiatedStart = false
         // Clear the callback delegate eagerly; Rust/JNA must never pin a
         // destroyed service (it holds only a WeakReference already).
         EngineHolder.detach(this)
@@ -2118,6 +2364,18 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         when (state) {
             "connected" -> {
                 reconnectAttempts = 0
+                if (bootInitiatedStart) {
+                    val elapsed = SystemClock.elapsedRealtime()
+                    if (BootTiming.onConnected(elapsed)) {
+                        LifecycleDiag.record(
+                            this,
+                            "boot",
+                            "BootConnected",
+                            BootTiming.detail(elapsed),
+                            currentSessionId,
+                        )
+                    }
+                }
                 if (meterJob?.isActive != true && !stopping) {
                     startMeter(generation.get())
                 }
@@ -2226,9 +2484,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         }
     }
 
-    /** Exponential backoff with a hard ceiling: 1.5s, 3s, 6s, 12s, 24s. */
+    /** Boot retries ramp 1s -> 2s -> 4s; normal sessions keep the longer cap. */
     private fun reconnectDelayMs(attempt: Int): Long =
-        (1_500L shl (attempt - 1).coerceIn(0, 5)).coerceAtMost(MAX_RECONNECT_DELAY_MS)
+        BootReconnectBackoff.delayMs(attempt, bootInitiatedStart)
 
     // --- Notification -------------------------------------------------------
 

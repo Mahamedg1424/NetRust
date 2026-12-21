@@ -55,16 +55,16 @@ use crate::models::{
     Security, Transport, normalize_connection_id, normalize_vless_flow, standard_uuid_bytes,
 };
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Per-address budget for one TCP attempt. A blocked or throttled CDN edge
 /// falls over to the next A record instead of consuming the caller's 20-25 s
 /// timeout.
-const DIAL_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(2_500);
+const DIAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(4);
 /// Budget for the only candidate, or for the final fallback when several
 /// addresses were resolved. A single-IP server on a throttled ISP link needs
 /// more than the fast failover budget, but racing candidates should still
 /// abandon a blocked edge after four seconds.
-const DIAL_FINAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(8);
+const DIAL_FINAL_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(12);
 /// Delay before starting the next resolved address, so the first IPv4 edge
 /// gets the first chance while a blackholed edge is still being tried.
 const DIAL_STAGGER: Duration = Duration::from_millis(150);
@@ -353,6 +353,26 @@ pub struct TrafficCounters {
     pub(crate) last_rx_bytes_at: AtomicU64,
     pub(crate) upstream_failures: AtomicU64,
     pub(crate) active_connections: AtomicU64,
+    pub(crate) stream_timeouts: AtomicU64,
+    pub(crate) half_open_resets: AtomicU64,
+    pub(crate) dropped_flows_full: AtomicU64,
+    pub(crate) reconnect_count: AtomicU64,
+    pub(crate) last_backoff_ms: AtomicU64,
+}
+
+/// Compact, non-secret stability counters for lifecycle diagnostics.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StabilitySnapshot {
+    pub protect_fail: u64,
+    pub dns_err: u64,
+    pub ws_ping_timeout: u64,
+    pub stream_timeout: u64,
+    pub half_open_reset: u64,
+    pub active_flows: u64,
+    pub dropped_flows_full: u64,
+    pub reconnect_count: u64,
+    pub backoff_ms: u64,
+    pub mtu: u16,
 }
 
 fn activity_clock_ms() -> u64 {
@@ -380,6 +400,11 @@ impl TrafficCounters {
         self.last_tx_bytes_at.store(0, Ordering::Relaxed);
         self.last_rx_bytes_at.store(0, Ordering::Relaxed);
         self.upstream_failures.store(0, Ordering::Relaxed);
+        self.stream_timeouts.store(0, Ordering::Relaxed);
+        self.half_open_resets.store(0, Ordering::Relaxed);
+        self.dropped_flows_full.store(0, Ordering::Relaxed);
+        self.reconnect_count.store(0, Ordering::Relaxed);
+        self.last_backoff_ms.store(0, Ordering::Relaxed);
     }
 
     /// Account one host-supplied traffic sample on the shared lock-free
@@ -414,6 +439,39 @@ impl TrafficCounters {
     /// Record an upstream transport/handshake failure for the watchdog.
     pub(crate) fn note_upstream_failure(&self) {
         self.upstream_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_stream_timeout(&self) {
+        self.stream_timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_half_open_reset(&self) {
+        self.half_open_resets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_dropped_flow_full(&self) {
+        self.dropped_flows_full.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_reconnect(&self, backoff_ms: u64) {
+        self.reconnect_count.fetch_add(1, Ordering::Relaxed);
+        self.last_backoff_ms.store(backoff_ms, Ordering::Relaxed);
+    }
+
+    /// Snapshot process and route health counters without taking any lock.
+    pub fn stability_snapshot(&self) -> StabilitySnapshot {
+        StabilitySnapshot {
+            protect_fail: crate::core::socket_protect::protect_failure_count(),
+            dns_err: crate::core::dns::resolution_error_count(),
+            ws_ping_timeout: meow_transport::ws::ping_timeout_count(),
+            stream_timeout: self.stream_timeouts.load(Ordering::Relaxed),
+            half_open_reset: self.half_open_resets.load(Ordering::Relaxed),
+            active_flows: self.active_connections.load(Ordering::Relaxed),
+            dropped_flows_full: self.dropped_flows_full.load(Ordering::Relaxed),
+            reconnect_count: self.reconnect_count.load(Ordering::Relaxed),
+            backoff_ms: self.last_backoff_ms.load(Ordering::Relaxed),
+            mtu: crate::core::tun_mode::TUN_MTU,
+        }
     }
 
     /// Count of upstream transport failures since the route started.
@@ -1304,6 +1362,7 @@ async fn retire_active_route(
     watchdog: &mut Option<UpstreamWatchdog>,
     reconnect: &mut Option<ReconnectState>,
     events: &EventSender,
+    traffic: Option<&TrafficCounters>,
     reason: LifecycleReason,
     detail: &str,
     immediate: bool,
@@ -1318,6 +1377,9 @@ async fn retire_active_route(
     } else {
         upstream_reconnect_delay(0)
     };
+    if let Some(traffic) = traffic {
+        traffic.note_reconnect(delay.as_millis() as u64);
+    }
     *reconnect = Some(ReconnectState {
         attempt: 0,
         next_at: tokio::time::Instant::now() + delay,
@@ -2352,6 +2414,7 @@ async fn run_engine(
                                 &mut watchdog,
                                 &mut reconnect,
                                 &events,
+                                active_spec.as_ref().map(|spec| spec.traffic.as_ref()),
                                 LifecycleReason::NetworkHandleChanged,
                                 &format!("physical network handle={network_handle}"),
                                 true,
@@ -2404,6 +2467,7 @@ async fn run_engine(
                         &mut watchdog,
                         &mut reconnect,
                         &events,
+                        active_spec.as_ref().map(|spec| spec.traffic.as_ref()),
                         LifecycleReason::UpstreamError,
                         "local proxy listener stopped unexpectedly",
                         false,
@@ -2486,6 +2550,7 @@ async fn run_engine(
                                 &mut watchdog,
                                 &mut reconnect,
                                 &events,
+                                active_spec.as_ref().map(|spec| spec.traffic.as_ref()),
                                 confirmed.reason,
                                 &confirmed.detail,
                                 false,
@@ -2527,6 +2592,7 @@ async fn run_engine(
                         &mut watchdog,
                         &mut reconnect,
                         &events,
+                        active_spec.as_ref().map(|spec| spec.traffic.as_ref()),
                         confirmed.reason,
                         &confirmed.detail,
                         false,
@@ -2661,6 +2727,9 @@ async fn run_engine(
                                 state.attempt = state.attempt.saturating_add(1);
                                 let delay = upstream_reconnect_delay(state.attempt);
                                 state.next_at = tokio::time::Instant::now() + delay;
+                                if let Some(spec) = active_spec.as_ref() {
+                                    spec.traffic.note_reconnect(delay.as_millis() as u64);
+                                }
                                 log(
                                     &events,
                                     LogLevel::Warn,
@@ -2694,6 +2763,7 @@ async fn run_engine(
                         &mut watchdog,
                         &mut reconnect,
                         &events,
+                        active_spec.as_ref().map(|spec| spec.traffic.as_ref()),
                         LifecycleReason::UpstreamError,
                         &failure,
                         false,
@@ -7521,6 +7591,32 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "lock-free snapshots stalled under concurrent traffic for {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn stability_snapshot_counts_route_events_and_resets_with_the_route() {
+        let traffic = TrafficCounters::default();
+        traffic.note_stream_timeout();
+        traffic.note_stream_timeout();
+        traffic.note_half_open_reset();
+        traffic.note_dropped_flow_full();
+        traffic.note_reconnect(2_000);
+        let snapshot = traffic.stability_snapshot();
+        assert_eq!(snapshot.stream_timeout, 2);
+        assert_eq!(snapshot.half_open_reset, 1);
+        assert_eq!(snapshot.dropped_flows_full, 1);
+        assert_eq!(snapshot.reconnect_count, 1);
+        assert_eq!(snapshot.backoff_ms, 2_000);
+        assert_eq!(snapshot.mtu, crate::core::tun_mode::TUN_MTU);
+        assert_eq!(snapshot.mtu, 1380);
+
+        traffic.reset();
+        let cleared = traffic.stability_snapshot();
+        assert_eq!(cleared.stream_timeout, 0);
+        assert_eq!(cleared.half_open_reset, 0);
+        assert_eq!(cleared.dropped_flows_full, 0);
+        assert_eq!(cleared.reconnect_count, 0);
+        assert_eq!(cleared.backoff_ms, 0);
     }
 
     /// Parse the first X25519 key share out of a TLS ClientHello handshake

@@ -13,6 +13,7 @@
 //! transports that own their sockets internally stay outside this hook and are
 //! documented at their call sites.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Protects an outbound socket from the VPN routing table.
@@ -35,6 +36,7 @@ impl SocketProtector for NoopSocketProtector {
 }
 
 static PROTECTOR: OnceLock<Arc<dyn SocketProtector>> = OnceLock::new();
+static PROTECT_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 /// Install the process-wide protector.
 ///
@@ -59,7 +61,16 @@ pub fn protection_enabled() -> bool {
 /// Without an installed protector this is a no-op success; the no-op
 /// [`NoopSocketProtector`] is equivalent to leaving the socket alone.
 pub fn protect_fd(fd: i32) -> std::io::Result<()> {
-    protect_with(PROTECTOR.get().map(|protector| protector.as_ref()), fd)
+    let result = protect_with(PROTECTOR.get().map(|protector| protector.as_ref()), fd);
+    if result.is_err() {
+        PROTECT_FAILURES.fetch_add(1, Ordering::Relaxed);
+    }
+    result
+}
+
+/// Count of host protector rejections in this process (diagnostics only).
+pub fn protect_failure_count() -> u64 {
+    PROTECT_FAILURES.load(Ordering::Relaxed)
 }
 
 /// Apply one protector decision. Keeping this pure lets the fail-closed

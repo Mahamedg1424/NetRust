@@ -12,10 +12,19 @@ use std::time::Duration;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 
-/// Idle time before the kernel starts probing a silent TCP peer.
-const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(45);
+/// Idle time before the kernel starts probing a silent TCP peer during an
+/// active tunnel. Thirty seconds catches a dead mobile NAT before the browser's
+/// own multi-minute request timeout.
+const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 /// Interval between keepalive probes once probing starts.
-const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Consecutive missed probes that declare the peer unreachable (~70 s total).
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+const TCP_KEEPALIVE_RETRIES: u32 = 4;
+/// Linux/Android abort unacknowledged data after this bound even while
+/// keepalive is pending. Best-effort because desktop kernels differ.
+#[cfg(any(target_os = "android", target_os = "linux"))]
+const TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Apply low-latency and liveness options to one connected TCP stream.
 ///
@@ -26,11 +35,24 @@ const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 pub(crate) fn configure_tcp(stream: &TcpStream) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let socket = SockRef::from(stream);
-    socket.set_tcp_keepalive(
-        &TcpKeepalive::new()
-            .with_time(TCP_KEEPALIVE_IDLE)
-            .with_interval(TCP_KEEPALIVE_INTERVAL),
-    )
+    #[allow(unused_mut)]
+    let mut keepalive = TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_IDLE)
+        .with_interval(TCP_KEEPALIVE_INTERVAL);
+    #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+    {
+        keepalive = keepalive.with_retries(TCP_KEEPALIVE_RETRIES);
+    }
+    if let Err(error) = socket.set_tcp_keepalive(&keepalive) {
+        return Err(error);
+    }
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    {
+        // Optional on older Android kernels. A refused socket option keeps the
+        // already-configured keepalive/nodelay path usable.
+        let _ = socket.set_tcp_user_timeout(Some(TCP_USER_TIMEOUT));
+    }
+    Ok(())
 }
 
 /// Apply [`configure_tcp`] without surfacing an unsupported keepalive option.
@@ -47,7 +69,11 @@ mod tests {
 
     #[test]
     fn keepalive_policy_matches_the_long_session_contract() {
-        assert_eq!(TCP_KEEPALIVE_INTERVAL, Duration::from_secs(15));
-        assert_eq!(TCP_KEEPALIVE_IDLE, Duration::from_secs(45));
+        assert_eq!(TCP_KEEPALIVE_INTERVAL, Duration::from_secs(10));
+        assert_eq!(TCP_KEEPALIVE_IDLE, Duration::from_secs(30));
+        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+        assert_eq!(TCP_KEEPALIVE_RETRIES, 4);
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        assert_eq!(TCP_USER_TIMEOUT, Duration::from_secs(30));
     }
 }

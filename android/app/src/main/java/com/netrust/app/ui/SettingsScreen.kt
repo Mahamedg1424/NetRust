@@ -65,6 +65,7 @@ import com.netrust.app.BuildConfig
 import com.netrust.app.BootMode
 import com.netrust.app.BootNotifications
 import com.netrust.app.BootPreferences
+import com.netrust.app.BootSystemSettings
 import com.netrust.app.NetRustVpnService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -782,6 +783,31 @@ fun SettingsScreen() {
                             uncheckedTrackColor = NetRustSurfaceHigh,
                             uncheckedBorderColor = MaterialTheme.colorScheme.outline,
                         ),
+                    )
+                }
+                if (autoBoot) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                if (!BootSystemSettings.openAlwaysOnVpn(context)) {
+                                    message = "Open Android Settings → Network & internet → VPN to enable Always-on VPN."
+                                }
+                            },
+                            enabled = loaded,
+                        ) { Text("Always-on VPN") }
+                        OutlinedButton(
+                            onClick = {
+                                if (!BootSystemSettings.openBatteryOptimization(context)) {
+                                    message = "Open Android Settings → Apps → NetRust → Battery and choose Unrestricted."
+                                }
+                            },
+                            enabled = loaded,
+                        ) { Text("Unrestricted battery") }
+                    }
+                    Text(
+                        "Always-on VPN starts NetRust as soon as Android boots; Unrestricted battery prevents OEM background limits.",
+                        fontSize = 10.sp,
+                        color = NetRustMuted,
                     )
                 }
             }

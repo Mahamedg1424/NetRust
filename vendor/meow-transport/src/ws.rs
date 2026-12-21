@@ -19,6 +19,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -83,6 +84,19 @@ fn ws_config() -> WebSocketConfig {
 /// to this many caller bytes before the handshake completes — enforced at
 /// config parse *and* at connect time (issue #648).
 pub const MAX_WS_EARLY_DATA: usize = 2048;
+/// Period between client-originated RFC 6455 Ping frames on a connected WS.
+pub const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
+/// A connected WS that produces neither a Pong nor any other inbound frame
+/// after our Ping is treated as dead. This recovers an LTE/NAT half-open
+/// socket without waiting for the proxy protocol's idle timeout.
+pub const WS_PONG_TIMEOUT: Duration = Duration::from_secs(10);
+
+static WS_PING_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Count of dead-peer WS pong timeouts in this process (diagnostics only).
+pub fn ping_timeout_count() -> u64 {
+    WS_PING_TIMEOUTS.load(Ordering::Relaxed)
+}
 
 /// Configuration for the WebSocket transport layer.
 #[derive(Debug, Clone)]
@@ -108,6 +122,11 @@ pub struct WsConfig {
     /// ALPN protocol configured on the inner TLS layer. Used only to add a
     /// safe diagnostic to non-101 upgrade failures; never sent on the wire.
     pub diagnostic_alpn: Option<String>,
+    /// Interval between liveness Pings on a connected WS. Defaults to 20 s.
+    pub ping_interval: Duration,
+    /// Maximum wait for a Pong or other inbound frame after a Ping.
+    /// Defaults to 10 s.
+    pub pong_timeout: Duration,
 }
 
 impl Default for WsConfig {
@@ -119,6 +138,8 @@ impl Default for WsConfig {
             max_early_data: 0,
             early_data_header_name: None,
             diagnostic_alpn: None,
+            ping_interval: WS_PING_INTERVAL,
+            pong_timeout: WS_PONG_TIMEOUT,
         }
     }
 }
@@ -362,7 +383,11 @@ impl Transport for WsLayer {
                     self.config.diagnostic_alpn.as_deref(),
                 )),
             })?;
-            Ok(Box::new(WsStream::connected(ws)))
+            Ok(Box::new(WsStream::connected(
+                ws,
+                self.config.ping_interval,
+                self.config.pong_timeout,
+            )))
         } else {
             // Deferred path — accumulate early data on first writes.
             Ok(Box::new(WsStream::pending(
@@ -373,6 +398,8 @@ impl Transport for WsLayer {
                 max_early_data,
                 early_header,
                 self.config.diagnostic_alpn.clone(),
+                self.config.ping_interval,
+                self.config.pong_timeout,
             )))
         }
     }
@@ -480,6 +507,110 @@ struct ConnectedState {
     /// drained by `poll_read` — no copy into an intermediate Vec.
     read_buf: Bytes,
     read_pos: usize,
+    ping_timer: Pin<Box<tokio::time::Sleep>>,
+    pong_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    ping_interval: Duration,
+    pong_timeout: Duration,
+    pong_pending: bool,
+}
+
+impl ConnectedState {
+    fn new(
+        ws: WebSocketStream<BoxStream>,
+        ping_interval: Duration,
+        pong_timeout: Duration,
+    ) -> Self {
+        let ping_interval = if ping_interval.is_zero() {
+            WS_PING_INTERVAL
+        } else {
+            ping_interval
+        };
+        let pong_timeout = if pong_timeout.is_zero() {
+            WS_PONG_TIMEOUT
+        } else {
+            pong_timeout
+        };
+        Self {
+            ws,
+            read_buf: Bytes::new(),
+            read_pos: 0,
+            ping_timer: Box::pin(tokio::time::sleep(ping_interval)),
+            pong_deadline: None,
+            ping_interval,
+            pong_timeout,
+            pong_pending: false,
+        }
+    }
+
+    fn reset_ping_timer(&mut self) {
+        self.ping_timer
+            .as_mut()
+            .reset(tokio::time::Instant::now() + self.ping_interval);
+    }
+
+    /// Any inbound frame proves the peer is alive; clear a pending Ping.
+    fn note_inbound(&mut self) {
+        self.pong_pending = false;
+        self.pong_deadline = None;
+        self.reset_ping_timer();
+    }
+
+    /// Drive the periodic Ping and dead-peer deadline. Called from every WS
+    /// read/write/flush poll so a read-only or write-only relay still arms
+    /// both timers.
+    fn poll_liveness(&mut self, cx: &mut Context<'_>) -> Option<io::Error> {
+        if self.pong_pending {
+            if let Poll::Ready(Err(error)) = Pin::new(&mut self.ws).poll_flush(cx) {
+                return Some(tung_to_io(error));
+            }
+            if let Some(deadline) = self.pong_deadline.as_mut() {
+                if deadline.as_mut().poll(cx).is_ready() {
+                    WS_PING_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                    return Some(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "ws: pong timeout (dead transport)",
+                    ));
+                }
+            }
+            return None;
+        }
+        if self.ping_timer.as_mut().poll(cx).is_ready() {
+            match Pin::new(&mut self.ws).poll_ready(cx) {
+                Poll::Pending => {
+                    // Respect write backpressure; retry shortly without
+                    // counting this as a missed Pong.
+                    self.ping_timer
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + Duration::from_millis(100));
+                    return None;
+                }
+                Poll::Ready(Err(error)) => return Some(tung_to_io(error)),
+                Poll::Ready(Ok(())) => {
+                    if let Err(error) = Pin::new(&mut self.ws).start_send(Message::Ping(Bytes::new()))
+                    {
+                        return Some(tung_to_io(error));
+                    }
+                    if let Poll::Ready(Err(error)) = Pin::new(&mut self.ws).poll_flush(cx) {
+                        return Some(tung_to_io(error));
+                    }
+                    self.pong_pending = true;
+                    self.pong_deadline =
+                        Some(Box::pin(tokio::time::sleep(self.pong_timeout)));
+                    if let Some(deadline) = self.pong_deadline.as_mut() {
+                        if deadline.as_mut().poll(cx).is_ready() {
+                            WS_PING_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                            return Some(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "ws: pong timeout (dead transport)",
+                            ));
+                        }
+                    }
+                    self.reset_ping_timer();
+                }
+            }
+        }
+        None
+    }
 }
 
 enum WsInner {
@@ -491,16 +622,24 @@ enum WsInner {
 
 struct WsStream {
     inner: WsInner,
+    ping_interval: Duration,
+    pong_timeout: Duration,
 }
 
 impl WsStream {
-    fn connected(ws: WebSocketStream<BoxStream>) -> Self {
+    fn connected(
+        ws: WebSocketStream<BoxStream>,
+        ping_interval: Duration,
+        pong_timeout: Duration,
+    ) -> Self {
         Self {
-            inner: WsInner::Connected(Box::new(ConnectedState {
+            inner: WsInner::Connected(Box::new(ConnectedState::new(
                 ws,
-                read_buf: Bytes::new(),
-                read_pos: 0,
-            })),
+                ping_interval,
+                pong_timeout,
+            ))),
+            ping_interval,
+            pong_timeout,
         }
     }
 
@@ -512,6 +651,8 @@ impl WsStream {
         max_early_data: usize,
         early_header_name: String,
         diagnostic_alpn: Option<String>,
+        ping_interval: Duration,
+        pong_timeout: Duration,
     ) -> Self {
         Self {
             inner: WsInner::Pending(Box::new(PendingState {
@@ -524,6 +665,8 @@ impl WsStream {
                 early_header_name,
                 diagnostic_alpn,
             })),
+            ping_interval,
+            pong_timeout,
         }
     }
 }
@@ -584,18 +727,23 @@ fn begin_upgrade(state: &mut PendingState) -> UpgradeTask {
 ///
 /// Returns `Poll::Ready(Ok(()))` when `inner` has been replaced with
 /// `WsInner::Connected`.
-fn poll_upgrade(inner: &mut WsInner, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+fn poll_upgrade(
+    inner: &mut WsInner,
+    cx: &mut Context<'_>,
+    ping_interval: Duration,
+    pong_timeout: Duration,
+) -> Poll<io::Result<()>> {
     let WsInner::Upgrading(task) = inner else {
         unreachable!("poll_upgrade called outside Upgrading state")
     };
     match Pin::new(task).poll(cx) {
         Poll::Pending => Poll::Pending,
         Poll::Ready(Ok(ws)) => {
-            *inner = WsInner::Connected(Box::new(ConnectedState {
+            *inner = WsInner::Connected(Box::new(ConnectedState::new(
                 ws,
-                read_buf: Bytes::new(),
-                read_pos: 0,
-            }));
+                ping_interval,
+                pong_timeout,
+            )));
             Poll::Ready(Ok(()))
         }
         Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
@@ -610,6 +758,8 @@ impl AsyncRead for WsStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        let ping_interval = self.ping_interval;
+        let pong_timeout = self.pong_timeout;
         loop {
             match &mut self.inner {
                 WsInner::Pending(state) => {
@@ -619,7 +769,7 @@ impl AsyncRead for WsStream {
                     self.inner = WsInner::Upgrading(task);
                 }
                 WsInner::Upgrading(_) => {
-                    match poll_upgrade(&mut self.inner, cx) {
+                    match poll_upgrade(&mut self.inner, cx, ping_interval, pong_timeout) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                         Poll::Ready(Ok(())) => { /* now Connected, loop */ }
@@ -639,6 +789,9 @@ impl AsyncRead for WsStream {
                         return Poll::Ready(Ok(()));
                     }
 
+                    if let Some(error) = state.poll_liveness(cx) {
+                        return Poll::Ready(Err(error));
+                    }
                     // Poll next WebSocket message.
                     let msg = match Pin::new(&mut state.ws).poll_next(cx) {
                         Poll::Ready(x) => x,
@@ -648,6 +801,7 @@ impl AsyncRead for WsStream {
                         None => return Poll::Ready(Ok(())), // EOF
                         Some(Err(e)) => return Poll::Ready(Err(tung_to_io(e))),
                         Some(Ok(Message::Binary(data))) => {
+                            state.note_inbound();
                             state.read_buf = data;
                             state.read_pos = 0;
                             // loop to drain
@@ -661,12 +815,18 @@ impl AsyncRead for WsStream {
                                 "ws: unexpected text frame",
                             )));
                         }
-                        Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => {
-                            // Tungstenite queues the matching pong and flushes
-                            // it on subsequent reads, including after write
-                            // backpressure. A manual pong replaces that reply
-                            // and can leave it buffered on a read-only tunnel.
-                            // Control frames carry no byte-stream payload.
+                        Some(Ok(Message::Ping(_))) => {
+                            // Tungstenite queues the matching Pong. Drive it
+                            // now so a read-only tunnel still answers promptly.
+                            state.note_inbound();
+                            if let Poll::Ready(Err(error)) =
+                                Pin::new(&mut state.ws).poll_flush(cx)
+                            {
+                                return Poll::Ready(Err(tung_to_io(error)));
+                            }
+                        }
+                        Some(Ok(Message::Pong(_) | Message::Frame(_))) => {
+                            state.note_inbound();
                         }
                     }
                 }
@@ -683,6 +843,8 @@ impl AsyncWrite for WsStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        let ping_interval = self.ping_interval;
+        let pong_timeout = self.pong_timeout;
         loop {
             match &mut self.inner {
                 WsInner::Pending(state) => {
@@ -702,13 +864,16 @@ impl AsyncWrite for WsStream {
                     return Poll::Ready(Ok(take));
                 }
                 WsInner::Upgrading(_) => {
-                    match poll_upgrade(&mut self.inner, cx) {
+                    match poll_upgrade(&mut self.inner, cx, ping_interval, pong_timeout) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                         Poll::Ready(Ok(())) => { /* now Connected, loop */ }
                     }
                 }
                 WsInner::Connected(state) => {
+                    if let Some(error) = state.poll_liveness(cx) {
+                        return Poll::Ready(Err(error));
+                    }
                     // Drain the previously accepted frame before queuing
                     // another. Sink readiness alone can accept small frames
                     // while the socket is blocked, filling the bounded buffer.
@@ -754,6 +919,8 @@ impl AsyncWrite for WsStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let ping_interval = self.ping_interval;
+        let pong_timeout = self.pong_timeout;
         loop {
             match &mut self.inner {
                 WsInner::Pending(state) => {
@@ -762,13 +929,16 @@ impl AsyncWrite for WsStream {
                     self.inner = WsInner::Upgrading(task);
                 }
                 WsInner::Upgrading(_) => {
-                    match poll_upgrade(&mut self.inner, cx) {
+                    match poll_upgrade(&mut self.inner, cx, ping_interval, pong_timeout) {
                         Poll::Pending => return Poll::Pending,
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                         Poll::Ready(Ok(())) => { /* now Connected, loop */ }
                     }
                 }
                 WsInner::Connected(state) => {
+                    if let Some(error) = state.poll_liveness(cx) {
+                        return Poll::Ready(Err(error));
+                    }
                     return Pin::new(&mut state.ws).poll_flush(cx).map_err(tung_to_io);
                 }
             }
@@ -776,17 +946,21 @@ impl AsyncWrite for WsStream {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let ping_interval = self.ping_interval;
+        let pong_timeout = self.pong_timeout;
         loop {
             match &mut self.inner {
                 WsInner::Pending(state) => {
                     let task = begin_upgrade(state);
                     self.inner = WsInner::Upgrading(task);
                 }
-                WsInner::Upgrading(_) => match poll_upgrade(&mut self.inner, cx) {
+                WsInner::Upgrading(_) => {
+                    match poll_upgrade(&mut self.inner, cx, ping_interval, pong_timeout) {
                     Poll::Pending => return Poll::Pending,
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                     Poll::Ready(Ok(())) => {}
-                },
+                    }
+                }
                 WsInner::Connected(state) => {
                     return Pin::new(&mut state.ws).poll_close(cx).map_err(tung_to_io);
                 }
@@ -798,6 +972,8 @@ impl AsyncWrite for WsStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt as _;
+    use tokio::io::AsyncReadExt as _;
 
     fn valid_config() -> WsConfig {
         WsConfig {
@@ -807,6 +983,7 @@ mod tests {
             max_early_data: 0,
             early_data_header_name: None,
             diagnostic_alpn: None,
+            ..WsConfig::default()
         }
     }
 
@@ -849,6 +1026,104 @@ mod tests {
         config.early_data_header_name = Some("Bad Header".into());
 
         assert_invalid_config(config, "invalid request config");
+    }
+
+    fn liveness_config() -> WsConfig {
+        WsConfig {
+            host_header: Some("example.com".into()),
+            ping_interval: Duration::from_millis(30),
+            pong_timeout: Duration::from_millis(40),
+            ..WsConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_silent_peer_fails_after_ping_timeout() {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let layer = WsLayer::new(liveness_config()).expect("valid ws config");
+        let server = tokio::spawn(async move {
+            let _ws = tokio_tungstenite::accept_async(server_io)
+                .await
+                .expect("server ws upgrade");
+            // Accept but never poll the socket: no Pong and no other frames.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        });
+        let mut stream = layer
+            .connect(Box::new(client_io))
+            .await
+            .expect("client ws upgrade");
+        let mut buf = [0u8; 16];
+        let started = tokio::time::Instant::now();
+        let error = tokio::time::timeout(Duration::from_millis(300), stream.read(&mut buf))
+            .await
+            .expect("dead peer must not leave read pending")
+            .expect_err("silent peer must fail liveness");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("pong timeout"));
+        assert!(started.elapsed() >= Duration::from_millis(60));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_server_ping_is_answered_with_pong() {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let layer = WsLayer::new(liveness_config()).expect("valid ws config");
+        let server = tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(server_io)
+                .await
+                .expect("server ws upgrade");
+            ws.send(Message::Ping(Bytes::from_static(b"alive")))
+                .await
+                .expect("send server ping");
+            loop {
+                match tokio::time::timeout(Duration::from_millis(300), ws.next()).await {
+                    Ok(Some(Ok(Message::Pong(payload)))) => return payload,
+                    Ok(Some(Ok(_))) => continue,
+                    other => panic!("expected pong, got {other:?}"),
+                }
+            }
+        });
+        let mut stream = layer
+            .connect(Box::new(client_io))
+            .await
+            .expect("client ws upgrade");
+        let mut buf = [0u8; 16];
+        // The read drives the control-frame loop; no pong bytes are payload.
+        let _ = tokio::time::timeout(Duration::from_millis(200), stream.read(&mut buf)).await;
+        let pong = tokio::time::timeout(Duration::from_millis(300), server)
+            .await
+            .expect("server must receive pong")
+            .expect("server task join");
+        assert_eq!(&pong[..], b"alive");
+    }
+
+    #[tokio::test]
+    async fn ws_client_sends_ping_while_read_is_idle() {
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let layer = WsLayer::new(liveness_config()).expect("valid ws config");
+        let server = tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(server_io)
+                .await
+                .expect("server ws upgrade");
+            loop {
+                match tokio::time::timeout(Duration::from_millis(250), ws.next()).await {
+                    Ok(Some(Ok(Message::Ping(payload)))) => return payload,
+                    Ok(Some(Ok(_))) => continue,
+                    other => panic!("expected client ping, got {other:?}"),
+                }
+            }
+        });
+        let mut stream = layer
+            .connect(Box::new(client_io))
+            .await
+            .expect("client ws upgrade");
+        let mut buf = [0u8; 16];
+        let _ = tokio::time::timeout(Duration::from_millis(150), stream.read(&mut buf)).await;
+        let ping = tokio::time::timeout(Duration::from_millis(250), server)
+            .await
+            .expect("server must receive client ping")
+            .expect("server task join");
+        assert!(ping.is_empty());
     }
 }
 
@@ -903,6 +1178,7 @@ mod io_preserve_tests {
             max_early_data: 0,
             early_data_header_name: None,
             diagnostic_alpn: None,
+            ..WsConfig::default()
         })
         .expect("config");
         let Err(err) = layer.connect(Box::new(ErrnoStream(105))).await else {

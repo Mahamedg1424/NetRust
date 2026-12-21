@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory = $true)]
     # Output filenames and display strings keep the full pre-release version
-    # (for example 0.45.0-nightly.4), while Inno's fixed PE version fields use
+    # (for example 0.45.0-nightly.5), while Inno's fixed PE version fields use
     # only the numeric core extracted below.
     [ValidatePattern('^\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?$')]
     [string]$Version,
