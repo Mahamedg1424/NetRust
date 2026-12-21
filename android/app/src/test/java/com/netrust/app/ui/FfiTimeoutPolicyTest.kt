@@ -1,11 +1,24 @@
 package com.netrust.app.ui
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class FfiTimeoutPolicyTest {
+    @Test fun runFfiIoDetachesSlowCallAndReturnsCompletedValue() = runBlocking {
+        val timedOut = runFfiIo(50L) {
+            Thread.sleep(300L)
+            "late"
+        }
+        assertNull(timedOut)
+
+        val completed = runFfiIo(1_000L) { "ok" }?.getOrThrow()
+        assertEquals("ok", completed)
+    }
+
     @Test fun timedOutCallBecomesFailureWithMessage() {
         val outcome: Result<String>? = null
         val normalized = outcome.orTimeout("Timed out while testing.")
