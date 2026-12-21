@@ -24,6 +24,9 @@ use crate::ui::{
     chip, field_label, icon_text, primary_button, secondary_button,
 };
 use netrust_core::updater::{self, UpdateCheck};
+pub use netrust_core::updater::{
+    GITHUB_RELEASES_URL, GITHUB_REPO_URL, TELEGRAM_CHANNEL_URL, is_nightly_build,
+};
 
 /// Background checks run at most once per six hours.
 const CHECK_INTERVAL: Duration = Duration::from_secs(updater::UPDATE_CHECK_INTERVAL_SECS);
@@ -79,7 +82,7 @@ fn detect_install_kind() -> InstallKind {
     #[cfg(target_os = "linux")]
     let appimage = std::env::var("APPIMAGE").ok();
     #[cfg(not(target_os = "linux"))]
-    let appimage = None;
+    let appimage: Option<String> = None;
     install_kind_for(windows_uninstaller, appimage.as_deref())
 }
 
@@ -224,7 +227,7 @@ impl UpdateUi {
         let (event_tx, event_rx) = mpsc::channel();
         thread::Builder::new()
             .name(String::from("netrust-updater"))
-            .spawn(move || worker(command_rx, event_tx, cancel))
+            .spawn(move || worker(command_rx, event_tx, Arc::clone(&cancel)))
             .ok();
         self.worker = Some(WorkerState { cancel });
         self.sender = Some(command_tx);

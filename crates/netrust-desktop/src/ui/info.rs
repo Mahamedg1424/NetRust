@@ -1,7 +1,7 @@
 //! Info page: app identity, channel-aware updates, official links, and the
 //! full Logs surface behind an Info | Logs segmented switcher.
 
-use eframe::egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui};
+use eframe::egui::{self, CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, Ui};
 
 use crate::models::{AppState, ToastKind};
 use crate::ui::{
