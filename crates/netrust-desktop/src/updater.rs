@@ -223,11 +223,12 @@ impl UpdateUi {
         self.skipped_version = skipped;
         self.last_checked_epoch = last_checked;
         let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         thread::Builder::new()
             .name(String::from("netrust-updater"))
-            .spawn(move || worker(command_rx, event_tx, Arc::clone(&cancel)))
+            .spawn(move || worker(command_rx, event_tx, worker_cancel))
             .ok();
         self.worker = Some(WorkerState { cancel });
         self.sender = Some(command_tx);
