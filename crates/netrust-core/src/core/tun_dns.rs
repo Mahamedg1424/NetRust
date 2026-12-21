@@ -464,6 +464,7 @@ async fn forward(
                 Ok(Ok(stream)) => stream,
                 Ok(Err(error)) => return (None, Err(error.message)),
                 Err(_) => {
+                    crate::core::dns::note_timeout();
                     return (
                         None,
                         Err(String::from("upstream resolver connect timed out")),
@@ -496,7 +497,10 @@ async fn forward(
             None,
             Err(format!("upstream resolver exchange failed: {error}")),
         ),
-        Err(_) => (None, Err(String::from("upstream resolver timed out"))),
+        Err(_) => {
+            crate::core::dns::note_timeout();
+            (None, Err(String::from("upstream resolver timed out")))
+        }
     }
 }
 

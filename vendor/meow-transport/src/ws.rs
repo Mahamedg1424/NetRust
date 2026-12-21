@@ -515,6 +515,14 @@ struct ConnectedState {
     ping_interval: Duration,
     pong_timeout: Duration,
     pong_pending: bool,
+    /// True while tungstenite still has bytes queued (Pong/Ping/data) that
+    /// have not reached the socket. The read path must keep driving this
+    /// flush even when no further inbound frame is ready: a Pending flush
+    /// from a Pong reply is not retried by `poll_next` on its own.
+    flush_pending: bool,
+    /// Last application write; liveness Pings are idle-only so an active
+    /// upload is never interrupted by a control frame.
+    last_write: tokio::time::Instant,
 }
 
 impl ConnectedState {
@@ -542,6 +550,8 @@ impl ConnectedState {
             ping_interval,
             pong_timeout,
             pong_pending: false,
+            flush_pending: false,
+            last_write: tokio::time::Instant::now(),
         }
     }
 
@@ -558,15 +568,29 @@ impl ConnectedState {
         self.reset_ping_timer();
     }
 
+    fn note_write(&mut self) {
+        self.last_write = tokio::time::Instant::now();
+    }
+
     /// Drive the periodic Ping and arm the Pong deadline. This never declares
     /// the peer dead: the read path checks inbound frames before calling
     /// [`Self::poll_pong_deadline`], and the write path only enforces it once
     /// the socket stops accepting progress.
     fn poll_liveness(&mut self, cx: &mut Context<'_>) -> Option<io::Error> {
-        if self.pong_pending {
-            if let Poll::Ready(Err(error)) = Pin::new(&mut self.ws).poll_flush(cx) {
-                return Some(tung_to_io(error));
+        if self.flush_pending || self.pong_pending {
+            match Pin::new(&mut self.ws).poll_flush(cx) {
+                Poll::Ready(Ok(())) => self.flush_pending = false,
+                Poll::Ready(Err(error)) => return Some(tung_to_io(error)),
+                Poll::Pending => return None,
             }
+        }
+        if self.pong_pending {
+            return None;
+        }
+        // Idle-only Ping: an active upload keeps resetting the timer so a
+        // strict CDN/Xray peer never sees a control frame mid-stream.
+        if self.last_write.elapsed() < self.ping_interval {
+            self.reset_ping_timer();
             return None;
         }
         if self.ping_timer.as_mut().poll(cx).is_ready() {
@@ -585,8 +609,10 @@ impl ConnectedState {
                     {
                         return Some(tung_to_io(error));
                     }
-                    if let Poll::Ready(Err(error)) = Pin::new(&mut self.ws).poll_flush(cx) {
-                        return Some(tung_to_io(error));
+                    match Pin::new(&mut self.ws).poll_flush(cx) {
+                        Poll::Ready(Ok(())) => self.flush_pending = false,
+                        Poll::Ready(Err(error)) => return Some(tung_to_io(error)),
+                        Poll::Pending => self.flush_pending = true,
                     }
                     self.pong_pending = true;
                     self.pong_deadline =
@@ -831,10 +857,12 @@ impl AsyncRead for WsStream {
                             // Tungstenite queues the matching Pong. Drive it
                             // now so a read-only tunnel still answers promptly.
                             state.note_inbound();
-                            if let Poll::Ready(Err(error)) =
-                                Pin::new(&mut state.ws).poll_flush(cx)
-                            {
-                                return Poll::Ready(Err(tung_to_io(error)));
+                            match Pin::new(&mut state.ws).poll_flush(cx) {
+                                Poll::Ready(Ok(())) => state.flush_pending = false,
+                                Poll::Ready(Err(error)) => {
+                                    return Poll::Ready(Err(tung_to_io(error)));
+                                }
+                                Poll::Pending => state.flush_pending = true,
                             }
                         }
                         Some(Ok(Message::Pong(_) | Message::Frame(_))) => {
@@ -890,9 +918,10 @@ impl AsyncWrite for WsStream {
                     // another. Sink readiness alone can accept small frames
                     // while the socket is blocked, filling the bounded buffer.
                     match Pin::new(&mut state.ws).poll_flush(cx) {
-                        Poll::Ready(Ok(())) => {}
+                        Poll::Ready(Ok(())) => state.flush_pending = false,
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(tung_to_io(e))),
                         Poll::Pending => {
+                            state.flush_pending = true;
                             if let Some(error) = state.poll_pong_deadline(cx) {
                                 return Poll::Ready(Err(error));
                             }
@@ -920,6 +949,7 @@ impl AsyncWrite for WsStream {
                     // Partial write: see `WS_WRITE_CHUNK` for why a caller
                     // slice is capped below tungstenite's write-buffer ceiling.
                     let accepted = buf.len().min(WS_WRITE_CHUNK);
+                    state.note_write();
                     if let Err(e) = Pin::new(&mut state.ws)
                         .start_send(Message::Binary(Bytes::copy_from_slice(&buf[..accepted])))
                     {
@@ -931,7 +961,8 @@ impl AsyncWrite for WsStream {
                     // packet then awaits a read) sits in the sink forever and
                     // both sides deadlock.
                     match Pin::new(&mut state.ws).poll_flush(cx) {
-                        Poll::Ready(Ok(())) | Poll::Pending => {}
+                        Poll::Ready(Ok(())) => state.flush_pending = false,
+                        Poll::Pending => state.flush_pending = true,
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(tung_to_io(e))),
                     }
                     return Poll::Ready(Ok(accepted));
@@ -962,9 +993,13 @@ impl AsyncWrite for WsStream {
                         return Poll::Ready(Err(error));
                     }
                     match Pin::new(&mut state.ws).poll_flush(cx) {
-                        Poll::Ready(Ok(())) => return Poll::Ready(Ok(())),
+                        Poll::Ready(Ok(())) => {
+                            state.flush_pending = false;
+                            return Poll::Ready(Ok(()));
+                        }
                         Poll::Ready(Err(error)) => return Poll::Ready(Err(tung_to_io(error))),
                         Poll::Pending => {
+                            state.flush_pending = true;
                             if let Some(error) = state.poll_pong_deadline(cx) {
                                 return Poll::Ready(Err(error));
                             }

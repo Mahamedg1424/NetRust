@@ -614,6 +614,14 @@ pub struct EngineStabilitySnapshot {
     pub reconnect_count: u64,
     pub backoff_ms: u64,
     pub mtu: u16,
+    pub active_tcp: u64,
+    pub active_udp: u64,
+    pub udp_err: u64,
+    pub quic_drop: u64,
+    pub dns_timeout: u64,
+    pub tun_write_err: u64,
+    pub route_rebuild_count: u64,
+    pub last_err_class: String,
 }
 
 /// Compact, lock-free status snapshot fetched by the Android UI off the main
@@ -960,6 +968,14 @@ impl NetRustEngine {
             reconnect_count: snapshot.reconnect_count,
             backoff_ms: snapshot.backoff_ms,
             mtu: snapshot.mtu,
+            active_tcp: snapshot.active_tcp,
+            active_udp: snapshot.active_udp,
+            udp_err: snapshot.udp_err,
+            quic_drop: snapshot.quic_drop,
+            dns_timeout: snapshot.dns_timeout,
+            tun_write_err: snapshot.tun_write_err,
+            route_rebuild_count: snapshot.route_rebuild_count,
+            last_err_class: snapshot.last_err_class.to_string(),
         }
     }
 

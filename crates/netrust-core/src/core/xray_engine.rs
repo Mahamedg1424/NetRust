@@ -358,10 +358,69 @@ pub struct TrafficCounters {
     pub(crate) dropped_flows_full: AtomicU64,
     pub(crate) reconnect_count: AtomicU64,
     pub(crate) last_backoff_ms: AtomicU64,
+    pub(crate) active_tcp: AtomicU64,
+    pub(crate) active_udp: AtomicU64,
+    pub(crate) udp_errors: AtomicU64,
+    pub(crate) quic_drops: AtomicU64,
+    pub(crate) route_rebuilds: AtomicU64,
+    pub(crate) last_error_class: AtomicU64,
+}
+
+/// Bounded error-class slugs stored as small integers. No error text, host,
+/// or address is ever retained here.
+const ERR_NONE: u64 = 0;
+const ERR_UDP: u64 = 1;
+const ERR_QUIC_DROP: u64 = 2;
+const ERR_ROUTE_REBUILD: u64 = 3;
+const ERR_STREAM_TIMEOUT: u64 = 4;
+const ERR_HALF_OPEN_RESET: u64 = 5;
+const ERR_UPSTREAM: u64 = 6;
+pub(crate) const ERR_DNS_TIMEOUT: u64 = 7;
+pub(crate) const ERR_TUN_WRITE: u64 = 8;
+
+/// Process-wide last error class for events that happen outside a route
+/// counter (DNS resolver timeouts and TUN device write errors).
+static LAST_GLOBAL_ERR_CLASS: AtomicU64 = AtomicU64::new(ERR_NONE);
+
+pub(crate) fn note_global_error_class(class: u64) {
+    LAST_GLOBAL_ERR_CLASS.store(class, Ordering::Relaxed);
+}
+
+fn error_class_label(code: u64) -> &'static str {
+    match code {
+        ERR_UDP => "udp_error",
+        ERR_QUIC_DROP => "quic_drop",
+        ERR_ROUTE_REBUILD => "route_rebuild",
+        ERR_STREAM_TIMEOUT => "stream_timeout",
+        ERR_HALF_OPEN_RESET => "half_open_reset",
+        ERR_UPSTREAM => "upstream_error",
+        ERR_DNS_TIMEOUT => "dns_timeout",
+        ERR_TUN_WRITE => "tun_write_error",
+        _ => "none",
+    }
+}
+
+/// RAII gauge for one relayed TCP or UDP flow. Decrements on every exit path.
+pub(crate) struct ActiveFlowGuard {
+    counters: Arc<TrafficCounters>,
+    tcp: bool,
+}
+
+impl Drop for ActiveFlowGuard {
+    fn drop(&mut self) {
+        let counter = if self.tcp {
+            &self.counters.active_tcp
+        } else {
+            &self.counters.active_udp
+        };
+        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            Some(n.saturating_sub(1))
+        });
+    }
 }
 
 /// Compact, non-secret stability counters for lifecycle diagnostics.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StabilitySnapshot {
     pub protect_fail: u64,
     /// Socket bind failures while pinning an outbound dial to a physical NIC.
@@ -375,6 +434,41 @@ pub struct StabilitySnapshot {
     pub reconnect_count: u64,
     pub backoff_ms: u64,
     pub mtu: u16,
+    pub active_tcp: u64,
+    pub active_udp: u64,
+    pub udp_err: u64,
+    pub quic_drop: u64,
+    pub dns_timeout: u64,
+    pub tun_write_err: u64,
+    pub route_rebuild_count: u64,
+    /// Bounded slug, never free-form error text.
+    pub last_err_class: &'static str,
+}
+
+impl Default for StabilitySnapshot {
+    fn default() -> Self {
+        Self {
+            protect_fail: 0,
+            bind_fail: 0,
+            dns_err: 0,
+            ws_ping_timeout: 0,
+            stream_timeout: 0,
+            half_open_reset: 0,
+            active_flows: 0,
+            dropped_flows_full: 0,
+            reconnect_count: 0,
+            backoff_ms: 0,
+            mtu: 0,
+            active_tcp: 0,
+            active_udp: 0,
+            udp_err: 0,
+            quic_drop: 0,
+            dns_timeout: 0,
+            tun_write_err: 0,
+            route_rebuild_count: 0,
+            last_err_class: "none",
+        }
+    }
 }
 
 /// Process-wide count of outbound socket bind failures. Like `protect_fail`
@@ -421,6 +515,10 @@ impl TrafficCounters {
         self.dropped_flows_full.store(0, Ordering::Relaxed);
         self.reconnect_count.store(0, Ordering::Relaxed);
         self.last_backoff_ms.store(0, Ordering::Relaxed);
+        self.udp_errors.store(0, Ordering::Relaxed);
+        self.quic_drops.store(0, Ordering::Relaxed);
+        self.route_rebuilds.store(0, Ordering::Relaxed);
+        self.last_error_class.store(ERR_NONE, Ordering::Relaxed);
     }
 
     /// Account one host-supplied traffic sample on the shared lock-free
@@ -455,14 +553,19 @@ impl TrafficCounters {
     /// Record an upstream transport/handshake failure for the watchdog.
     pub(crate) fn note_upstream_failure(&self) {
         self.upstream_failures.fetch_add(1, Ordering::Relaxed);
+        self.last_error_class.store(ERR_UPSTREAM, Ordering::Relaxed);
     }
 
     pub(crate) fn note_stream_timeout(&self) {
         self.stream_timeouts.fetch_add(1, Ordering::Relaxed);
+        self.last_error_class
+            .store(ERR_STREAM_TIMEOUT, Ordering::Relaxed);
     }
 
     pub(crate) fn note_half_open_reset(&self) {
         self.half_open_resets.fetch_add(1, Ordering::Relaxed);
+        self.last_error_class
+            .store(ERR_HALF_OPEN_RESET, Ordering::Relaxed);
     }
 
     pub(crate) fn note_dropped_flow_full(&self) {
@@ -474,13 +577,60 @@ impl TrafficCounters {
         self.last_backoff_ms.store(backoff_ms, Ordering::Relaxed);
     }
 
+    pub(crate) fn note_udp_error(&self) {
+        self.udp_errors.fetch_add(1, Ordering::Relaxed);
+        self.last_error_class.store(ERR_UDP, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_quic_drop(&self) {
+        self.quic_drops.fetch_add(1, Ordering::Relaxed);
+        self.last_error_class
+            .store(ERR_QUIC_DROP, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_route_rebuild(&self) {
+        self.route_rebuilds.fetch_add(1, Ordering::Relaxed);
+        self.last_error_class
+            .store(ERR_ROUTE_REBUILD, Ordering::Relaxed);
+    }
+
+    pub(crate) fn tcp_flow_guard(self: &Arc<Self>) -> ActiveFlowGuard {
+        self.active_tcp.fetch_add(1, Ordering::Relaxed);
+        ActiveFlowGuard {
+            counters: Arc::clone(self),
+            tcp: true,
+        }
+    }
+
+    pub(crate) fn udp_flow_guard(self: &Arc<Self>) -> ActiveFlowGuard {
+        self.active_udp.fetch_add(1, Ordering::Relaxed);
+        ActiveFlowGuard {
+            counters: Arc::clone(self),
+            tcp: false,
+        }
+    }
+
     /// Snapshot process and route health counters without taking any lock.
     pub fn stability_snapshot(&self) -> StabilitySnapshot {
+        let ws_ping_timeout = meow_transport::ws::ping_timeout_count();
+        let route_class = self.last_error_class.load(Ordering::Relaxed);
+        let class = if route_class != ERR_NONE {
+            route_class
+        } else {
+            let global = LAST_GLOBAL_ERR_CLASS.load(Ordering::Relaxed);
+            if global != ERR_NONE {
+                global
+            } else if ws_ping_timeout > 0 {
+                ERR_STREAM_TIMEOUT
+            } else {
+                ERR_NONE
+            }
+        };
         StabilitySnapshot {
             protect_fail: crate::core::socket_protect::protect_failure_count(),
             bind_fail: bind_failure_count(),
             dns_err: crate::core::dns::resolution_error_count(),
-            ws_ping_timeout: meow_transport::ws::ping_timeout_count(),
+            ws_ping_timeout,
             stream_timeout: self.stream_timeouts.load(Ordering::Relaxed),
             half_open_reset: self.half_open_resets.load(Ordering::Relaxed),
             active_flows: self.active_connections.load(Ordering::Relaxed),
@@ -488,6 +638,21 @@ impl TrafficCounters {
             reconnect_count: self.reconnect_count.load(Ordering::Relaxed),
             backoff_ms: self.last_backoff_ms.load(Ordering::Relaxed),
             mtu: crate::core::tun_mode::TUN_MTU,
+            active_tcp: self.active_tcp.load(Ordering::Relaxed),
+            active_udp: self.active_udp.load(Ordering::Relaxed),
+            udp_err: self.udp_errors.load(Ordering::Relaxed),
+            quic_drop: self.quic_drops.load(Ordering::Relaxed),
+            dns_timeout: crate::core::dns::timeout_count(),
+            tun_write_err: crate::core::tun_mode::tun_write_error_count(),
+            route_rebuild_count: self.route_rebuilds.load(Ordering::Relaxed),
+            last_err_class: if class == ERR_STREAM_TIMEOUT
+                && route_class == ERR_NONE
+                && ws_ping_timeout > 0
+            {
+                "ws_ping_timeout"
+            } else {
+                error_class_label(class)
+            },
         }
     }
 
@@ -681,6 +846,10 @@ impl UpstreamWatchdog {
         if rx > self.baseline_rx {
             self.baseline_rx = rx;
             self.baseline_tx = tx;
+            // Failures observed together with fresh inbound bytes belong to
+            // individual destinations, not to a dead transport. Absorb them
+            // so they cannot arm a candidate on the next tick.
+            self.baseline_failures = failures;
             self.tx_at_last_rx = tx;
             self.last_tx_progress_at = now;
             self.last_rx_progress_at = now;
@@ -1275,7 +1444,11 @@ struct ActiveRoute {
     /// End-to-end watchdog probe through the active loopback listener.
     health_probe: Option<(u64, tokio::task::JoinHandle<()>)>,
     health_seq: u64,
-    health_port: u16,
+    /// Raw upstream connector (before routing policy) used by the watchdog.
+    /// The probe is a transport handshake only; it never depends on an
+    /// external HTTP endpoint or on destination reachability.
+    health_connector: Arc<dyn OutboundConnector>,
+    health_target: Result<Target, String>,
     tun: Option<tun_mode::TunSession>,
     dns_cache: Arc<DnsCache>,
 }
@@ -1410,6 +1583,7 @@ async fn retire_active_route(
     };
     if let Some(traffic) = traffic {
         traffic.note_reconnect(delay.as_millis() as u64);
+        traffic.note_route_rebuild();
     }
     *reconnect = Some(ReconnectState {
         attempt: 0,
@@ -2551,7 +2725,8 @@ async fn run_engine(
                                     health_generation = health_generation.wrapping_add(1);
                                     let seq = health_generation;
                                     let probe = spawn_health_probe(
-                                        route.health_port,
+                                        Arc::clone(&route.health_connector),
+                                        route.health_target.clone(),
                                         seq,
                                         health_tx.clone(),
                                     );
@@ -2708,7 +2883,11 @@ async fn run_engine(
                             probe_task: None,
                             health_probe: None,
                             health_seq: 0,
-                            health_port: local_port,
+                            health_connector: Arc::clone(&probe_connector),
+                            health_target: probe_target
+                                .as_ref()
+                                .map(|target| target.clone())
+                                .map_err(|error| error.to_string()),
                             tun,
                             dns_cache,
                         });
@@ -2915,22 +3094,30 @@ fn spawn_preflight_probe(
     })
 }
 
-/// Active watchdog probe. It dials the active loopback listener and completes
-/// one real HTTP exchange through the selected upstream, so a probe exercises
-/// the same listener, routing, and transport path as user traffic.
+/// Active watchdog probe. It opens one raw upstream tunnel stream (protocol
+/// handshake + target request only) and immediately drops it. It never dials
+/// an external HTTP endpoint and never depends on one destination being
+/// reachable, so a single failing site cannot make a healthy route look dead.
 fn spawn_health_probe(
-    local_port: u16,
+    connector: Arc<dyn OutboundConnector>,
+    target: Result<Target, String>,
     seq: u64,
     results: mpsc::Sender<(u64, Result<(), String>)>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let result = match timeout(HEALTH_PROBE_TIMEOUT, measure_listener_rtt(local_port)).await {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(error)) => Err(error),
-            Err(_) => Err(format!(
-                "active health probe timed out after {}s",
-                HEALTH_PROBE_TIMEOUT.as_secs()
-            )),
+        let result = match target {
+            Ok(target) => match timeout(HEALTH_PROBE_TIMEOUT, connector.connect(&target)).await {
+                Ok(Ok(stream)) => {
+                    drop(stream);
+                    Ok(())
+                }
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err(format!(
+                    "upstream handshake probe timed out after {}s",
+                    HEALTH_PROBE_TIMEOUT.as_secs()
+                )),
+            },
+            Err(error) => Err(error),
         };
         let _ = results.try_send((seq, result));
     })
@@ -7333,7 +7520,8 @@ mod tests {
             probe_task: None,
             health_probe: None,
             health_seq: 0,
-            health_port: 0,
+            health_connector: Arc::new(TunnelNeverUsed),
+            health_target: Err(String::from("unused in this test")),
             tun: None,
             dns_cache: Arc::clone(&cache),
         };
@@ -8699,5 +8887,99 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(220));
         drop(stream);
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn health_probe_uses_raw_upstream_handshake_only() {
+        struct RecordingOk {
+            dialed: std::sync::Mutex<Vec<Target>>,
+        }
+
+        #[async_trait]
+        impl OutboundConnector for RecordingOk {
+            async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+                self.dialed
+                    .lock()
+                    .expect("recording lock")
+                    .push(target.clone());
+                let (stream, _peer) = tokio::io::duplex(64);
+                Ok(Box::new(stream))
+            }
+
+            fn describe(&self) -> String {
+                String::from("recording-ok")
+            }
+        }
+
+        let connector = Arc::new(RecordingOk {
+            dialed: std::sync::Mutex::new(Vec::new()),
+        });
+        let target = Target::new("127.0.0.1", 8443).expect("target");
+        let (tx, mut rx) = mpsc::channel(4);
+        spawn_health_probe(
+            Arc::clone(&connector) as Arc<dyn OutboundConnector>,
+            Ok(target.clone()),
+            7,
+            tx,
+        )
+        .await
+        .expect("probe task");
+        let (seq, result) = rx.recv().await.expect("probe result");
+        assert_eq!(seq, 7);
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            connector.dialed.lock().expect("recording lock").as_slice(),
+            &[target]
+        );
+    }
+
+    #[test]
+    fn watchdog_discards_destination_failures_when_rx_progress_arrives() {
+        let start = Instant::now();
+        let mut watchdog = UpstreamWatchdog::new(start, 0, 0, 0);
+        let now = start + Duration::from_secs(5);
+        assert_eq!(
+            watchdog.check(now, 100, 200, 1),
+            UpstreamWatchdogAction::None
+        );
+        assert_eq!(
+            watchdog.check(now + Duration::from_secs(1), 100, 200, 1),
+            UpstreamWatchdogAction::None
+        );
+    }
+
+    #[test]
+    fn stability_snapshot_reports_new_flow_and_error_counters() {
+        let traffic = Arc::new(TrafficCounters::default());
+        let tcp = traffic.tcp_flow_guard();
+        let udp = traffic.udp_flow_guard();
+        let snapshot = traffic.stability_snapshot();
+        assert_eq!(snapshot.active_tcp, 1);
+        assert_eq!(snapshot.active_udp, 1);
+        drop(tcp);
+        drop(udp);
+        let snapshot = traffic.stability_snapshot();
+        assert_eq!(snapshot.active_tcp, 0);
+        assert_eq!(snapshot.active_udp, 0);
+
+        traffic.note_quic_drop();
+        traffic.note_udp_error();
+        traffic.note_route_rebuild();
+        let snapshot = traffic.stability_snapshot();
+        assert_eq!(snapshot.quic_drop, 1);
+        assert_eq!(snapshot.udp_err, 1);
+        assert_eq!(snapshot.route_rebuild_count, 1);
+        assert_eq!(snapshot.last_err_class, "route_rebuild");
+        assert_eq!(snapshot.dns_timeout, crate::core::dns::timeout_count());
+        assert_eq!(
+            snapshot.tun_write_err,
+            crate::core::tun_mode::tun_write_error_count()
+        );
+
+        traffic.reset();
+        let snapshot = traffic.stability_snapshot();
+        assert_eq!(snapshot.quic_drop, 0);
+        assert_eq!(snapshot.udp_err, 0);
+        assert_eq!(snapshot.route_rebuild_count, 0);
     }
 }

@@ -64,6 +64,7 @@ const UDP_MAX_DATAGRAM: usize = 16 * 1024;
 /// a relay task and file descriptor for the whole multi-hour session.
 const UDP_SESSION_IDLE: Duration = Duration::from_secs(45);
 const UDP_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
+const UDP_CONNECT_WAIT: Duration = Duration::from_secs(10);
 /// QUIC/HTTP3 runs over UDP port 443.
 const QUIC_PORT: u16 = 443;
 const UDP_BUFFER_SIZE: usize = 65_535;
@@ -716,6 +717,7 @@ async fn handle_socks5_udp_associate(
                     }
                 };
                 if relay.block_quic && target.port == QUIC_PORT {
+                    traffic.note_quic_drop();
                     if !quic_logged {
                         quic_logged = true;
                         log(
@@ -744,7 +746,9 @@ async fn handle_socks5_udp_associate(
                     continue;
                 }
                 let existing = sessions.get_mut(&target).map(|entry| {
-                    entry.last_active = Instant::now();
+                    entry
+                        .last_active
+                        .store(udp_activity_now(), Ordering::Relaxed);
                     entry.sender.try_send(payload.to_vec())
                 });
                 if let Some(send_result) = existing {
@@ -783,10 +787,7 @@ async fn handle_socks5_udp_associate(
                     continue;
                 }
                 if sessions.len() >= MAX_UDP_TARGETS {
-                    let oldest = sessions
-                        .iter()
-                        .min_by_key(|(_, entry)| entry.last_active)
-                        .map(|(oldest, _)| oldest.clone());
+                    let oldest = oldest_udp_target(&sessions);
                     if let Some(oldest) = oldest {
                         sessions.remove(&oldest);
                         traffic.note_dropped_flow_full();
@@ -812,6 +813,7 @@ async fn handle_socks5_udp_associate(
                 let (sender, receiver) = mpsc::channel(UDP_QUEUE_CAPACITY);
                 next_session_id = next_session_id.wrapping_add(1);
                 let session_id = next_session_id;
+                let activity = Arc::new(AtomicU64::new(udp_activity_now()));
                 tasks.spawn(run_udp_session(
                     session_id,
                     target.clone(),
@@ -821,6 +823,7 @@ async fn handle_socks5_udp_associate(
                     Arc::clone(connector),
                     events.clone(),
                     Arc::clone(traffic),
+                    Arc::clone(&activity),
                 ));
                 if sender.try_send(payload.to_vec()).is_ok() {
                     sessions.insert(
@@ -828,7 +831,7 @@ async fn handle_socks5_udp_associate(
                         UdpSessionEntry {
                             id: session_id,
                             sender,
-                            last_active: Instant::now(),
+                            last_active: activity,
                         },
                     );
                 }
@@ -856,7 +859,27 @@ struct UdpSessionEnd {
 struct UdpSessionEntry {
     id: u64,
     sender: mpsc::Sender<Vec<u8>>,
-    last_active: Instant,
+    /// Monotonic activity stamp updated for both directions (client sends and
+    /// upstream receives), so a busy download-only flow is never evicted as
+    /// "oldest idle".
+    last_active: Arc<AtomicU64>,
+}
+
+fn udp_activity_now() -> u64 {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let elapsed = ORIGIN.get_or_init(Instant::now).elapsed();
+    u64::try_from(elapsed.as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_add(1)
+}
+
+/// Pick the least-recently-active association. Activity is refreshed by
+/// client sends and upstream receives alike.
+fn oldest_udp_target(sessions: &HashMap<Target, UdpSessionEntry>) -> Option<Target> {
+    sessions
+        .iter()
+        .min_by_key(|(_, entry)| entry.last_active.load(Ordering::Relaxed))
+        .map(|(oldest, _)| oldest.clone())
 }
 
 async fn run_udp_session(
@@ -868,17 +891,27 @@ async fn run_udp_session(
     connector: Arc<dyn OutboundConnector>,
     events: EventSender,
     traffic: Arc<TrafficCounters>,
+    activity: Arc<AtomicU64>,
 ) -> UdpSessionEnd {
+    let _udp_flow = traffic.udp_flow_guard();
     let outcome: Result<(), String> = async {
-        let upstream: Arc<dyn OutboundUdp> = match connector.connect_udp(&target).await {
-            Ok(upstream) => Arc::from(upstream),
-            Err(error) => {
-                if is_upstream_transport_error(&error) {
-                    traffic.note_upstream_failure();
+        let upstream: Arc<dyn OutboundUdp> =
+            match timeout(UDP_CONNECT_WAIT, connector.connect_udp(&target)).await {
+                Ok(Ok(upstream)) => Arc::from(upstream),
+                Ok(Err(error)) => {
+                    if is_upstream_transport_error(&error) {
+                        traffic.note_upstream_failure();
+                    }
+                    return Err(error.to_string());
                 }
-                return Err(error.to_string());
-            }
-        };
+                Err(_) => {
+                    traffic.note_upstream_failure();
+                    return Err(format!(
+                        "UDP handshake timed out after {}s",
+                        UDP_CONNECT_WAIT.as_secs()
+                    ));
+                }
+            };
         log(
             &events,
             LogLevel::Debug,
@@ -904,6 +937,7 @@ async fn run_udp_session(
                     .await
                     .map_err(|error| error.to_string())?;
                 traffic.note_tx(payload.len() as u64);
+                activity.store(udp_activity_now(), Ordering::Relaxed);
             }
             Ok::<(), String>(())
         };
@@ -916,8 +950,20 @@ async fn run_udp_session(
                     match timeout(UDP_SESSION_IDLE, upstream.recv(&mut buffer)).await {
                         Ok(Ok(datagram)) => datagram,
                         Ok(Err(error)) => return Err(error.to_string()),
-                        Err(_) => break,
+                        Err(_) => {
+                            // The receive wait elapsed, but the association is only
+                            // idle if neither direction moved during the window.
+                            let idle_ms =
+                                u64::try_from(UDP_SESSION_IDLE.as_millis()).unwrap_or(u64::MAX);
+                            if udp_activity_now().saturating_sub(activity.load(Ordering::Relaxed))
+                                >= idle_ms
+                            {
+                                break;
+                            }
+                            continue;
+                        }
                     };
+                activity.store(udp_activity_now(), Ordering::Relaxed);
                 encode_udp_packet_into(&mut packet, &source, &buffer[..length]);
                 let sent = socket
                     .send_to(&packet, client)
@@ -942,6 +988,7 @@ async fn run_udp_session(
 
     let failed = outcome.is_err();
     if let Err(error) = outcome {
+        traffic.note_udp_error();
         log(
             &events,
             LogLevel::Debug,
@@ -1824,6 +1871,7 @@ async fn bridge(
         count_shared,
     } = context;
     let (initial_up, initial_down) = initial;
+    let _tcp_flow = traffic.tcp_flow_guard();
     let counters = Arc::new(TrafficCounters {
         up: AtomicU64::new(initial_up),
         down: AtomicU64::new(initial_down),
@@ -3525,5 +3573,36 @@ mod tests {
         record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
         record.extend_from_slice(&handshake);
         record
+    }
+
+    #[test]
+    fn udp_eviction_uses_shared_receive_activity() {
+        let mut sessions: HashMap<Target, UdpSessionEntry> = HashMap::new();
+        let a_activity = Arc::new(AtomicU64::new(10));
+        for (id, activity) in [
+            (1u64, Arc::clone(&a_activity)),
+            (2, Arc::new(AtomicU64::new(20))),
+            (3, Arc::new(AtomicU64::new(30))),
+        ] {
+            let target = Target::new("127.0.0.1", 9000 + id as u16).expect("target");
+            let (sender, _receiver) = mpsc::channel(1);
+            sessions.insert(
+                target,
+                UdpSessionEntry {
+                    id,
+                    sender,
+                    last_active: activity,
+                },
+            );
+        }
+        let first = Target::new("127.0.0.1", 9001).expect("target");
+        assert_eq!(oldest_udp_target(&sessions), Some(first.clone()));
+        // An upstream receive refreshes the same shared stamp the eviction
+        // scan reads; the download-only flow must no longer be oldest.
+        a_activity.store(40, Ordering::Relaxed);
+        assert_eq!(
+            oldest_udp_target(&sessions),
+            Some(Target::new("127.0.0.1", 9002).expect("target"))
+        );
     }
 }

@@ -37,10 +37,22 @@ const MAX_RESOLVED_ADDRESSES: usize = 16;
 
 static NEXT_ID: AtomicU16 = AtomicU16::new(1);
 static DNS_ERRORS: AtomicU64 = AtomicU64::new(0);
+static DNS_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
 /// Failed endpoint lookups in this process (diagnostics only; never cached).
 pub fn resolution_error_count() -> u64 {
     DNS_ERRORS.load(Ordering::Relaxed)
+}
+
+/// Timed-out DNS exchanges in this process (diagnostics only).
+pub(crate) fn timeout_count() -> u64 {
+    DNS_TIMEOUTS.load(Ordering::Relaxed)
+}
+
+/// Record a resolver timeout without retaining hostnames or addresses.
+pub(crate) fn note_timeout() {
+    DNS_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+    crate::core::xray_engine::note_global_error_class(crate::core::xray_engine::ERR_DNS_TIMEOUT);
 }
 static LOOKUP_CACHE: OnceLock<Mutex<AddressCache>> = OnceLock::new();
 
@@ -252,9 +264,16 @@ async fn explicit_lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
             None => Ok(Vec::new()),
         }
     };
-    timeout(DNS_TOTAL_TIMEOUT, lookup)
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS resolver race timed out"))?
+    match timeout(DNS_TOTAL_TIMEOUT, lookup).await {
+        Ok(result) => result,
+        Err(_) => {
+            note_timeout();
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "DNS resolver race timed out",
+            ))
+        }
+    }
 }
 
 /// Send one DNS question and decode the address records in the response.
@@ -280,9 +299,16 @@ async fn query(server: Ipv4Addr, name: &str, qtype: u16) -> io::Result<Vec<IpAdd
             return parse_response(&response[..length], id, qtype);
         }
     };
-    timeout(DNS_TIMEOUT, exchange)
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS query timed out"))?
+    match timeout(DNS_TIMEOUT, exchange).await {
+        Ok(result) => result,
+        Err(_) => {
+            note_timeout();
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "DNS query timed out",
+            ))
+        }
+    }
 }
 
 /// Whether a datagram came back from the resolver the question was sent to.
@@ -621,5 +647,20 @@ mod tests {
             server,
             SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 53)
         ));
+    }
+
+    #[test]
+    fn timeout_counter_feeds_stability_snapshot() {
+        let before = timeout_count();
+        note_timeout();
+        assert_eq!(timeout_count(), before + 1);
+        let snapshot = crate::core::xray_engine::TrafficCounters::default().stability_snapshot();
+        assert_eq!(snapshot.dns_timeout, timeout_count());
+        assert!(
+            snapshot
+                .last_err_class
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c == '_')
+        );
     }
 }

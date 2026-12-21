@@ -281,7 +281,9 @@ fn health_fields(snapshot: &StabilitySnapshot, uptime_s: u64) -> String {
     format!(
         "uptime_s={uptime_s} reconnect_count={} protect_fail={} bind_fail={} dns_err={} \
          ws_ping_timeout={} stream_timeout={} half_open_reset={} active_flows={} \
-         dropped_flows_full={} backoff_ms={} mtu={}",
+         dropped_flows_full={} backoff_ms={} mtu={} active_tcp={} active_udp={} \
+         udp_err={} quic_drop={} dns_timeout={} tun_write_err={} \
+         route_rebuild_count={} last_err_class={}",
         snapshot.reconnect_count,
         snapshot.protect_fail,
         snapshot.bind_fail,
@@ -292,7 +294,15 @@ fn health_fields(snapshot: &StabilitySnapshot, uptime_s: u64) -> String {
         snapshot.active_flows,
         snapshot.dropped_flows_full,
         snapshot.backoff_ms,
-        snapshot.mtu
+        snapshot.mtu,
+        snapshot.active_tcp,
+        snapshot.active_udp,
+        snapshot.udp_err,
+        snapshot.quic_drop,
+        snapshot.dns_timeout,
+        snapshot.tun_write_err,
+        snapshot.route_rebuild_count,
+        snapshot.last_err_class
     )
 }
 
@@ -363,6 +373,14 @@ mod tests {
                 reconnect_count: 9,
                 backoff_ms: 10,
                 mtu: 1500,
+                active_tcp: 11,
+                active_udp: 12,
+                udp_err: 13,
+                quic_drop: 14,
+                dns_timeout: 15,
+                tun_write_err: 16,
+                route_rebuild_count: 17,
+                last_err_class: "udp_error",
             },
             3661,
         );
@@ -379,6 +397,14 @@ mod tests {
             "dropped_flows_full=8",
             "backoff_ms=10",
             "mtu=1500",
+            "active_tcp=11",
+            "active_udp=12",
+            "udp_err=13",
+            "quic_drop=14",
+            "dns_timeout=15",
+            "tun_write_err=16",
+            "route_rebuild_count=17",
+            "last_err_class=udp_error",
         ] {
             assert!(fields.contains(expected), "missing {expected}: {fields}");
         }

@@ -225,6 +225,18 @@ pub(crate) struct ReadyDevice<D> {
     ready: Option<oneshot::Sender<()>>,
 }
 
+static TUN_WRITE_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+/// Failed writes/flushes back into the TUN device (diagnostics only).
+pub(crate) fn tun_write_error_count() -> u64 {
+    TUN_WRITE_ERRORS.load(Ordering::Relaxed)
+}
+
+fn note_tun_write_error() {
+    TUN_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+    crate::core::xray_engine::note_global_error_class(crate::core::xray_engine::ERR_TUN_WRITE);
+}
+
 impl<D> ReadyDevice<D> {
     pub(crate) fn new(device: D, ready: oneshot::Sender<()>) -> Self {
         Self {
@@ -261,14 +273,26 @@ impl<D: AsyncWrite + Unpin> AsyncWrite for ReadyDevice<D> {
         bytes: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         self.signal_ready();
-        Pin::new(&mut self.device).poll_write(context, bytes)
+        match Pin::new(&mut self.device).poll_write(context, bytes) {
+            Poll::Ready(Err(error)) => {
+                note_tun_write_error();
+                Poll::Ready(Err(error))
+            }
+            other => other,
+        }
     }
 
     fn poll_flush(
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.device).poll_flush(context)
+        match Pin::new(&mut self.device).poll_flush(context) {
+            Poll::Ready(Err(error)) => {
+                note_tun_write_error();
+                Poll::Ready(Err(error))
+            }
+            other => other,
+        }
     }
 
     fn poll_shutdown(
@@ -4503,5 +4527,51 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
             Ok(read) => panic!("the closed TUN descriptor still yielded {read} bytes"),
             Err(error) => panic!("the TUN descriptor was still open after stop: {error}"),
         }
+    }
+
+    #[test]
+    fn ready_device_counts_tun_write_failures() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        struct FailingWriter;
+
+        impl tokio::io::AsyncWrite for FailingWriter {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed",
+                )))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let (ready_tx, _ready_rx) = oneshot::channel();
+        let mut device = ReadyDevice::new(FailingWriter, ready_tx);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let before = tun_write_error_count();
+        assert!(matches!(
+            Pin::new(&mut device).poll_write(&mut cx, b"packet"),
+            Poll::Ready(Err(_))
+        ));
+        assert!(tun_write_error_count() > before);
     }
 }

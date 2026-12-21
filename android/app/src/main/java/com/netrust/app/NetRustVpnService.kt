@@ -1615,7 +1615,15 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                                 "active_flows=${health.activeFlows} " +
                                 "dropped_flows_full=${health.droppedFlowsFull} " +
                                 "reconnect_count=${health.reconnectCount} " +
-                                "backoff_ms=${health.backoffMs} mtu=${health.mtu}",
+                                "backoff_ms=${health.backoffMs} mtu=${health.mtu} " +
+                                "active_tcp=${health.activeTcp} " +
+                                "active_udp=${health.activeUdp} " +
+                                "udp_err=${health.udpErr} " +
+                                "quic_drop=${health.quicDrop} " +
+                                "dns_timeout=${health.dnsTimeout} " +
+                                "tun_write_err=${health.tunWriteErr} " +
+                                "route_rebuild_count=${health.routeRebuildCount} " +
+                                "last_err_class=${health.lastErrClass}",
                             currentSessionId,
                         )
                     }
