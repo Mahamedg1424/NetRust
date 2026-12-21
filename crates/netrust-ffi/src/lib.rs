@@ -531,6 +531,7 @@ pub struct EngineTrafficStats {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct EngineStabilitySnapshot {
     pub protect_fail: u64,
+    pub bind_fail: u64,
     pub dns_err: u64,
     pub ws_ping_timeout: u64,
     pub stream_timeout: u64,
@@ -876,6 +877,7 @@ impl NetRustEngine {
         let snapshot = self.traffic.stability_snapshot();
         EngineStabilitySnapshot {
             protect_fail: snapshot.protect_fail,
+            bind_fail: snapshot.bind_fail,
             dns_err: snapshot.dns_err,
             ws_ping_timeout: snapshot.ws_ping_timeout,
             stream_timeout: snapshot.stream_timeout,

@@ -631,7 +631,10 @@ async fn handle_socks5_udp_associate(
 
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
         .await
-        .map_err(|error| format!("cannot bind the local SOCKS5 UDP relay: {error}"))?;
+        .map_err(|error| {
+            crate::core::xray_engine::note_bind_failure();
+            format!("cannot bind the local SOCKS5 UDP relay: {error}")
+        })?;
     let bound = socket
         .local_addr()
         .map_err(|error| format!("cannot read the local SOCKS5 UDP relay address: {error}"))?;

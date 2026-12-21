@@ -154,6 +154,10 @@ pub struct NetrustApp {
     pending_install: Option<PathBuf>,
     /// 15-second liveness supervision for multi-hour sessions.
     watchdog: watchdog::SessionWatchdog,
+    /// Bounded lifecycle diagnostics written off the render thread.
+    lifecycle_diag: crate::lifecycle_diag::LifecycleDiag,
+    /// Edge detector for desktop-watchdog recovery diagnostics.
+    diag_watchdog_recovering: bool,
     /// Selection pair last written to `settings.json`. A row change or a new
     /// successful connection updates `AppSettings`; this field makes the app
     /// persist that change once instead of on every frame.
@@ -319,6 +323,8 @@ impl NetrustApp {
             update: crate::updater::UpdateUi::default(),
             pending_install: None,
             watchdog: watchdog::SessionWatchdog::new(),
+            lifecycle_diag: crate::lifecycle_diag::LifecycleDiag::new(),
+            diag_watchdog_recovering: false,
             persisted_selection,
             #[cfg(windows)]
             main_hwnd: None,
@@ -585,17 +591,20 @@ impl NetrustApp {
                 EngineEvent::Connected { local_port } => {
                     self.state.mark_connected_on_port(local_port);
                     self.watchdog.on_connected();
+                    self.lifecycle_diag.connected(&self.state);
                     crate::core::power::set_system_required(true);
                     self.state.notify(ToastKind::Success, "Tunnel connected");
                     self.connected_trim_at = Some(Instant::now() + CONNECT_TRIM_DELAY);
                 }
-                EngineEvent::Reconnecting { .. } => {
+                EngineEvent::Reconnecting { reason, detail } => {
                     // The engine supervisor detected a stalled upstream and is
                     // rebuilding it without touching the user's connect intent.
                     // Keep status/power active until the replacement Connected
                     // event lands.
                     crate::core::power::set_system_required(true);
                     self.watchdog.on_route_rebuilding();
+                    self.lifecycle_diag
+                        .event("reconnecting", reason.label(), &detail);
                     self.state.push_log(
                         LogLevel::Warn,
                         "WATCHDOG",
@@ -603,6 +612,8 @@ impl NetrustApp {
                     );
                 }
                 EngineEvent::Disconnected => {
+                    self.lifecycle_diag
+                        .event("disconnected", "EngineDisconnected", "");
                     crate::core::power::set_system_required(false);
                     if self.watchdog.is_recovering()
                         && self.state.status == ConnectionStatus::Connecting
@@ -617,7 +628,17 @@ impl NetrustApp {
                             "Ignoring a late Disconnected from the replaced route",
                         );
                     } else {
-                        self.state.mark_disconnected();
+                        // Automatic recovery is a transport-level event in the
+                        // same user session. Preserve the monotonic SESSION
+                        // TIME anchor while the watchdog rebuilds the route;
+                        // an explicit stop or terminal failure clears it.
+                        let preserve_session = self.watchdog.is_recovering()
+                            || self.watchdog.would_recover_disconnect(&self.state);
+                        if preserve_session {
+                            self.state.mark_disconnected_preserving_session();
+                        } else {
+                            self.state.mark_disconnected();
+                        }
                         self.state.shrink_log_buffers();
                         self.watchdog
                             .on_disconnected(&mut self.state, &mut self.engine);
@@ -628,15 +649,25 @@ impl NetrustApp {
                         self.connected_trim_at = Some(Instant::now());
                     }
                 }
-                EngineEvent::Lifecycle { .. } => {}
+                EngineEvent::Lifecycle { reason, detail } => {
+                    self.lifecycle_diag
+                        .event("lifecycle", reason.label(), &detail);
+                }
                 EngineEvent::SudoAuthFailed => {
+                    self.lifecycle_diag.event("failed", "SudoAuthFailed", "");
                     crate::core::power::set_system_required(false);
                     self.state.handle_sudo_auth_failed();
                     persist_settings_quiet(&mut self.state);
                 }
                 EngineEvent::Failed(message) => {
+                    self.lifecycle_diag
+                        .event("failed", "EngineFailed", &message);
                     crate::core::power::set_system_required(false);
-                    self.state.mark_failed(message);
+                    if self.watchdog.would_recover_failure(&self.state) {
+                        self.state.mark_failed_preserving_session(message);
+                    } else {
+                        self.state.mark_failed(message);
+                    }
                     self.watchdog
                         .on_route_failed(&mut self.state, &mut self.engine);
                 }
@@ -945,6 +976,14 @@ impl eframe::App for NetrustApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.watchdog.tick(&mut self.state, &mut self.engine);
+        let recovering = self.watchdog.is_recovering();
+        if recovering && !self.diag_watchdog_recovering {
+            self.lifecycle_diag
+                .event("watchdog_recovery", "DesktopWatchdogRecovery", "");
+        }
+        self.diag_watchdog_recovering = recovering;
+        self.lifecycle_diag
+            .periodic_health(&self.state, &self.engine);
         if let Some(deadline) = self.watchdog.next_wake() {
             let wait = deadline
                 .saturating_duration_since(Instant::now())
@@ -1096,7 +1135,11 @@ impl eframe::App for NetrustApp {
                                 routing::show(ui, &mut self.state, &mut self.secondary)
                             }
                             Page::Tools => tools::show(ui, &mut self.state, &mut self.bulk_tools),
-                            Page::Logs => logs::show(ui, &mut self.state, &mut self.log_view),
+                            Page::Logs => {
+                                let diag =
+                                    self.lifecycle_diag.copy_summary(&self.state, &self.engine);
+                                logs::show(ui, &mut self.state, &mut self.log_view, &diag)
+                            }
                             Page::Settings => settings::show(ui, &mut self.state, &mut self.update),
                             Page::Info => info::show(ui, &mut self.update),
                         }

@@ -131,7 +131,7 @@ impl LogViewCache {
     }
 }
 
-pub fn show(ui: &mut Ui, state: &mut AppState, cache: &mut LogViewCache) {
+pub fn show(ui: &mut Ui, state: &mut AppState, cache: &mut LogViewCache, diag_summary: &str) {
     // Sync before the header so the SHOWN counter is exact. The width mirrors
     // the terminal body (card border plus the inner 14 px margins); the later
     // in-card sync is a no-op unless the window resized mid-frame.
@@ -171,7 +171,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, cache: &mut LogViewCache) {
                 .on_hover_text("Copy the session summary together with the filtered log lines")
                 .clicked()
             {
-                let text = format!("{session_line}\n\n{}", copy_text(state));
+                let text = format!("{session_line}\n{diag_summary}\n\n{}", copy_text(state));
                 ui.ctx().copy_text(text);
                 state.notify(ToastKind::Success, "Diagnostic summary copied");
             }
@@ -601,7 +601,7 @@ mod tests {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
-                    show(ui, &mut state, &mut LogViewCache::default());
+                    show(ui, &mut state, &mut LogViewCache::default(), "");
                     used = ui.min_rect();
                 });
         });

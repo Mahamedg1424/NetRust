@@ -2849,13 +2849,33 @@ impl AppState {
     }
 
     fn begin_connection(&mut self, request: ConnectionRequest) {
+        self.begin_connection_with_session(request, false);
+    }
+
+    /// Enter Connecting for either a new user session or an automatic recovery.
+    ///
+    /// `preserve_session` keeps the monotonic user-session anchor and session
+    /// totals across watchdog reconnects. A rebuilt route is still the same
+    /// tunnel session from the user's point of view: wiping `connected_since`
+    /// here made SESSION TIME jump back to `00:00:00` after a quiet recovery.
+    fn begin_connection_with_session(
+        &mut self,
+        request: ConnectionRequest,
+        preserve_session: bool,
+    ) {
         let profile = request.profile.clone();
         self.status = ConnectionStatus::Connecting;
         self.stop_resume = None;
         self.session_recovery_allowed = true;
-        self.connected_since = None;
-        self.session_uploaded = 0;
-        self.session_downloaded = 0;
+        if !preserve_session {
+            self.connected_since = None;
+            self.session_uploaded = 0;
+            self.session_downloaded = 0;
+            self.traffic_history.clear();
+            self.traffic_history
+                .extend(std::iter::repeat_n((0.0, 0.0), 60));
+            self.traffic_history_at = None;
+        }
         self.upload_kbps = 0.0;
         self.download_kbps = 0.0;
         self.pending_disconnect = false;
@@ -3165,7 +3185,9 @@ impl AppState {
             self.notify(ToastKind::Warning, "Active profile was removed");
             return false;
         }
-        self.begin_connection(request);
+        // The watchdog is recovering the same user session. Keep the
+        // monotonic SESSION TIME anchor and accumulated session totals.
+        self.begin_connection_with_session(request, true);
         true
     }
 
@@ -3903,8 +3925,16 @@ impl AppState {
     }
 
     pub fn session_duration(&self) -> Duration {
+        self.session_duration_at(Instant::now())
+    }
+
+    /// Elapsed time since the user tunnel session started, measured from the
+    /// monotonic anchor rather than accumulated UI ticks. `now` is injectable
+    /// so long-uptime tests can cover multiple hours and day rollovers without
+    /// sleeping. Soft route rebuilds never replace this anchor.
+    pub fn session_duration_at(&self, now: Instant) -> Duration {
         self.connected_since
-            .map(|started| started.elapsed())
+            .map(|started| now.saturating_duration_since(started))
             .unwrap_or_default()
     }
 
@@ -3986,30 +4016,48 @@ impl AppState {
     /// range or an address in use), so the system-proxy setter and probes must
     /// consume this value rather than the settings port.
     pub fn mark_connected_on_port(&mut self, local_port: u16) {
+        let now = Instant::now();
+        // A route rebuild emits Connected again while the user's tunnel
+        // session is still alive. The session anchor, totals and chart history
+        // belong to that user session, not to one upstream route generation.
+        let new_session = self.connected_since.is_none();
         self.status = ConnectionStatus::Connected;
         self.running_local_port = Some(local_port);
         self.stop_resume = None;
         if let Some(id) = self.running_profile_id {
             self.settings.last_connected_profile_id = Some(id);
         }
-        self.connected_since = Some(Instant::now());
-        self.last_traffic_at = Some(Instant::now());
+        if new_session {
+            self.connected_since = Some(now);
+            self.traffic_history.clear();
+            self.traffic_history
+                .extend(std::iter::repeat_n((0.0, 0.0), 60));
+            self.traffic_history_at = None;
+        }
+        self.last_traffic_at = Some(now);
         self.upload_kbps = 0.0;
         self.download_kbps = 0.0;
         self.last_auth_request = None;
-        self.traffic_history.clear();
-        self.traffic_history
-            .extend(std::iter::repeat_n((0.0, 0.0), 60));
-        self.traffic_history_at = None;
     }
 
     pub fn mark_disconnected(&mut self) {
+        self.mark_route_disconnected();
+        self.connected_since = None;
+    }
+
+    /// Tear down the route view while keeping the user's session anchor and
+    /// totals for automatic recovery. The anchor is cleared only by an explicit
+    /// stop, a new manual connection, or terminal failure.
+    pub fn mark_disconnected_preserving_session(&mut self) {
+        self.mark_route_disconnected();
+    }
+
+    fn mark_route_disconnected(&mut self) {
         self.status = ConnectionStatus::Disconnected;
         self.stop_resume = None;
         self.running_profile_id = None;
         self.running_local_port = None;
         self.running_allow_lan = false;
-        self.connected_since = None;
         self.last_traffic_at = None;
         self.upload_kbps = 0.0;
         self.download_kbps = 0.0;
@@ -4020,6 +4068,14 @@ impl AppState {
         self.mark_disconnected();
         self.push_log(LogLevel::Error, "CORE", message.clone());
         self.notify(ToastKind::Error, message);
+    }
+
+    /// Surface a route failure that the watchdog is about to recover without
+    /// ending the user's session or wiping SESSION TIME.
+    pub fn mark_failed_preserving_session(&mut self, message: String) {
+        self.mark_disconnected_preserving_session();
+        self.push_log(LogLevel::Error, "CORE", message.clone());
+        self.notify(ToastKind::Warning, "Tunnel interrupted; recovering session");
     }
 
     pub fn apply_traffic(
@@ -5460,5 +5516,72 @@ mod tests {
         let options = NetworkOptions::from_settings(&settings);
         assert_eq!(options.local_port, 18080);
         assert!(!options.allow_lan);
+    }
+
+    #[test]
+    fn soft_route_rebuilds_keep_the_monotonic_user_session_anchor() {
+        let mut state = AppState::new();
+        state.mark_connected_on_port(1080);
+        let started = state
+            .connected_since
+            .expect("first connect anchors session");
+        state.session_uploaded = 4096;
+        state.session_downloaded = 8192;
+        state.traffic_history_at = Some(started);
+        state.traffic_history[0] = (1.5, 2.5);
+
+        // The engine emits Connected again after rebuilding its upstream route.
+        // It may also fall back to a different local listener port.
+        for port in [1081, 1080, 1081] {
+            state.mark_connected_on_port(port);
+            assert_eq!(
+                state.connected_since,
+                Some(started),
+                "a redundant Connected event must not restart SESSION TIME"
+            );
+        }
+        assert_eq!(state.running_local_port, Some(1081));
+        assert_eq!(state.session_uploaded, 4096);
+        assert_eq!(state.session_downloaded, 8192);
+        assert_eq!(state.traffic_history_at, Some(started));
+        assert_eq!(state.traffic_history[0], (1.5, 2.5));
+
+        // SESSION TIME is elapsed monotonic time, not a sum of repaint ticks.
+        // Verify multi-hour and day-rollover durations without sleeping.
+        assert_eq!(
+            state.session_duration_at(started + Duration::from_secs(2 * 3600 + 32 * 60 + 29)),
+            Duration::from_secs(2 * 3600 + 32 * 60 + 29)
+        );
+        assert_eq!(
+            state.session_duration_at(started + Duration::from_secs(26 * 3600)),
+            Duration::from_secs(26 * 3600)
+        );
+    }
+
+    #[test]
+    fn automatic_recovery_preserves_session_while_explicit_stop_clears_it() {
+        let mut state = AppState::new();
+        state.mark_connected_on_port(1080);
+        let started = state
+            .connected_since
+            .expect("first connect anchors session");
+        state.session_uploaded = 1234;
+        state.session_downloaded = 5678;
+
+        state.mark_disconnected_preserving_session();
+        assert_eq!(state.status, ConnectionStatus::Disconnected);
+        assert_eq!(state.connected_since, Some(started));
+        assert_eq!(state.session_uploaded, 1234);
+        assert_eq!(state.session_downloaded, 5678);
+
+        state.mark_connected_on_port(1082);
+        assert_eq!(state.connected_since, Some(started));
+        assert_eq!(state.session_uploaded, 1234);
+        assert_eq!(state.session_downloaded, 5678);
+
+        // Only an explicit stop / terminal failure clears the anchor.
+        state.mark_disconnected();
+        assert!(state.connected_since.is_none());
+        assert_eq!(state.session_duration(), Duration::ZERO);
     }
 }

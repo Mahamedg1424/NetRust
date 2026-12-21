@@ -102,7 +102,7 @@ fn rotate_if_needed(directory: &Path, path: &Path, incoming: u64) {
 }
 
 /// Remove URI credentials, UUIDs, and likely secrets from one message.
-fn redact(message: &str) -> String {
+pub(crate) fn redact(message: &str) -> String {
     let cleaned: String = message
         .chars()
         .take(MAX_REDACTED_CHARS)
@@ -166,7 +166,7 @@ fn has_uuid_shape(token: &str) -> bool {
             })
 }
 
-fn utc_timestamp() -> String {
+pub(crate) fn utc_timestamp() -> String {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())

@@ -19,7 +19,14 @@ const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
 /// Interval between keepalive probes once probing starts.
 const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 /// Consecutive missed probes that declare the peer unreachable (~70 s total).
-#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+/// Windows 10 1709+ accepts `TCP_KEEPCNT`; older kernels keep their default
+/// retry count (the fallback below still replaces the two-hour idle default).
+#[cfg(any(
+    target_os = "android",
+    target_os = "linux",
+    target_os = "macos",
+    windows
+))]
 const TCP_KEEPALIVE_RETRIES: u32 = 4;
 /// Linux/Android abort unacknowledged data after this bound even while
 /// keepalive is pending. Best-effort because desktop kernels differ.
@@ -43,8 +50,21 @@ pub(crate) fn configure_tcp(stream: &TcpStream) -> io::Result<()> {
     {
         keepalive = keepalive.with_retries(TCP_KEEPALIVE_RETRIES);
     }
-    if let Err(error) = socket.set_tcp_keepalive(&keepalive) {
-        return Err(error);
+    #[cfg(windows)]
+    {
+        // socket2 programs Windows keepalive with SIO_KEEPALIVE_VALS (idle +
+        // interval). Retry count is a separate TCP_KEEPCNT option that older
+        // Windows builds reject; do not let that turn every dial into an
+        // error. Fall back to the idle/interval pair so the 2-hour default
+        // never survives into a long-lived tunnel.
+        let with_retries = keepalive.clone().with_retries(TCP_KEEPALIVE_RETRIES);
+        if socket.set_tcp_keepalive(&with_retries).is_err() {
+            socket.set_tcp_keepalive(&keepalive)?;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        socket.set_tcp_keepalive(&keepalive)?;
     }
     #[cfg(any(target_os = "android", target_os = "linux"))]
     {
@@ -71,9 +91,52 @@ mod tests {
     fn keepalive_policy_matches_the_long_session_contract() {
         assert_eq!(TCP_KEEPALIVE_INTERVAL, Duration::from_secs(10));
         assert_eq!(TCP_KEEPALIVE_IDLE, Duration::from_secs(30));
-        #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+        #[cfg(any(
+            target_os = "android",
+            target_os = "linux",
+            target_os = "macos",
+            windows
+        ))]
         assert_eq!(TCP_KEEPALIVE_RETRIES, 4);
         #[cfg(any(target_os = "android", target_os = "linux"))]
         assert_eq!(TCP_USER_TIMEOUT, Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn configure_tcp_enables_nodelay_and_bounded_keepalive_on_real_socket() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("local address");
+        let (client, accepted) = tokio::join!(TcpStream::connect(address), async {
+            listener.accept().await.expect("accept").0
+        });
+        let client = client.expect("connect loopback");
+        configure_tcp(&accepted).expect("configure accepted socket");
+        configure_tcp(&client).expect("configure client socket");
+        for stream in [&accepted, &client] {
+            let socket = SockRef::from(stream);
+            assert!(socket.tcp_nodelay().expect("read nodelay"));
+            assert!(socket.keepalive().expect("read keepalive"));
+            #[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+            {
+                assert_eq!(
+                    socket.tcp_keepalive_time().expect("read keepalive idle"),
+                    TCP_KEEPALIVE_IDLE
+                );
+                assert_eq!(
+                    socket
+                        .tcp_keepalive_interval()
+                        .expect("read keepalive interval"),
+                    TCP_KEEPALIVE_INTERVAL
+                );
+                assert_eq!(
+                    socket
+                        .tcp_keepalive_retries()
+                        .expect("read keepalive retries"),
+                    TCP_KEEPALIVE_RETRIES
+                );
+            }
+        }
     }
 }

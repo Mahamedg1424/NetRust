@@ -364,6 +364,8 @@ pub struct TrafficCounters {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StabilitySnapshot {
     pub protect_fail: u64,
+    /// Socket bind failures while pinning an outbound dial to a physical NIC.
+    pub bind_fail: u64,
     pub dns_err: u64,
     pub ws_ping_timeout: u64,
     pub stream_timeout: u64,
@@ -373,6 +375,20 @@ pub struct StabilitySnapshot {
     pub reconnect_count: u64,
     pub backoff_ms: u64,
     pub mtu: u16,
+}
+
+/// Process-wide count of outbound socket bind failures. Like `protect_fail`
+/// this is telemetry only and never influences routing or recovery decisions.
+static BIND_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+/// Record one failed outbound bind without retaining the OS error text, which
+/// can include interface addresses.
+pub(crate) fn note_bind_failure() {
+    BIND_FAILURES.fetch_add(1, Ordering::Relaxed);
+}
+
+fn bind_failure_count() -> u64 {
+    BIND_FAILURES.load(Ordering::Relaxed)
 }
 
 fn activity_clock_ms() -> u64 {
@@ -462,6 +478,7 @@ impl TrafficCounters {
     pub fn stability_snapshot(&self) -> StabilitySnapshot {
         StabilitySnapshot {
             protect_fail: crate::core::socket_protect::protect_failure_count(),
+            bind_fail: bind_failure_count(),
             dns_err: crate::core::dns::resolution_error_count(),
             ws_ping_timeout: meow_transport::ws::ping_timeout_count(),
             stream_timeout: self.stream_timeouts.load(Ordering::Relaxed),
@@ -530,10 +547,13 @@ const UPSTREAM_NO_RX_TIMEOUT: Duration = Duration::from_secs(15);
 const WATCHDOG_WAKE_GAP: Duration = Duration::from_secs(12);
 /// Do not restart a route for a stall or failure during this wake grace window.
 const WATCHDOG_WAKE_GRACE: Duration = Duration::from_secs(30);
-/// Space between active probe attempts after the first probe failure.
-const WATCHDOG_PROBE_RETRY: Duration = Duration::from_secs(5);
-/// A single failed probe is not proof of a dead transport.
-const WATCHDOG_PROBE_FAILURES_REQUIRED: u32 = 2;
+/// Space between active probe attempts after a failed probe. This is wider
+/// than one health tick so a probe that times out while the worker is busy or
+/// the link is briefly congested does not immediately launch the next one.
+const WATCHDOG_PROBE_RETRY: Duration = Duration::from_secs(8);
+/// Transient probe timeouts under load must not tear down every relay. Three
+/// consecutive failed probes are required before a route is rebuilt.
+const WATCHDOG_PROBE_FAILURES_REQUIRED: u32 = 3;
 /// Upper bound for one active probe, including connector setup and one HTTP
 /// response-head exchange through the selected transport.
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1101,6 +1121,17 @@ impl EngineHandle {
     /// Cumulative `(uploaded, downloaded)` bytes of the current or last route.
     pub fn traffic_snapshot(&self) -> (u64, u64) {
         self.traffic.snapshot()
+    }
+
+    /// Lock-free stability counters for host diagnostics. Reads only atomics
+    /// and never waits on the engine command queue or route locks.
+    pub fn stability_snapshot(&self) -> StabilitySnapshot {
+        self.traffic.stability_snapshot()
+    }
+
+    /// Shared lock-free counters for a host-owned periodic diagnostics worker.
+    pub fn traffic_counters(&self) -> Arc<TrafficCounters> {
+        Arc::clone(&self.traffic)
     }
 
     /// Cloneable command handle for external network-change notifications.
@@ -4445,6 +4476,7 @@ impl TcpDialer for PhysicalDialer {
             let socket = match UdpSocket::bind(local).await {
                 Ok(socket) => socket,
                 Err(error) => {
+                    note_bind_failure();
                     last_error = Some(error);
                     continue;
                 }
@@ -4689,7 +4721,9 @@ async fn connect_address(address: SocketAddr, bind_ip: Option<Ipv4Addr>) -> io::
     // A mobile VPN must protect the descriptor before it can route.
     socket_protect::guard_socket(&socket)?;
     if let Some(bind_ip) = bind_ip {
-        socket.bind(SocketAddr::new(IpAddr::V4(bind_ip), 0))?;
+        socket
+            .bind(SocketAddr::new(IpAddr::V4(bind_ip), 0))
+            .inspect_err(|_| note_bind_failure())?;
     }
     // In Windows TUN mode the source bind is not enough; the unicast
     // interface option forces the physical NIC even when Wintun owns a
@@ -4869,9 +4903,10 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
         ),
         SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
     };
-    let socket = UdpSocket::bind(local)
-        .await
-        .map_err(|error| ConnectError::new("direct udp bind", error.to_string()))?;
+    let socket = UdpSocket::bind(local).await.map_err(|error| {
+        note_bind_failure();
+        ConnectError::new("direct udp bind", error.to_string())
+    })?;
     socket_protect::guard_socket(&socket)
         .map_err(|error| ConnectError::new("direct udp protect", error.to_string()))?;
     if remote.is_ipv4() {
@@ -5278,9 +5313,10 @@ impl OutboundConnector for Socks5Route {
             (true, None) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             (false, _) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
         };
-        let socket = UdpSocket::bind(bind)
-            .await
-            .map_err(|error| ConnectError::new("socks5 udp socket", error.to_string()))?;
+        let socket = UdpSocket::bind(bind).await.map_err(|error| {
+            note_bind_failure();
+            ConnectError::new("socks5 udp socket", error.to_string())
+        })?;
         socket_protect::guard_socket(&socket)
             .map_err(|error| ConnectError::new("socks5 udp protect", error.to_string()))?;
         if bind.is_ipv4() {
@@ -7309,7 +7345,7 @@ mod tests {
     }
 
     #[test]
-    fn upstream_watchdog_requires_two_failed_probes_for_a_tx_stall() {
+    fn upstream_watchdog_requires_three_failed_probes_for_a_tx_stall() {
         let start = Instant::now();
         let mut watchdog = UpstreamWatchdog::new(start, 0, 0, 0);
         let mut now = start;
@@ -7333,17 +7369,34 @@ mod tests {
                 .is_none()
         );
 
-        let retry = now + Duration::from_secs(5);
+        let retry = now + WATCHDOG_PROBE_RETRY;
+        assert_eq!(
+            watchdog.check(now + Duration::from_secs(5), 1536, 0, 0),
+            UpstreamWatchdogAction::None,
+            "the retry must wait for the spaced retry window"
+        );
         assert_eq!(
             watchdog.check(retry, 1536, 0, 0),
             UpstreamWatchdogAction::ProbeRequired
         );
         watchdog.probe_started();
+        assert!(
+            watchdog
+                .on_probe_result(retry, 1536, 0, 0, Err(String::from("probe two")))
+                .is_none(),
+            "two failed probes are still within transient-jitter tolerance"
+        );
+        let final_retry = retry + WATCHDOG_PROBE_RETRY;
+        assert_eq!(
+            watchdog.check(final_retry, 1536, 0, 0),
+            UpstreamWatchdogAction::ProbeRequired
+        );
+        watchdog.probe_started();
         let confirmed = watchdog
-            .on_probe_result(retry, 1536, 0, 0, Err(String::from("probe two")))
-            .expect("second failed probe must confirm the stall");
+            .on_probe_result(final_retry, 1536, 0, 0, Err(String::from("probe three")))
+            .expect("third failed probe must confirm the stall");
         assert_eq!(confirmed.reason, LifecycleReason::WatchdogStallConfirmed);
-        assert!(confirmed.detail.contains("probe_failures=2"));
+        assert!(confirmed.detail.contains("probe_failures=3"));
     }
 
     #[test]
@@ -7413,7 +7466,7 @@ mod tests {
     }
 
     #[test]
-    fn upstream_watchdog_confirms_transport_failure_only_after_two_probes() {
+    fn upstream_watchdog_confirms_transport_failure_only_after_three_probes() {
         let start = Instant::now();
         let mut watchdog = UpstreamWatchdog::new(start, 0, 0, 0);
         assert_eq!(
@@ -7426,19 +7479,31 @@ mod tests {
                 .on_probe_result(start, 0, 0, 1, Err(String::from("handshake")))
                 .is_none()
         );
-        let retry = start + Duration::from_secs(5);
+        let retry = start + WATCHDOG_PROBE_RETRY;
         assert_eq!(
             watchdog.check(retry, 0, 0, 1),
             UpstreamWatchdogAction::ProbeRequired
         );
         watchdog.probe_started();
+        assert!(
+            watchdog
+                .on_probe_result(retry, 0, 0, 1, Err(String::from("handshake")))
+                .is_none(),
+            "two failures must not rebuild the route yet"
+        );
+        let final_retry = retry + WATCHDOG_PROBE_RETRY;
+        assert_eq!(
+            watchdog.check(final_retry, 0, 0, 1),
+            UpstreamWatchdogAction::ProbeRequired
+        );
+        watchdog.probe_started();
         let confirmed = watchdog
-            .on_probe_result(retry, 0, 0, 1, Err(String::from("handshake")))
-            .expect("second failed probe must confirm the failure");
+            .on_probe_result(final_retry, 0, 0, 1, Err(String::from("handshake")))
+            .expect("third failed probe must confirm the failure");
         assert_eq!(confirmed.reason, LifecycleReason::UpstreamError);
         // A later change in counters alone must not re-fire the same failure.
         assert_eq!(
-            watchdog.check(retry + Duration::from_secs(1), 0, 0, 1),
+            watchdog.check(final_retry + Duration::from_secs(1), 0, 0, 1),
             UpstreamWatchdogAction::None
         );
     }
@@ -8472,6 +8537,88 @@ mod tests {
             ..WsConfig::default()
         })
         .expect("valid WS liveness config")
+    }
+
+    #[tokio::test]
+    async fn ws_delayed_pong_arriving_during_scheduler_stall_beats_expired_deadline() {
+        use meow_transport::Transport as _;
+        use tokio::io::AsyncReadExt as _;
+
+        let (client, mut server) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(async move {
+            accept_duplex_ws(&mut server).await.expect("ws upgrade");
+            let (opcode, payload) = read_duplex_ws_frame(&mut server)
+                .await
+                .expect("client ping");
+            assert_eq!(opcode, 0x9);
+            // Hold the only runtime worker past the client's 40 ms deadline
+            // while the valid Pong is already sitting in the socket buffer.
+            std::thread::sleep(Duration::from_millis(55));
+            write_duplex_ws_frame(&mut server, 0xA, &payload)
+                .await
+                .expect("pong write");
+            std::thread::sleep(Duration::from_millis(30));
+            // Keep answering so the connection stays healthy after the stall.
+            while let Ok(Ok((opcode, payload))) = tokio::time::timeout(
+                Duration::from_millis(300),
+                read_duplex_ws_frame(&mut server),
+            )
+            .await
+            {
+                if opcode == 0x9 {
+                    write_duplex_ws_frame(&mut server, 0xA, &payload)
+                        .await
+                        .expect("pong write");
+                }
+            }
+        });
+        let layer = ws_liveness_test_layer();
+        let mut stream = layer
+            .connect(Box::new(client))
+            .await
+            .expect("WS client upgrade");
+        let mut buf = [0u8; 16];
+        let outer = tokio::time::timeout(Duration::from_millis(230), stream.read(&mut buf)).await;
+        assert!(
+            outer.is_err(),
+            "a valid Pong buffered before the deadline must clear it even after a stall: {outer:?}"
+        );
+        drop(stream);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ws_active_inbound_frame_beats_expired_pong_deadline() {
+        use meow_transport::Transport as _;
+        use tokio::io::AsyncReadExt as _;
+
+        let (client, mut server) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(async move {
+            accept_duplex_ws(&mut server).await.expect("ws upgrade");
+            let (opcode, _) = read_duplex_ws_frame(&mut server)
+                .await
+                .expect("client ping");
+            assert_eq!(opcode, 0x9);
+            std::thread::sleep(Duration::from_millis(55));
+            write_duplex_ws_frame(&mut server, 0x2, b"still-alive")
+                .await
+                .expect("binary frame write");
+            std::thread::sleep(Duration::from_millis(30));
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+        let layer = ws_liveness_test_layer();
+        let mut stream = layer
+            .connect(Box::new(client))
+            .await
+            .expect("WS client upgrade");
+        let mut buf = [0u8; 16];
+        let read = tokio::time::timeout(Duration::from_millis(250), stream.read(&mut buf))
+            .await
+            .expect("active inbound frame must be delivered, not timed out")
+            .expect("read active frame");
+        assert_eq!(&buf[..read], b"still-alive");
+        drop(stream);
+        server_task.abort();
     }
 
     #[tokio::test]

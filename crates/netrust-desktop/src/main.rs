@@ -18,6 +18,7 @@
 //! bridge, reports readiness on stdout, and waits for a STOP line on stdin.
 
 mod crash;
+mod lifecycle_diag;
 mod memory;
 mod ui;
 mod updater;

@@ -88,8 +88,11 @@ pub const MAX_WS_EARLY_DATA: usize = 2048;
 pub const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
 /// A connected WS that produces neither a Pong nor any other inbound frame
 /// after our Ping is treated as dead. This recovers an LTE/NAT half-open
-/// socket without waiting for the proxy protocol's idle timeout.
-pub const WS_PONG_TIMEOUT: Duration = Duration::from_secs(10);
+/// socket without waiting for the proxy protocol's idle timeout. It leaves
+/// room for a delayed Pong under CPU spikes, scheduling stalls, or a busy
+/// relay; the deadline is only enforced after the inbound side was polled,
+/// so a frame already waiting in the socket always wins over the timer.
+pub const WS_PONG_TIMEOUT: Duration = Duration::from_secs(20);
 
 static WS_PING_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
 
@@ -125,7 +128,7 @@ pub struct WsConfig {
     /// Interval between liveness Pings on a connected WS. Defaults to 20 s.
     pub ping_interval: Duration,
     /// Maximum wait for a Pong or other inbound frame after a Ping.
-    /// Defaults to 10 s.
+    /// Defaults to 20 s.
     pub pong_timeout: Duration,
 }
 
@@ -555,22 +558,14 @@ impl ConnectedState {
         self.reset_ping_timer();
     }
 
-    /// Drive the periodic Ping and dead-peer deadline. Called from every WS
-    /// read/write/flush poll so a read-only or write-only relay still arms
-    /// both timers.
+    /// Drive the periodic Ping and arm the Pong deadline. This never declares
+    /// the peer dead: the read path checks inbound frames before calling
+    /// [`Self::poll_pong_deadline`], and the write path only enforces it once
+    /// the socket stops accepting progress.
     fn poll_liveness(&mut self, cx: &mut Context<'_>) -> Option<io::Error> {
         if self.pong_pending {
             if let Poll::Ready(Err(error)) = Pin::new(&mut self.ws).poll_flush(cx) {
                 return Some(tung_to_io(error));
-            }
-            if let Some(deadline) = self.pong_deadline.as_mut() {
-                if deadline.as_mut().poll(cx).is_ready() {
-                    WS_PING_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
-                    return Some(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "ws: pong timeout (dead transport)",
-                    ));
-                }
             }
             return None;
         }
@@ -596,18 +591,27 @@ impl ConnectedState {
                     self.pong_pending = true;
                     self.pong_deadline =
                         Some(Box::pin(tokio::time::sleep(self.pong_timeout)));
-                    if let Some(deadline) = self.pong_deadline.as_mut() {
-                        if deadline.as_mut().poll(cx).is_ready() {
-                            WS_PING_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
-                            return Some(io::Error::new(
-                                io::ErrorKind::TimedOut,
-                                "ws: pong timeout (dead transport)",
-                            ));
-                        }
-                    }
                     self.reset_ping_timer();
                 }
             }
+        }
+        None
+    }
+
+    /// Declare the peer dead only after the caller has observed that there
+    /// is no inbound frame ready to consume. Any frame clears `pong_pending`
+    /// and drops the deadline before this check runs.
+    fn poll_pong_deadline(&mut self, cx: &mut Context<'_>) -> Option<io::Error> {
+        if !self.pong_pending {
+            return None;
+        }
+        let deadline = self.pong_deadline.as_mut()?;
+        if deadline.as_mut().poll(cx).is_ready() {
+            WS_PING_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            return Some(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ws: pong timeout (dead transport)",
+            ));
         }
         None
     }
@@ -789,13 +793,21 @@ impl AsyncRead for WsStream {
                         return Poll::Ready(Ok(()));
                     }
 
-                    if let Some(error) = state.poll_liveness(cx) {
-                        return Poll::Ready(Err(error));
-                    }
-                    // Poll next WebSocket message.
+                    // Poll next WebSocket message BEFORE looking at the Pong
+                    // deadline. Under a CPU spike or scheduler stall the
+                    // timer and a valid Pong/Binary frame can become ready
+                    // together; the frame is proof of life and must win.
                     let msg = match Pin::new(&mut state.ws).poll_next(cx) {
                         Poll::Ready(x) => x,
-                        Poll::Pending => return Poll::Pending,
+                        Poll::Pending => {
+                            if let Some(error) = state.poll_liveness(cx) {
+                                return Poll::Ready(Err(error));
+                            }
+                            if let Some(error) = state.poll_pong_deadline(cx) {
+                                return Poll::Ready(Err(error));
+                            }
+                            return Poll::Pending;
+                        }
                     };
                     match msg {
                         None => return Poll::Ready(Ok(())), // EOF
@@ -880,14 +892,24 @@ impl AsyncWrite for WsStream {
                     match Pin::new(&mut state.ws).poll_flush(cx) {
                         Poll::Ready(Ok(())) => {}
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(tung_to_io(e))),
-                        Poll::Pending => return Poll::Pending,
+                        Poll::Pending => {
+                            if let Some(error) = state.poll_pong_deadline(cx) {
+                                return Poll::Ready(Err(error));
+                            }
+                            return Poll::Pending;
+                        }
                     }
                     match Pin::new(&mut state.ws).poll_ready(cx) {
                         Poll::Ready(Ok(())) => {}
                         Poll::Ready(Err(e)) => {
                             return Poll::Ready(Err(tung_to_io(e)));
                         }
-                        Poll::Pending => return Poll::Pending,
+                        Poll::Pending => {
+                            if let Some(error) = state.poll_pong_deadline(cx) {
+                                return Poll::Ready(Err(error));
+                            }
+                            return Poll::Pending;
+                        }
                     }
                     // ADR-0008 HP-3: one `Bytes::copy_from_slice` per
                     // WS-relayed chunk. With tokio-tungstenite >=0.26 the
@@ -939,7 +961,16 @@ impl AsyncWrite for WsStream {
                     if let Some(error) = state.poll_liveness(cx) {
                         return Poll::Ready(Err(error));
                     }
-                    return Pin::new(&mut state.ws).poll_flush(cx).map_err(tung_to_io);
+                    match Pin::new(&mut state.ws).poll_flush(cx) {
+                        Poll::Ready(Ok(())) => return Poll::Ready(Ok(())),
+                        Poll::Ready(Err(error)) => return Poll::Ready(Err(tung_to_io(error))),
+                        Poll::Pending => {
+                            if let Some(error) = state.poll_pong_deadline(cx) {
+                                return Poll::Ready(Err(error));
+                            }
+                            return Poll::Pending;
+                        }
+                    }
                 }
             }
         }

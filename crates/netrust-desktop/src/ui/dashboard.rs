@@ -14,14 +14,15 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Pos2, Response,
     RichText, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2,
 };
+use egui_phosphor::regular::{GAUGE, WIFI_HIGH, WIFI_LOW, WIFI_MEDIUM, WIFI_SLASH};
 
 use crate::models::{AppState, ConnectionMode, ConnectionStatus, ProbeOutcome, ToastKind};
 use crate::ui::routing::SecondaryProxyUi;
 use crate::ui::{
-    ACCENT, ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, ARROW_DOWN, ARROW_UP, BORDER, CARD, CARD_ALT,
-    CARD_PADDING, CARD_RADIUS, CHART_LINE, CYAN, FAINT, GLOBE, GREEN, MUTED, PURPLE, RED,
-    SHIELD_CHECK, TEXT, chip, detected_lan_addresses, field_label, icon_text, persist_settings,
-    protocol_color, tun_driver_label, tun_privilege_hint, tun_privilege_label,
+    ACCENT, ACCENT_BRIGHT, AMBER, ARROW_DOWN, ARROW_UP, BORDER, CARD, CARD_ALT, CARD_PADDING,
+    CARD_RADIUS, CHART_LINE, CYAN, FAINT, GLOBE, GREEN, MUTED, PURPLE, RED, SHIELD_CHECK, TEXT,
+    chip, detected_lan_addresses, field_label, icon_text, persist_settings, protocol_color,
+    tun_driver_label, tun_privilege_hint, tun_privilege_label,
 };
 
 /// Fixed height of the top control strip: ~188 px standby, keeping the
@@ -273,52 +274,19 @@ fn endpoint_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache
             });
             ui.add_space(4.0);
 
-            // Ping state is read before any mutation so the button can borrow
-            // the state mutably afterwards.
+            // Ping state is read before any mutation so the latency pill can
+            // borrow the state mutably afterwards.
             let testing = state.ping.in_progress && state.ping.profile_id == Some(profile.id);
             let outcome = state
                 .ping
                 .result
                 .as_ref()
                 .filter(|_| state.ping.profile_id == Some(profile.id));
-            let (label, hover) = if testing {
-                (
-                    String::from("PING ..."),
-                    Some(String::from("Measuring steady-state tunnel RTT")),
-                )
-            } else if let Some(outcome) = outcome {
-                // Own the tooltip text: `outcome` borrows `state`, and the
-                // button closure below needs unique access to it.
-                (
-                    format!("PING {}", outcome.summary()),
-                    match outcome {
-                        ProbeOutcome::Unreachable(message) => Some(message.clone()),
-                        ProbeOutcome::Timeout => Some(String::from(
-                            "No response within the 3.5 s handshake + 2.5 s RTT budget",
-                        )),
-                        ProbeOutcome::Latency(_) => None,
-                    },
-                )
-            } else {
-                (
-                    String::from("Ping"),
-                    Some(String::from(
-                        "Measure the steady-state tunnel RTT of this profile",
-                    )),
-                )
-            };
             ui.horizontal(|ui| {
-                let mut response = compact_action_button(ui, icon_text(ARROW_CLOCKWISE, &label));
-                if let Some(hover) = &hover {
-                    response = response.on_hover_text(hover);
-                }
+                let visual = PingVisual::from_state(testing, outcome);
+                let response = ping_button(ui, &visual);
                 if response.clicked() && !testing {
                     state.start_ping();
-                }
-                if testing {
-                    // Inline with the button: a third row would overflow the
-                    // fixed-height control strip.
-                    ui.spinner();
                 }
             });
             ui.add_space(4.0);
@@ -403,7 +371,7 @@ fn session_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache,
     // Vertically center the orb/readout/subtitle block in the column:
     // symmetric padding derived from the remaining column height so it
     // sits cleanly between the taller side columns (no dead zone below).
-    let content_h = 13.0 + ORB_SIZE + 2.0 + 14.0 + 2.0 + 14.0;
+    let content_h = 13.0 + ORB_SIZE + 2.0 + 20.0 + 2.0 + 14.0;
     let top_pad = ((col_h - 13.0 - content_h) / 2.0).max(0.0);
     ui.add_space(top_pad);
     ui.vertical_centered(|ui| {
@@ -415,19 +383,7 @@ fn session_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache,
             ui.ctx().request_repaint();
         }
         ui.add_space(2.0);
-        ui.label(
-            RichText::new(format!(
-                "SESSION TIME   {}",
-                format_duration(state.session_duration())
-            ))
-            .monospace()
-            .size(10.5)
-            .color(if state.status.is_connected() {
-                TEXT
-            } else {
-                MUTED
-            }),
-        );
+        session_time_pill(ui, state.status.is_connected(), state.session_duration());
         ui.add_space(2.0);
         let endpoint = summary
             .profile
@@ -442,6 +398,50 @@ fn session_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache,
         )
         .on_hover_text(endpoint);
     });
+}
+
+/// Dedicated uptime slot under the orb. Label and monospace clock are painted
+/// into one fixed-height pill at opposite edges, so the clock can never be
+/// clipped by the neighbouring endpoint column at the minimum window width.
+fn session_time_pill(ui: &mut Ui, active: bool, duration: std::time::Duration) {
+    let width = ui.available_width().clamp(118.0, 190.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
+    let _ = response.on_hover_text(format!(
+        "Session time {} — monotonic since this session first connected; soft route rebuilds keep it running",
+        format_duration(duration)
+    ));
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(7), CARD_ALT);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(
+            1.0,
+            if active {
+                GREEN.gamma_multiply(0.28)
+            } else {
+                BORDER
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        pos2(rect.left() + 9.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "SESSION",
+        FontId::proportional(9.0),
+        MUTED,
+    );
+    painter.text(
+        pos2(rect.right() - 9.0, rect.center().y),
+        Align2::RIGHT_CENTER,
+        format_duration(duration),
+        FontId::monospace(10.5),
+        if active { TEXT } else { MUTED },
+    );
 }
 
 /// Compact circular START / STOP control: breathing ring while connected and
@@ -1295,19 +1295,212 @@ fn compact_badge(ui: &mut Ui, text: &str, color: Color32) {
     });
 }
 
-fn compact_action_button(ui: &mut Ui, text: String) -> Response {
-    ui.scope(|ui| {
-        ui.spacing_mut().button_padding = vec2(9.0, 3.0);
-        ui.spacing_mut().interact_size.y = 24.0;
-        ui.add(
-            egui::Button::new(RichText::new(text).size(10.0).color(MUTED))
-                .fill(CARD_ALT)
-                .stroke(Stroke::new(1.0, BORDER))
-                .corner_radius(CornerRadius::same(6))
-                .min_size(vec2(0.0, 24.0)),
-        )
-    })
-    .inner
+/// Presentation state for the endpoint card's latency control.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PingVisual {
+    Idle,
+    Testing,
+    Latency(u32),
+    Timeout,
+    Error(Option<String>),
+}
+
+impl PingVisual {
+    fn from_state(testing: bool, outcome: Option<&ProbeOutcome>) -> Self {
+        if testing {
+            return Self::Testing;
+        }
+        match outcome {
+            Some(ProbeOutcome::Latency(millis)) => Self::Latency(*millis),
+            Some(ProbeOutcome::Timeout) => Self::Timeout,
+            Some(ProbeOutcome::Unreachable(message)) => Self::Error(concise_probe_detail(message)),
+            None => Self::Idle,
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Idle => String::from("Ping"),
+            Self::Testing => String::from("Testing"),
+            Self::Latency(millis) => format!("{millis} ms"),
+            Self::Timeout => String::from("Timeout"),
+            Self::Error(_) => String::from("Failed"),
+        }
+    }
+
+    fn tooltip(&self) -> String {
+        match self {
+            Self::Idle => String::from("Measure steady-state tunnel RTT for this profile"),
+            Self::Testing => String::from("Measuring steady-state tunnel RTT…"),
+            Self::Latency(millis) => {
+                format!("Tunnel RTT {millis} ms · click to measure again")
+            }
+            Self::Timeout => String::from(
+                "No response within the 3.5 s handshake + 2.5 s RTT budget · click to retry",
+            ),
+            Self::Error(Some(detail)) => {
+                format!("Latency probe failed: {detail} · click to retry")
+            }
+            Self::Error(None) => String::from("Latency probe failed · click to retry"),
+        }
+    }
+
+    fn accent(&self) -> Color32 {
+        match self {
+            Self::Idle => ACCENT_BRIGHT,
+            Self::Testing => AMBER,
+            Self::Latency(millis) => latency_color(*millis),
+            Self::Timeout | Self::Error(_) => RED,
+        }
+    }
+
+    fn icon(&self) -> &'static str {
+        match self {
+            Self::Idle => GAUGE,
+            Self::Testing => "",
+            Self::Latency(millis) => match latency_tier(*millis) {
+                LatencyTier::Excellent => WIFI_HIGH,
+                LatencyTier::Fair => WIFI_MEDIUM,
+                LatencyTier::Poor => WIFI_LOW,
+            },
+            Self::Timeout | Self::Error(_) => WIFI_SLASH,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LatencyTier {
+    Excellent,
+    Fair,
+    Poor,
+}
+
+/// User-facing latency bands: green below 120 ms, amber 120–300 ms, red above
+/// 300 ms. Kept pure so the thresholds are covered without a GPU context.
+fn latency_tier(millis: u32) -> LatencyTier {
+    if millis < 120 {
+        LatencyTier::Excellent
+    } else if millis <= 300 {
+        LatencyTier::Fair
+    } else {
+        LatencyTier::Poor
+    }
+}
+
+fn latency_color(millis: u32) -> Color32 {
+    match latency_tier(millis) {
+        LatencyTier::Excellent => GREEN,
+        LatencyTier::Fair => AMBER,
+        LatencyTier::Poor => RED,
+    }
+}
+
+/// One-line, bounded error hint. Stack traces/panic payloads are never shown;
+/// the pill itself only says "Failed" and the tooltip stays concise.
+fn concise_probe_detail(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let lower = collapsed.to_ascii_lowercase();
+    if lower.contains("panicked at")
+        || lower.contains("stack backtrace")
+        || lower.contains("rust_backtrace")
+        || lower.contains("backtrace:")
+    {
+        return None;
+    }
+    Some(collapsed.chars().take(120).collect())
+}
+
+/// Compact latency pill: gauge while idle, rotating arc while probing, Wi-Fi
+/// signal glyph coloured by RTT, and a slashed signal on failure. Hover and
+/// colour transitions are eased over 150 ms; hidden/minimized windows never
+/// build the dashboard, so no animation timers run in the background.
+fn ping_button(ui: &mut Ui, visual: &PingVisual) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(98.0, 26.0), Sense::click());
+    let response = response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(visual.tooltip());
+    let hover_t = ui.ctx().animate_value_with_time(
+        Id::new("home_ping_hover"),
+        if response.hovered() { 1.0 } else { 0.0 },
+        0.15,
+    );
+    let pressed = response.is_pointer_button_down_on();
+    let accent = visual.accent();
+    let idle = matches!(visual, PingVisual::Idle);
+    let fill = if idle {
+        CARD_ALT.gamma_multiply(1.0 + hover_t * 0.28 + if pressed { 0.12 } else { 0.0 })
+    } else {
+        accent.gamma_multiply(0.12 + hover_t * 0.08 + if pressed { 0.08 } else { 0.0 })
+    };
+    let stroke = if idle {
+        BORDER.gamma_multiply(1.0 + hover_t * 0.65)
+    } else {
+        accent.gamma_multiply(0.34 + hover_t * 0.30)
+    };
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(8), fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(8),
+            Stroke::new(1.0, stroke),
+            StrokeKind::Inside,
+        );
+        let icon_center = pos2(rect.left() + 15.0, rect.center().y);
+        if matches!(visual, PingVisual::Testing) {
+            // Lightweight rotating arc in the icon slot. Repaints are only
+            // requested while the visible button is actually probing.
+            let time = ui.input(|input| input.time) as f32;
+            let pulse = 0.72 + 0.28 * (time * 5.2).sin().abs();
+            let radius = 5.2;
+            let start = time * 5.0;
+            let points = (0..=12)
+                .map(|index| {
+                    let angle = start + index as f32 / 12.0 * std::f32::consts::TAU * 0.72;
+                    icon_center + vec2(angle.cos(), angle.sin()) * radius
+                })
+                .collect::<Vec<_>>();
+            painter.add(Shape::line(
+                points,
+                Stroke::new(1.8, AMBER.gamma_multiply(pulse)),
+            ));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+        } else {
+            painter.text(
+                icon_center,
+                Align2::CENTER_CENTER,
+                visual.icon(),
+                FontId::proportional(13.0),
+                accent,
+            );
+        }
+        painter.text(
+            pos2(rect.left() + 27.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            visual.label(),
+            FontId::proportional(10.5),
+            if idle {
+                MUTED.gamma_multiply(1.0 + hover_t * 0.35)
+            } else {
+                accent
+            },
+        );
+    }
+    response
 }
 
 fn security_color(security: crate::models::Security) -> Color32 {
@@ -1570,5 +1763,48 @@ mod tests {
             format_duration(std::time::Duration::from_secs(3_661)),
             "01:01:01"
         );
+    }
+
+    #[test]
+    fn ping_latency_bands_follow_green_amber_red_thresholds() {
+        assert_eq!(latency_tier(0), LatencyTier::Excellent);
+        assert_eq!(latency_tier(119), LatencyTier::Excellent);
+        assert_eq!(latency_color(119), GREEN);
+        assert_eq!(latency_tier(120), LatencyTier::Fair);
+        assert_eq!(latency_tier(300), LatencyTier::Fair);
+        assert_eq!(latency_color(120), AMBER);
+        assert_eq!(latency_tier(301), LatencyTier::Poor);
+        assert_eq!(latency_color(1_200), RED);
+    }
+
+    #[test]
+    fn ping_visual_has_concise_states_and_sanitizes_errors() {
+        let latency = PingVisual::from_state(false, Some(&ProbeOutcome::Latency(84)));
+        assert_eq!(latency.label(), "84 ms");
+        assert_eq!(latency.icon(), WIFI_HIGH);
+        assert!(latency.tooltip().contains("84 ms"));
+
+        let testing = PingVisual::from_state(true, Some(&ProbeOutcome::Latency(84)));
+        assert_eq!(testing, PingVisual::Testing);
+        assert_eq!(testing.label(), "Testing");
+
+        let timeout = PingVisual::from_state(false, Some(&ProbeOutcome::Timeout));
+        assert_eq!(timeout.label(), "Timeout");
+        assert_eq!(timeout.icon(), WIFI_SLASH);
+
+        let panic = PingVisual::from_state(
+            false,
+            Some(&ProbeOutcome::Unreachable(String::from(
+                "thread 'main' panicked at crates/core/src/x.rs:10\nstack backtrace:",
+            ))),
+        );
+        assert_eq!(panic, PingVisual::Error(None));
+        assert!(!panic.tooltip().contains("backtrace"));
+
+        let long = "upstream reset\n".repeat(40);
+        let detail = concise_probe_detail(&long).expect("sanitized detail");
+        assert!(detail.chars().count() <= 120);
+        assert!(!detail.contains('\n'));
+        assert_eq!(PingVisual::Error(Some(detail)).label(), "Failed");
     }
 }

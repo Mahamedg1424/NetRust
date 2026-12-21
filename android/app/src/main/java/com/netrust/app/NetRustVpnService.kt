@@ -1607,7 +1607,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                             this@NetRustVpnService,
                             "stability",
                             "PeriodicHealth",
-                            "protect_fail=${health.protectFail} dns_err=${health.dnsErr} " +
+                            "protect_fail=${health.protectFail} bind_fail=${health.bindFail} " +
+                                "dns_err=${health.dnsErr} " +
                                 "ws_ping_timeout=${health.wsPingTimeout} " +
                                 "stream_timeout=${health.streamTimeout} " +
                                 "half_open_reset=${health.halfOpenReset} " +

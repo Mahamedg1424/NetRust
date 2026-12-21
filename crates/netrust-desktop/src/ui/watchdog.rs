@@ -9,6 +9,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use crate::core::xray_engine::EngineHandle;
@@ -23,6 +24,13 @@ pub(crate) static SESSION_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(15);
 const LISTENER_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+/// While a background listener probe is in flight the UI polls its bounded
+/// result channel at this cadence. It never waits on the socket itself.
+const LISTENER_PROBE_POLL: Duration = Duration::from_millis(100);
+/// A detached probe thread normally answers within its 150 ms connect
+/// timeout. If no result arrives by this bound, forget it and let the next
+/// health interval try again rather than polling forever.
+const LISTENER_PROBE_RESULT_DEADLINE: Duration = Duration::from_secs(1);
 /// How long one recovered connect attempt may stay in Connecting.
 const RECOVERY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a watchdog stop may stay in Disconnecting before it is forced
@@ -39,7 +47,18 @@ const RECOVERY_DELAYS: [Duration; MAX_RECOVERY_ATTEMPTS] = [
     Duration::from_secs(15),
 ];
 
-#[derive(Default)]
+struct ListenerProbeResult {
+    epoch: u64,
+    port: u16,
+    alive: bool,
+}
+
+struct PendingListenerProbe {
+    epoch: u64,
+    port: u16,
+    started_at: Instant,
+}
+
 pub(crate) struct SessionWatchdog {
     epoch: u64,
     request: Option<ConnectionRequest>,
@@ -50,11 +69,33 @@ pub(crate) struct SessionWatchdog {
     retry_at: Option<Instant>,
     connect_deadline: Option<Instant>,
     disconnect_deadline: Option<Instant>,
+    probe_tx: Sender<ListenerProbeResult>,
+    probe_rx: Receiver<ListenerProbeResult>,
+    pending_probe: Option<PendingListenerProbe>,
 }
 
 impl SessionWatchdog {
     pub fn new() -> Self {
-        Self::default()
+        let (probe_tx, probe_rx) = channel();
+        Self {
+            epoch: 0,
+            request: None,
+            armed: false,
+            recovering: false,
+            attempts: 0,
+            last_check: None,
+            retry_at: None,
+            connect_deadline: None,
+            disconnect_deadline: None,
+            probe_tx,
+            probe_rx,
+            pending_probe: None,
+        }
+    }
+
+    fn invalidate_probe(&mut self) {
+        self.pending_probe = None;
+        while self.probe_rx.try_recv().is_ok() {}
     }
 
     /// Record a connect request that the engine accepted.
@@ -67,6 +108,7 @@ impl SessionWatchdog {
         self.retry_at = None;
         self.connect_deadline = None;
         self.disconnect_deadline = None;
+        self.invalidate_probe();
     }
 
     /// Arm health checks after the engine reports a live listener.
@@ -79,6 +121,7 @@ impl SessionWatchdog {
         self.connect_deadline = None;
         self.disconnect_deadline = None;
         self.last_check = Some(Instant::now());
+        self.invalidate_probe();
     }
 
     /// Give a native route rebuild a fresh health-check window.
@@ -92,6 +135,7 @@ impl SessionWatchdog {
             return;
         }
         self.last_check = Some(Instant::now());
+        self.invalidate_probe();
     }
 
     /// An explicit stop ends recovery. The user's choice wins over liveness.
@@ -104,10 +148,25 @@ impl SessionWatchdog {
         self.retry_at = None;
         self.connect_deadline = None;
         self.disconnect_deadline = None;
+        self.invalidate_probe();
     }
 
     pub fn is_recovering(&self) -> bool {
         self.recovering
+    }
+
+    /// Whether an unexpected engine `Disconnected` would start automatic
+    /// recovery. The UI checks this before tearing down the session view so
+    /// the monotonic SESSION TIME anchor survives the hand-off to recovery.
+    pub fn would_recover_disconnect(&self, state: &AppState) -> bool {
+        self.armed && self.request.is_some() && state.session_recovery_allowed()
+    }
+
+    /// Whether an engine `Failed` event will be followed by a watchdog retry.
+    pub fn would_recover_failure(&self, state: &AppState) -> bool {
+        self.request.is_some()
+            && state.session_recovery_allowed()
+            && (self.recovering || self.armed)
     }
 
     /// Next instant the UI must wake for a health check or retry. Waiting for
@@ -119,8 +178,21 @@ impl SessionWatchdog {
                 .or(self.connect_deadline)
                 .or(self.disconnect_deadline)
         } else if self.armed {
-            self.last_check
-                .and_then(|last| last.checked_add(CHECK_INTERVAL))
+            let health = self
+                .last_check
+                .and_then(|last| last.checked_add(CHECK_INTERVAL));
+            match (&self.pending_probe, health) {
+                (Some(probe), Some(health)) => Some(
+                    health.min(
+                        probe
+                            .started_at
+                            .checked_add(LISTENER_PROBE_POLL)
+                            .unwrap_or(health),
+                    ),
+                ),
+                (Some(probe), None) => probe.started_at.checked_add(LISTENER_PROBE_POLL),
+                (None, health) => health,
+            }
         } else {
             None
         }
@@ -184,27 +256,75 @@ impl SessionWatchdog {
             return;
         }
 
+        // Drain the bounded result channel. A result from an older session
+        // epoch (or for a replaced listener port) is discarded.
+        let mut probe_result = None;
+        loop {
+            match self.probe_rx.try_recv() {
+                Ok(result) => probe_result = Some(result),
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+            }
+        }
+        if let Some(result) = probe_result
+            && self
+                .pending_probe
+                .as_ref()
+                .is_some_and(|pending| pending.epoch == result.epoch && pending.port == result.port)
+        {
+            self.pending_probe = None;
+            if !result.alive && result.epoch == self.epoch && self.armed {
+                self.begin_recovery(
+                    state,
+                    "[Watchdog] Local listener stopped — recovering connection...",
+                );
+                self.ensure_engine(engine);
+                engine.disconnect();
+                return;
+            }
+        }
+        if self.pending_probe.as_ref().is_some_and(|pending| {
+            now.saturating_duration_since(pending.started_at) >= LISTENER_PROBE_RESULT_DEADLINE
+        }) {
+            self.pending_probe = None;
+        }
+
         let due = self
             .last_check
             .is_none_or(|last| now.saturating_duration_since(last) >= CHECK_INTERVAL);
-        if !due {
+        if !due || self.pending_probe.is_some() {
             return;
         }
         self.last_check = Some(now);
 
-        let listener_alive = listener_alive(state.active_listener_port());
         // A wall-clock gap is not evidence of a dead tunnel: the OS may suspend
         // the process or coalesce timers while the upstream route is healthy.
         // Only the native engine supervisor decides upstream health, with an
         // active probe and a wake grace period. The desktop watchdog owns only
         // local supervisor/listener failures, which are immediately observable.
-        if !engine.is_running() || !listener_alive {
+        if !engine.is_running() {
             self.begin_recovery(
                 state,
-                "[Watchdog] Engine supervisor or local listener stopped — recovering connection...",
+                "[Watchdog] Engine supervisor stopped — recovering connection...",
             );
             self.ensure_engine(engine);
             engine.disconnect();
+            return;
+        }
+        let port = state.active_listener_port();
+        let epoch = self.epoch;
+        let tx = self.probe_tx.clone();
+        let spawn = std::thread::Builder::new()
+            .name(String::from("netrust-listener-probe"))
+            .spawn(move || {
+                let alive = listener_alive(port);
+                let _ = tx.send(ListenerProbeResult { epoch, port, alive });
+            });
+        if spawn.is_ok() {
+            self.pending_probe = Some(PendingListenerProbe {
+                epoch,
+                port,
+                started_at: now,
+            });
         }
     }
 
@@ -215,6 +335,7 @@ impl SessionWatchdog {
         self.attempts = 0;
         self.connect_deadline = None;
         self.retry_at = Some(Instant::now() + RECOVERY_DELAYS[0]);
+        self.invalidate_probe();
         state.push_log(LogLevel::Warn, "WATCHDOG", message);
         state.notify(ToastKind::Warning, "Session stalled; reconnecting");
         crate::core::power::set_system_required(false);
@@ -319,7 +440,11 @@ impl SessionWatchdog {
         self.connect_deadline = None;
         self.disconnect_deadline = None;
         self.request = None;
+        self.invalidate_probe();
         self.epoch = SESSION_EPOCH.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        // Recovery is over: this is now a real terminal disconnect, so the
+        // user-session clock must stop instead of displaying stale uptime.
+        state.mark_disconnected();
         state.push_log(
             LogLevel::Error,
             "WATCHDOG",
@@ -373,5 +498,20 @@ mod tests {
         assert_ne!(watchdog.epoch, before);
         assert!(!watchdog.armed);
         assert!(!watchdog.recovering);
+    }
+
+    #[test]
+    fn terminal_give_up_clears_the_session_clock() {
+        let mut watchdog = SessionWatchdog::new();
+        let mut state = AppState::new();
+        state.mark_connected_on_port(1080);
+        assert!(state.connected_since.is_some());
+        watchdog.armed = true;
+        watchdog.recovering = true;
+        watchdog.give_up(&mut state);
+        assert!(!watchdog.recovering);
+        assert!(state.connected_since.is_none());
+        assert_eq!(state.status, crate::models::ConnectionStatus::Disconnected);
+        assert_eq!(state.session_duration(), Duration::ZERO);
     }
 }
