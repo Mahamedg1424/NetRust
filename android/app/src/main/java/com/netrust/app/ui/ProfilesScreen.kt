@@ -179,27 +179,27 @@ fun ProfilesScreen(
                 val lines = decoded.split(Regex("\\r?\\n"))
                     .map { it.trim() }
                     .filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("//") }
-                val invalid = mutableListOf<String>()
-                val parsed = withContext(Dispatchers.IO) {
+                val (parsed, invalid) = runFfiIo(PROFILE_BATCH_PARSE_TIMEOUT_MS) {
                     val engine = EngineHolder.engine()
                     val result = mutableListOf<String>()
+                    val rejected = mutableListOf<String>()
                     for ((index, line) in lines.withIndex()) {
                         if (line.startsWith("meow://", ignoreCase = true)) {
-                            invalid += "line ${index + 1}: meow:// is the transport library, not a profile URI"
+                            rejected += "line ${index + 1}: meow:// is the transport library, not a profile URI"
                         } else if (PROFILE_SCHEMES.none { line.startsWith(it, ignoreCase = true) } &&
                             !line.startsWith("{")
                         ) {
-                            invalid += "line ${index + 1}: unsupported scheme"
+                            rejected += "line ${index + 1}: unsupported scheme"
                         } else {
                             try {
                                 result += engine.parseProfileUri(line)
                             } catch (error: Throwable) {
-                                invalid += error.message ?: "invalid profile"
+                                rejected += error.message ?: "invalid profile"
                             }
                         }
                     }
-                    result
-                }
+                    result to rejected
+                }.orTimeout("Timed out while parsing profiles.").getOrThrow()
                 val added = withContext(Dispatchers.IO) {
                     ProfileStore.addAll(
                         context,
@@ -241,9 +241,9 @@ fun ProfilesScreen(
         report("Testing ${profile.name}…", false)
         scope.launch {
             try {
-                val latency = withContext(Dispatchers.IO) {
+                val latency = runFfiIo(PROFILE_PING_TIMEOUT_MS) {
                     EngineHolder.engine().testProfilePing(profile.json)
-                }
+                }.orTimeout("Timed out while testing ${profile.name}.").getOrThrow()
                 withContext(Dispatchers.IO) {
                     ProfileStore.setLatency(context, profile.id, latency.toInt())
                 }
@@ -263,9 +263,9 @@ fun ProfilesScreen(
         editing = null
         scope.launch {
             try {
-                val normalized = withContext(Dispatchers.IO) {
+                val normalized = runFfiIo(PROFILE_PARSE_TIMEOUT_MS) {
                     EngineHolder.engine().parseProfileUri(json)
-                }
+                }.orTimeout("Timed out while updating the profile.").getOrThrow()
                 withContext(Dispatchers.IO) {
                     ProfileStore.update(
                         context,
@@ -290,9 +290,9 @@ fun ProfilesScreen(
         creating = false
         scope.launch {
             try {
-                val normalized = withContext(Dispatchers.IO) {
+                val normalized = runFfiIo(PROFILE_PARSE_TIMEOUT_MS) {
                     EngineHolder.engine().parseProfileUri(json)
-                }
+                }.orTimeout("Timed out while creating the profile.").getOrThrow()
                 val canonicalGroup = groups.firstOrNull {
                     it.equals(groupName, ignoreCase = true)
                 } ?: normalizeGroupName(groupName)

@@ -282,7 +282,7 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
                     pingResult = null
                     scope.launch {
                         try {
-                            val outcome = runFfiIo(12_000L) {
+                            val outcome = runFfiIo(PROFILE_PING_TIMEOUT_MS) {
                                 EngineHolder.engine().testProfilePing(profile.json)
                             } ?: throw IllegalStateException("Ping timed out")
                             val latency = outcome.getOrElse { throw it }

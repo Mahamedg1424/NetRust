@@ -134,16 +134,21 @@ internal class FreeNodesController {
     }
 
     private fun loadSavedIds(scope: CoroutineScope, context: android.content.Context) {
-        scope.launch(Dispatchers.IO) {
-            val ids = runCatching {
-                val engine = EngineHolder.engine()
-                ProfileStore.all(context)
-                    .asSequence()
-                    .filter { it.group.equals(FREE_NODES_GROUP, ignoreCase = true) && it.json.isNotBlank() }
-                    .mapNotNull { profile -> runCatching { engine.freeNodeId(profile.json) }.getOrNull() }
-                    .toSet()
-            }.getOrDefault(emptySet())
-            withContext(Dispatchers.Main) { savedIds = savedIds + ids }
+        scope.launch {
+            val profiles = withContext(Dispatchers.IO) {
+                runCatching { ProfileStore.all(context) }.getOrDefault(emptyList())
+            }.filter { it.group.equals(FREE_NODES_GROUP, ignoreCase = true) && it.json.isNotBlank() }
+            val ids = if (profiles.isEmpty()) {
+                emptySet()
+            } else {
+                runFfiIo(FREE_NODES_LOCAL_TIMEOUT_MS) {
+                    val engine = EngineHolder.engine()
+                    profiles
+                        .mapNotNull { profile -> runCatching { engine.freeNodeId(profile.json) }.getOrNull() }
+                        .toSet()
+                }?.getOrNull().orEmpty()
+            }
+            savedIds = savedIds + ids
         }
     }
 
@@ -162,14 +167,14 @@ internal class FreeNodesController {
         detailsInfo = null
         detailsLoading = true
         detailsError = null
-        scope.launch(Dispatchers.IO) {
-            val result = runCatching { EngineHolder.engine().freeNodeDetails(node.profileJson) }
-            withContext(Dispatchers.Main) {
-                if (detailsNode?.id != node.id) return@withContext
-                detailsLoading = false
-                result.onSuccess { detailsInfo = it }
-                    .onFailure { detailsError = describeThrowable(it) }
-            }
+        scope.launch {
+            val result = runFfiIo(FREE_NODES_LOCAL_TIMEOUT_MS) {
+                EngineHolder.engine().freeNodeDetails(node.profileJson)
+            }.orTimeout("Timed out while loading node details.")
+            if (detailsNode?.id != node.id) return@launch
+            detailsLoading = false
+            result.onSuccess { detailsInfo = it }
+                .onFailure { detailsError = describeThrowable(it) }
         }
     }
 
@@ -227,42 +232,40 @@ internal class FreeNodesController {
         val requestedCountry = country
         val requestedFilter = "v2nodes"
         val requestedKey = key
-        scope.launch(Dispatchers.IO) {
-            val result = runCatching {
+        scope.launch {
+            val result = runFfiIo(FREE_NODES_REFRESH_TIMEOUT_MS) {
                 if (force) EngineHolder.engine().clearFreeNodeCache()
                 EngineHolder.engine().fetchFreeNodes(
                     requestedCountry.takeIf { it != "ALL" },
                     requestedFilter,
                 )
-            }
-            withContext(Dispatchers.Main) {
-                result.onSuccess { fetched ->
-                    val mapped = fetched.mapNotNull(::toUiNode)
-                    if (cache.size >= 512 && !cache.containsKey(requestedKey)) {
-                        cache.clear()
-                    }
-                    cache[requestedKey] = mapped
-                    if (requestedKey == cacheKey()) {
-                        nodes = mapped
-                        latencies = emptyMap()
-                    }
-                    loadCountries()
-                    loading = false
-                    val queued = queuedKey
-                    queuedKey = null
-                    if (queued != null && queued != requestedKey) {
-                        refresh(scope, context)
-                    }
-                }.onFailure { failure ->
-                    if (requestedKey == cacheKey()) {
-                        error = describeThrowable(failure)
-                    }
-                    loading = false
-                    val queued = queuedKey
-                    queuedKey = null
-                    if (queued != null && queued != requestedKey) {
-                        refresh(scope, context)
-                    }
+            }.orTimeout("Timed out while refreshing Free Nodes.")
+            result.onSuccess { fetched ->
+                val mapped = fetched.mapNotNull(::toUiNode)
+                if (cache.size >= 512 && !cache.containsKey(requestedKey)) {
+                    cache.clear()
+                }
+                cache[requestedKey] = mapped
+                if (requestedKey == cacheKey()) {
+                    nodes = mapped
+                    latencies = emptyMap()
+                }
+                loadCountries()
+                loading = false
+                val queued = queuedKey
+                queuedKey = null
+                if (queued != null && queued != requestedKey) {
+                    refresh(scope, context)
+                }
+            }.onFailure { failure ->
+                if (requestedKey == cacheKey()) {
+                    error = describeThrowable(failure)
+                }
+                loading = false
+                val queued = queuedKey
+                queuedKey = null
+                if (queued != null && queued != requestedKey) {
+                    refresh(scope, context)
                 }
             }
         }
@@ -300,25 +303,23 @@ internal class FreeNodesController {
         val targets = visibleNodes()
         if (targets.isEmpty()) return
         pinging = true
-        scope.launch(Dispatchers.IO) {
-            val result = runCatching {
+        scope.launch {
+            val result = runFfiIo(FREE_NODES_PING_TIMEOUT_MS) {
                 val pings = EngineHolder.engine().pingFreeNodes(targets.map { it.id })
                 pings.mapNotNull { ping -> ping.latencyMs?.let { ping.id to it } }.toMap()
-            }
-            withContext(Dispatchers.Main) {
-                result.onSuccess { measured ->
-                    latencies = latencies + measured
-                    pinging = false
-                    if (pendingConnect) {
-                        pendingConnect = false
-                        done(fastestVisible())
-                    } else {
-                        done(null)
-                    }
-                }.onFailure { failure ->
-                    error = describeThrowable(failure)
-                    pinging = false
+            }.orTimeout("Timed out while pinging Free Nodes.")
+            result.onSuccess { measured ->
+                latencies = latencies + measured
+                pinging = false
+                if (pendingConnect) {
+                    pendingConnect = false
+                    done(fastestVisible())
+                } else {
+                    done(null)
                 }
+            }.onFailure { failure ->
+                error = describeThrowable(failure)
+                pinging = false
             }
         }
     }
@@ -334,12 +335,12 @@ internal class FreeNodesController {
     fun openSources(scope: CoroutineScope) {
         sourcesOpen = true
         if (sources.isNotEmpty()) return
-        scope.launch(Dispatchers.IO) {
-            val result = runCatching { EngineHolder.engine().getFreeNodeSources() }
-            withContext(Dispatchers.Main) {
-                result.onSuccess { sources = it }
-                    .onFailure { sourcesError = describeThrowable(it) }
-            }
+        scope.launch {
+            val result = runFfiIo(FREE_NODES_LOCAL_TIMEOUT_MS) {
+                EngineHolder.engine().getFreeNodeSources()
+            }.orTimeout("Timed out while loading Free Nodes sources.")
+            result.onSuccess { sources = it }
+                .onFailure { sourcesError = describeThrowable(it) }
         }
     }
 
@@ -379,14 +380,14 @@ internal class FreeNodesController {
 
     fun saveSources(scope: CoroutineScope) {
         val snapshot = sources
-        scope.launch(Dispatchers.IO) {
-            val result = runCatching { EngineHolder.engine().saveFreeNodeSources(snapshot) }
-            withContext(Dispatchers.Main) {
-                result.onSuccess {
-                    sourcesOpen = false
-                    sourcesError = null
-                }.onFailure { sourcesError = describeThrowable(it) }
-            }
+        scope.launch {
+            val result = runFfiIo(FREE_NODES_LOCAL_TIMEOUT_MS) {
+                EngineHolder.engine().saveFreeNodeSources(snapshot)
+            }.orTimeout("Timed out while saving Free Nodes sources.")
+            result.onSuccess {
+                sourcesOpen = false
+                sourcesError = null
+            }.onFailure { sourcesError = describeThrowable(it) }
         }
     }
 }

@@ -785,6 +785,16 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   Routing offers the default outbound strategy, one-click Fix Gemini / Google (Force IPv4) and
   Bypass Private IPs (Direct), IPv6/QUIC toggles, and per-rule enable/delete. Profiles include
   credentials, so they stay in app-private SharedPreferences JSON and are never logged.
+- **Bounded UI FFI boundaries.** Every Compose-initiated UniFFI call runs through
+  `runFfiIo` on the fixed 4-thread `netrust-ui-jni` pool and is raced against a hard
+  timeout. A timed-out worker is detached and its result discarded, so a wedged JNI
+  call cannot pin the coroutine or mutate UI state after the caller resumes. Local
+  profile parse/save/create calls use a 5-second bound, multi-line subscription
+  parsing uses 15 seconds, and profile latency probes share Home's 12-second bound.
+  Free Nodes saved-state lookup, details, and source read/write use 5 seconds,
+  Refresh uses 15 seconds (the 10-second core deadline plus JNI/materialization
+  headroom), and Ping Visible uses a 60-second ceiling. Timeouts and native errors
+  flow through the existing Result/error UI paths.
 - Cold start never blocks the first frame on storage or JNA. `MainActivity.onCreate` and the
   initial Compose composition schedule `SharedPreferences`/profile JSON reads on
   `Dispatchers.IO`; each tab hydrates its state from a `LaunchedEffect`; the UniFFI/JNA bridge

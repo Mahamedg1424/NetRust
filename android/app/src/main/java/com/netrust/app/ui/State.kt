@@ -45,6 +45,24 @@ private const val MAX_LOG_LINES = 200
 /** UI JNI calls are best-effort and must never hold the frame past this bound. */
 internal const val UI_JNI_TIMEOUT_MS = 500L
 
+/** Native profile parse/save/create calls are local CPU work with a short ceiling. */
+internal const val PROFILE_PARSE_TIMEOUT_MS = 5_000L
+
+/** A subscription import may parse many lines in one native worker task. */
+internal const val PROFILE_BATCH_PARSE_TIMEOUT_MS = 15_000L
+
+/** Profile latency probes share Home's network-probe bound. */
+internal const val PROFILE_PING_TIMEOUT_MS = 12_000L
+
+/** Free Nodes saved-state lookup, details, and source persistence are local work. */
+internal const val FREE_NODES_LOCAL_TIMEOUT_MS = 5_000L
+
+/** Core Refresh is capped at 10 s; leave headroom for JNI conversion and materialization. */
+internal const val FREE_NODES_REFRESH_TIMEOUT_MS = 15_000L
+
+/** Ceiling for multi-wave 48-way Free Nodes probe batches. */
+internal const val FREE_NODES_PING_TIMEOUT_MS = 60_000L
+
 /**
  * Run a UniFFI call on a worker thread with a hard caller-visible timeout.
  *
@@ -76,6 +94,17 @@ suspend fun <T> runFfiIo(
         }
     }
 }
+
+/**
+ * Normalize a [runFfiIo] outcome, turning a timeout (`null`) into a failure
+ * [Result] carrying [message] so callers keep their Result pipelines.
+ */
+internal fun <T> Result<T>?.orTimeout(message: String): Result<T> =
+    if (this == null) {
+        Result.failure(IllegalStateException(message))
+    } else {
+        runCatching { getOrThrow() }
+    }
 
 // Bound the worker pool so a wedged JNI call cannot create an unbounded number
 // of threads during a multi-hour session. Callers still time out at 500 ms.
