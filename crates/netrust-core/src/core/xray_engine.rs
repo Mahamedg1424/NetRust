@@ -8365,4 +8365,192 @@ mod tests {
         };
         assert_eq!(probe_error, hint);
     }
+
+    async fn accept_duplex_ws(server: &mut tokio::io::DuplexStream) -> std::io::Result<()> {
+        use sha1::Digest as _;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !raw.windows(4).any(|window| window == b"\r\n\r\n") {
+            let read = server.read(&mut buf).await?;
+            if read == 0 || raw.len() > 32 * 1024 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "incomplete ws upgrade",
+                ));
+            }
+            raw.extend_from_slice(&buf[..read]);
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let key = text
+            .split("\r\n")
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| value.trim().to_owned())
+            })
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "missing ws key")
+            })?;
+        let mut hasher = sha1::Sha1::new();
+        hasher.update(key.as_bytes());
+        hasher.update(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        let accept = base64::engine::general_purpose::STANDARD.encode(hasher.finalize());
+        let response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        server.write_all(response.as_bytes()).await?;
+        server.flush().await
+    }
+
+    async fn read_duplex_ws_frame(
+        server: &mut tokio::io::DuplexStream,
+    ) -> std::io::Result<(u8, Vec<u8>)> {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut head = [0u8; 2];
+        server.read_exact(&mut head).await?;
+        let opcode = head[0] & 0x0f;
+        let masked = head[1] & 0x80 != 0;
+        let mut length = usize::from(head[1] & 0x7f);
+        if length == 126 {
+            let mut extended = [0u8; 2];
+            server.read_exact(&mut extended).await?;
+            length = usize::from(u16::from_be_bytes(extended));
+        } else if length == 127 {
+            let mut extended = [0u8; 8];
+            server.read_exact(&mut extended).await?;
+            length = usize::try_from(u64::from_be_bytes(extended))
+                .map_err(|_| std::io::Error::other("frame too large"))?;
+        }
+        if length > 64 * 1024 {
+            return Err(std::io::Error::other("frame too large"));
+        }
+        let mut mask = [0u8; 4];
+        if masked {
+            server.read_exact(&mut mask).await?;
+        }
+        let mut payload = vec![0u8; length];
+        if length > 0 {
+            server.read_exact(&mut payload).await?;
+        }
+        if masked {
+            for (index, byte) in payload.iter_mut().enumerate() {
+                *byte ^= mask[index % 4];
+            }
+        }
+        Ok((opcode, payload))
+    }
+
+    async fn write_duplex_ws_frame(
+        server: &mut tokio::io::DuplexStream,
+        opcode: u8,
+        payload: &[u8],
+    ) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+
+        let mut frame = Vec::with_capacity(payload.len() + 4);
+        frame.push(0x80 | opcode);
+        if payload.len() < 126 {
+            frame.push(payload.len() as u8);
+        } else {
+            frame.push(126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(payload);
+        server.write_all(&frame).await?;
+        server.flush().await
+    }
+
+    fn ws_liveness_test_layer() -> WsLayer {
+        WsLayer::new(WsConfig {
+            host_header: Some("example.com".into()),
+            ping_interval: Duration::from_millis(30),
+            pong_timeout: Duration::from_millis(40),
+            ..WsConfig::default()
+        })
+        .expect("valid WS liveness config")
+    }
+
+    #[tokio::test]
+    async fn ws_ping_pong_keeps_idle_transport_alive() {
+        use meow_transport::Transport as _;
+        use tokio::io::AsyncReadExt as _;
+
+        let (client, mut server) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(async move {
+            accept_duplex_ws(&mut server).await.expect("ws upgrade");
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            let mut pings = 0usize;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, read_duplex_ws_frame(&mut server)).await {
+                    Ok(Ok((0x9, payload))) => {
+                        pings += 1;
+                        write_duplex_ws_frame(&mut server, 0xA, &payload)
+                            .await
+                            .expect("pong write");
+                    }
+                    Ok(Ok(_)) => {}
+                    _ => break,
+                }
+            }
+            pings
+        });
+        let layer = ws_liveness_test_layer();
+        let mut stream = layer
+            .connect(Box::new(client))
+            .await
+            .expect("WS client upgrade");
+        let mut buf = [0u8; 16];
+        // No payload is sent by the server: Pong replies alone must keep the
+        // connection alive past several ping intervals.
+        let outer = tokio::time::timeout(Duration::from_millis(180), stream.read(&mut buf)).await;
+        assert!(
+            outer.is_err(),
+            "an idle connection answered with Pongs must not fail: {outer:?}"
+        );
+        drop(stream);
+        let pings = tokio::time::timeout(Duration::from_secs(1), server_task)
+            .await
+            .expect("server task timeout")
+            .expect("server task join");
+        assert!(pings >= 2, "expected periodic client pings, saw {pings}");
+    }
+
+    #[tokio::test]
+    async fn ws_dead_peer_fails_after_pong_timeout() {
+        use meow_transport::Transport as _;
+        use tokio::io::AsyncReadExt as _;
+
+        let (client, mut server) = tokio::io::duplex(16 * 1024);
+        let server_task = tokio::spawn(async move {
+            accept_duplex_ws(&mut server).await.expect("ws upgrade");
+            // Accept the upgrade but stop reading/writing: the peer never
+            // answers the Ping, like a half-open LTE/NAT socket.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        });
+        let layer = ws_liveness_test_layer();
+        let mut stream = layer
+            .connect(Box::new(client))
+            .await
+            .expect("WS client upgrade");
+        let mut buf = [0u8; 16];
+        let started = tokio::time::Instant::now();
+        let error = tokio::time::timeout(Duration::from_millis(250), stream.read(&mut buf))
+            .await
+            .expect("dead WS peer must not leave read pending")
+            .expect_err("silent WS peer must fail liveness");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("pong timeout"), "{error}");
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(started.elapsed() < Duration::from_millis(220));
+        drop(stream);
+        server_task.abort();
+    }
 }
