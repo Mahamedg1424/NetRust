@@ -854,24 +854,20 @@ fun SettingsScreen() {
                             color = NetRustMuted,
                         )
                     }
-                    TextButton(
-                        onClick = {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(
-                                        Intent.ACTION_VIEW,
-                                        Uri.parse(UpdateManager.telegramUrl()),
-                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                                )
-                            }
-                        },
-                    ) { Text("@net_rust") }
+                    val telegramUrl = UpdateManager.telegramUrl()
+                    if (telegramUrl.isNotBlank()) {
+                        TextButton(
+                            onClick = { UpdateManager.openExternal(context, telegramUrl) },
+                        ) { Text("@net_rust") }
+                    }
                 }
-                Text(
-                    "Official Telegram channel: @net_rust",
-                    fontSize = 11.sp,
-                    color = NetRustMuted,
-                )
+                if (UpdateManager.telegramUrl().isNotBlank()) {
+                    Text(
+                        "Official Telegram channel: @net_rust",
+                        fontSize = 11.sp,
+                        color = NetRustMuted,
+                    )
+                }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = { scope.launch { UpdateManager.check(context) } },
@@ -880,12 +876,16 @@ fun SettingsScreen() {
                         Text(if (updateState.checking) "Checking..." else "Check for Updates")
                     }
                 }
-                if (updateState.checked && !updateState.available) {
+                if (updateState.checked && !updateState.available &&
+                    updateState.error == null && !updateState.checking
+                ) {
+                    val status = updateState.statusMessage.ifBlank {
+                        "Up to date (v" + BuildConfig.VERSION_NAME + ")"
+                    }
                     UpdateStatusBanner(
                         background = Color(0xFF163828),
                         accent = Color(0xFF4ADE80),
-                        title = "You are on the latest version (v" +
-                            BuildConfig.VERSION_NAME + ")",
+                        title = status,
                     )
                 }
                 if (updateState.available) {
@@ -916,7 +916,11 @@ fun SettingsScreen() {
                             Button(
                                 onClick = {
                                     if (ready != null) {
-                                        UpdateManager.install(context, java.io.File(ready))
+                                        UpdateManager.install(
+                                            context,
+                                            java.io.File(ready),
+                                            updateState.sha256,
+                                        )
                                     } else {
                                         scope.launch { UpdateManager.download(context) }
                                     }

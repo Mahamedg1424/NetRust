@@ -73,6 +73,9 @@ struct SettingsDocument<'a> {
     secondary_profile_id: Option<&'a str>,
     secondary_proxy_port: u16,
     secondary_apps: &'a [SecondaryAppEntry],
+    receive_nightly: Option<bool>,
+    skipped_update_version: Option<&'a str>,
+    last_update_check_epoch_secs: u64,
 }
 
 /// Schema 1 files have no network fields; the `AppSettings` defaults fill them.
@@ -140,6 +143,12 @@ struct LoadedSettings {
     secondary_app_path: String,
     #[serde(default)]
     secondary_apps: Vec<SecondaryAppEntry>,
+    #[serde(default)]
+    receive_nightly: Option<bool>,
+    #[serde(default)]
+    skipped_update_version: Option<String>,
+    #[serde(default)]
+    last_update_check_epoch_secs: u64,
 }
 
 fn default_lan_port() -> u16 {
@@ -320,6 +329,9 @@ fn load_settings_from(path: &Path) -> Result<Option<AppSettings>, String> {
         } else {
             vec![SecondaryAppEntry::new(loaded.secondary_app_path.trim())]
         },
+        receive_nightly: loaded.receive_nightly,
+        skipped_update_version: loaded.skipped_update_version,
+        last_update_check_epoch_secs: loaded.last_update_check_epoch_secs,
     };
     // A schema 1 file has no port, so `0` means "never set" and must not
     // silently become an invalid listener.
@@ -372,6 +384,9 @@ fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<(), String> {
         secondary_profile_id: settings.secondary_profile_id.as_deref(),
         secondary_proxy_port: settings.secondary_proxy_port,
         secondary_apps: settings.secondary_apps.as_slice(),
+        receive_nightly: settings.receive_nightly,
+        skipped_update_version: settings.skipped_update_version.as_deref(),
+        last_update_check_epoch_secs: settings.last_update_check_epoch_secs,
     };
     let bytes = serde_json::to_vec_pretty(&document)
         .map_err(|error| format!("Could not encode settings.json: {error}"))?;

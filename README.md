@@ -2,7 +2,7 @@
 
 **Cross-platform Rust proxy and VPN client: one protocol engine, a native egui desktop app for Windows and Linux, and a Kotlin / Jetpack Compose Android app.**
 
-![Version](https://img.shields.io/badge/version-v0.45.0--nightly.1-2ea44f?style=flat-square)
+![Version](https://img.shields.io/badge/version-v0.45.0--nightly.7-2ea44f?style=flat-square)
 ![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Android-3b82f6?style=flat-square)
 ![Core](https://img.shields.io/badge/core-Rust-EA580C?style=flat-square)
 ![Android UI](https://img.shields.io/badge/Android%20UI-Kotlin%20%2F%20Jetpack%20Compose-7F52FF?style=flat-square)
@@ -66,7 +66,7 @@ Long sessions are supervised rather than assumed healthy. The desktop app keeps 
 - **Windows physical-NIC pinning** with `IP_UNICAST_IF` / `IPV6_UNICAST_IF` and an explicit bind to the physical LAN IPv4, preventing Wintun's metric-1 `198.19.255.1` from being selected as the source for upstream packets.
 - **Clean Windows TUN teardown:** DNS and split routes are removed while the Wintun adapter is still open, and already-gone-interface `netsh` errors are benign debug lines instead of warnings.
 - **Single-instance guard**, optional system-proxy control, QR export/import, scoped `.nr` export, profile editor, and a live traffic chart.
-- **Automatic update banner:** a background manifest check starts one second after launch and every 12 hours; a newer release paints a global top bar with **Update Now** and **Dismiss**, plus an amber dot beside Info in the sidebar. Download progress, SHA-256 verification, replacement, and restart stay in the existing verified updater flow.
+- **Dual-channel update banner:** background checks run shortly after launch and at most once every 6 hours (manual checks bypass the throttle). Stable reads `latest.json`; nightlies also check the newest `nightly.json` pre-release and upgrade seamlessly to a newer final stable without ever downgrading. A newer release paints a global top bar with **Update Now**, plus an amber dot beside Info in the sidebar. The Info page switches between **Info** and **Logs**, with app identity, the nightly toggle, update status/progress/cancel/skip, and GitHub/Telegram/Releases links.
 - **Multi-hour session supervision:** a 15-second engine watchdog checks the engine thread and loopback listener, while an active probe plus bounded route-health handler tolerates suspend/wake gaps without restarting on desktop wall-clock jumps. Stalled connections rebuild with 2/5/15-second backoff while preserving the user's connect intent; a capped redacted `crash.log` records panics and `run_native` failures. Windows holds `ES_SYSTEM_REQUIRED` only while Connected, and every engine TCP stream uses a 45 s idle / 30 s keepalive interval.
 - **Idle working-set trimming** while the window sits in the tray, deferred five seconds after hiding so a quick restore stays warm and then re-trimmed every 30 seconds.
 
@@ -79,23 +79,23 @@ Long sessions are supervised rather than assumed healthy. The desktop app keeps 
 - **Secondary Proxy Outbound card** on Routing with a profile selector, live Active/Standby state, copyable `127.0.0.1:10809` SOCKS5/HTTP endpoint, and a Start/Stop toggle wired to the same engine listener as desktop.
 - **Session uptime and synchronized notification:** Home and the Server Details sheet tick `HH:MM:SS` from a monotonic connected-since baseline, while the foreground notification publishes the same `StateFlow` speeds, server name, and session duration once per second. Disconnect/Cancel removes the shade entry first, closes the TUN descriptor, and bounds native teardown on `Dispatchers.IO`.
 - **Long-session survival:** the service is sticky across task removal, posts its foreground notification immediately, holds reference-counted partial CPU and high-performance Wi-Fi locks while connected, isolates background failures with `SupervisorJob`, and rebuilds the route when Android switches the default physical network.
-- **Automatic update banner:** a silent launch check paints a top banner above every tab with **Update Now** and **Later**; manual checks still open the detailed update dialog.
-- **Base64 subscription import**, routing editor, severity-filtered Info & Logs with Copy diag, profile archive/QR sharing, and in-app APK updates.
+- **Automatic update banner:** a throttled launch check paints a top banner above every tab with **Update Now** and **Later**; manual checks still open the detailed update dialog. The Info & Logs tab has an **Info | Logs** segmented switcher with app identity, nightly toggle, update status/progress/cancel/skip, GitHub/Telegram/Releases links, and the full logs surface.
+- **Base64 subscription import**, routing editor, severity-filtered logs with Copy diag, profile archive/QR sharing, and in-app APK updates with ABI-aware asset selection, SHA-256 re-checks, and the unknown-sources permission flow.
 
 ### Built-in updater
 
-- Both apps read the same `latest.json` release manifest from GitHub Releases.
-- Startup checks run in the background: network failures stay out of the UI, successful checks paint the top banner, and manual checks retain the full error and changelog detail.
-- The manifest carries the release version, Android `versionCode`, mandatory flag, changelog, and Linux, Windows, and Android URLs plus SHA-256 digests. It also carries `linux_appimage` and `windows_setup` metadata; in-app updates keep using the existing Linux and Windows ZIP fields.
-- Downloads are hashed before use. Windows and Linux desktop builds replace their executable after the tunnel and system proxy stop; Android hands the verified APK to the system package installer.
-- Desktop checks shortly after the first frame and every 12 hours; both apps also expose a manual **Check for Updates** action.
+- Stable builds read `latest.json` from GitHub Releases; nightly builds also query the Releases API for the newest non-draft pre-release carrying `nightly.json`, then compare it against `latest.json` using strict SemVer 2.0.0 (numeric pre-release identifiers, stable over same-core pre-release, no downgrade when switching back to Stable).
+- The nightly preference is persisted: it defaults to on for `-nightly` builds and off for stable builds until the user toggles it. ETags are cached for `latest.json`, the Releases API, and `nightly.json`; HTTP 403/429 surfaces a concise rate-limit message with the Releases page fallback. Background checks are throttled to once per 6 hours; manual checks bypass the throttle.
+- Manifest and artifact URLs must be HTTPS on `github.com`, `api.github.com`, `objects.githubusercontent.com`, or `release-assets.githubusercontent.com`; manifests are capped at 256 KiB and artifacts at 200 MiB. Downloads stream off the UI thread with progress and cancel support, and are accepted only after a matching SHA-256; failures delete temporary files.
+- Desktop installs through the Inno Setup `-setup.exe` when `unins000.exe` sits beside the executable, atomically replaces a writable `APPIMAGE`, or safely extracts the portable `.zip` (rejecting zip-slip, absolute/drive paths, and symlinks). Android selects the ABI-matching APK, verifies SHA-256 again against the file, deletes stale APKs, and routes missing unknown-sources permission through `ACTION_MANAGE_UNKNOWN_APP_SOURCES` before launching the `FileProvider` install intent.
+- Active tunnels are never touched while checking or downloading; install stops the tunnel and restores the system proxy first.
 
 ### Release channels and nightly builds
 
-- **Stable channel:** tags and manual releases that resolve to a stable `X.Y.Z` version publish the six platform artifacts plus `latest.json`. The in-app updaters continue to read only `latest.json`, and stable releases remain eligible to become GitHub's latest release.
-- **Nightly pre-releases:** `.github/workflows/nightly.yml` runs on tags matching `v*-nightly*` (for example `v0.45.0-nightly.6`) and on manual `workflow_dispatch` with optional `version` and `ref` inputs. It calls the shared `.github/workflows/release.yml` pipeline through `workflow_call` with `nightly: true`, so version resolution, builds, packaging, signing fallback, and publishing are not duplicated. A stable version supplied to the Nightly workflow is rejected before any build or publish.
+- **Stable channel:** tags and manual releases that resolve to a stable `X.Y.Z` version publish the six platform artifacts plus `latest.json`. Stable-mode updaters read only `latest.json`, nightly-mode updaters compare `latest.json` against the newest `nightly.json` and choose the newer SemVer, and stable releases remain eligible to become GitHub's latest release.
+- **Nightly pre-releases:** `.github/workflows/nightly.yml` runs on tags matching `v*-nightly*` (for example `v0.45.0-nightly.7`) and on manual `workflow_dispatch` with optional `version` and `ref` inputs. It calls the shared `.github/workflows/release.yml` pipeline through `workflow_call` with `nightly: true`, so version resolution, builds, packaging, signing fallback, and publishing are not duplicated. A stable version supplied to the Nightly workflow is rejected before any build or publish.
 - Nightly runs publish with `prerelease: true` and `make_latest: false`. They upload the six versioned Linux, Windows, and Android artifacts plus a separate `nightly.json` containing `channel: "nightly"`, `prerelease: true`, `tag`, `android_version_code`, and the same URL/SHA-256 artifact entries as the stable manifest. Nightly runs never generate, upload, or delete `latest.json`, and the stable release line is never touched.
-- To publish a nightly manually, open **Actions → Nightly pre-release → Run workflow** and optionally provide a `version` (without the leading `v`) and a `ref` (branch, tag, or commit SHA). A blank `version` reads the workspace version from `Cargo.toml` at the selected ref; a blank `ref` builds the workflow ref. A nightly tag push such as `v0.45.0-nightly.6` uses the same pipeline automatically.
+- To publish a nightly manually, open **Actions → Nightly pre-release → Run workflow** and optionally provide a `version` (without the leading `v`) and a `ref` (branch, tag, or commit SHA). A blank `version` reads the workspace version from `Cargo.toml` at the selected ref; a blank `ref` builds the workflow ref. A nightly tag push such as `v0.45.0-nightly.7` uses the same pipeline automatically.
 
 ### Android background, boot, and diagnostics
 
@@ -129,7 +129,7 @@ The workspace is Rust 2024, pinned to Rust 1.95 or newer, with three members. Ve
 | **Linux** | x86-64, Ubuntu 22.04 / GLIBC 2.35 baseline or newer, X11 or Wayland desktop libraries. TUN mode uses a sudo worker unless the process already runs as root. | `netrust-<version>-desktop-linux-x86_64.AppImage` or `netrust-<version>-desktop-linux-x86_64.zip` from GitHub Releases. |
 | **Android** | Android 8.0+ (API 26), arm64-v8a, armeabi-v7a (32-bit ARM), or x86_64. Android 11+ for the Shizuku hotspot bridge. | `netrust-<version>-android-arm64.apk` or `netrust-<version>-android-armv7.apk` from GitHub Releases (both are the universal APK containing all three ABIs). |
 
-Current build version: **NetRust 0.45.0-nightly.6** (pre-release), Android `versionCode = 4505`, spec version **0.30**.
+Current build version: **NetRust 0.45.0-nightly.7** (pre-release), Android `versionCode = 4506`, spec version **0.30**.
 
 ## Installation and First Run
 
@@ -159,10 +159,10 @@ Alternatively, download `netrust-<version>-desktop-linux-x86_64.zip`. The archiv
 
 ### Updates
 
-- **Desktop:** open **Info** and choose **Check for Updates**. The app also checks after startup and every 12 hours.
-- **Android:** open **Settings** and choose **Check for Updates**.
-- A newer release shows its changelog first. The download is SHA-256 verified before installation; an interrupted or tampered download is rejected.
-- Desktop in-app updates continue to download the Linux and Windows ZIP archives. The Linux AppImage and Windows setup installer are available as direct downloads on the GitHub Release.
+- **Desktop:** open **Info → Check for updates**. Toggle **Experimental (Nightly) updates** in the same card; background checks run after startup and at most once every 6 hours.
+- **Android:** open **Logs (Info & Logs) → Info** and choose **Check for updates**; the same segmented page keeps the full **Logs** viewer with `Copy diag`.
+- A newer release shows its changelog first. **Skip this version** suppresses background prompts for that exact version while manual checks still report it. The download is streamed with progress and cancel support and SHA-256 verified before installation; an interrupted or tampered download is rejected and deleted.
+- Desktop installs via Inno Setup (`-setup.exe`), atomic AppImage replacement, or the portable ZIP (safe extraction). Android installs the verified APK through `FileProvider` after checking unknown-sources permission.
 
 ## Building from Source
 
@@ -210,7 +210,7 @@ New-Item -ItemType Directory -Force staging | Out-Null
 Copy-Item target\release\netrust.exe staging\
 Copy-Item SPEC.md staging\
 Copy-Item release_builds\wintun.dll staging\
-$version = "0.45.0-nightly.6"
+$version = "0.45.0-nightly.7"
 Compress-Archive -Path staging\* -DestinationPath "netrust-$version-desktop-windows-x86_64.zip" -Force
 powershell -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 `
   -Version $version `
@@ -218,7 +218,7 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 `
   -OutputDir (Get-Location).Path
 ```
 
-Building the installer requires Inno Setup 6 (`ISCC.exe` on `PATH`); `build_installer.ps1` also looks in the standard install directory and tries Chocolatey when it is absent. Pre-release versions such as `0.45.0-nightly.6` stay intact in the installer filename and display strings, while the helper passes only the numeric `0.45.0` core to Inno's fixed PE version fields. The release workflow builds with `RUSTFLAGS="-C target-cpu=x86-64"` so the binary runs on pre-AVX2 CPUs.
+Building the installer requires Inno Setup 6 (`ISCC.exe` on `PATH`); `build_installer.ps1` also looks in the standard install directory and tries Chocolatey when it is absent. Pre-release versions such as `0.45.0-nightly.7` stay intact in the installer filename and display strings, while the helper passes only the numeric `0.45.0` core to Inno's fixed PE version fields. The release workflow builds with `RUSTFLAGS="-C target-cpu=x86-64"` so the binary runs on pre-AVX2 CPUs.
 
 ### Linux
 
@@ -289,8 +289,8 @@ Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `AND
 
 | Component | Value |
 |---|---|
-| NetRust application and workspace | 0.45.0-nightly.6 |
-| Android `versionCode` / `versionName` | 4505 / `0.45.0-nightly.6` |
+| NetRust application and workspace | 0.45.0-nightly.7 |
+| Android `versionCode` / `versionName` | 4506 / `0.45.0-nightly.7` |
 | Spec version | 0.30 |
 | Rust edition / minimum toolchain | 2024 / 1.95 |
 | Android min / target SDK | 26 / 35 |

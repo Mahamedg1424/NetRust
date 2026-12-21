@@ -28,23 +28,24 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.Locale
 
-/** Modal APK update dialog with version, changelog, and progress. */
+/** Modal APK update dialog with version, changelog, progress, and cancel. */
 @Composable
 fun UpdateDialog() {
     val context = LocalContext.current
     val state by UpdateManager.state.collectAsState()
     val scope = rememberCoroutineScope()
-    if (!state.dialogVisible || !state.available) return
+    if (!state.dialogVisible || (!state.available && state.readyPath == null)) return
 
     AlertDialog(
         onDismissRequest = { UpdateManager.dismissDialog() },
         title = {
             Text(
-                if (state.latestVersion.isEmpty()) {
-                    "Update available"
-                } else {
-                    "Update " + state.latestVersion
+                when {
+                    state.latestVersion.isEmpty() -> "Update available"
+                    state.available -> "Update " + state.latestVersion
+                    else -> "Update ready"
                 },
                 fontSize = 20.sp,
             )
@@ -52,7 +53,8 @@ fun UpdateDialog() {
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    "Installed version " + com.netrust.app.BuildConfig.VERSION_NAME,
+                    "Installed version " + com.netrust.app.BuildConfig.VERSION_NAME +
+                        if (state.channel.isNotBlank()) "  ·  " + state.channel else "",
                     fontSize = 11.sp,
                     color = NetRustMuted,
                 )
@@ -60,13 +62,27 @@ fun UpdateDialog() {
                     Text(state.changelog, fontSize = 12.sp)
                 }
                 state.progress?.let { percent ->
-                    Text("Downloading update: $percent%", fontSize = 12.sp, color = NetRustBlue)
+                    val downloadedMb = state.downloadedBytes / 1_048_576.0
+                    val totalMb = state.totalBytes / 1_048_576.0
+                    val detail = if (state.totalBytes > 0L) {
+                        String.format(Locale.US, "%.1f / %.1f MB", downloadedMb, totalMb)
+                    } else {
+                        String.format(Locale.US, "%.1f MB", downloadedMb)
+                    }
+                    Text(
+                        "Downloading update: $percent%  ($detail)",
+                        fontSize = 12.sp,
+                        color = NetRustBlue,
+                    )
                     LinearProgressIndicator(
                         progress = { percent / 100f },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(6.dp),
                     )
+                }
+                state.statusMessage.takeIf { it.isNotBlank() && state.progress == null }?.let {
+                    Text(it, fontSize = 11.sp, color = NetRustMuted)
                 }
                 state.error?.let { message ->
                     Text(message, fontSize = 11.sp, color = NetRustOrange)
@@ -83,8 +99,8 @@ fun UpdateDialog() {
         confirmButton = {
             val ready = state.readyPath
             when {
-                ready != null -> Button(onClick = {
-                    UpdateManager.install(context, File(ready))
+                ready != null && state.progress == null -> Button(onClick = {
+                    UpdateManager.install(context, File(ready), state.sha256)
                 }) {
                     Text("Install")
                 }
@@ -99,16 +115,28 @@ fun UpdateDialog() {
             }
         },
         dismissButton = {
-            TextButton(
-                onClick = { UpdateManager.dismissDialog() },
-                enabled = !state.mandatory,
-            ) {
-                Text("Later")
+            if (state.progress != null) {
+                TextButton(onClick = { UpdateManager.cancelDownload() }) {
+                    Text("Cancel")
+                }
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (state.available && state.readyPath == null) {
+                        TextButton(onClick = { UpdateManager.skipVersion(context) }) {
+                            Text("Skip version", fontSize = 12.sp)
+                        }
+                    }
+                    TextButton(
+                        onClick = { UpdateManager.dismissDialog() },
+                        enabled = !state.mandatory,
+                    ) {
+                        Text("Later")
+                    }
+                }
             }
         },
     )
 }
-
 
 /** Material 3 top banner shown across every tab while an update is available. */
 @Composable
@@ -116,7 +144,7 @@ fun UpdateBanner() {
     val context = LocalContext.current
     val state by UpdateManager.state.collectAsState()
     val scope = rememberCoroutineScope()
-    if (!state.available || state.bannerDismissed) return
+    if (!state.available || state.bannerDismissed || state.downloading) return
 
     Surface(
         modifier = Modifier

@@ -199,6 +199,17 @@ pub struct ProfileFileImport {
     pub profiles_json: String,
 }
 
+/// One artifact advertised by the selected release manifest.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct UpdateAssetInfo {
+    /// Manifest key (`android`, `android_armv7`, `windows_setup`, ...).
+    pub kind: String,
+    /// HTTPS artifact location on a trusted GitHub host.
+    pub url: String,
+    /// Expected lowercase hex SHA-256.
+    pub sha256: String,
+}
+
 /// One available release reported to the Android host.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct UpdateCheck {
@@ -206,6 +217,8 @@ pub struct UpdateCheck {
     pub current_version: String,
     /// Newest published version.
     pub latest_version: String,
+    /// Monotonic Android version code of the selected release.
+    pub latest_version_code: u64,
     /// True only when the published version is strictly newer.
     pub update_available: bool,
     /// Whether the host should force the install.
@@ -216,6 +229,14 @@ pub struct UpdateCheck {
     pub download_url: String,
     /// Expected APK SHA-256; empty when the installed version is current.
     pub sha256: String,
+    /// Selected channel (`stable` or `nightly`).
+    pub channel: String,
+    /// Human-readable status line, including no-downgrade notices.
+    pub status_message: String,
+    /// GitHub release page for manual download/fallback.
+    pub release_url: String,
+    /// Every artifact in the selected manifest.
+    pub assets: Vec<UpdateAssetInfo>,
 }
 
 /// One free node returned to the Android directory.
@@ -306,11 +327,13 @@ pub struct FreeNodeCountryInfo {
     pub name: String,
 }
 
-/// Progress callback used by the Android APK download.
+/// Progress and cancellation callback used by the Android APK download.
 #[uniffi::export(callback_interface)]
 pub trait DownloadProgress: Send + Sync {
     /// Bytes written so far and the expected total, or zero when unknown.
     fn on_progress(&self, downloaded: u64, total: u64);
+    /// Polled between chunks; returning true aborts and deletes temp files.
+    fn is_cancelled(&self) -> bool;
 }
 
 /// Export normalized profile JSON records as a versioned `.nr` archive.
@@ -440,6 +463,71 @@ pub fn telegram_channel_url() -> String {
     String::from(netrust_core::updater::TELEGRAM_CHANNEL_URL)
 }
 
+/// Public GitHub repository linked from the Info tab.
+#[uniffi::export]
+pub fn github_repo_url() -> String {
+    String::from(netrust_core::updater::GITHUB_REPO_URL)
+}
+
+/// GitHub Releases page used for manual update downloads.
+#[uniffi::export]
+pub fn github_releases_url() -> String {
+    String::from(netrust_core::updater::GITHUB_RELEASES_URL)
+}
+
+fn update_check_record(check: netrust_core::updater::UpdateCheck) -> UpdateCheck {
+    UpdateCheck {
+        current_version: check.current_version,
+        latest_version: check.latest_version,
+        latest_version_code: check.latest_version_code,
+        update_available: check.update_available,
+        mandatory: check.mandatory,
+        changelog: check.changelog,
+        download_url: check.download_url,
+        sha256: check.sha256,
+        channel: check.channel,
+        status_message: check.status_message,
+        release_url: check.release_url,
+        assets: check
+            .assets
+            .into_iter()
+            .map(|asset| UpdateAssetInfo {
+                kind: asset.kind,
+                url: asset.url,
+                sha256: asset.sha256,
+            })
+            .collect(),
+    }
+}
+
+/// Fetch the selected channel(s) with ETag caching and compare SemVer 2.0.0.
+///
+/// `target` is `android-arm64`, `android-armv7`, or `android-x86_64`; missing
+/// ABI-split assets fall back to the sibling universal APK.
+#[uniffi::export]
+pub fn check_for_update_channel(
+    current_version: String,
+    current_version_code: Option<u64>,
+    receive_nightly: bool,
+    target: String,
+) -> Result<UpdateCheck, FfiError> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<netrust_core::updater::UpdateCache>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    netrust_core::updater::check_for_update_with_cache(
+        &current_version,
+        current_version_code,
+        receive_nightly,
+        Some(&target),
+        &mut cache,
+    )
+    .map(update_check_record)
+    .map_err(|message| FfiError::Update { message })
+}
+
 /// Live V2Nodes countries plus countries with cached nodes; hosts add `All`.
 #[uniffi::export]
 pub fn free_node_countries() -> Vec<FreeNodeCountryInfo> {
@@ -455,29 +543,13 @@ pub fn free_node_countries() -> Vec<FreeNodeCountryInfo> {
 /// Fetch the release manifest and compare it with the installed version.
 #[uniffi::export]
 pub fn check_for_update_silent(current_version: String) -> Option<UpdateCheck> {
-    netrust_core::updater::check_for_update_silent(&current_version).map(|check| UpdateCheck {
-        current_version: check.current_version,
-        latest_version: check.latest_version,
-        update_available: check.update_available,
-        mandatory: check.mandatory,
-        changelog: check.changelog,
-        download_url: check.download_url,
-        sha256: check.sha256,
-    })
+    netrust_core::updater::check_for_update_silent(&current_version).map(update_check_record)
 }
 
 #[uniffi::export]
 pub fn check_for_update(current_version: String) -> Result<UpdateCheck, FfiError> {
     netrust_core::updater::check_for_update(&current_version)
-        .map(|check| UpdateCheck {
-            current_version: check.current_version,
-            latest_version: check.latest_version,
-            update_available: check.update_available,
-            mandatory: check.mandatory,
-            changelog: check.changelog,
-            download_url: check.download_url,
-            sha256: check.sha256,
-        })
+        .map(update_check_record)
         .map_err(|message| FfiError::Update { message })
 }
 
@@ -505,11 +577,12 @@ pub fn download_verified_update_with_progress(
     dest_path: String,
     progress: Box<dyn DownloadProgress>,
 ) -> Result<(), FfiError> {
-    netrust_core::updater::download_verified_update_with_progress(
+    netrust_core::updater::download_verified_update_cancellable(
         &url,
         &expected_sha256,
         std::path::Path::new(&dest_path),
         |downloaded, total| progress.on_progress(downloaded, total.unwrap_or(0)),
+        || progress.is_cancelled(),
     )
     .map(|_| ())
     .map_err(|message| FfiError::Update { message })

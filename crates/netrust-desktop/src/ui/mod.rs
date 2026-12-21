@@ -150,6 +150,8 @@ pub struct NetrustApp {
     log_view: logs::LogViewCache,
     /// Background update check, download progress, and verified installer.
     update: crate::updater::UpdateUi,
+    /// Active segment on the Info page.
+    info_tab: info::InfoTab,
     /// Verified executable waiting for the VPN/system proxy to stop.
     pending_install: Option<PathBuf>,
     /// 15-second liveness supervision for multi-hour sessions.
@@ -321,6 +323,7 @@ impl NetrustApp {
             },
             log_view: logs::LogViewCache::default(),
             update: crate::updater::UpdateUi::default(),
+            info_tab: info::InfoTab::default(),
             pending_install: None,
             watchdog: watchdog::SessionWatchdog::new(),
             lifecycle_diag: crate::lifecycle_diag::LifecycleDiag::new(),
@@ -1141,7 +1144,18 @@ impl eframe::App for NetrustApp {
                                 logs::show(ui, &mut self.state, &mut self.log_view, &diag)
                             }
                             Page::Settings => settings::show(ui, &mut self.state, &mut self.update),
-                            Page::Info => info::show(ui, &mut self.update),
+                            Page::Info => {
+                                let diag =
+                                    self.lifecycle_diag.copy_summary(&self.state, &self.engine);
+                                info::show(
+                                    ui,
+                                    &mut self.state,
+                                    &mut self.update,
+                                    &mut self.info_tab,
+                                    &mut self.log_view,
+                                    &diag,
+                                )
+                            }
                         }
                     });
             });

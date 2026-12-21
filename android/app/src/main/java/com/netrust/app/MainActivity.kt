@@ -20,6 +20,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.netrust.app.ui.NetRustApp
 import com.netrust.app.ui.NetRustState
+import com.netrust.app.ui.UpdateManager
 import com.netrust.app.ui.NetRustTheme
 import com.netrust.app.ui.ProfileStore
 import com.netrust.app.ui.SettingsStore
@@ -114,6 +115,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         NetRustState.setUiForeground(true)
         refreshEngineSnapshot()
+        UpdateManager.resumePendingInstall(this)
     }
 
     override fun onStop() {

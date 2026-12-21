@@ -289,6 +289,16 @@ pub struct AppSettings {
     /// Executables launched through the secondary listener, in add order.
     #[serde(default)]
     pub secondary_apps: Vec<SecondaryAppEntry>,
+    /// Explicit opt-in/opt-out for nightly updates. `None` means never set by
+    /// the user, so the build's smart default applies (`true` on nightlies).
+    #[serde(default)]
+    pub receive_nightly: Option<bool>,
+    /// Version the user chose to skip; manual checks still report it.
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
+    /// Unix epoch seconds of the last completed background update check.
+    #[serde(default)]
+    pub last_update_check_epoch_secs: u64,
 }
 
 impl Default for AppSettings {
@@ -318,6 +328,9 @@ impl Default for AppSettings {
             secondary_profile_id: None,
             secondary_proxy_port: DEFAULT_SECONDARY_PROXY_PORT,
             secondary_apps: Vec::new(),
+            receive_nightly: None,
+            skipped_update_version: None,
+            last_update_check_epoch_secs: 0,
         }
     }
 }
@@ -342,6 +355,11 @@ impl AppSettings {
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
         self.normalize_secondary_apps();
+        self.skipped_update_version = self
+            .skipped_update_version
+            .take()
+            .map(|value| value.trim().trim_start_matches('v').to_owned())
+            .filter(|value| !value.is_empty());
         self.lan_username = self
             .lan_username
             .take()

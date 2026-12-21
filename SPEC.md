@@ -4,7 +4,7 @@
 |---|---|
 | Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that merges the built-in V2Nodes source with 563 curated subscription feeds and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, a two-phase steady-state RTT test for Profiles/Bulk, and a 2.5-second fail-fast Free Nodes Alive Check; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.40.2 release adds a lock-free native tunnel stop that signals the engine/TUN/event pump before any join, a 1.5-second Android JNI bound with a 2.5-second repository Disconnecting watchdog, and unconditional duplicate-stop state reset; the 0.41.0 release strips regional-indicator flags, pictographs, and broken leading bracket artifacts from node/profile display names, maps Cloudflare HTTP 520-526 origin failures to named diagnostics that fail free-node pings, persists a list of secondary-proxy launch apps in settings schema 8 (migrating the single `secondary_app_path`), and closes the remaining Android stop paths that could still block on a lock or join; the 0.41.1 release fixes right-edge horizontal clipping on Home and Free Nodes by bounding every selector and toolbar row to the available column width; the 0.41.2 release hard-clamps the Home dashboard to one shared page-width budget with explicit 31/26/43 column allocations and fixed-width ellipsized profile selectors; the 0.41.3 release aligns the Home control strip and LIVE TRAFFIC card to the exact same outer width with columns summing flush to the inner budget, fills the ENDPOINT column with a compact endpoint/gateway info block, and vertically centers the SESSION orb block; the 0.41.4 release removes a ~32 px right-edge overhang on the Home control strip caused by egui item spacing stacking on explicit column gaps; the 0.42.0 release adds bounded TCP keep-alive, a stale-while-revalidate DNS cache with a 25 ms primary/secondary resolver race, a 1380-byte TUN MTU with an MSS clamp, optional 256 KiB download sampling in Free Nodes and the Bulk Tester, and automatic loopback listener port fallback for WinNAT/address-in-use failures; the 0.43.6 release cuts Free Nodes memory with a process-wide interned source table and compact `u16` source ids, 48-way/192 KiB/120-node streaming inside the same 9.5-second network and 10-second Refresh cap, a top-2,500 score-and-country retention cap, a single UI node list, lazy tab unload, and immediate working-set trims; the 0.44.0 release removes fixed 200 ms TUN/hotspot startup sleeps in favor of a first-device-poll readiness signal, runs independent route, interface-index, and DNS commands concurrently with a 1.5-second disconnect cleanup bound, tags every TUN session with a monotonic epoch so a late stop cannot clear its replacement, serializes route-table install/teardown through a lifecycle gate so a timed-out cleanup cannot race a fast restart, and caps the per-country Free Nodes source cache at 8,000 retained nodes with shrink-on-clear; the 0.44.1 release adds a Host/SNI absence filter (All Host / SNI, No Host, No SNI, No Host & No SNI), restores V2Nodes in the desktop Refresh catalog and source picker, and resets every toolbar filter with Clear Filters; the 0.44.2 release gives V2Nodes a Wave-1 4.5-second browser-UA fetch with HTML inline-URI scraping and 300 guaranteed retention slots (plus 300 for custom feeds), logs empty V2Nodes fetches to Logs, and splits the Free Nodes protocol pills onto their own wrapped toolbar row at 1000x700; the 0.44.3 release scales V2Nodes from one 25-row subscription page to 12 concurrent server-list pages plus concurrent detail-page extraction (up to 300 nodes) inside the same Refresh budget; the 0.43.4 release adds exact technical-config deduplication that ignores only the display name, a 9.5-second network/10-second total refresh pipeline over one 128-way HTTP/2 pooled client with 1.2/2.2-second timeouts, 384 KiB bodies, 200 nodes per source, priority custom/verified/REALITY ordering, ETag conditional reuse, and a live elapsed timer with Stop; the 0.43.3 release ships 563 curated HTTPS URI feeds with canonical-URL deduplication, multi-source attribution that keeps every contributing feed id so per-source counts no longer show zero, and a searchable virtualized source picker with counts and greyed zero rows; the 0.43.2 release adds a 2.5-second two-stage fail-fast Alive Check with 48 concurrent streaming/cancellable probes, Recommended heuristic liveness ranking with Hide Dead and automatic top-48 probing, and availability-aware country pickers with disabled zero-count entries and automatic empty-country fallback; the 0.43.1 release adds an instant disk snapshot for Free Nodes, bounds catalog fetches to 10 concurrent 5-second requests with 1.5 MiB bodies and 350 nodes per source, memoizes filtered/sorted rows behind a filter fingerprint, and refetches only selected sources; the 0.43.0 release replaces the desktop source list with 25 curated GitHub URI feeds, adds a multi-select source filter with quick actions and per-source counts, and adds a separate Reality-only selector plus compound Reality/TLS transport filters with a distinct REALITY badge; the 0.40.1 release added a full task/socket and memory lifecycle audit, Android session uptime on Home and Server Details, and a notification speed/teardown path that shares the service StateFlow; the 0.40.0-era Secondary Proxy Outbound work adds the bounded V2Nodes source cache, and the independent Secondary Proxy Outbound listener with a parallel-exit TUN bypass and app launcher; the 0.39.0 release adds Free Nodes source badges and toggles on both hosts and accepts non-standard VLESS ids; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers; the 0.44.6 release adds a persistent sanitized `crash.log` panic hook, a 15-second session watchdog with a monotonic epoch and 2/5/15-second bounded recovery, Windows execution-state and Android wake/Wi-Fi locks, 45/30-second TCP keepalive, and automatic Android default-network session rebuilds; the 0.44.6 release stops the DNS cache from degrading a stored answer on a stale hit and releases an abandoned refresh slot so a name can be revalidated again, keeps a feed's cached Free Nodes rows when a `200 OK` arrives with an unparseable or empty body, decodes named and numeric HTML character references in feed payloads in one non-recursive left-to-right pass, and caches the wrapped log rows plus borrows the memoized Free Nodes view instead of re-wrapping or copying them on every repaint; the 0.44.7 release moves Android resume, status, stats, and log reads off the main thread onto bounded background coroutines, serves UI status from lock-free Rust atomics and watch snapshots with log tails capped at 100 lines, bounds the Rust and Android log rings, runs 60-second TUN/DNS maintenance with a 1,024-entry DNS cache cap and reusable TUN packet buffers, and restores fallback Android release signing with arm64/armv7 APK aliases; the 0.44.8 release builds Linux inside Ubuntu 22.04 with a verified GLIBC 2.35 ceiling and AppImage packaging, and adds a Windows Inno Setup installer with optional desktop shortcut and per-user scheduled-task autostart while preserving the existing ZIP updater targets. |
 | Spec version | 0.30 |
-| Application version | 0.45.0-nightly.6 |
+| Application version | 0.45.0-nightly.7 |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -732,14 +732,18 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   by level and can copy or clear them. Settings persists the primary/secondary DNS pair,
   MTU (1280–1500), per-app bypass, log level, auto-reconnect, LAN sharing
   (`allowLan`, `lanPort` clamped to `1024..=65535`, `lanUsername`, `lanPassword`), and
-  the Shizuku hotspot switch, plus an About & Updates card showing `NetRust`,
-  `v` + `BuildConfig.VERSION_NAME`, the `@net_rust` Telegram link (opened through
-  an `ACTION_VIEW` intent), and the APK actions. Directly below **Check for Updates**, a
-  successful check paints a green banner (`#163828` background, `#4ADE80` border/text)
-  reading `You are on the latest version (v0.45.0-nightly.6)`, or an amber banner (`#3A2E12`,
-  `#FACC15`) reading `Update available: v<new_version> — Please update to the latest
-  release` with the changelog and **Update Now**; a failed check paints a red/amber error card
-  with the reason. The card never renders a repository URL. Every LAN control writes `SettingsStore` immediately on change
+  the Shizuku hotspot switch, plus the existing About card. The **Logs** tab is titled
+  **Info & Logs** and opens with an **Info | Logs** segmented switcher. **Info** shows an App
+  Identity card (`NetRust`, `v` + `BuildConfig.VERSION_NAME`, a `NIGHTLY`/`STABLE` badge, session
+  status/uptime, Android version, ABIs, version code, and `diag: files/lifecycle_diag.log`), an
+  Updates card (**Experimental (Nightly) updates** toggle labelled
+  `تفعيل تحديثات النسخ التجريبية (Nightly)`, status text, release notes, progress, **Check for
+  updates**, **Download & Install** / **Install**, **Cancel**, **Skip version**, and a **Releases**
+  fallback on error), a Links card (**GitHub Repository**, **Telegram Channel** only when the
+  shared constant is non-empty, **Releases**), and Shortcuts (**View Logs**, **Copy diag**). The
+  **Logs** segment preserves the full severity filters, `Copy all`, `Copy diag`, `Clear`, session
+  info, and bounded lazy log list. External links are validated as `https://` before `ACTION_VIEW`.
+  Every LAN control writes `SettingsStore` immediately on change
   (not only through Save), so leaving Settings and returning rehydrates the persisted switch
   instead of the default OFF. While a tunnel is live, changes are debounced and sent as
   `ACTION_SYNC_LAN`, which rebuilds the session so the listener moves between
@@ -815,74 +819,77 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.45.0-nightly.6` (Android `versionCode = 4505`,
-`versionName = "0.45.0-nightly.6"`, with `buildConfig = true`) and expose only the project name
-`NetRust`, that version, and the official Telegram channel
-`https://t.me/net_rust`. No repository URL is rendered in the desktop or
-Android UI, update dialog, error text, or user-visible log. The channel
-constant lives in `netrust-core::updater` and is exposed to Android as
-`telegram_channel_url()`.
+Both applications report version `0.45.0-nightly.7` (Android `versionCode = 4506`,
+`versionName = "0.45.0-nightly.7"`, with `buildConfig = true`). The Info screen
+shows the project name `NetRust`, that version, a `NIGHTLY`/`STABLE` badge, the
+GitHub repository `https://github.com/Mahamedg1424/NetRust`, the Releases page
+`https://github.com/Mahamedg1424/NetRust/releases`, and the official Telegram
+channel `https://t.me/net_rust`. The channel constant lives in
+`netrust-core::updater` and is exposed to Android as `telegram_channel_url()`,
+`github_repo_url()`, and `github_releases_url()`.
 
-`netrust-core/src/updater.rs` is the shared update implementation:
+`netrust-core/src/updater.rs` is the shared dual-channel update implementation:
 
-- `LATEST_MANIFEST_URL` is the `latest.json` asset on the latest GitHub
-  release. It is a network endpoint only and is never shown to the user.
-- `parse_manifest` accepts the documented schema:
-  `version`, `android_version_code`, `mandatory`, `changelog`,
-  `linux { url, sha256 }`, `windows { url, sha256 }`, and
-  `android { url, sha256 }`, plus the optional `android_armv7 { url, sha256 }`
-  release alias. The release manifest also carries optional
-  `linux_appimage { url, sha256 }` and `windows_setup { url, sha256 }`
-  download entries. Unknown fields are ignored, and the desktop updater
-  continues to select the existing ZIP `linux` and `windows` entries. Artifact
-  URLs must use HTTPS and each digest must be 64 hex characters.
-- `parse_version`/`is_newer_version` compare strictly numeric
-  `major.minor.patch` values (one leading `v` is stripped). Equal or older
-  versions report up to date; malformed or four-component versions fail closed.
-- `check_for_update` selects the Linux archive on Linux desktop, the Windows
-  archive on Windows desktop, and the APK on Android, returning empty artifact
-  fields when no update is available.
-- `download_verified_update_with_progress` streams with a
-  `callback(downloaded, total)`, writes a sibling `.part` file, enforces the
-  size cap, verifies SHA-256, and only then renames the accepted file into
-  place. Interrupted or mismatched downloads are deleted.
-- The blocking Rustls client reuses the engine's ring provider and native plus
-  Mozilla root stores. It follows HTTPS redirects and never logs signed query
-  strings or tokens.
+- **Stable channel** reads `https://github.com/Mahamedg1424/NetRust/releases/latest/download/latest.json`.
+- **Nightly channel** queries `https://api.github.com/repos/Mahamedg1424/NetRust/releases?per_page=20`
+  (`Accept: application/vnd.github+json`, `User-Agent: NetRust/<version>`), selects the newest
+  non-draft `prerelease: true` release carrying `nightly.json`, reads that manifest, and also reads
+  `latest.json`. The higher SemVer 2.0.0 release wins, so a final stable release upgrades a nightly
+  seamlessly while a nightly never downgrades when the user switches back to Stable.
+- ETags are cached per process for `latest.json`, the Releases API list, and `nightly.json`
+  (`If-None-Match`). HTTP 403/429 returns a clear rate-limit message plus the Releases page URL.
+- `parse_manifest` accepts `version`, `android_version_code`, `mandatory`, `changelog`, optional
+  `channel`/`prerelease`/`tag`, and optional `linux`, `linux_appimage`, `windows`, `windows_setup`,
+  `android`, and `android_armv7` `{ url, sha256 }` entries. URLs must be HTTPS on `github.com`,
+  `api.github.com`, `objects.githubusercontent.com`, or `release-assets.githubusercontent.com`
+  with no credentials and no non-443 port; digests must be 64 hex characters. Manifests are capped
+  at 256 KiB and artifacts at 200 MiB.
+- `parse_version`/`is_newer_version` implement strict SemVer 2.0.0 ordering, including numeric
+  pre-release identifiers (`nightly.10 > nightly.9`), stable over same-core pre-release, and
+  higher-core nightly over older stable. Equal versions on Android fall back to
+  `android_version_code` as a tie-breaker.
+- The receive-nightly preference is `Option<bool>` in persisted settings (`receive_nightly`):
+  `None` defaults to `true` on `-nightly` builds and `false` on stable builds; every explicit
+  toggle is persisted. `skipped_update_version` suppresses background prompts for that exact
+  version while manual checks still report it. `last_update_check_epoch_secs` throttles background
+  checks to once per six hours; manual checks always bypass the throttle.
+- `download_verified_update_cancellable` streams with `callback(downloaded, total)`, writes a
+  sibling `.part` file, enforces the 200 MiB cap, verifies SHA-256, and only then renames the
+  accepted file into place. Cancelled, interrupted, or mismatched downloads delete both the part
+  and destination files.
+- The blocking Rustls client reuses the engine's ring provider and native plus Mozilla root stores.
+  Redirects are restricted to the same trusted-host allow-list and never log signed query strings.
 
-Desktop checks the manifest in a named worker thread one second after startup
-and every 12 hours, and offers a manual `Check for Updates` action. An available
-release paints a global top banner reading `New update available: NetRust v<version>`
-with **Update Now** and **×** dismiss buttons across every page, and an amber
-dot beside Info in the sidebar. Automatic failures are suppressed from the UI and
-logged at debug level; manual checks still report the reason.
-`Update Now` downloads the versioned archive named by `latest.json` under
-`%TEMP%\netrust_update`, verifies it, and extracts the platform executable.
-Windows uses `netrust-<version>-desktop-windows-x86_64.zip` and
-`Expand-Archive` for `netrust.exe`; Linux uses
-`netrust-<version>-desktop-linux-x86_64.zip` and `unzip` for `netrust`.
-Installation first stops the active tunnel and restores the system proxy, then
-copies the new image to `netrust.new`/`netrust.exe.new`, renames the running
-image to `netrust.old`/`netrust.exe.old`, moves the new image into place,
-spawns it, and closes the old process. Linux marks the new image `0755` before
-the rename. The next startup deletes any leftover old/new image.
-The Linux AppImage and Windows setup installer published beside the archives
-are direct-download packages for new installations; the verified in-app updater
-intentionally continues to use the ZIP archives so its replacement path remains
-unchanged.
+Desktop uses a named `netrust-updater` worker thread with bounded channel events and a shared cancel
+flag; an active tunnel is never touched during checks or downloads. The Info page is an
+**Info | Logs** segmented surface: Info carries App Identity, an Updates card (Experimental (Nightly)
+updates toggle, status, Check for updates, Download & Install with progress, Cancel, release notes,
+Skip this version, and Open Releases fallback), Links, and View Logs / Copy diag shortcuts; Logs
+retains the complete filterable viewer with Copy Visible, Copy diag, Clear, and session info. An
+available release paints a global banner and an amber dot on Info. Installation first stops any
+active tunnel and restores the system proxy. Windows detects `unins000.exe` beside the executable
+for the Inno Setup (`windows_setup`) flow with `/SILENT /CLOSEAPPLICATIONS /NORESTART` and a double
+confirmation/restart dialog; portable Windows and Linux use the `.zip` artifacts after validating
+zip central-directory names against zip-slip, absolute paths, drive prefixes, and symlinks. Linux
+detects `APPIMAGE` and, when its directory is writable, downloads into that directory, marks the
+file `0755`, and atomically renames it over the AppImage; a read-only folder falls back to a
+verified temp file with an Open folder action. Portable replacement stages `*.new`, moves the old
+image aside to `*.old`, spawns the new build, and cleans leftovers at next startup.
 
 Android declares `REQUEST_INSTALL_PACKAGES` and registers
-`androidx.core.content.FileProvider` under
-`${applicationId}.fileprovider`, exposing `cache/updates/`. A silent launch
-check paints a Material 3 top banner above every tab with
-`New Update Available: v<version>`, **Update Now**, and **Later**; manual
-checks open the detailed dialog instead, and the Settings About card keeps the
-status. **Update Now** downloads `Update Now` downloads
-`netrust-update.apk`, reports 0-100% from the UniFFI callback, verifies the
-SHA-256 in Rust, checks `canRequestPackageInstalls()`, and opens
-`Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES` when the source is not allowed.
-The verified APK is installed from `FileProvider.getUriForFile(...)` with
-`FLAG_GRANT_READ_URI_PERMISSION`.
+`androidx.core.content.FileProvider` under `${applicationId}.fileprovider`, exposing
+`cache/updates/`. `UpdateManager` persists the explicit nightly toggle, skipped version, and
+6-hour throttle timestamp in `netrust_update_prefs`; `UpdatePolicy` owns smart defaults, throttle,
+skip suppression, ABI asset target selection, SHA-256 matching, and the install-gate state machine
+(`MISSING_APK`, `NEEDS_PERMISSION`, `NOT_VERIFIED`, `READY`). A silent launch check paints a
+Material 3 top banner with **Update Now** / **Later**; manual checks and channel toggles bypass
+the throttle and open the Info Updates card status. Downloads stream to
+`cache/updates/netrust-<version>.apk` after deleting stale APKs, report progress via the UniFFI
+callback, support cancellation, verify SHA-256 in Rust and again against the file digest, and
+require `canRequestPackageInstalls()` on API 26+. Missing permission opens
+`Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES` and `MainActivity.onResume` retries once granted.
+The verified APK is installed via `FileProvider.getUriForFile(...)` with
+`FLAG_GRANT_READ_URI_PERMISSION | FLAG_ACTIVITY_NEW_TASK`.
 
 ## 4. Shared Data Model
 
@@ -1442,20 +1449,22 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
-  7. **About & Updates:** the project name `NetRust`, `Version v0.45.0-nightly.6` from
-     `env!("CARGO_PKG_VERSION")`, the Telegram link `https://t.me/net_rust`, update status, release
-     notes, download progress, and `Check for Updates` / `Update Now` /
-     `Restart & Install` actions. A successful check paints a green
-      `You are on the latest version (v0.45.0-nightly.6)` banner; a newer release paints an amber
-     `Update available: v<version> — Please update to the latest release` banner with the
-     changelog and `Update Now`; a failed check paints a red error card with the reason.
-     No GitHub or repository URL is rendered anywhere in this card.
+  7. **About card (Settings):** the project name `NetRust`, `v0.45.0-nightly.7` from
+     `env!("CARGO_PKG_VERSION")`, a `NIGHTLY`/`STABLE` badge, and the shared update status card
+     (`Check for updates` / `Download & Install` / `Cancel` / `Skip this version` /
+     `Restart & Install`, progress, release notes, and red error card with the reason).
 - The sidebar lists eight pages in this order: Home, Profiles, Free Nodes, Routing, Tools, Logs, Settings,
-  Info. **Info** sits directly below Settings with the info glyph and renders the project name
-     `NetRust`, `v0.45.0-nightly.6` from `env!("CARGO_PKG_VERSION")`, the
-  `https://t.me/net_rust` Telegram link, and the same green/yellow/red update banners and
-  `Check for Updates` / `Update Now` / `Restart & Install` controls as the Settings card.
-  No GitHub or repository URL appears on this page or anywhere in the UI.
+  Info. **Info** sits directly below Settings with the info glyph and opens with an **Info | Logs**
+  segmented switcher. **Info** contains an App Identity card (`NetRust`, `v0.45.0-nightly.7`,
+  `NIGHTLY`/`STABLE` badge, session status/uptime, platform/architecture), an Updates card
+  (**Experimental (Nightly) updates** toggle, status, Check for updates, Download & Install with
+  progress, Cancel, release notes preview, Skip this version, Open Releases fallback), a Links card
+  (**GitHub Repository** `https://github.com/Mahamedg1424/NetRust`, **Telegram Channel**
+  `https://t.me/net_rust` when non-empty, **Releases**
+  `https://github.com/Mahamedg1424/NetRust/releases` — all opened only after HTTPS validation), and
+  a Shortcuts card (**View Logs**, **Copy diag**). The **Logs** segment reuses the complete Logs
+  surface: level filters, search, Copy Visible, Copy diag, Clear, session info, and virtualized rows.
+  Hidden segments and minimized windows schedule no idle repaint timers.
 - The sudo password is persisted only in `settings.json` and never logged. It is a Linux-only
   secret: the Windows build never writes one, and its startup log never mentions sudo.
 - Turning the toggle off or clearing the saved password removes the secret from memory and disk.
@@ -2328,14 +2337,17 @@ header and body limits, and handles both `Content-Length` and chunked
 responses. It never adds a proxy, cookie, profile credential, or token to the
 request.
 
-The release manifest URL is the only repository URL in the product. It is
-used by network code and is not rendered. `latest.json` is the only accepted
-source of artifact URLs and hashes; a caller cannot substitute a URL from the
-UI. SHA-256 comparison happens only after the full stream has been written to
-a sibling `.part` file, and the final path is created only on success. The
-Windows and Linux extractors reject archives without `netrust.exe` or
-`netrust`; Android never extracts the APK, it hands the verified file to the
-package installer.
+`latest.json` (stable) and the newest non-draft pre-release `nightly.json`
+(nightly, plus `latest.json` for stable-upgrade arbitration) are the only
+accepted sources of artifact URLs and hashes; a caller cannot substitute a URL
+from the UI. Every URL must be HTTPS on the trusted GitHub host allow-list.
+SHA-256 comparison happens only after the full stream has been written to a
+sibling `.part` file, and the final path is created only on success; failures
+delete temporary files. The Windows and Linux ZIP extractors validate central
+directory entry names (rejecting zip-slip, absolute paths, drive prefixes, and
+symlinks) and reject archives without `netrust.exe` or `netrust`; Android never
+extracts the APK, it re-checks the file SHA-256 and hands the verified file to
+the package installer.
 
 ### 7.11 `free_nodes.rs` - multi-country directory and local benchmark
 
@@ -2668,14 +2680,21 @@ netrust handles credentials and listens on the user's machine. Safe defaults are
   changes its own effective user. Run as root (or with `CAP_NET_ADMIN`) it uses the in-process
   bridge. Windows TUN requires an Administrator launch, enforced by the embedded
   `requireAdministrator` manifest on `netrust.exe`.
-- **Updates:** `latest.json` and the artifact URLs it names must use HTTPS; artifact
-  digests are validated as 64 hex characters before use. A downloaded file is written to
-  `.part`, hashed while streaming, and renamed only after SHA-256 matches. The manifest
-  request and explicit update checks are the only remote update traffic; automatic failure
-  is silent, and no repository URL is displayed. Windows extraction runs
-  `powershell.exe Expand-Archive` and Linux extraction runs `unzip`, both with fixed local
-  paths, and both reject archives without their platform executable; Android passes only a
-  verified `cache/updates` file to the package installer through the non-exported FileProvider.
+- **Updates:** `latest.json`, the Releases API list, `nightly.json`, redirects, and every
+  artifact URL must use HTTPS on the trusted GitHub host allow-list; manifests are bounded at
+  256 KiB, artifacts at 200 MiB, and digests are validated as 64 hex characters before use.
+  A downloaded file is written to `.part`, hashed while streaming, and renamed only after
+  SHA-256 matches; failures and cancellations delete temporary files. Background checks are
+  throttled to once per 6 hours and stay silent on failure; manual checks and explicit channel
+  toggles bypass the throttle and surface errors, and HTTP 403/429 explains the GitHub rate limit
+  with a Releases page link. Outbound update requests carry no profile credential. Windows
+  extraction runs `powershell.exe Expand-Archive` and Linux extraction runs `unzip` only after
+  central-directory validation rejects zip-slip, absolute/drive paths, and symlinks; both reject
+  archives without their platform executable. Inno Setup installers run with
+  `/SILENT /CLOSEAPPLICATIONS /NORESTART` after confirmation, and writable AppImages are replaced
+  atomically in place with mode `0755`. Android re-checks the file SHA-256, deletes stale APKs,
+  routes missing unknown-sources permission through settings, and passes only a verified
+  `cache/updates` file to the package installer through the non-exported FileProvider.
 - **Privacy:** no telemetry, analytics, or remote logging. The app contacts only the configured
   endpoint, its own loopback listener, the update manifest/artifact while checking or
   installing an explicit update, and, when the user opens or refreshes Free Nodes,
@@ -2833,7 +2852,7 @@ reusable build/publish pipeline:
 - Direct pushes of `v*` tags run stable releases; `v*-nightly*` is excluded and
   routed through `nightly.yml`.
 - Direct `workflow_dispatch` accepts optional `version` (default
-   `0.45.0-nightly.6`) and `ref` (branch, tag, or commit SHA) inputs.
+   `0.45.0-nightly.7`) and `ref` (branch, tag, or commit SHA) inputs.
 - `workflow_call` accepts optional `version` and `ref` inputs, a boolean
   `nightly` gate (default `false`), and optional Android signing secrets;
   `nightly.yml` calls it with `nightly: true` and `secrets: inherit`.
@@ -2887,7 +2906,7 @@ including any pre-release suffix:
 Pre-release version handling:
 
 - Gradle uses the full pre-release `versionName` (currently
-   `0.45.0-nightly.6`) while `versionCode` stays numeric (`4505`; core formula
+   `0.45.0-nightly.7`) while `versionCode` stays numeric (`4506`; core formula
   `major*10000 + minor*100 + patch`). The publish job reads the actual
   `versionCode` from `android/app/build.gradle.kts` for `nightly.json` and
   `latest.json`, so pre-release APKs and manifests never disagree.

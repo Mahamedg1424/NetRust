@@ -1,152 +1,321 @@
-//! Desktop update checks, verified downloads, and self-replacement.
+//! Desktop update checks, verified downloads, and platform installers.
 //!
-//! Network work runs on a dedicated worker so an update check can never block
-//! the egui frame. The UI only drains bounded events; the only blocking step
-//! on the UI thread is the final executable rename after the tunnel and system
-//! proxy have already stopped.
+//! Network work runs on a dedicated worker so an update check or streamed
+//! download can never block the egui frame. The UI drains bounded events and
+//! cancellation is a shared atomic polled between download chunks. An active
+//! tunnel is never touched until the user confirms installation.
 
 use std::path::{Path, PathBuf};
-#[cfg(any(windows, target_os = "linux"))]
 use std::process::Command as ProcessCommand;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Ui,
+    self, Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea,
+    Stroke, Ui,
 };
 
 use crate::models::{AppState, LogLevel, ToastKind};
 use crate::ui::{
-    ACCENT_BRIGHT, AMBER, BORDER, CARD, CARD_PADDING, CARD_RADIUS, GLOBE, MUTED, TEXT, chip,
-    field_label, primary_button, secondary_button,
+    ACCENT_BRIGHT, AMBER, BORDER, CARD, CARD_PADDING, CARD_RADIUS, COPY, GLOBE, GREEN, MUTED, TEXT,
+    chip, field_label, icon_text, primary_button, secondary_button,
 };
 use netrust_core::updater::{self, UpdateCheck};
 
-/// Automatic check once the first frame has settled.
-const FIRST_CHECK_DELAY: Duration = Duration::from_secs(1);
-/// Periodic re-check while the app stays open.
-const CHECK_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
-/// Folder under the user temp directory that holds a downloaded archive.
-const UPDATE_FOLDER: &str = "netrust_update";
+/// Background checks run at most once per six hours.
+const CHECK_INTERVAL: Duration = Duration::from_secs(updater::UPDATE_CHECK_INTERVAL_SECS);
+/// Folder under the user's temp directory for verified downloads.
+const UPDATE_FOLDER: &str = "netrust-updates";
 
-enum Command {
-    Check,
-    Download { url: String, sha256: String },
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallKind {
+    WindowsSetup,
+    WindowsPortable,
+    LinuxAppImage,
+    LinuxPortable,
 }
 
-enum Event {
-    Checking,
-    Checked(Result<UpdateCheck, String>),
-    Progress(u64, Option<u64>),
-    Ready(PathBuf),
-    Failed(String),
-}
-
-/// UI-visible update state and the worker channel behind it.
-pub struct UpdateUi {
-    commands: Sender<Command>,
-    events: Receiver<Event>,
-    checking: bool,
-    /// Newest release when it is newer than this build.
-    available: Option<UpdateCheck>,
-    /// True after a successful check that found no newer release.
-    up_to_date: bool,
-    error: Option<String>,
-    progress: Option<(u64, Option<u64>)>,
-    ready: Option<PathBuf>,
-    /// Set by a manual check, an automatic result, or the banner.
-    dialog_open: bool,
-    banner_dismissed: bool,
-    install_requested: bool,
-    /// True for the launch/12-hour check so failures stay out of the UI.
-    automatic_check: bool,
-    next_check: Instant,
-}
-
-impl Default for UpdateUi {
-    fn default() -> Self {
-        let (command_tx, command_rx) = mpsc::channel();
-        let (event_tx, event_rx) = mpsc::channel();
-        let _ = thread::Builder::new()
-            .name(String::from("netrust-updater"))
-            .spawn(move || worker(command_rx, event_tx));
-        Self {
-            commands: command_tx,
-            events: event_rx,
-            checking: false,
-            available: None,
-            up_to_date: false,
-            error: None,
-            progress: None,
-            ready: None,
-            dialog_open: false,
-            banner_dismissed: false,
-            install_requested: false,
-            automatic_check: false,
-            next_check: Instant::now() + FIRST_CHECK_DELAY,
+impl InstallKind {
+    fn target(self) -> &'static str {
+        match self {
+            Self::WindowsSetup => "windows-setup",
+            Self::WindowsPortable => "windows",
+            Self::LinuxAppImage => "linux-appimage",
+            Self::LinuxPortable => "linux",
         }
     }
 }
 
+/// Pure target selection so the installer/portable branch is unit-testable on
+/// every host without touching the real filesystem.
+pub(crate) fn install_kind_for(windows_uninstaller: bool, appimage: Option<&str>) -> InstallKind {
+    if appimage.is_some_and(|path| !path.trim().is_empty()) {
+        InstallKind::LinuxAppImage
+    } else if windows_uninstaller {
+        InstallKind::WindowsSetup
+    } else {
+        #[cfg(target_os = "linux")]
+        {
+            InstallKind::LinuxPortable
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            InstallKind::WindowsPortable
+        }
+    }
+}
+
+fn detect_install_kind() -> InstallKind {
+    #[cfg(windows)]
+    let windows_uninstaller = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|parent| parent.join("unins000.exe")))
+        .is_some_and(|path| path.is_file());
+    #[cfg(not(windows))]
+    let windows_uninstaller = false;
+    #[cfg(target_os = "linux")]
+    let appimage = std::env::var("APPIMAGE").ok();
+    #[cfg(not(target_os = "linux"))]
+    let appimage = None;
+    install_kind_for(windows_uninstaller, appimage.as_deref())
+}
+
+fn appimage_path() -> Option<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("APPIMAGE")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn directory_writable(directory: &Path) -> bool {
+    let probe = directory.join(format!(".netrust-write-test-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn directory_writable(_directory: &Path) -> bool {
+    false
+}
+
+enum Command {
+    Check {
+        manual: bool,
+        receive_nightly: bool,
+    },
+    Download {
+        url: String,
+        sha256: String,
+        version: String,
+    },
+}
+
+enum Event {
+    Checking,
+    Checked {
+        manual: bool,
+        result: Result<UpdateCheck, String>,
+    },
+    Progress(u64, Option<u64>),
+    Ready {
+        path: PathBuf,
+        manual: bool,
+    },
+    Failed(String),
+}
+
+struct WorkerState {
+    cancel: Arc<AtomicBool>,
+}
+
+/// Shared UI state for the update card, banner, and modal.
+pub struct UpdateUi {
+    worker: Option<WorkerState>,
+    sender: Option<Sender<Command>>,
+    receiver: Option<Receiver<Event>>,
+    pub checking: bool,
+    pub up_to_date: bool,
+    pub available: Option<UpdateCheck>,
+    pub status_message: String,
+    pub release_url: String,
+    pub progress: Option<(u64, Option<u64>)>,
+    pub ready: Option<PathBuf>,
+    pub manual_install: Option<PathBuf>,
+    pub error: Option<String>,
+    pub dialog_open: bool,
+    pub banner_dismissed: bool,
+    pub skipped_version: Option<String>,
+    pub receive_nightly: bool,
+    install_requested: bool,
+    auto_check_done: bool,
+    next_check: Instant,
+    last_checked_epoch: u64,
+}
+
+impl Default for UpdateUi {
+    fn default() -> Self {
+        Self {
+            worker: None,
+            sender: None,
+            receiver: None,
+            checking: false,
+            up_to_date: false,
+            available: None,
+            status_message: String::new(),
+            release_url: updater::GITHUB_RELEASES_URL.to_owned(),
+            progress: None,
+            ready: None,
+            manual_install: None,
+            error: None,
+            dialog_open: false,
+            banner_dismissed: false,
+            skipped_version: None,
+            receive_nightly: updater::default_receive_nightly(env!("CARGO_PKG_VERSION")),
+            install_requested: false,
+            auto_check_done: false,
+            next_check: Instant::now() + CHECK_INTERVAL,
+            last_checked_epoch: 0,
+        }
+    }
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
 impl UpdateUi {
-    /// Drain worker events and schedule the periodic check.
+    fn ensure_worker(&mut self, state: &AppState) {
+        if self.worker.is_some() {
+            return;
+        }
+        let receive_nightly = updater::effective_receive_nightly(
+            env!("CARGO_PKG_VERSION"),
+            state.settings.receive_nightly,
+        );
+        let skipped = state.settings.skipped_update_version.clone();
+        let last_checked = state.settings.last_update_check_epoch_secs;
+        self.receive_nightly = receive_nightly;
+        self.skipped_version = skipped;
+        self.last_checked_epoch = last_checked;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (command_tx, command_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        thread::Builder::new()
+            .name(String::from("netrust-updater"))
+            .spawn(move || worker(command_rx, event_tx, cancel))
+            .ok();
+        self.worker = Some(WorkerState { cancel });
+        self.sender = Some(command_tx);
+        self.receiver = Some(event_rx);
+    }
+
+    /// Drain worker events and schedule background checks.
     pub fn poll(&mut self, state: &mut AppState) {
-        while let Ok(event) = self.events.try_recv() {
+        self.ensure_worker(state);
+        let mut finished_events = Vec::new();
+        if let Some(receiver) = self.receiver.as_ref() {
+            while let Ok(event) = receiver.try_recv() {
+                finished_events.push(event);
+            }
+        }
+        for event in finished_events {
             match event {
-                Event::Checking => {
-                    self.checking = true;
-                    self.error = None;
-                }
-                Event::Checked(Ok(check)) => {
+                Event::Checking => {}
+                Event::Checked { manual, result } => {
                     self.checking = false;
-                    self.next_check = Instant::now() + CHECK_INTERVAL;
-                    if check.update_available {
-                        state.push_log(
-                            LogLevel::Info,
-                            "UPDATE",
-                            format!(
-                                "Version {} is available (running {})",
-                                check.latest_version, check.current_version
-                            ),
-                        );
-                        self.available = Some(check);
-                        self.up_to_date = false;
-                        self.error = None;
-                        self.dialog_open = true;
-                        self.banner_dismissed = false;
-                    } else {
-                        state.push_log(
-                            LogLevel::Debug,
-                            "UPDATE",
-                            format!("NetRust {} is up to date", check.current_version),
-                        );
-                        self.available = None;
-                        self.up_to_date = true;
-                        self.error = None;
-                        self.ready = None;
-                        self.progress = None;
+                    match result {
+                        Ok(check) => {
+                            self.error = None;
+                            self.release_url = check.release_url.clone();
+                            self.status_message = check.status_message.clone();
+                            let skipped = !manual
+                                && self.skipped_version.as_deref()
+                                    == Some(check.latest_version.as_str());
+                            if check.update_available && !skipped {
+                                state.push_log(
+                                    LogLevel::Info,
+                                    "UPDATE",
+                                    format!(
+                                        "Update available: v{} ({})",
+                                        check.latest_version, check.channel
+                                    ),
+                                );
+                                self.available = Some(check);
+                                self.up_to_date = false;
+                                self.banner_dismissed = false;
+                            } else if check.update_available && skipped {
+                                self.available = None;
+                                self.up_to_date = false;
+                                self.status_message = format!("Skipped v{}", check.latest_version);
+                            } else {
+                                self.available = None;
+                                self.up_to_date = true;
+                            }
+                            self.last_checked_epoch = now_epoch_secs();
+                            state.settings.last_update_check_epoch_secs = self.last_checked_epoch;
+                            crate::ui::persist_settings_quiet(state);
+                        }
+                        Err(message) => {
+                            self.available = None;
+                            self.up_to_date = false;
+                            if manual {
+                                self.error = Some(message.clone());
+                                self.status_message = String::from("Update check failed");
+                                state.push_log(LogLevel::Error, "UPDATE", message.clone());
+                                state.notify(ToastKind::Error, "Update check failed");
+                            } else {
+                                self.error = None;
+                                self.status_message.clear();
+                                state.push_log(
+                                    LogLevel::Debug,
+                                    "UPDATE",
+                                    format!("Automatic update check failed: {message}"),
+                                );
+                            }
+                        }
                     }
-                }
-                Event::Checked(Err(message)) => {
-                    self.checking = false;
-                    self.next_check = Instant::now() + CHECK_INTERVAL;
-                    if !self.automatic_check {
-                        self.error = Some(message.clone());
-                    }
-                    state.push_log(
-                        LogLevel::Debug,
-                        "UPDATE",
-                        format!("Update check failed: {message}"),
-                    );
                 }
                 Event::Progress(downloaded, total) => {
                     self.progress = Some((downloaded, total));
                 }
-                Event::Ready(path) => {
-                    self.checking = false;
+                Event::Ready { path, manual } => {
                     self.progress = None;
-                    self.ready = Some(path);
+                    self.error = None;
+                    if manual {
+                        self.manual_install = Some(path.clone());
+                        self.ready = Some(path);
+                        self.status_message = String::from(
+                            "Update verified. The app folder is read-only; open it to install manually.",
+                        );
+                    } else {
+                        self.manual_install = None;
+                        self.ready = Some(path);
+                        self.status_message =
+                            String::from("Update downloaded and verified. Restart to install.");
+                    }
+                    self.dialog_open = true;
                     state.push_log(
                         LogLevel::Info,
                         "UPDATE",
@@ -154,51 +323,129 @@ impl UpdateUi {
                     );
                 }
                 Event::Failed(message) => {
-                    self.checking = false;
                     self.progress = None;
-                    self.error = Some(message.clone());
-                    state.push_log(LogLevel::Error, "UPDATE", message.clone());
-                    state.notify(ToastKind::Error, message);
+                    self.error = None;
+                    if message == updater::UPDATE_CANCELLED {
+                        self.status_message = String::from("Download cancelled");
+                    } else {
+                        self.error = Some(message.clone());
+                        self.status_message = String::from("Update failed");
+                        state.push_log(LogLevel::Error, "UPDATE", message.clone());
+                        state.notify(ToastKind::Error, "Update download failed");
+                        if self.manual_install.is_some() {
+                            self.manual_install = None;
+                            self.ready = None;
+                        }
+                    }
                 }
             }
         }
-        if Instant::now() >= self.next_check && !self.checking {
-            self.start_check(true);
+        if !self.auto_check_done {
+            self.auto_check_done = true;
+            let elapsed = now_epoch_secs().saturating_sub(self.last_checked_epoch);
+            if self.last_checked_epoch == 0 || elapsed >= CHECK_INTERVAL.as_secs() {
+                self.start_check(state, false);
+            }
+        } else if !self.is_busy()
+            && self.available.is_none()
+            && self.ready.is_none()
+            && Instant::now() >= self.next_check
+        {
+            self.start_check(state, false);
         }
     }
 
-    pub fn check_now(&mut self) {
-        self.start_check(false);
+    fn send(&self, command: Command) {
+        if let Some(sender) = self.sender.as_ref() {
+            let _ = sender.send(command);
+        }
     }
 
-    fn start_check(&mut self, automatic: bool) {
-        if self.checking {
+    fn start_check(&mut self, state: &mut AppState, manual: bool) {
+        if self.is_busy() {
             return;
         }
-        self.automatic_check = automatic;
+        let worker = self.worker.as_mut();
+        let Some(worker) = worker else {
+            return;
+        };
+        self.receive_nightly = updater::effective_receive_nightly(
+            env!("CARGO_PKG_VERSION"),
+            state.settings.receive_nightly,
+        );
+        self.skipped_version = state.settings.skipped_update_version.clone();
         self.checking = true;
         self.error = None;
         self.up_to_date = false;
         self.ready = None;
+        self.manual_install = None;
         self.progress = None;
         self.available = None;
+        worker.cancel.store(false, Ordering::SeqCst);
         self.next_check = Instant::now() + CHECK_INTERVAL;
-        let _ = self.commands.send(Command::Check);
+        self.send(Command::Check {
+            manual,
+            receive_nightly: self.receive_nightly,
+        });
+    }
+
+    /// Manual check: ignores the six-hour throttle and any skipped version.
+    pub fn check_now(&mut self, state: &mut AppState) {
+        self.start_check(state, true);
+    }
+
+    /// Persist an explicit nightly toggle and re-check immediately.
+    pub fn set_receive_nightly(&mut self, state: &mut AppState, enabled: bool) {
+        state.settings.receive_nightly = Some(enabled);
+        self.receive_nightly = enabled;
+        crate::ui::persist_settings_quiet(state);
+        if self.is_busy() {
+            self.cancel_download();
+            return;
+        }
+        self.start_check(state, true);
+    }
+
+    /// Suppress background prompts for this exact version across restarts.
+    pub fn skip_version(&mut self, state: &mut AppState) {
+        let Some(check) = self.available.as_ref() else {
+            return;
+        };
+        let version = check.latest_version.clone();
+        state.settings.skipped_update_version = Some(version.clone());
+        self.skipped_version = Some(version.clone());
+        crate::ui::persist_settings_quiet(state);
+        self.available = None;
+        self.up_to_date = false;
+        self.banner_dismissed = true;
+        self.status_message = format!("Skipped v{version}");
     }
 
     pub fn start_download(&mut self) {
         let Some(check) = self.available.as_ref() else {
             return;
         };
-        if self.ready.is_some() || self.progress.is_some() {
+        if self.ready.is_some() || self.progress.is_some() || check.download_url.is_empty() {
             return;
+        }
+        if let Some(worker) = self.worker.as_ref() {
+            worker.cancel.store(false, Ordering::SeqCst);
         }
         self.error = None;
         self.progress = Some((0, None));
-        let _ = self.commands.send(Command::Download {
+        self.manual_install = None;
+        self.send(Command::Download {
             url: check.download_url.clone(),
             sha256: check.sha256.clone(),
+            version: check.latest_version.clone(),
         });
+    }
+
+    /// Abort an in-flight streamed download; the worker and core delete parts.
+    pub fn cancel_download(&mut self) {
+        if let Some(worker) = self.worker.as_ref() {
+            worker.cancel.store(true, Ordering::SeqCst);
+        }
     }
 
     pub fn take_install_request(&mut self) -> Option<PathBuf> {
@@ -209,15 +456,26 @@ impl UpdateUi {
         self.ready.clone()
     }
 
+    pub fn request_install(&mut self) {
+        if self.ready.is_some() && self.manual_install.is_none() {
+            self.install_requested = true;
+        }
+    }
+
     pub fn fail_install(&mut self, message: String) {
         self.error = Some(message);
+        self.ready = None;
+        self.pending_install_cleared();
+    }
+
+    fn pending_install_cleared(&mut self) {
+        self.status_message = String::from("Update install failed");
     }
 
     pub fn is_busy(&self) -> bool {
         self.checking || self.progress.is_some()
     }
 
-    /// True while a newer release is known and not yet installed.
     pub fn has_available_update(&self) -> bool {
         self.available.is_some()
     }
@@ -237,58 +495,135 @@ impl UpdateUi {
 
     /// Repaint deadline for the worker channel and the periodic check.
     pub fn next_wake_in(&self) -> Duration {
-        if self.checking || self.progress.is_some() {
+        if self.is_busy() {
             return Duration::from_millis(100);
         }
         self.next_check.saturating_duration_since(Instant::now())
     }
 }
 
-fn worker(commands: Receiver<Command>, events: Sender<Event>) {
+fn worker(commands: Receiver<Command>, events: Sender<Event>, cancel: Arc<AtomicBool>) {
+    let mut cache = updater::UpdateCache::default();
     for command in commands {
         match command {
-            Command::Check => {
+            Command::Check {
+                manual,
+                receive_nightly,
+            } => {
                 if events.send(Event::Checking).is_err() {
                     return;
                 }
-                let result = updater::check_for_update(env!("CARGO_PKG_VERSION"));
-                if events.send(Event::Checked(result)).is_err() {
+                let target = detect_install_kind().target();
+                let result = updater::check_for_update_with_cache(
+                    env!("CARGO_PKG_VERSION"),
+                    None,
+                    receive_nightly,
+                    Some(target),
+                    &mut cache,
+                );
+                if events.send(Event::Checked { manual, result }).is_err() {
                     return;
                 }
             }
-            Command::Download { url, sha256 } => {
-                let directory = std::env::temp_dir().join(UPDATE_FOLDER);
-                // Follow the manifest filename so the staging path matches the
-                // versioned release asset instead of a fixed legacy name.
-                let archive = directory.join(update_archive_name(&url));
+            Command::Download {
+                url,
+                sha256,
+                version,
+            } => {
+                let kind = detect_install_kind();
+                let plan = match download_destination(kind, &version) {
+                    Ok(plan) => plan,
+                    Err(message) => {
+                        let _ = events.send(Event::Failed(message));
+                        continue;
+                    }
+                };
                 let progress_events = events.clone();
-                let result = updater::download_verified_update_with_progress(
+                let cancel_flag = Arc::clone(&cancel);
+                let result = updater::download_verified_update_cancellable(
                     &url,
                     &sha256,
-                    &archive,
+                    &plan.path,
                     |downloaded, total| {
                         let _ = progress_events.send(Event::Progress(downloaded, total));
                     },
+                    || cancel_flag.load(Ordering::SeqCst),
                 );
-                match result.and_then(|_| extract_desktop_executable(&archive, &directory)) {
-                    Ok(path) => {
-                        let _ = events.send(Event::Ready(path));
-                    }
-                    Err(message) => {
-                        let _ = events.send(Event::Failed(message));
+                if let Err(message) = result {
+                    let _ = events.send(Event::Failed(message));
+                    continue;
+                }
+                if kind == InstallKind::LinuxAppImage && !plan.manual {
+                    #[cfg(target_os = "linux")]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if let Err(error) = std::fs::set_permissions(
+                            &plan.path,
+                            std::fs::Permissions::from_mode(0o755),
+                        ) {
+                            let _ = std::fs::remove_file(&plan.path);
+                            let _ = events.send(Event::Failed(format!(
+                                "Could not mark the AppImage as executable: {error}"
+                            )));
+                            continue;
+                        }
                     }
                 }
+                let _ = events.send(Event::Ready {
+                    path: plan.path,
+                    manual: plan.manual,
+                });
             }
         }
     }
 }
 
+struct DownloadPlan {
+    path: PathBuf,
+    manual: bool,
+}
+
+fn download_destination(kind: InstallKind, version: &str) -> Result<DownloadPlan, String> {
+    let temp_directory = std::env::temp_dir().join(UPDATE_FOLDER);
+    std::fs::create_dir_all(&temp_directory)
+        .map_err(|error| format!("Could not create the update folder: {error}"))?;
+    if kind == InstallKind::LinuxAppImage {
+        if let Some(appimage) = appimage_path()
+            && let Some(directory) = appimage.parent()
+            && directory_writable(directory)
+        {
+            let safe_version: String = version
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+                .collect();
+            let path = directory.join(format!(".netrust-appimage-update-{safe_version}.AppImage"));
+            return Ok(DownloadPlan {
+                path,
+                manual: false,
+            });
+        }
+        return Ok(DownloadPlan {
+            path: temp_directory.join(format!("netrust-{version}-linux.AppImage")),
+            manual: true,
+        });
+    }
+    let suffix = match kind {
+        InstallKind::WindowsSetup => "-setup.exe",
+        InstallKind::WindowsPortable | InstallKind::LinuxPortable => ".zip",
+        InstallKind::LinuxAppImage => ".AppImage",
+    };
+    let safe_version: String = version
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+        .collect();
+    Ok(DownloadPlan {
+        path: temp_directory.join(format!("netrust-update-{safe_version}{suffix}")),
+        manual: false,
+    })
+}
+
 /// Turn a release URL's final path segment into a safe local file name.
-///
-/// The manifest is the only source of update URLs, but the file is written
-/// under the user temp directory, so reject separators, queries, and other
-/// characters that a path segment must not contain. A malformed name falls
-/// back to a neutral archive name.
+#[cfg(test)]
 fn update_archive_name(url: &str) -> String {
     let name = url.rsplit('/').next().unwrap_or_default();
     let safe = !name.is_empty()
@@ -308,106 +643,197 @@ pub fn cleanup_previous_update() -> Result<(), String> {
     updater::cleanup_previous_update()
 }
 
-#[cfg(windows)]
-fn extract_desktop_executable(archive: &Path, directory: &Path) -> Result<PathBuf, String> {
-    use std::os::windows::process::CommandExt;
-
-    let extract_dir = directory.join("extracted");
-    let _ = std::fs::remove_dir_all(&extract_dir);
-    std::fs::create_dir_all(&extract_dir)
-        .map_err(|error| format!("Could not create the update folder: {error}"))?;
-    // Single-quoted PowerShell literals only need the quote doubled. Both
-    // paths are generated locally under the user temp directory.
-    let script = format!(
-        "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-        archive.display().to_string().replace('\'', "''"),
-        extract_dir.display().to_string().replace('\'', "''")
-    );
-    let status = ProcessCommand::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            script.as_str(),
-        ])
-        .creation_flags(0x0800_0000)
-        .status()
-        .map_err(|error| format!("Could not extract the update archive: {error}"))?;
-    if !status.success() {
-        return Err(String::from("Could not extract the update archive"));
+/// Reject zip-slip entries, absolute paths, drive prefixes, and symlinks
+/// before handing the archive to Expand-Archive or unzip.
+pub(crate) fn validate_zip_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 22 {
+        return Err(String::from("Update archive is not a valid zip file"));
     }
-    find_executable(&extract_dir)
-        .ok_or_else(|| String::from("The update archive does not contain netrust.exe"))
-}
-
-#[cfg(target_os = "linux")]
-fn extract_desktop_executable(archive: &Path, directory: &Path) -> Result<PathBuf, String> {
-    let extract_dir = directory.join("extracted");
-    let _ = std::fs::remove_dir_all(&extract_dir);
-    std::fs::create_dir_all(&extract_dir)
-        .map_err(|error| format!("Could not create the update folder: {error}"))?;
-    // Linux releases are zip archives, matching the other desktop packages.
-    // unzip is part of the base system on common distributions; a missing
-    // executable reports a clear installation error instead of a bad image.
-    let status = ProcessCommand::new("unzip")
-        .args(["-q", "-o"])
-        .arg(archive)
-        .arg("-d")
-        .arg(&extract_dir)
-        .status()
-        .map_err(|error| format!("Could not run unzip to extract the update archive: {error}"))?;
-    if !status.success() {
-        return Err(String::from("Could not extract the update archive"));
+    let eocd = bytes
+        .windows(4)
+        .rposition(|window| window == b"PK\x05\x06")
+        .ok_or_else(|| String::from("Update archive has no end-of-central-directory"))?;
+    if eocd + 22 > bytes.len() {
+        return Err(String::from("Update archive directory is truncated"));
     }
-    find_linux_executable(&extract_dir)
-        .ok_or_else(|| String::from("The update archive does not contain netrust"))
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
-fn extract_desktop_executable(_archive: &Path, _directory: &Path) -> Result<PathBuf, String> {
-    Err(String::from(
-        "Automatic updates are supported on Windows and Linux only",
-    ))
-}
-
-#[cfg(windows)]
-fn find_executable(root: &Path) -> Option<PathBuf> {
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        let entries = std::fs::read_dir(&directory).ok()?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.eq_ignore_ascii_case("netrust.exe"))
-            {
-                return Some(path);
-            }
+    let entries = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
+    let directory_size = u32::from_le_bytes([
+        bytes[eocd + 12],
+        bytes[eocd + 13],
+        bytes[eocd + 14],
+        bytes[eocd + 15],
+    ]) as usize;
+    let directory_offset = u32::from_le_bytes([
+        bytes[eocd + 16],
+        bytes[eocd + 17],
+        bytes[eocd + 18],
+        bytes[eocd + 19],
+    ]) as usize;
+    if entries == 0xFFFF || directory_size == usize::from(u16::MAX) {
+        return Err(String::from(
+            "Update archive uses unsupported zip64 metadata",
+        ));
+    }
+    let directory_end = directory_offset
+        .checked_add(directory_size)
+        .ok_or_else(|| String::from("Update archive directory overflows"))?;
+    if directory_end > bytes.len() {
+        return Err(String::from("Update archive directory is out of range"));
+    }
+    let mut cursor = directory_offset;
+    for _ in 0..entries {
+        if cursor + 46 > directory_end || &bytes[cursor..cursor + 4] != b"PK\x01\x02" {
+            return Err(String::from(
+                "Update archive has a malformed directory entry",
+            ));
+        }
+        let unix_mode = u32::from_le_bytes([
+            bytes[cursor + 38],
+            bytes[cursor + 39],
+            bytes[cursor + 40],
+            bytes[cursor + 41],
+        ]) >> 16;
+        let name_len = u16::from_le_bytes([bytes[cursor + 28], bytes[cursor + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[cursor + 30], bytes[cursor + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([bytes[cursor + 32], bytes[cursor + 33]]) as usize;
+        let name_start = cursor + 46;
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| String::from("Update archive entry name overflows"))?;
+        if name_end > directory_end {
+            return Err(String::from("Update archive entry name is truncated"));
+        }
+        let name = std::str::from_utf8(&bytes[name_start..name_end])
+            .map_err(|_| String::from("Update archive entry name is not UTF-8"))?;
+        validate_archive_entry_name(name)?;
+        if unix_mode & 0xF000 == 0xA000 {
+            return Err(String::from("Update archive contains a symbolic link"));
+        }
+        cursor = name_end
+            .checked_add(extra_len)
+            .and_then(|value| value.checked_add(comment_len))
+            .ok_or_else(|| String::from("Update archive directory entry overflows"))?;
+        if cursor > directory_end {
+            return Err(String::from("Update archive directory entry is truncated"));
         }
     }
-    None
+    Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn find_linux_executable(root: &Path) -> Option<PathBuf> {
-    let mut pending = vec![root.to_path_buf()];
+fn validate_archive_entry_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.contains('\0') {
+        return Err(String::from(
+            "Update archive contains an invalid entry name",
+        ));
+    }
+    if name.starts_with('/') || name.starts_with('\\') || name.contains(':') {
+        return Err(String::from(
+            "Update archive contains an absolute or drive-qualified path",
+        ));
+    }
+    for component in name.split(['/', '\\']) {
+        if component == ".." {
+            return Err(String::from(
+                "Update archive entry escapes the extraction directory",
+            ));
+        }
+    }
+    let normalized = name.replace('\\', "/");
+    if normalized
+        .split('/')
+        .any(|component| component == ".." || component.is_empty())
+        && !normalized.ends_with('/')
+    {
+        return Err(String::from("Update archive contains an unsafe path"));
+    }
+    Ok(())
+}
+
+fn validate_zip_archive(archive: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(archive)
+        .map_err(|error| format!("Could not read the update archive: {error}"))?;
+    validate_zip_bytes(&bytes)
+}
+
+fn extract_desktop_executable(archive: &Path, directory: &Path) -> Result<PathBuf, String> {
+    validate_zip_archive(archive)?;
+    let extract_dir = directory.join("extracted");
+    let _ = std::fs::remove_dir_all(&extract_dir);
+    std::fs::create_dir_all(&extract_dir)
+        .map_err(|error| format!("Could not create the update folder: {error}"))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let script = format!(
+            "Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
+            archive.display().to_string().replace('\'', "''"),
+            extract_dir.display().to_string().replace('\'', "''")
+        );
+        let status = ProcessCommand::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script.as_str(),
+            ])
+            .creation_flags(0x0800_0000)
+            .status()
+            .map_err(|error| format!("Could not extract the update archive: {error}"))?;
+        if !status.success() {
+            return Err(String::from("Could not extract the update archive"));
+        }
+        find_executable(&extract_dir, "netrust.exe")
+            .ok_or_else(|| String::from("The update archive does not contain netrust.exe"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let status = ProcessCommand::new("unzip")
+            .args(["-q", "-o"])
+            .arg(archive)
+            .arg("-d")
+            .arg(&extract_dir)
+            .status()
+            .map_err(|error| {
+                format!("Could not run unzip to extract the update archive: {error}")
+            })?;
+        if !status.success() {
+            return Err(String::from("Could not extract the update archive"));
+        }
+        find_executable(&extract_dir, "netrust")
+            .ok_or_else(|| String::from("The update archive does not contain netrust"))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (archive, extract_dir);
+        Err(String::from(
+            "Automatic updates are supported on Windows and Linux only",
+        ))
+    }
+}
+
+fn find_executable(root: &Path, file_name: &str) -> Option<PathBuf> {
+    let canonical_root = root.canonicalize().ok()?;
+    let mut pending = vec![canonical_root.clone()];
     while let Some(directory) = pending.pop() {
         let entries = std::fs::read_dir(&directory).ok()?;
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path
+            let Ok(canonical) = path.canonicalize() else {
+                continue;
+            };
+            if !canonical.starts_with(&canonical_root) {
+                return None;
+            }
+            if canonical.is_dir() {
+                pending.push(canonical);
+            } else if canonical
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name == "netrust")
+                .is_some_and(|name| name.eq_ignore_ascii_case(file_name))
             {
-                return Some(path);
+                return Some(canonical);
             }
         }
     }
@@ -415,12 +841,8 @@ fn find_linux_executable(root: &Path) -> Option<PathBuf> {
 }
 
 /// Replace the running executable and launch the new build.
-///
-/// The old image is renamed first, the extracted image is copied into place,
-/// and the new process is spawned before the caller closes the window. A
-/// failed rename restores the previous executable so the app remains runnable.
 #[cfg(any(windows, target_os = "linux"))]
-pub fn install_update(new_executable: &Path) -> Result<(), String> {
+fn replace_executable(new_executable: &Path) -> Result<(), String> {
     let current = std::env::current_exe()
         .map_err(|error| format!("Could not locate the running executable: {error}"))?;
     let name = current
@@ -452,11 +874,125 @@ pub fn install_update(new_executable: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Install a verified update artifact. The caller has already stopped the
+/// tunnel and desktop proxy, and the user confirmed the restart dialog.
+#[cfg(any(windows, target_os = "linux"))]
+pub fn install_update(downloaded: &Path) -> Result<(), String> {
+    let kind = detect_install_kind();
+    match kind {
+        InstallKind::WindowsSetup => {
+            // Inno Setup `/SILENT` shows progress without prompting again;
+            // `/CLOSEAPPLICATIONS` closes a lingering tray instance.
+            ProcessCommand::new(downloaded)
+                .args(["/SILENT", "/CLOSEAPPLICATIONS", "/NORESTART"])
+                .spawn()
+                .map_err(|error| format!("Could not start the update installer: {error}"))?;
+            Ok(())
+        }
+        InstallKind::LinuxAppImage => {
+            let target = appimage_path()
+                .ok_or_else(|| String::from("The AppImage path is no longer available"))?;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(downloaded, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|error| {
+                        format!("Could not make the new AppImage runnable: {error}")
+                    })?;
+            }
+            let parent = downloaded
+                .parent()
+                .ok_or_else(|| String::from("The update file has no parent directory"))?;
+            let target_parent = target
+                .parent()
+                .ok_or_else(|| String::from("The AppImage has no parent directory"))?;
+            if parent != target_parent {
+                return Err(String::from(
+                    "The AppImage must be replaced from its own folder",
+                ));
+            }
+            std::fs::rename(downloaded, &target)
+                .map_err(|error| format!("Could not replace the AppImage: {error}"))?;
+            ProcessCommand::new(&target)
+                .spawn()
+                .map_err(|error| format!("Could not start the updated NetRust: {error}"))?;
+            Ok(())
+        }
+        InstallKind::WindowsPortable | InstallKind::LinuxPortable => {
+            let directory = std::env::temp_dir().join(UPDATE_FOLDER);
+            let executable = extract_desktop_executable(downloaded, &directory)?;
+            replace_executable(&executable)
+        }
+    }
+}
+
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn install_update(_new_executable: &Path) -> Result<(), String> {
+pub fn install_update(_downloaded: &Path) -> Result<(), String> {
     Err(String::from(
         "Automatic updates are supported on Windows and Linux only",
     ))
+}
+
+/// Open a validated HTTPS link in the system browser.
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    if !updater::is_safe_external_url(url) {
+        return Err(String::from("Refusing to open a non-HTTPS link"));
+    }
+    #[cfg(windows)]
+    {
+        ProcessCommand::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()
+            .map_err(|error| format!("Could not open the link: {error}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        ProcessCommand::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map_err(|error| format!("Could not open the link: {error}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = url;
+        Err(String::from(
+            "Opening links is not supported on this platform",
+        ))
+    }
+}
+
+/// Reveal a verified file in the system file manager.
+pub fn open_folder(path: &Path) -> Result<(), String> {
+    let directory = if path.is_dir() {
+        path
+    } else {
+        path.parent().unwrap_or(path)
+    };
+    #[cfg(windows)]
+    {
+        ProcessCommand::new("explorer.exe")
+            .arg(directory)
+            .spawn()
+            .map_err(|error| format!("Could not open the update folder: {error}"))?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        ProcessCommand::new("xdg-open")
+            .arg(directory)
+            .spawn()
+            .map_err(|error| format!("Could not open the update folder: {error}"))?;
+        Ok(())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = directory;
+        Err(String::from(
+            "Opening folders is not supported on this platform",
+        ))
+    }
 }
 
 fn accent_frame() -> Frame {
@@ -503,7 +1039,6 @@ pub fn show_banner(ui: &mut Ui, update: &mut UpdateUi) {
     ui.add_space(10.0);
 }
 
-/// Update status banner colors, shared with the Android card's palette.
 const UPDATE_GREEN_BG: Color32 = Color32::from_rgb(0x16, 0x38, 0x28);
 const UPDATE_GREEN_FG: Color32 = Color32::from_rgb(0x4A, 0xDE, 0x80);
 const UPDATE_AMBER_BG: Color32 = Color32::from_rgb(0x3A, 0x2E, 0x12);
@@ -511,7 +1046,6 @@ const UPDATE_AMBER_FG: Color32 = Color32::from_rgb(0xFA, 0xCC, 0x15);
 const UPDATE_RED_BG: Color32 = Color32::from_rgb(0x3A, 0x14, 0x14);
 const UPDATE_RED_FG: Color32 = Color32::from_rgb(0xFC, 0xA5, 0xA5);
 
-/// One colored status card with a bold title and optional body content.
 fn status_banner(
     ui: &mut Ui,
     background: Color32,
@@ -532,23 +1066,33 @@ fn status_banner(
 }
 
 /// Update card content shared by Settings, Info, and the modal.
-pub fn show_update_status(ui: &mut Ui, update: &mut UpdateUi) {
+pub fn show_update_status(ui: &mut Ui, state: &mut AppState, update: &mut UpdateUi) {
     if let Some(check) = update.available.as_ref() {
+        let channel = if check.channel == "nightly" {
+            "nightly"
+        } else {
+            "stable"
+        };
         status_banner(
             ui,
             UPDATE_AMBER_BG,
             UPDATE_AMBER_FG,
             &format!(
-                "Update available: v{} — Please update to the latest release",
+                "Update available: v{} ({channel}) — Please update to the latest release",
                 check.latest_version
             ),
             |ui| {
                 if !check.changelog.is_empty() {
-                    ui.label(
-                        RichText::new(check.changelog.as_str())
-                            .size(11.0)
-                            .color(MUTED),
-                    );
+                    ScrollArea::vertical()
+                        .id_salt("update_release_notes")
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(check.changelog.as_str())
+                                    .size(11.0)
+                                    .color(MUTED),
+                            );
+                        });
                 }
                 if check.mandatory {
                     chip(ui, "REQUIRED", AMBER);
@@ -561,7 +1105,12 @@ pub fn show_update_status(ui: &mut Ui, update: &mut UpdateUi) {
             UPDATE_GREEN_BG,
             UPDATE_GREEN_FG,
             &format!(
-                "You are on the latest version (v{})",
+                "{} (v{})",
+                if update.status_message.is_empty() {
+                    "Up to date"
+                } else {
+                    update.status_message.as_str()
+                },
                 env!("CARGO_PKG_VERSION")
             ),
             |_| {},
@@ -569,6 +1118,12 @@ pub fn show_update_status(ui: &mut Ui, update: &mut UpdateUi) {
     } else if update.checking {
         ui.label(
             RichText::new("Checking for updates...")
+                .size(11.0)
+                .color(MUTED),
+        );
+    } else if !update.status_message.is_empty() && update.error.is_none() {
+        ui.label(
+            RichText::new(update.status_message.as_str())
                 .size(11.0)
                 .color(MUTED),
         );
@@ -601,45 +1156,63 @@ pub fn show_update_status(ui: &mut Ui, update: &mut UpdateUi) {
         );
     }
 
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let check_label = if update.checking {
             "Checking..."
         } else {
-            "Check for Updates"
+            "Check for updates"
         };
         if ui
             .add_enabled_ui(!update.is_busy(), |ui| secondary_button(ui, check_label))
             .inner
             .clicked()
         {
-            update.check_now();
+            update.check_now(state);
+        }
+        if update.progress.is_some() && secondary_button(ui, "Cancel").clicked() {
+            update.cancel_download();
         }
         if update.available.is_some()
             && update.ready.is_none()
             && update.progress.is_none()
-            && primary_button(ui, "Update Now").clicked()
+            && !update.checking
+            && primary_button(ui, "Download & Install").clicked()
         {
+            update.dialog_open = true;
             update.start_download();
         }
-        if update.ready.is_some() && primary_button(ui, "Restart & Install").clicked() {
-            update.install_requested = true;
+        if update.ready.is_some()
+            && update.manual_install.is_none()
+            && primary_button(ui, "Restart & Install").clicked()
+        {
+            update.dialog_open = true;
+        }
+        if let Some(path) = update.manual_install.as_ref()
+            && secondary_button(ui, icon_text(COPY, "Open folder")).clicked()
+        {
+            let _ = open_folder(path);
+        }
+        if update.available.is_some()
+            && update.ready.is_none()
+            && secondary_button(ui, "Skip this version").clicked()
+        {
+            update.skip_version(state);
+        }
+        if update.error.is_some()
+            && secondary_button(ui, icon_text(GLOBE, "Open Releases")).clicked()
+        {
+            let _ = open_external_url(&update.release_url);
         }
     });
 
     if let Some(error) = update.error.as_ref() {
-        status_banner(
-            ui,
-            UPDATE_RED_BG,
-            UPDATE_RED_FG,
-            "Update check failed",
-            |ui| {
-                ui.label(
-                    RichText::new(error.as_str())
-                        .size(11.0)
-                        .color(UPDATE_RED_FG),
-                );
-            },
-        );
+        status_banner(ui, UPDATE_RED_BG, UPDATE_RED_FG, "Update failed", |ui| {
+            ui.label(
+                RichText::new(error.as_str())
+                    .size(11.0)
+                    .color(UPDATE_RED_FG),
+            );
+        });
     }
 }
 
@@ -648,37 +1221,92 @@ pub fn show_dialog(ctx: &egui::Context, update: &mut UpdateUi) {
     if !update.dialog_open {
         return;
     }
-    if update.available.is_none() {
-        update.dialog_open = false;
-        return;
-    }
-    let mut open = true;
-    egui::Window::new("About & Updates")
-        .id(egui::Id::unique("netrust_update_dialog"))
+    let mut open = update.dialog_open;
+    egui::Window::new("NetRust Update")
+        .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-        .open(&mut open)
+        .default_width(420.0)
         .show(ctx, |ui| {
-            ui.set_min_width(430.0);
-            ui.label(RichText::new("NetRust").size(20.0).strong().color(TEXT));
-            ui.label(
-                RichText::new(format!("Installed version  v{}", env!("CARGO_PKG_VERSION")))
+            if let Some(check) = update.available.as_ref() {
+                ui.label(
+                    RichText::new(format!(
+                        "NetRust v{} is available (you have v{}).",
+                        check.latest_version,
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .size(13.0)
+                    .strong()
+                    .color(TEXT),
+                );
+                ui.add_space(6.0);
+                if !check.changelog.is_empty() {
+                    ScrollArea::vertical()
+                        .id_salt("update_dialog_notes")
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(check.changelog.as_str())
+                                    .size(11.5)
+                                    .color(MUTED),
+                            );
+                        });
+                }
+            }
+            if let Some(fraction) = update.progress_fraction() {
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .text(format!("Downloading… {:.0}%", fraction * 100.0))
+                        .desired_width(ui.available_width()),
+                );
+            } else if update.progress.is_some() {
+                ui.add(
+                    egui::ProgressBar::new(0.0)
+                        .text("Starting download...")
+                        .desired_width(ui.available_width()),
+                );
+            }
+            if let Some(error) = update.error.as_ref() {
+                ui.label(RichText::new(error.as_str()).size(11.0).color(UPDATE_RED_FG));
+            }
+            if let Some(path) = update.manual_install.as_ref() {
+                ui.label(
+                    RichText::new(format!(
+                        "The verified update is saved at:\n{}",
+                        path.display()
+                    ))
                     .size(11.0)
                     .color(MUTED),
-            );
-            ui.add_space(10.0);
-            Frame::new()
-                .fill(CARD)
-                .stroke(Stroke::new(1.0, BORDER))
-                .corner_radius(CornerRadius::same(CARD_RADIUS))
-                .inner_margin(Margin::symmetric(CARD_PADDING, 10))
-                .show(ui, |ui| {
-                    ui.set_min_width(400.0);
-                    show_update_status(ui, update);
-                });
-            ui.add_space(10.0);
+                );
+            } else if update.ready.is_some() {
+                ui.label(
+                    RichText::new(
+                        "Installing closes NetRust and stops any active tunnel or system proxy first. The update was verified with SHA-256.",
+                    )
+                    .size(11.0)
+                    .color(MUTED),
+                );
+            }
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
+                if update.progress.is_some() && secondary_button(ui, "Cancel").clicked() {
+                    update.cancel_download();
+                }
+                if update.ready.is_some()
+                    && update.manual_install.is_none()
+                    && !update.install_requested
+                    && primary_button(ui, "Restart & Install").clicked()
+                {
+                    update.install_requested = true;
+                }
+                if update.available.is_some()
+                    && update.ready.is_none()
+                    && update.progress.is_none()
+                    && primary_button(ui, "Download & Install").clicked()
+                {
+                    update.start_download();
+                }
                 if secondary_button(ui, "Close").clicked() {
                     update.dialog_open = false;
                 }
@@ -689,48 +1317,115 @@ pub fn show_dialog(ctx: &egui::Context, update: &mut UpdateUi) {
     }
 }
 
-/// About card for the Settings page. No repository URLs are shown here.
-pub fn about_card(ui: &mut Ui, update: &mut UpdateUi) {
-    crate::ui::card(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(GLOBE).size(11.0).color(ACCENT_BRIGHT));
-            field_label(ui, "ABOUT & UPDATES");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                chip(ui, "NETRUST", ACCENT_BRIGHT);
+/// Compact identity + update card retained for the Settings page.
+pub fn about_card(ui: &mut Ui, state: &mut AppState, update: &mut UpdateUi) {
+    Frame::new()
+        .fill(CARD)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(CARD_RADIUS))
+        .inner_margin(Margin::same(CARD_PADDING))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            field_label(ui, "ABOUT");
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("NetRust v{}", env!("CARGO_PKG_VERSION")))
+                        .size(13.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                let (label, color) = if updater::is_nightly_build(env!("CARGO_PKG_VERSION")) {
+                    ("NIGHTLY", AMBER)
+                } else {
+                    ("STABLE", GREEN)
+                };
+                chip(ui, label, color);
             });
+            ui.add_space(8.0);
+            show_update_status(ui, state, update);
         });
-        ui.add_space(5.0);
-        ui.label(RichText::new("NetRust").size(18.0).strong().color(TEXT));
-        ui.label(
-            RichText::new(format!("Version  v{}", env!("CARGO_PKG_VERSION")))
-                .size(12.0)
-                .color(MUTED),
-        );
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            field_label(ui, "TELEGRAM CHANNEL");
-            ui.add_space(6.0);
-            let _ = ui
-                .hyperlink_to(updater::TELEGRAM_CHANNEL_URL, updater::TELEGRAM_CHANNEL_URL)
-                .on_hover_text("Open the official NetRust Telegram channel");
-        });
-        ui.add_space(10.0);
-        show_update_status(ui, update);
-    });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::update_archive_name;
+    use super::*;
+
+    fn minimal_zip(name: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        // Local file header (empty entry) for realism.
+        bytes.extend_from_slice(b"PK\x03\x04");
+        bytes.extend_from_slice(&[0u8; 26]);
+        let name_bytes = name.as_bytes();
+        bytes.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes.extend_from_slice(name_bytes);
+        let directory_offset = bytes.len() as u32;
+        // Central directory entry.
+        let mut entry = Vec::new();
+        entry.extend_from_slice(b"PK\x01\x02");
+        entry.extend_from_slice(&20u16.to_le_bytes()); // made by
+        entry.extend_from_slice(&20u16.to_le_bytes()); // needed
+        entry.extend_from_slice(&0u16.to_le_bytes()); // flags
+        entry.extend_from_slice(&0u16.to_le_bytes()); // method
+        entry.extend_from_slice(&[0u8; 4]); // time/date
+        entry.extend_from_slice(&[0u8; 4]); // crc
+        entry.extend_from_slice(&[0u8; 4]); // compressed
+        entry.extend_from_slice(&[0u8; 4]); // uncompressed
+        entry.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        entry.extend_from_slice(&0u16.to_le_bytes()); // extra
+        entry.extend_from_slice(&0u16.to_le_bytes()); // comment
+        entry.extend_from_slice(&0u16.to_le_bytes()); // disk
+        entry.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        entry.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        entry.extend_from_slice(&0u32.to_le_bytes()); // offset
+        entry.extend_from_slice(name_bytes);
+        let directory_size = entry.len() as u32;
+        bytes.extend_from_slice(&entry);
+        // End of central directory.
+        bytes.extend_from_slice(b"PK\x05\x06");
+        bytes.extend_from_slice(&[0u8; 4]);
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&directory_size.to_le_bytes());
+        bytes.extend_from_slice(&directory_offset.to_le_bytes());
+        bytes.extend_from_slice(&0u16.to_le_bytes());
+        bytes
+    }
 
     #[test]
-    fn archive_name_follows_the_versioned_manifest_asset() {
+    fn zip_validation_accepts_normal_entries_and_rejects_zip_slip() {
+        assert!(validate_zip_bytes(&minimal_zip("NetRust/netrust.exe")).is_ok());
+        assert!(validate_zip_bytes(&minimal_zip("../evil.exe")).is_err());
+        assert!(validate_zip_bytes(&minimal_zip("NetRust/../../evil.exe")).is_err());
+        assert!(validate_zip_bytes(&minimal_zip("/abs/netrust.exe")).is_err());
+        assert!(validate_zip_bytes(&minimal_zip("C:/Windows/netrust.exe")).is_err());
+        assert!(validate_zip_bytes(&minimal_zip("NetRust\\..\\evil.exe")).is_err());
+        assert!(validate_zip_bytes(b"not a zip").is_err());
+    }
+
+    #[test]
+    fn install_kind_selects_platform_flow() {
+        assert_eq!(install_kind_for(true, None), InstallKind::WindowsSetup);
         assert_eq!(
-            update_archive_name(
-                "https://github.com/Mahamedg1424/NetRust/releases/download/v0.32.0/netrust-0.32.0-desktop-windows-x86_64.zip"
-            ),
-            "netrust-0.32.0-desktop-windows-x86_64.zip"
+            install_kind_for(false, None),
+            if cfg!(target_os = "linux") {
+                InstallKind::LinuxPortable
+            } else {
+                InstallKind::WindowsPortable
+            }
         );
+        assert_eq!(
+            install_kind_for(false, Some("/home/user/NetRust.AppImage")),
+            InstallKind::LinuxAppImage
+        );
+        assert_eq!(InstallKind::WindowsSetup.target(), "windows-setup");
+        assert_eq!(InstallKind::WindowsPortable.target(), "windows");
+        assert_eq!(InstallKind::LinuxAppImage.target(), "linux-appimage");
+        assert_eq!(InstallKind::LinuxPortable.target(), "linux");
+    }
+
+    #[test]
+    fn archive_name_is_sanitized() {
         assert_eq!(
             update_archive_name(
                 "https://github.com/Mahamedg1424/NetRust/releases/download/v0.32.0/netrust-0.32.0-desktop-linux-x86_64.zip"
@@ -745,5 +1440,20 @@ mod tests {
             update_archive_name("https://example.test/a.zip?token=secret"),
             "netrust-update.zip"
         );
+    }
+
+    #[test]
+    fn smart_default_tracks_build_channel() {
+        let update = UpdateUi::default();
+        assert_eq!(
+            update.receive_nightly,
+            updater::is_nightly_build(env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    #[test]
+    fn external_links_reject_non_https() {
+        assert!(open_external_url("http://github.com/Mahamedg1424/NetRust").is_err());
+        assert!(open_external_url("file:///etc/passwd").is_err());
     }
 }

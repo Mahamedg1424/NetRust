@@ -132,6 +132,34 @@ impl LogViewCache {
 }
 
 pub fn show(ui: &mut Ui, state: &mut AppState, cache: &mut LogViewCache, diag_summary: &str) {
+    show_inner(
+        ui,
+        state,
+        cache,
+        diag_summary,
+        Some((
+            "Logs",
+            "Live engine events, handshakes, probes, and policy decisions.",
+        )),
+    );
+}
+
+/// Log body embedded under the Info | Logs segmented switcher.
+///
+/// Every control (level filters, search, Copy Visible, Copy diag, Clear, and
+/// session info) is identical to the standalone Logs page; only the page
+/// heading row is omitted because the switcher supplies it.
+pub fn show_tab(ui: &mut Ui, state: &mut AppState, cache: &mut LogViewCache, diag_summary: &str) {
+    show_inner(ui, state, cache, diag_summary, None);
+}
+
+fn show_inner(
+    ui: &mut Ui,
+    state: &mut AppState,
+    cache: &mut LogViewCache,
+    diag_summary: &str,
+    heading: Option<(&str, &str)>,
+) {
     // Sync before the header so the SHOWN counter is exact. The width mirrors
     // the terminal body (card border plus the inner 14 px margins); the later
     // in-card sync is a no-op unless the window resized mid-frame.
@@ -160,12 +188,16 @@ pub fn show(ui: &mut Ui, state: &mut AppState, cache: &mut LogViewCache, diag_su
         state.session_duration().as_secs(),
     );
     ui.horizontal(|ui| {
-        page_heading_with_icon(
-            ui,
-            crate::ui::TERMINAL_WINDOW,
-            "Logs",
-            "Live engine events, handshakes, probes, and policy decisions.",
-        );
+        if let Some((title, subtitle)) = heading {
+            page_heading_with_icon(ui, crate::ui::TERMINAL_WINDOW, title, subtitle);
+        } else {
+            ui.label(
+                RichText::new(icon_text(crate::ui::TERMINAL_WINDOW, ""))
+                    .size(14.0)
+                    .color(ACCENT_BRIGHT),
+            );
+            field_label(ui, "LIVE ENGINE LOG");
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if secondary_button(ui, icon_text(COPY, "Copy diag"))
                 .on_hover_text("Copy the session summary together with the filtered log lines")

@@ -61,7 +61,7 @@ pub fn show(ui: &mut Ui, state: &mut AppState, update: &mut crate::updater::Upda
             ui.add_space(14.0);
             storage_card(ui);
             ui.add_space(14.0);
-            crate::updater::about_card(ui, update);
+            crate::updater::about_card(ui, state, update);
             ui.add_space(18.0);
         });
 }
