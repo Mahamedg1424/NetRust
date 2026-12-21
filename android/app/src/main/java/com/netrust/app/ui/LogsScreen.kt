@@ -280,8 +280,9 @@ private fun ColumnScope.InfoSegmentContent(
                 fontSize = 11.sp,
                 color = NetRustMuted,
             )
+            val abis = Build.SUPPORTED_ABIS.joinToString(", ")
             Text(
-                ltr("Android ${Build.VERSION.RELEASE}  ·  ${Build.SUPPORTED_ABIS.joinToString(\", \")}  ·  code ${BuildConfig.VERSION_CODE}"),
+                ltr("Android ${Build.VERSION.RELEASE}  ·  $abis  ·  code ${BuildConfig.VERSION_CODE}"),
                 fontSize = 10.sp,
                 color = NetRustMuted,
             )
