@@ -591,6 +591,10 @@ impl ConnectedState {
         // strict CDN/Xray peer never sees a control frame mid-stream.
         if self.last_write.elapsed() < self.ping_interval {
             self.reset_ping_timer();
+            // Register the read/write waker on the freshly reset timer. A
+            // reset without polling leaves an idle read asleep forever and
+            // prevents the first Ping from ever being sent.
+            let _ = self.ping_timer.as_mut().poll(cx);
             return None;
         }
         if self.ping_timer.as_mut().poll(cx).is_ready() {
