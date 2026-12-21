@@ -282,8 +282,10 @@ fn endpoint_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache
                 .result
                 .as_ref()
                 .filter(|_| state.ping.profile_id == Some(profile.id));
+            // Own the presentation state before the closure: `outcome` borrows
+            // `state`, while the click handler needs unique access to it.
+            let visual = PingVisual::from_state(testing, outcome);
             ui.horizontal(|ui| {
-                let visual = PingVisual::from_state(testing, outcome);
                 let response = ping_button(ui, &visual);
                 if response.clicked() && !testing {
                     state.start_ping();
@@ -1433,7 +1435,7 @@ fn ping_button(ui: &mut Ui, visual: &PingVisual) -> Response {
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(visual.tooltip());
     let hover_t = ui.ctx().animate_value_with_time(
-        Id::new("home_ping_hover"),
+        Id::unique("home_ping_hover"),
         if response.hovered() { 1.0 } else { 0.0 },
         0.15,
     );
