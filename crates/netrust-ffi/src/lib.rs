@@ -601,7 +601,7 @@ pub struct EngineTrafficStats {
 }
 
 /// Non-secret stability counters for Copy diagnostics and lifecycle telemetry.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
 pub struct EngineStabilitySnapshot {
     pub protect_fail: u64,
     pub bind_fail: u64,
