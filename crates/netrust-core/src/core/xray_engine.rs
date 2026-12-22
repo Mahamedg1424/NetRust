@@ -5161,19 +5161,30 @@ async fn race_addresses(
         });
     }
     let mut last_error = None;
+    let mut unreachable_error = None;
     while let Some(joined) = tasks.join_next().await {
         match joined {
             Ok(Ok(stream)) => {
                 tasks.abort_all();
                 return Ok(stream);
             }
-            Ok(Err(error)) => last_error = Some(error),
+            Ok(Err(error)) => {
+                if is_unreachable_error(&error) {
+                    unreachable_error = Some(error);
+                } else {
+                    last_error = Some(error);
+                }
+            }
             Err(error) => {
                 last_error = Some(io::Error::other(format!("dial task failed: {error}")));
             }
         }
     }
-    Err(last_error
+    // If every attempt failed and at least one hit a routing-family error,
+    // surface that error so dial_host performs its bounded re-resolve instead
+    // of being masked by a slower timeout on another family.
+    Err(unreachable_error
+        .or(last_error)
         .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no dial address available")))
 }
 

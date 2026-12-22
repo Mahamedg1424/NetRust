@@ -390,11 +390,16 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             val manager = getSystemService(ConnectivityManager::class.java) ?: return
             val capabilities = manager.getNetworkCapabilities(network)
             val identity = physicalIdentity(network, capabilities) ?: return
-            activePhysicalNetwork = network
+            val usable = isUsablePhysicalNetwork(capabilities)
+            if (usable) {
+                activePhysicalNetwork = network
+            } else if (activePhysicalNetwork?.networkHandle == network.networkHandle) {
+                activePhysicalNetwork = null
+            }
             val now = SystemClock.elapsedRealtime()
             recordFirstNetworkIfNeeded(now)
             reconnectAttempts = 0
-            if (isUsablePhysicalNetwork(capabilities)) resumeWaitingAutomaticStart()
+            if (usable) resumeWaitingAutomaticStart()
             dispatchNetworkDecision(
                 networkTracker.onAvailable(identity, now),
             )
@@ -408,6 +413,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             if (isUsablePhysicalNetwork(capabilities)) {
                 activePhysicalNetwork = network
                 resumeWaitingAutomaticStart()
+            } else if (activePhysicalNetwork?.networkHandle == network.networkHandle) {
+                activePhysicalNetwork = null
             }
             dispatchNetworkDecision(
                 networkTracker.onCapabilitiesChanged(
@@ -540,7 +547,11 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         val network = manager.activeNetwork ?: return 0L
         val capabilities = manager.getNetworkCapabilities(network)
         val identity = physicalIdentity(network, capabilities) ?: return 0L
-        activePhysicalNetwork = network
+        if (isUsablePhysicalNetwork(capabilities)) {
+            activePhysicalNetwork = network
+        } else if (activePhysicalNetwork?.networkHandle == network.networkHandle) {
+            activePhysicalNetwork = null
+        }
         networkTracker.observeInitial(identity)
         recordFirstNetworkIfNeeded(SystemClock.elapsedRealtime())
         return identity.handle
@@ -2370,12 +2381,18 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
      */
     override fun bindFd(fd: Int): Boolean {
         val network = activePhysicalNetwork ?: return false
-        return runCatching {
-            android.os.ParcelFileDescriptor.fromFd(fd).use { descriptor ->
-                network.bindSocket(descriptor.fileDescriptor)
-            }
+        val descriptor = runCatching { ParcelFileDescriptor.fromFd(fd) }.getOrNull() ?: return false
+        return try {
+            network.bindSocket(descriptor.fileDescriptor)
             true
-        }.getOrDefault(false)
+        } catch (_: Throwable) {
+            false
+        } finally {
+            // fromFd wraps the engine's raw fd without duplicating it. Detach
+            // instead of close()/use so this best-effort bind never closes the
+            // socket that netrust-core still owns.
+            runCatching { descriptor.detachFd() }
+        }
     }
 
     override fun onLog(level: String, tag: String, message: String) {
