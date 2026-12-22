@@ -2246,6 +2246,7 @@ fn log(events: &EventSender, level: LogLevel, target: &'static str, message: Str
 mod tests {
     use super::*;
     use crate::core::xray_engine::{BoxedUdp, OutboundUdp};
+    use std::sync::atomic::AtomicBool;
     use tokio::sync::Mutex;
 
     #[test]
