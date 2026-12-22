@@ -4942,8 +4942,9 @@ impl OutboundConnector for MeowRoute {
                     } else {
                         "fail"
                     };
+                    let bind = crate::core::socket_protect::last_bind_outcome();
                     message.push_str(&format!(
-                        " [stage=dial:{stage} family={family} net_err=101 protect={protect}]"
+                        " [stage=dial:{stage} family={family} net_err=101 protect={protect} bind={bind}]"
                     ));
                 }
                 let message = if self.label.starts_with("Shadowsocks") {

@@ -44,6 +44,8 @@ impl SocketProtector for NoopSocketProtector {
 static PROTECTOR: OnceLock<Arc<dyn SocketProtector>> = OnceLock::new();
 static PROTECT_FAILURES: AtomicU64 = AtomicU64::new(0);
 static BIND_FAILURES: AtomicU64 = AtomicU64::new(0);
+/// 0 = not attempted/skipped, 1 = bound, 2 = bind failed.
+static LAST_BIND: AtomicU64 = AtomicU64::new(0);
 
 /// Install the process-wide protector.
 ///
@@ -85,6 +87,15 @@ pub fn bind_failure_count() -> u64 {
     BIND_FAILURES.load(Ordering::Relaxed)
 }
 
+/// Outcome of the most recent best-effort physical-network bind attempt.
+pub fn last_bind_outcome() -> &'static str {
+    match LAST_BIND.load(Ordering::Relaxed) {
+        1 => "ok",
+        2 => "fail",
+        _ => "skip",
+    }
+}
+
 /// Apply one protector decision. Keeping this pure lets the fail-closed
 /// contract be tested without installing a process-wide hook.
 fn protect_with(protector: Option<&dyn SocketProtector>, fd: i32) -> std::io::Result<()> {
@@ -104,14 +115,24 @@ fn protect_with(protector: Option<&dyn SocketProtector>, fd: i32) -> std::io::Re
 #[cfg(unix)]
 pub(crate) fn guard_socket<S: std::os::fd::AsRawFd + ?Sized>(socket: &S) -> std::io::Result<()> {
     let fd = socket.as_raw_fd();
-    protect_fd(fd)?;
+    if let Err(error) = protect_fd(fd) {
+        LAST_BIND.store(0, Ordering::Relaxed);
+        return Err(error);
+    }
     // Protection only bypasses the VPN routing table. On dual-SIM / VoLTE
     // devices the descriptor can still inherit a stale interface without a
     // route, so pin it to the live physical Network as a best-effort step.
-    if let Some(protector) = PROTECTOR.get()
-        && !protector.bind_fd(fd)
-    {
-        BIND_FAILURES.fetch_add(1, Ordering::Relaxed);
+    match PROTECTOR.get() {
+        Some(protector) if protector.bind_fd(fd) => {
+            LAST_BIND.store(1, Ordering::Relaxed);
+        }
+        Some(_) => {
+            LAST_BIND.store(2, Ordering::Relaxed);
+            BIND_FAILURES.fetch_add(1, Ordering::Relaxed);
+        }
+        None => {
+            LAST_BIND.store(0, Ordering::Relaxed);
+        }
     }
     Ok(())
 }
@@ -119,6 +140,7 @@ pub(crate) fn guard_socket<S: std::os::fd::AsRawFd + ?Sized>(socket: &S) -> std:
 /// Non-Unix platforms have no file descriptors to protect.
 #[cfg(not(unix))]
 pub(crate) fn guard_socket<S: ?Sized>(_socket: &S) -> std::io::Result<()> {
+    LAST_BIND.store(0, Ordering::Relaxed);
     Ok(())
 }
 
@@ -192,5 +214,13 @@ mod tests {
         assert_eq!(recorder.protected.load(Ordering::Relaxed), 1);
         assert_eq!(recorder.bound.load(Ordering::Relaxed), 1);
         assert!(NoopSocketProtector.bind_fd(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guard_without_protector_reports_skipped_bind() {
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().expect("unix socket pair");
+        assert!(guard_socket(&socket).is_ok());
+        assert_eq!(last_bind_outcome(), "skip");
     }
 }

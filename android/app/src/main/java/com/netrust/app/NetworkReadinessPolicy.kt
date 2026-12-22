@@ -7,6 +7,12 @@ package com.netrust.app
  * first dial (which then fails over/retries gracefully if needed).
  */
 object NetworkReadinessPolicy {
+    private const val NOT_SUSPENDED_API = 28
+
+    /** NET_CAPABILITY_NOT_SUSPENDED was added in API 28; older APIs cannot report it. */
+    fun hasNotSuspendedCapability(sdkInt: Int, reportedNotSuspended: Boolean): Boolean =
+        sdkInt < NOT_SUSPENDED_API || reportedNotSuspended
+
     @Suppress("UNUSED_PARAMETER")
     fun isUsablePhysicalNetwork(
         hasInternet: Boolean,

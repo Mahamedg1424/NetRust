@@ -882,6 +882,16 @@ fn oldest_udp_target(sessions: &HashMap<Target, UdpSessionEntry>) -> Option<Targ
         .map(|(oldest, _)| oldest.clone())
 }
 
+/// Cancels a detached worker even if the owning session future is dropped
+/// before reaching its explicit teardown path.
+struct AbortTaskOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortTaskOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn run_udp_session(
     id: u64,
     target: Target,
@@ -965,6 +975,7 @@ async fn run_udp_session(
                 }
             }
         });
+        let _recv_worker_guard = AbortTaskOnDrop(recv_worker.abort_handle());
 
         let receive_loop = async {
             let mut packet = Vec::with_capacity(UDP_MAX_DATAGRAM + 24);
@@ -3200,6 +3211,11 @@ mod tests {
         assert!(!cancelled.load(Ordering::SeqCst));
         session.abort();
         let _ = session.await;
+        tokio::task::yield_now().await;
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "dropping the session future must abort the detached UDP receive worker"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -48,4 +48,26 @@ class NetworkReadinessPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun notSuspendedCapabilityIsAssumedBeforeApi28() {
+        assertTrue(
+            NetworkReadinessPolicy.hasNotSuspendedCapability(
+                sdkInt = 26,
+                reportedNotSuspended = false,
+            ),
+        )
+        assertTrue(
+            NetworkReadinessPolicy.hasNotSuspendedCapability(
+                sdkInt = 28,
+                reportedNotSuspended = true,
+            ),
+        )
+        assertFalse(
+            NetworkReadinessPolicy.hasNotSuspendedCapability(
+                sdkInt = 28,
+                reportedNotSuspended = false,
+            ),
+        )
+    }
 }

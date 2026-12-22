@@ -573,10 +573,16 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) ||
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+        val notSuspended =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+            } else {
+                true
+            }
         return supportedTransport && NetworkReadinessPolicy.isUsablePhysicalNetwork(
             hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
             hasNotVpn = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN),
-            hasNotSuspended = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED),
+            hasNotSuspended = notSuspended,
             isVpnTransport = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
             isValidated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
         )
@@ -2381,18 +2387,15 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
      */
     override fun bindFd(fd: Int): Boolean {
         val network = activePhysicalNetwork ?: return false
-        val descriptor = runCatching { ParcelFileDescriptor.fromFd(fd) }.getOrNull() ?: return false
-        return try {
-            network.bindSocket(descriptor.fileDescriptor)
+        return runCatching {
+            // fromFd(fd) duplicates the raw descriptor. Closing the PFD with
+            // use() closes only that duplicate; netrust-core's original fd
+            // remains open and bound to activePhysicalNetwork.
+            ParcelFileDescriptor.fromFd(fd).use { descriptor ->
+                network.bindSocket(descriptor.fileDescriptor)
+            }
             true
-        } catch (_: Throwable) {
-            false
-        } finally {
-            // fromFd wraps the engine's raw fd without duplicating it. Detach
-            // instead of close()/use so this best-effort bind never closes the
-            // socket that netrust-core still owns.
-            runCatching { descriptor.detachFd() }
-        }
+        }.getOrDefault(false)
     }
 
     override fun onLog(level: String, tag: String, message: String) {
