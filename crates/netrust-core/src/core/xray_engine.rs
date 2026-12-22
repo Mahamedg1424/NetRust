@@ -4752,7 +4752,7 @@ impl TcpDialer for PhysicalDialer {
         let (candidates, host) = match &remote {
             UdpTarget::Addr(address) => (vec![*address], None),
             UdpTarget::Name { host, port } => (
-                dns::resolve(host.as_str(), port).await?,
+                dns::resolve(host.as_str(), *port).await?,
                 Some(host.to_string()),
             ),
         };
@@ -4767,7 +4767,7 @@ impl TcpDialer for PhysicalDialer {
                     dns::invalidate_host(host);
                     note_dial_stage(1);
                     if let UdpTarget::Name { host, port } = &remote {
-                        let fresh = dns::resolve(host.as_str(), port).await?;
+                        let fresh = dns::resolve(host.as_str(), *port).await?;
                         return self.dial_udp_candidates(fresh, Some(host.as_str())).await;
                     }
                 }
