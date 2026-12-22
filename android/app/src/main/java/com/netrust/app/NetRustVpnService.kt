@@ -338,6 +338,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     @Volatile
     private var activeNetworkHandle = 0L
 
+    /** Live physical Network object used for best-effort bindSocket(fd). */
+    @Volatile
+    private var activePhysicalNetwork: Network? = null
+
     private val networkTracker = NetworkChangeTracker(
         settleDelayMs = NETWORK_SETTLE_MS,
         lostConfirmMs = NETWORK_LOST_CONFIRM_MS,
@@ -386,10 +390,11 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             val manager = getSystemService(ConnectivityManager::class.java) ?: return
             val capabilities = manager.getNetworkCapabilities(network)
             val identity = physicalIdentity(network, capabilities) ?: return
+            activePhysicalNetwork = network
             val now = SystemClock.elapsedRealtime()
             recordFirstNetworkIfNeeded(now)
             reconnectAttempts = 0
-            resumeWaitingAutomaticStart()
+            if (isUsablePhysicalNetwork(capabilities)) resumeWaitingAutomaticStart()
             dispatchNetworkDecision(
                 networkTracker.onAvailable(identity, now),
             )
@@ -400,6 +405,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             capabilities: NetworkCapabilities,
         ) {
             val identity = physicalIdentity(network, capabilities) ?: return
+            if (isUsablePhysicalNetwork(capabilities)) {
+                activePhysicalNetwork = network
+                resumeWaitingAutomaticStart()
+            }
             dispatchNetworkDecision(
                 networkTracker.onCapabilitiesChanged(
                     identity,
@@ -424,6 +433,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         }
 
         override fun onLost(network: Network) {
+            if (activePhysicalNetwork?.networkHandle == network.networkHandle) {
+                activePhysicalNetwork = null
+            }
             dispatchNetworkDecision(
                 networkTracker.onLost(network.networkHandle, SystemClock.elapsedRealtime()),
             )
@@ -528,6 +540,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         val network = manager.activeNetwork ?: return 0L
         val capabilities = manager.getNetworkCapabilities(network)
         val identity = physicalIdentity(network, capabilities) ?: return 0L
+        activePhysicalNetwork = network
         networkTracker.observeInitial(identity)
         recordFirstNetworkIfNeeded(SystemClock.elapsedRealtime())
         return identity.handle
@@ -538,14 +551,23 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         val manager = getSystemService(ConnectivityManager::class.java) ?: return false
         val network = manager.activeNetwork ?: return false
         val capabilities = manager.getNetworkCapabilities(network) ?: return false
-        if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
-        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            (
-                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
-                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
-                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH)
-                )
+        return isUsablePhysicalNetwork(capabilities)
+    }
+
+    private fun isUsablePhysicalNetwork(capabilities: NetworkCapabilities): Boolean {
+        val supportedTransport =
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) ||
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+        return supportedTransport && NetworkReadinessPolicy.isUsablePhysicalNetwork(
+            hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+            hasNotVpn = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN),
+            hasNotSuspended = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED),
+            isVpnTransport = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+            isValidated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+        )
     }
 
     private fun recordFirstNetworkIfNeeded(now: Long) {
@@ -1623,6 +1645,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                                 "dns_timeout=${health.dnsTimeout} " +
                                 "tun_write_err=${health.tunWriteErr} " +
                                 "route_rebuild_count=${health.routeRebuildCount} " +
+                                "enetunreach_count=${health.enetunreachCount} " +
+                                "dial_family=${health.dialFamily} " +
+                                "dial_stage=${health.dialStage} " +
                                 "last_err_class=${health.lastErrClass}",
                             currentSessionId,
                         )
@@ -2336,6 +2361,21 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
     /** Called by netrust-core for every outbound socket it dials. */
     override fun protectFd(fd: Int): Boolean = protect(fd)
+
+    /**
+     * Best-effort physical-network binding after protect(fd). On dual-SIM /
+     * VoLTE handoffs protect() alone can leave a socket on an interface with
+     * no route; bindSocket pins it to the live non-VPN network.
+     */
+    override fun bindFd(fd: Int): Boolean {
+        val network = activePhysicalNetwork ?: return false
+        return runCatching {
+            android.os.ParcelFileDescriptor.fromFd(fd).use { descriptor ->
+                network.bindSocket(descriptor.fileDescriptor)
+            }
+            true
+        }.getOrDefault(false)
+    }
 
     override fun onLog(level: String, tag: String, message: String) {
         // Drop logs from a stopping or replaced session so teardown messages

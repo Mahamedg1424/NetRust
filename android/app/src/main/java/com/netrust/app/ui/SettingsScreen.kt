@@ -805,7 +805,7 @@ fun SettingsScreen() {
                         ) { Text("Unrestricted battery") }
                     }
                     Text(
-                        "Always-on VPN starts NetRust as soon as Android boots; Unrestricted battery prevents OEM background limits.",
+                        "Always-on VPN starts NetRust as soon as Android boots (faster than waiting for the boot-completed broadcast). On Samsung/One UI, also set NetRust to Unrestricted battery and add it to Never sleeping apps under Battery → Background usage limits.",
                         fontSize = 10.sp,
                         color = NetRustMuted,
                     )

@@ -79,6 +79,10 @@ pub trait AndroidVpnHost: Send + Sync {
     /// `VpnService.protect(fd)`. Returning `false` fails the dial closed.
     fn protect_fd(&self, fd: i32) -> bool;
 
+    /// Best-effort bind to the active non-VPN physical network. Returning
+    /// `false` is recorded for diagnostics and does not fail the dial.
+    fn bind_fd(&self, fd: i32) -> bool;
+
     /// One log line. `level` is `debug`, `info`, `success`, `warn`, or `error`.
     fn on_log(&self, level: String, tag: String, message: String);
 
@@ -621,6 +625,9 @@ pub struct EngineStabilitySnapshot {
     pub dns_timeout: u64,
     pub tun_write_err: u64,
     pub route_rebuild_count: u64,
+    pub enetunreach_count: u64,
+    pub dial_family: String,
+    pub dial_stage: String,
     pub last_err_class: String,
 }
 
@@ -749,6 +756,10 @@ impl AndroidVpnHost for ObservedHost {
         self.inner.protect_fd(fd)
     }
 
+    fn bind_fd(&self, fd: i32) -> bool {
+        self.inner.bind_fd(fd)
+    }
+
     fn on_log(&self, level: String, tag: String, message: String) {
         self.logs.push(&level, &tag, &message);
         self.inner.on_log(level, tag, message);
@@ -769,6 +780,10 @@ struct HostProtector(Arc<dyn AndroidVpnHost>);
 impl SocketProtector for HostProtector {
     fn protect_fd(&self, fd: i32) -> bool {
         self.0.protect_fd(fd)
+    }
+
+    fn bind_fd(&self, fd: i32) -> bool {
+        self.0.bind_fd(fd)
     }
 }
 
@@ -975,6 +990,9 @@ impl NetRustEngine {
             dns_timeout: snapshot.dns_timeout,
             tun_write_err: snapshot.tun_write_err,
             route_rebuild_count: snapshot.route_rebuild_count,
+            enetunreach_count: snapshot.enetunreach_count,
+            dial_family: snapshot.dial_family.to_string(),
+            dial_stage: snapshot.dial_stage.to_string(),
             last_err_class: snapshot.last_err_class.to_string(),
         }
     }
@@ -2322,6 +2340,10 @@ mod tests {
             true
         }
 
+        fn bind_fd(&self, _fd: i32) -> bool {
+            true
+        }
+
         fn on_log(&self, level: String, tag: String, message: String) {
             self.logs
                 .lock()
@@ -2354,6 +2376,10 @@ mod tests {
     impl AndroidVpnHost for SharedHost {
         fn protect_fd(&self, fd: i32) -> bool {
             self.0.protect_fd(fd)
+        }
+
+        fn bind_fd(&self, fd: i32) -> bool {
+            self.0.bind_fd(fd)
         }
 
         fn on_log(&self, level: String, tag: String, message: String) {

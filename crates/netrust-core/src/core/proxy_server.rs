@@ -942,47 +942,75 @@ async fn run_udp_session(
             Ok::<(), String>(())
         };
 
-        let receive_loop = async {
+        // Keep `upstream.recv` in a worker that is never raced against the
+        // idle timer or client sends. A timeout around `recv` itself would
+        // cancel it mid-frame on stream-framed UDP transports (VLESS/VMess/
+        // Trojan/SOCKS5 framing), corrupting every subsequent datagram.
+        let (datagram_tx, mut datagram_rx) = mpsc::channel::<Result<(Vec<u8>, Target), String>>(16);
+        let recv_upstream = Arc::clone(&upstream);
+        let recv_worker = tokio::spawn(async move {
             let mut buffer = vec![0u8; UDP_BUFFER_SIZE];
+            loop {
+                match recv_upstream.recv(&mut buffer).await {
+                    Ok((length, source)) => {
+                        let datagram = buffer[..length].to_vec();
+                        if datagram_tx.send(Ok((datagram, source))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = datagram_tx.send(Err(error.to_string())).await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        let receive_loop = async {
             let mut packet = Vec::with_capacity(UDP_MAX_DATAGRAM + 24);
             loop {
-                let (length, source) =
-                    match timeout(UDP_SESSION_IDLE, upstream.recv(&mut buffer)).await {
-                        Ok(Ok(datagram)) => datagram,
-                        Ok(Err(error)) => return Err(error.to_string()),
-                        Err(_) => {
-                            // The receive wait elapsed, but the association is only
-                            // idle if neither direction moved during the window.
-                            let idle_ms =
-                                u64::try_from(UDP_SESSION_IDLE.as_millis()).unwrap_or(u64::MAX);
-                            if udp_activity_now().saturating_sub(activity.load(Ordering::Relaxed))
-                                >= idle_ms
-                            {
-                                break;
-                            }
-                            continue;
+                // The receive wait elapsed, but the association is only idle
+                // if neither direction moved during the window.
+                let idle_ms = u64::try_from(UDP_SESSION_IDLE.as_millis()).unwrap_or(u64::MAX);
+                let elapsed = udp_activity_now().saturating_sub(activity.load(Ordering::Relaxed));
+                let remaining = Duration::from_millis(idle_ms.saturating_sub(elapsed))
+                    .max(Duration::from_millis(1));
+                match timeout(remaining, datagram_rx.recv()).await {
+                    Ok(Some(Ok((datagram, source)))) => {
+                        activity.store(udp_activity_now(), Ordering::Relaxed);
+                        encode_udp_packet_into(&mut packet, &source, &datagram);
+                        let sent = socket
+                            .send_to(&packet, client)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        if sent != packet.len() {
+                            return Err(String::from(
+                                "local UDP relay accepted only part of the datagram",
+                            ));
                         }
-                    };
-                activity.store(udp_activity_now(), Ordering::Relaxed);
-                encode_udp_packet_into(&mut packet, &source, &buffer[..length]);
-                let sent = socket
-                    .send_to(&packet, client)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                if sent != packet.len() {
-                    return Err(String::from(
-                        "local UDP relay accepted only part of the datagram",
-                    ));
+                        traffic.note_rx(datagram.len() as u64);
+                    }
+                    Ok(Some(Err(error))) => return Err(error),
+                    Ok(None) => return Ok(()),
+                    Err(_) => {
+                        if udp_activity_now().saturating_sub(activity.load(Ordering::Relaxed))
+                            >= idle_ms
+                        {
+                            break;
+                        }
+                    }
                 }
-                traffic.note_rx(length as u64);
             }
             Ok::<(), String>(())
         };
 
-        tokio::select! {
+        let outcome = tokio::select! {
             result = send_loop => result,
             result = receive_loop => result,
-        }
+        };
+        recv_worker.abort();
+        let _ = recv_worker.await;
+        outcome
     }
     .await;
 
@@ -3062,6 +3090,115 @@ mod tests {
         fn describe(&self) -> String {
             String::from("test echo udp")
         }
+    }
+
+    struct CancelFlag {
+        flag: Arc<AtomicBool>,
+        armed: bool,
+    }
+
+    impl Drop for CancelFlag {
+        fn drop(&mut self) {
+            if self.armed {
+                self.flag.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    struct DelayedFrameUdp {
+        cancelled: Arc<AtomicBool>,
+        target: Target,
+    }
+
+    #[async_trait::async_trait]
+    impl OutboundUdp for DelayedFrameUdp {
+        async fn send(&self, _payload: &[u8]) -> Result<(), ConnectError> {
+            Ok(())
+        }
+
+        async fn recv(&self, buffer: &mut [u8]) -> Result<(usize, Target), ConnectError> {
+            let mut guard = CancelFlag {
+                flag: Arc::clone(&self.cancelled),
+                armed: true,
+            };
+            // Simulates a stream-framed transport between its 2-byte length
+            // prefix and the payload arriving.
+            tokio::time::sleep(Duration::from_secs(50)).await;
+            guard.armed = false;
+            buffer[..4].copy_from_slice(b"ping");
+            Ok((4, self.target.clone()))
+        }
+    }
+
+    struct DelayedFrameConnector {
+        cancelled: Arc<AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl OutboundConnector for DelayedFrameConnector {
+        async fn connect(&self, _target: &Target) -> Result<BoxedStream, ConnectError> {
+            Err(ConnectError::new("delayed udp", "not used"))
+        }
+
+        fn supports_udp(&self) -> bool {
+            true
+        }
+
+        async fn connect_udp(&self, target: &Target) -> Result<BoxedUdp, ConnectError> {
+            Ok(Box::new(DelayedFrameUdp {
+                cancelled: Arc::clone(&self.cancelled),
+                target: target.clone(),
+            }))
+        }
+
+        fn describe(&self) -> String {
+            String::from("test delayed udp")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn udp_idle_timeout_does_not_cancel_stream_framed_recv_mid_frame() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (_tx, rx) = mpsc::channel::<Vec<u8>>(4);
+        let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("server udp"));
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("client udp");
+        let client_addr = client.local_addr().expect("client addr");
+        let (events_tx, _events_rx) = tokio::sync::mpsc::channel(16);
+        let target = Target::new("203.0.113.9", 53).expect("synthetic target");
+        let activity = Arc::new(AtomicU64::new(udp_activity_now().saturating_add(120_000)));
+        let session = tokio::spawn(run_udp_session(
+            7,
+            target,
+            rx,
+            Arc::clone(&server),
+            client_addr,
+            Arc::new(DelayedFrameConnector {
+                cancelled: Arc::clone(&cancelled),
+            }),
+            EventSender::new(events_tx),
+            Arc::new(TrafficCounters::default()),
+            activity,
+        ));
+        tokio::task::yield_now().await;
+        // Past UDP_SESSION_IDLE (45 s): the idle timer may elapse, but it must
+        // never cancel the in-flight framed recv.
+        tokio::time::advance(Duration::from_secs(46)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !cancelled.load(Ordering::SeqCst),
+            "idle timer cancelled a stream-framed recv mid-frame"
+        );
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let mut buffer = [0u8; 128];
+        let (length, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buffer))
+            .await
+            .expect("datagram delivered after delayed frame")
+            .expect("client recv");
+        assert!(length > 4);
+        assert_eq!(&buffer[length - 4..length], b"ping");
+        assert!(!cancelled.load(Ordering::SeqCst));
+        session.abort();
+        let _ = session.await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

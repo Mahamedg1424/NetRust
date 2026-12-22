@@ -457,6 +457,11 @@ object EngineHolder {
             return currentHost()?.protectFd(fd) ?: true
         }
 
+        override fun bindFd(fd: Int): Boolean {
+            // Best-effort physical-network bind; absence of a host is not a failure.
+            return currentHost()?.bindFd(fd) ?: true
+        }
+
         override fun onLog(level: String, tag: String, message: String) {
             val host = currentHost()
             if (host != null) host.onLog(level, tag, message) else NetRustState.log(level, tag, message)

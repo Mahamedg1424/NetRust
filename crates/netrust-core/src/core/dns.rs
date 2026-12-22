@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -34,6 +34,11 @@ const DNS_TOTAL_TIMEOUT: Duration = Duration::from_millis(2_500);
 const DNS_LOOKUP_CACHE_CAPACITY: usize = 1024;
 const DNS_LOOKUP_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_RESOLVED_ADDRESSES: usize = 16;
+/// How long an address family that returned ENETUNREACH is demoted behind
+/// working families. Short enough to recover after a handoff, long enough to
+/// stop hammering an unreachable family for minutes.
+const FAMILY_DEMOTION_TTL: Duration = Duration::from_secs(30);
+const MAX_IN_FLIGHT_LOOKUPS: usize = 256;
 
 static NEXT_ID: AtomicU16 = AtomicU16::new(1);
 static DNS_ERRORS: AtomicU64 = AtomicU64::new(0);
@@ -55,11 +60,13 @@ pub(crate) fn note_timeout() {
     crate::core::xray_engine::note_global_error_class(crate::core::xray_engine::ERR_DNS_TIMEOUT);
 }
 static LOOKUP_CACHE: OnceLock<Mutex<AddressCache>> = OnceLock::new();
+static IN_FLIGHT: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
 
 struct CachedAddresses {
     addresses: Vec<IpAddr>,
     expires_at: tokio::time::Instant,
     last_used: u64,
+    demoted_until: HashMap<IpAddr, tokio::time::Instant>,
 }
 
 struct AddressCache {
@@ -87,8 +94,36 @@ impl AddressCache {
         }
         self.tick = self.tick.wrapping_add(1);
         let entry = self.entries.get_mut(&key)?;
+        entry.demoted_until.retain(|_, until| *until > now);
         entry.last_used = self.tick;
         Some(entry.addresses.clone())
+    }
+
+    fn demoted(&mut self, host: &str, now: tokio::time::Instant) -> Vec<IpAddr> {
+        let key = normalize_host(host);
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return Vec::new();
+        };
+        entry.demoted_until.retain(|_, until| *until > now);
+        entry.demoted_until.keys().copied().collect()
+    }
+
+    fn demote(&mut self, host: &str, address: IpAddr, now: tokio::time::Instant) {
+        let key = normalize_host(host);
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return;
+        };
+        let until = now
+            .checked_add(FAMILY_DEMOTION_TTL)
+            .unwrap_or_else(|| now + FAMILY_DEMOTION_TTL);
+        entry.demoted_until.insert(address, until);
+        if entry.demoted_until.len() > MAX_RESOLVED_ADDRESSES {
+            entry.demoted_until.retain(|_, until| *until > now);
+        }
+    }
+
+    fn invalidate(&mut self, host: &str) {
+        self.entries.remove(&normalize_host(host));
     }
 
     fn insert(&mut self, host: &str, addresses: Vec<IpAddr>, now: tokio::time::Instant) {
@@ -118,6 +153,7 @@ impl AddressCache {
                 addresses,
                 expires_at,
                 last_used: self.tick,
+                demoted_until: HashMap::new(),
             },
         );
     }
@@ -168,6 +204,46 @@ pub(crate) fn maintain_resolution_cache() {
         .maintenance(tokio::time::Instant::now());
 }
 
+/// Temporarily demote one resolved address after an ENETUNREACH-class error
+/// so the next dial tries the other family first.
+pub(crate) fn demote_address(host: &str, address: IpAddr) {
+    address_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .demote(host, address, tokio::time::Instant::now());
+}
+
+/// Addresses currently demoted for `host` (expired entries are ignored).
+pub(crate) fn demoted_addresses(host: &str) -> Vec<IpAddr> {
+    address_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .demoted(host, tokio::time::Instant::now())
+}
+
+/// Drop one host's cached addresses so the next dial performs a fresh lookup.
+pub(crate) fn invalidate_host(host: &str) {
+    address_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .invalidate(host);
+}
+
+fn lookup_gate(host: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let key = normalize_host(host);
+    let mut map = IN_FLIGHT
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if map.len() >= MAX_IN_FLIGHT_LOOKUPS && !map.contains_key(&key) {
+        map.clear();
+    }
+    Arc::clone(
+        map.entry(key)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+    )
+}
+
 /// Resolve a dial target to one or more socket addresses.
 ///
 /// Literal addresses are returned without touching the network. On Android the
@@ -179,11 +255,25 @@ pub(crate) async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>
         return Ok(vec![SocketAddr::new(address, port)]);
     }
 
-    if let Some(addresses) = address_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(host, tokio::time::Instant::now())
-    {
+    let cached = |host: &str| {
+        address_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(host, tokio::time::Instant::now())
+    };
+    if let Some(addresses) = cached(host) {
+        return Ok(addresses
+            .into_iter()
+            .map(|address| SocketAddr::new(address, port))
+            .collect());
+    }
+
+    // Singleflight per hostname: concurrent identical lookups wait here and
+    // then observe the first lookup's cache entry instead of opening their own
+    // DNS (and later TLS/WS) handshakes.
+    let gate = lookup_gate(host);
+    let _guard = gate.lock().await;
+    if let Some(addresses) = cached(host) {
         return Ok(addresses
             .into_iter()
             .map(|address| SocketAddr::new(address, port))
@@ -537,6 +627,32 @@ mod tests {
             cache.insert(&format!("{index}.example"), vec![address], now);
         }
         assert_eq!(cache.entries.len(), DNS_LOOKUP_CACHE_CAPACITY);
+    }
+
+    #[test]
+    fn demoted_family_is_skipped_and_expires_without_losing_cache_entry() {
+        let mut cache = AddressCache::new();
+        let now = tokio::time::Instant::now();
+        let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7));
+        cache.insert("example.test", vec![v6, v4], now);
+        cache.demote("example.test", v6, now);
+        assert_eq!(cache.demoted("example.test", now), vec![v6]);
+        assert_eq!(cache.get("example.test", now), Some(vec![v6, v4]));
+        assert!(
+            cache
+                .demoted("example.test", now + FAMILY_DEMOTION_TTL)
+                .is_empty()
+        );
+        cache.invalidate("example.test");
+        assert!(cache.get("example.test", now).is_none());
+    }
+
+    #[test]
+    fn in_flight_lookup_gate_is_shared_per_normalized_host() {
+        let first = lookup_gate("Gate.Example.");
+        let second = lookup_gate("gate.example");
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]

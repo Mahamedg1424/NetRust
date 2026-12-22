@@ -80,22 +80,9 @@ fun LogsScreen() {
         UpdateManager.restore(context)
     }
 
-    fun levelOf(line: String): String = line.substringBefore(' ', "").uppercase()
-    val counts = remember(logs) {
-        mapOf(
-            "ALL" to logs.size,
-            "DEBUG" to logs.count { levelOf(it) == "DEBUG" },
-            "INFO" to logs.count { levelOf(it) == "INFO" },
-            "WARN" to logs.count { levelOf(it) == "WARN" || levelOf(it) == "WARNING" },
-            "ERROR" to logs.count { levelOf(it) == "ERROR" },
-        )
-    }
+    val counts = remember(logs) { LogSeverityPolicy.counts(logs) }
     val visible = remember(logs, filter) {
-        when (filter) {
-            "ALL" -> logs
-            "WARN" -> logs.filter { levelOf(it) == "WARN" || levelOf(it) == "WARNING" }
-            else -> logs.filter { levelOf(it) == filter }
-        }
+        logs.filter { LogSeverityPolicy.matches(it, filter) }
     }
     val stateColor = when {
         snapshot.connected -> NetRustBlue
@@ -422,7 +409,6 @@ private fun ColumnScope.LogsSegmentContent(
     onCopyDiag: () -> Unit,
     onClear: () -> Unit,
 ) {
-    fun levelOf(line: String): String = line.substringBefore(' ', "").uppercase()
     Column(
         modifier = Modifier.fillMaxWidth().weight(1f),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -500,12 +486,12 @@ private fun ColumnScope.LogsSegmentContent(
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     items(visible) { line ->
-                        val rank = levelOf(line)
+                        val rank = LogSeverityPolicy.classify(line)
                         val tint = when (rank) {
-                            "ERROR" -> MaterialTheme.colorScheme.error
-                            "WARN", "WARNING" -> NetRustOrange
-                            "INFO" -> NetRustBlue
-                            "DEBUG" -> NetRustMuted
+                            LogSeverity.ERROR -> MaterialTheme.colorScheme.error
+                            LogSeverity.WARN -> NetRustOrange
+                            LogSeverity.INFO -> NetRustBlue
+                            LogSeverity.DEBUG -> NetRustMuted
                             else -> MaterialTheme.colorScheme.onSurface
                         }
                         Text(
@@ -517,7 +503,7 @@ private fun ColumnScope.LogsSegmentContent(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(
-                                    if (rank == "ERROR") tint.copy(alpha = 0.10f) else Color.Transparent,
+                                    if (rank == LogSeverity.ERROR) tint.copy(alpha = 0.10f) else Color.Transparent,
                                     RoundedCornerShape(4.dp),
                                 )
                                 .padding(horizontal = 6.dp, vertical = 3.dp),

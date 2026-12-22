@@ -38,3 +38,18 @@ pub enum TransportError {
     #[error("invalid config: {0}")]
     Config(String),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn websocket_error_renders_handshake_prefix_once() {
+        let error = TransportError::WebSocket(String::from(
+            "HTTP error: 525 SSL Handshake Failed [host_header=example.test path=/ alpn=http/1.1]",
+        ));
+        let rendered = error.to_string();
+        assert_eq!(rendered.matches("websocket handshake:").count(), 1, "{rendered}");
+        assert!(rendered.starts_with("websocket handshake: HTTP error: 525"), "{rendered}");
+    }
+}

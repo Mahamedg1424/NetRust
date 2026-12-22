@@ -12,7 +12,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -377,6 +377,65 @@ const ERR_HALF_OPEN_RESET: u64 = 5;
 const ERR_UPSTREAM: u64 = 6;
 pub(crate) const ERR_DNS_TIMEOUT: u64 = 7;
 pub(crate) const ERR_TUN_WRITE: u64 = 8;
+const ERR_ENETUNREACH: u64 = 9;
+
+static ENETUNREACH_COUNT: AtomicU64 = AtomicU64::new(0);
+/// 0 unknown, 1 IPv4, 2 IPv6.
+static DIAL_FAMILY: AtomicU64 = AtomicU64::new(0);
+/// 0 unknown, 1 resolve, 2 protect, 3 bind, 4 connect, 5 handshake.
+static DIAL_STAGE: AtomicU64 = AtomicU64::new(0);
+static LAST_PROTECT_OK: AtomicBool = AtomicBool::new(true);
+/// Monotonic timestamp of the most recent Cloudflare 525 handshake failure.
+static CLOUDFLARE_525_AT_MS: AtomicU64 = AtomicU64::new(0);
+
+const CLOUDFLARE_525_PROBE_COOLDOWN_MS: u64 = 30_000;
+
+fn note_dial_context(address: Option<SocketAddr>, stage: u64) {
+    DIAL_STAGE.store(stage, Ordering::Relaxed);
+    if let Some(address) = address {
+        DIAL_FAMILY.store(if address.is_ipv4() { 1 } else { 2 }, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn note_dial_stage(stage: u64) {
+    DIAL_STAGE.store(stage, Ordering::Relaxed);
+}
+
+pub(crate) fn note_protect_result(ok: bool) {
+    LAST_PROTECT_OK.store(ok, Ordering::Relaxed);
+}
+
+/// Record one ENETUNREACH (os error 101) dial failure for lifecycle diagnostics.
+pub(crate) fn note_enetunreach(address: Option<SocketAddr>) {
+    ENETUNREACH_COUNT.fetch_add(1, Ordering::Relaxed);
+    note_global_error_class(ERR_ENETUNREACH);
+    note_dial_context(address, 4);
+}
+
+/// Whether a raw dial error is a routing-family failure that warrants
+/// demoting the family / invalidating cached DNS.
+fn is_unreachable_error(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(101 | 113 | 99 | 10051 | 10065 | 10049)
+    )
+}
+
+fn error_text_is_enetunreach(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("network is unreachable")
+        || lower.contains("os error 101")
+        || lower.contains("10051")
+}
+
+fn note_cloudflare_525() {
+    CLOUDFLARE_525_AT_MS.store(activity_clock_ms(), Ordering::Relaxed);
+}
+
+fn cloudflare_525_probe_cooldown_active(now_ms: u64) -> bool {
+    let last = CLOUDFLARE_525_AT_MS.load(Ordering::Relaxed);
+    last != 0 && now_ms.saturating_sub(last) < CLOUDFLARE_525_PROBE_COOLDOWN_MS
+}
 
 /// Process-wide last error class for events that happen outside a route
 /// counter (DNS resolver timeouts and TUN device write errors).
@@ -396,6 +455,7 @@ fn error_class_label(code: u64) -> &'static str {
         ERR_UPSTREAM => "upstream_error",
         ERR_DNS_TIMEOUT => "dns_timeout",
         ERR_TUN_WRITE => "tun_write_error",
+        ERR_ENETUNREACH => "enetunreach",
         _ => "none",
     }
 }
@@ -441,6 +501,13 @@ pub struct StabilitySnapshot {
     pub dns_timeout: u64,
     pub tun_write_err: u64,
     pub route_rebuild_count: u64,
+    /// Observed ENETUNREACH dial failures (diagnostics only).
+    pub enetunreach_count: u64,
+    /// Last outbound dial address family: `v4`, `v6`, or `unknown`.
+    pub dial_family: &'static str,
+    /// Last outbound dial stage: `resolve`, `protect`, `bind`, `connect`,
+    /// `handshake`, or `unknown`.
+    pub dial_stage: &'static str,
     /// Bounded slug, never free-form error text.
     pub last_err_class: &'static str,
 }
@@ -466,6 +533,9 @@ impl Default for StabilitySnapshot {
             dns_timeout: 0,
             tun_write_err: 0,
             route_rebuild_count: 0,
+            enetunreach_count: 0,
+            dial_family: "unknown",
+            dial_stage: "unknown",
             last_err_class: "none",
         }
     }
@@ -518,6 +588,7 @@ impl TrafficCounters {
         self.udp_errors.store(0, Ordering::Relaxed);
         self.quic_drops.store(0, Ordering::Relaxed);
         self.route_rebuilds.store(0, Ordering::Relaxed);
+        ENETUNREACH_COUNT.store(0, Ordering::Relaxed);
         self.last_error_class.store(ERR_NONE, Ordering::Relaxed);
     }
 
@@ -628,7 +699,8 @@ impl TrafficCounters {
         };
         StabilitySnapshot {
             protect_fail: crate::core::socket_protect::protect_failure_count(),
-            bind_fail: bind_failure_count(),
+            bind_fail: bind_failure_count()
+                .saturating_add(crate::core::socket_protect::bind_failure_count()),
             dns_err: crate::core::dns::resolution_error_count(),
             ws_ping_timeout,
             stream_timeout: self.stream_timeouts.load(Ordering::Relaxed),
@@ -645,6 +717,20 @@ impl TrafficCounters {
             dns_timeout: crate::core::dns::timeout_count(),
             tun_write_err: crate::core::tun_mode::tun_write_error_count(),
             route_rebuild_count: self.route_rebuilds.load(Ordering::Relaxed),
+            enetunreach_count: ENETUNREACH_COUNT.load(Ordering::Relaxed),
+            dial_family: match DIAL_FAMILY.load(Ordering::Relaxed) {
+                1 => "v4",
+                2 => "v6",
+                _ => "unknown",
+            },
+            dial_stage: match DIAL_STAGE.load(Ordering::Relaxed) {
+                1 => "resolve",
+                2 => "protect",
+                3 => "bind",
+                4 => "connect",
+                5 => "handshake",
+                _ => "unknown",
+            },
             last_err_class: if class == ERR_STREAM_TIMEOUT
                 && route_class == ERR_NONE
                 && ws_ping_timeout > 0
@@ -2714,7 +2800,11 @@ async fn run_engine(
                         UpstreamWatchdogAction::ProbeRequired => {
                             let mut started = false;
                             if let Some(route) = active.as_mut() {
-                                let can_start = route
+                                // Real traffic just proved the origin is
+                                // failing with Cloudflare 525; probing now only
+                                // adds TLS/WS handshake storms against it.
+                                let can_start = !cloudflare_525_probe_cooldown_active(activity_clock_ms())
+                                    && route
                                     .health_probe
                                     .as_ref()
                                     .is_none_or(|(_, probe)| probe.is_finished());
@@ -2781,11 +2871,28 @@ async fn run_engine(
                     let _ = timeout(PROXY_ABORT_GRACE, &mut probe).await;
                 }
                 let now = Instant::now();
+                let enetunreach_storm = result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|message| error_text_is_enetunreach(message))
+                    && ENETUNREACH_COUNT.load(Ordering::Relaxed) >= 3;
                 let confirmed = match (watchdog.as_mut(), active_spec.as_ref()) {
                     (Some(state), Some(spec)) => {
                         let (tx, rx, _last_tx, _last_rx, failures) =
                             spec.traffic.activity_snapshot();
-                        state.on_probe_result(now, tx, rx, failures, result)
+                        let confirmed = state.on_probe_result(now, tx, rx, failures, result);
+                        if confirmed.is_none() && enetunreach_storm && state.candidate_kind.is_some()
+                        {
+                            Some(ConfirmedStall {
+                                reason: LifecycleReason::UpstreamError,
+                                detail: format!(
+                                    "outbound dials returned ENETUNREACH repeatedly (count={})",
+                                    ENETUNREACH_COUNT.load(Ordering::Relaxed)
+                                ),
+                            })
+                        } else {
+                            confirmed
+                        }
                     }
                     _ => None,
                 };
@@ -3773,13 +3880,17 @@ pub fn probe_proxy_profile(profile: &Profile) -> Result<u32, String> {
 /// codes mean the CDN edge answered a handshake or probe but its origin
 /// failed, so the node is unusable — never a local configuration fault.
 fn cloudflare_diagnostic(code: u16) -> Option<String> {
+    if code == 525 {
+        return Some(String::from(
+            "Origin SSL handshake failed (Cloudflare 525) — check server SSL/SNI or retry",
+        ));
+    }
     let label = match code {
         520 => "Unknown Error",
         521 => "Web Server Is Down",
         522 => "Origin Connection Timed Out",
         523 => "Origin Is Unreachable",
         524 => "A Timeout Occurred",
-        525 => "SSL Handshake Failed",
         526 => "Invalid SSL Certificate",
         _ => return None,
     };
@@ -4624,14 +4735,7 @@ impl PhysicalDialer {
 impl TcpDialer for PhysicalDialer {
     async fn dial(&self, host: &str, port: u16, _internal: bool) -> io::Result<Box<dyn Stream>> {
         let bind_ip = self.local_ip.or_else(outbound_iface::local_ipv4);
-        let candidates = dial_candidates(dns::resolve(host, port).await?, bind_ip);
-        if candidates.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no usable address available for {host}:{port}"),
-            ));
-        }
-        let stream = race_addresses(candidates, bind_ip).await?;
+        let stream = dial_host(host, port, bind_ip).await?;
         Ok(Box::new(stream))
     }
 
@@ -4645,10 +4749,44 @@ impl TcpDialer for PhysicalDialer {
         remote: UdpTarget,
         _internal: bool,
     ) -> io::Result<Arc<dyn ProxyPacketConn>> {
-        let candidates = match remote {
-            UdpTarget::Addr(address) => vec![address],
-            UdpTarget::Name { host, port } => dns::resolve(host.as_str(), port).await?,
+        let (candidates, host) = match &remote {
+            UdpTarget::Addr(address) => (vec![*address], None),
+            UdpTarget::Name { host, port } => (
+                dns::resolve(host.as_str(), port).await?,
+                Some(host.to_string()),
+            ),
         };
+        note_dial_stage(1);
+        let result = self.dial_udp_candidates(candidates, host.as_deref()).await;
+        match result {
+            Ok(conn) => Ok(conn),
+            Err(error) => {
+                if let Some(host) = host.as_deref()
+                    && is_unreachable_error(&error)
+                {
+                    dns::invalidate_host(host);
+                    note_dial_stage(1);
+                    if let UdpTarget::Name { host, port } = &remote {
+                        let fresh = dns::resolve(host.as_str(), port).await?;
+                        return self.dial_udp_candidates(fresh, Some(host.as_str())).await;
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn supports_udp(&self) -> bool {
+        true
+    }
+}
+
+impl PhysicalDialer {
+    async fn dial_udp_candidates(
+        &self,
+        candidates: Vec<SocketAddr>,
+        host: Option<&str>,
+    ) -> io::Result<Arc<dyn ProxyPacketConn>> {
         let mut last_error = None;
         for remote in candidates {
             if self.binds_ipv4() && !remote.is_ipv4() {
@@ -4669,9 +4807,11 @@ impl TcpDialer for PhysicalDialer {
                 }
             };
             if let Err(error) = socket_protect::guard_socket(&socket) {
+                note_protect_result(false);
                 last_error = Some(error);
                 continue;
             }
+            note_protect_result(true);
             if remote.is_ipv4() {
                 if let Err(error) = outbound_iface::pin_ipv4(&socket) {
                     last_error = Some(error);
@@ -4681,19 +4821,26 @@ impl TcpDialer for PhysicalDialer {
                 last_error = Some(error);
                 continue;
             }
+            note_dial_context(Some(remote), 4);
             match socket.connect(remote).await {
                 Ok(()) => {
                     return Ok(Arc::new(BoundUdpConn { socket, remote }));
                 }
-                Err(error) => last_error = Some(error),
+                Err(error) => {
+                    if error.raw_os_error() == Some(101) {
+                        note_enetunreach(Some(remote));
+                    }
+                    if is_unreachable_error(&error)
+                        && let Some(host) = host
+                    {
+                        dns::demote_address(host, remote.ip());
+                    }
+                    last_error = Some(error);
+                }
             }
         }
         Err(last_error
             .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no UDP dial candidates")))
-    }
-
-    fn supports_udp(&self) -> bool {
-        true
     }
 }
 
@@ -4772,7 +4919,33 @@ impl OutboundConnector for MeowRoute {
                 )
             })?
             .map_err(|error| {
-                let message = error.to_string();
+                let mut message = error.to_string();
+                if cloudflare_status_in(&message) == Some(525) {
+                    note_cloudflare_525();
+                }
+                if error_text_is_enetunreach(&message) {
+                    let family = match DIAL_FAMILY.load(Ordering::Relaxed) {
+                        1 => "v4",
+                        2 => "v6",
+                        _ => "unknown",
+                    };
+                    let stage = match DIAL_STAGE.load(Ordering::Relaxed) {
+                        1 => "resolve",
+                        2 => "protect",
+                        3 => "bind",
+                        4 => "connect",
+                        5 => "handshake",
+                        _ => "unknown",
+                    };
+                    let protect = if LAST_PROTECT_OK.load(Ordering::Relaxed) {
+                        "ok"
+                    } else {
+                        "fail"
+                    };
+                    message.push_str(&format!(
+                        " [stage=dial:{stage} family={family} net_err=101 protect={protect}]"
+                    ));
+                }
                 let message = if self.label.starts_with("Shadowsocks") {
                     probe_failure_message(&self.label, message)
                 } else {
@@ -4906,7 +5079,13 @@ async fn connect_address(address: SocketAddr, bind_ip: Option<Ipv4Addr>) -> io::
         TcpSocket::new_v6()?
     };
     // A mobile VPN must protect the descriptor before it can route.
-    socket_protect::guard_socket(&socket)?;
+    note_dial_context(Some(address), 2);
+    if let Err(error) = socket_protect::guard_socket(&socket) {
+        note_protect_result(false);
+        return Err(error);
+    }
+    note_protect_result(true);
+    note_dial_stage(3);
     if let Some(bind_ip) = bind_ip {
         socket
             .bind(SocketAddr::new(IpAddr::V4(bind_ip), 0))
@@ -4920,7 +5099,13 @@ async fn connect_address(address: SocketAddr, bind_ip: Option<Ipv4Addr>) -> io::
     } else {
         outbound_iface::pin_ipv6(&socket)?;
     }
-    let stream = socket.connect(address).await?;
+    note_dial_stage(4);
+    let stream = socket.connect(address).await.map_err(|error| {
+        if error.raw_os_error() == Some(101) {
+            note_enetunreach(Some(address));
+        }
+        error
+    })?;
     stream.set_nodelay(true)?;
     socket_config::configure_tcp_best_effort(&stream);
     Ok(stream)
@@ -4944,16 +5129,19 @@ fn dial_attempt_timeout(index: usize, total: usize) -> Duration {
 async fn race_addresses(
     addresses: Vec<SocketAddr>,
     bind_ip: Option<Ipv4Addr>,
+    host: Option<&str>,
 ) -> io::Result<TcpStream> {
     let mut tasks = tokio::task::JoinSet::new();
     let total = addresses.len();
+    let host = host.map(str::to_owned);
     for (index, address) in addresses.into_iter().enumerate() {
         let attempt_timeout = dial_attempt_timeout(index, total);
+        let host = host.clone();
         tasks.spawn(async move {
             if index > 0 {
                 tokio::time::sleep(DIAL_STAGGER * index as u32).await;
             }
-            match timeout(attempt_timeout, connect_address(address, bind_ip)).await {
+            let result = match timeout(attempt_timeout, connect_address(address, bind_ip)).await {
                 Ok(result) => result,
                 Err(_) => Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -4962,7 +5150,14 @@ async fn race_addresses(
                         attempt_timeout.as_secs()
                     ),
                 )),
+            };
+            if let Err(error) = &result
+                && is_unreachable_error(error)
+                && let Some(host) = host.as_deref()
+            {
+                dns::demote_address(host, address.ip());
             }
+            result
         });
     }
     let mut last_error = None;
@@ -4982,17 +5177,46 @@ async fn race_addresses(
         .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no dial address available")))
 }
 
-/// Resolve and dial with IPv4-first failover.
-async fn connect_tcp(host: &str, port: u16, bind_ip: Option<Ipv4Addr>) -> io::Result<TcpStream> {
-    let bind_ip = bind_ip.or_else(outbound_iface::local_ipv4);
-    let candidates = dial_candidates(dns::resolve(host, port).await?, bind_ip);
+/// Resolve, race both families, demote unreachable families, and on a total
+/// routing-family failure invalidate the cache and re-resolve once.
+async fn dial_host(host: &str, port: u16, bind_ip: Option<Ipv4Addr>) -> io::Result<TcpStream> {
+    note_dial_stage(1);
+    let resolved = dns::resolve(host, port).await?;
+    let mut candidates = dial_candidates(resolved, bind_ip);
     if candidates.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("no usable address available for {host}:{port}"),
         ));
     }
-    race_addresses(candidates, bind_ip).await
+    prioritize_demoted_families(&mut candidates, &dns::demoted_addresses(host));
+    let first = race_addresses(candidates, bind_ip, Some(host)).await;
+    if let Err(error) = &first
+        && is_unreachable_error(error)
+    {
+        dns::invalidate_host(host);
+        note_dial_stage(1);
+        let fresh = dns::resolve(host, port).await?;
+        let fresh_candidates = dial_candidates(fresh, bind_ip);
+        if !fresh_candidates.is_empty() {
+            return race_addresses(fresh_candidates, bind_ip, Some(host)).await;
+        }
+    }
+    first
+}
+
+/// Resolve and dial with IPv4-first failover.
+async fn connect_tcp(host: &str, port: u16, bind_ip: Option<Ipv4Addr>) -> io::Result<TcpStream> {
+    let bind_ip = bind_ip.or_else(outbound_iface::local_ipv4);
+    dial_host(host, port, bind_ip).await
+}
+
+/// Keep IPv4-first ordering among healthy candidates, but move families that
+/// recently returned ENETUNREACH/EHOSTUNREACH behind the working family.
+fn prioritize_demoted_families(candidates: &mut [SocketAddr], demoted: &[IpAddr]) {
+    if !demoted.is_empty() {
+        candidates.sort_by_key(|address| (!address.is_ipv4(), demoted.contains(&address.ip())));
+    }
 }
 
 /// Dial one destination without the tunnel.
@@ -6414,6 +6638,38 @@ mod tests {
         assert!(cloudflare_diagnostic(503).is_none());
         let mapped = map_cloudflare_error("HTTP error: 526 Invalid SSL Certificate");
         assert!(mapped.contains("Cloudflare 526"), "{mapped}");
+    }
+
+    #[test]
+    fn cloudflare_525_has_concise_hint_and_probe_cooldown() {
+        assert_eq!(
+            map_cloudflare_error("HTTP error: 525 SSL Handshake Failed"),
+            "Origin SSL handshake failed (Cloudflare 525) — check server SSL/SNI or retry"
+        );
+        note_cloudflare_525();
+        let now = activity_clock_ms();
+        assert!(cloudflare_525_probe_cooldown_active(now));
+        assert!(!cloudflare_525_probe_cooldown_active(
+            now + CLOUDFLARE_525_PROBE_COOLDOWN_MS + 1
+        ));
+    }
+
+    #[test]
+    fn enetunreach_is_classified_and_demoted_family_moves_last() {
+        assert!(is_unreachable_error(&io::Error::from_raw_os_error(101)));
+        assert!(!is_unreachable_error(&io::Error::from_raw_os_error(111)));
+        assert!(error_text_is_enetunreach(
+            "VMESS WS TLS: protocol handshake: IO error: Network is unreachable (os error 101)"
+        ));
+        let v4 = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 7), 443));
+        let v6 = SocketAddr::new(
+            IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7)),
+            443,
+        );
+        let mut candidates = dial_candidates(vec![v6, v4], None);
+        assert_eq!(candidates, vec![v4, v6]);
+        prioritize_demoted_families(&mut candidates, &[v4.ip()]);
+        assert_eq!(candidates, vec![v6, v4]);
     }
 
     #[test]

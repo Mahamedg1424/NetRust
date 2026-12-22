@@ -78,6 +78,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+# Deterministic paused-clock test for the UDP idle timeout / framed-recv worker.
+tokio = { workspace = true, features = ["test-util"] }
 # Local HTTP/2 server used to assert the gRPC outbound request headers without
 # reaching the network.
 h2 = "0.4"

@@ -1,0 +1,51 @@
+package com.netrust.app
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class NetworkReadinessPolicyTest {
+    @Test
+    fun unvalidatedInternetPhysicalNetworkIsReadyForBootConnect() {
+        assertTrue(
+            NetworkReadinessPolicy.isUsablePhysicalNetwork(
+                hasInternet = true,
+                hasNotVpn = true,
+                hasNotSuspended = true,
+                isVpnTransport = false,
+                isValidated = false,
+            ),
+        )
+    }
+
+    @Test
+    fun vpnSuspendedOrOfflineNetworksAreNotReady() {
+        assertFalse(
+            NetworkReadinessPolicy.isUsablePhysicalNetwork(
+                hasInternet = true,
+                hasNotVpn = true,
+                hasNotSuspended = true,
+                isVpnTransport = true,
+                isValidated = true,
+            ),
+        )
+        assertFalse(
+            NetworkReadinessPolicy.isUsablePhysicalNetwork(
+                hasInternet = true,
+                hasNotVpn = false,
+                hasNotSuspended = true,
+                isVpnTransport = false,
+                isValidated = true,
+            ),
+        )
+        assertFalse(
+            NetworkReadinessPolicy.isUsablePhysicalNetwork(
+                hasInternet = true,
+                hasNotVpn = true,
+                hasNotSuspended = false,
+                isVpnTransport = false,
+                isValidated = true,
+            ),
+        )
+    }
+}

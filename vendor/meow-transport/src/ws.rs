@@ -379,12 +379,21 @@ impl Transport for WsLayer {
             })?
             .map_err(|e| match e {
                 tokio_tungstenite::tungstenite::Error::Io(io) => TransportError::Io(io),
-                e => TransportError::WebSocket(upgrade_error_message(
-                    &e,
-                    &host,
-                    &self.config.path,
-                    self.config.diagnostic_alpn.as_deref(),
-                )),
+                e => {
+                    let message = upgrade_error_message(
+                        &e,
+                        &host,
+                        &self.config.path,
+                        self.config.diagnostic_alpn.as_deref(),
+                    );
+                    // `TransportError::WebSocket` adds the `websocket handshake:`
+                    // prefix itself; avoid rendering it twice.
+                    let message = message
+                        .strip_prefix("websocket handshake: ")
+                        .unwrap_or(&message)
+                        .to_owned();
+                    TransportError::WebSocket(message)
+                }
             })?;
             Ok(Box::new(WsStream::connected(
                 ws,

@@ -23,6 +23,12 @@ use std::sync::{Arc, OnceLock};
 pub trait SocketProtector: Send + Sync {
     /// Protect `fd`; `false` means the platform refused it.
     fn protect_fd(&self, fd: i32) -> bool;
+
+    /// Best-effort bind to the live physical `Network`. Hosts that do not
+    /// implement per-network binding keep the default success result.
+    fn bind_fd(&self, _fd: i32) -> bool {
+        true
+    }
 }
 
 /// Desktop default: sockets are already outside any tunnel.
@@ -37,6 +43,7 @@ impl SocketProtector for NoopSocketProtector {
 
 static PROTECTOR: OnceLock<Arc<dyn SocketProtector>> = OnceLock::new();
 static PROTECT_FAILURES: AtomicU64 = AtomicU64::new(0);
+static BIND_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 /// Install the process-wide protector.
 ///
@@ -73,6 +80,11 @@ pub fn protect_failure_count() -> u64 {
     PROTECT_FAILURES.load(Ordering::Relaxed)
 }
 
+/// Count of best-effort physical-network bind rejections (diagnostics only).
+pub fn bind_failure_count() -> u64 {
+    BIND_FAILURES.load(Ordering::Relaxed)
+}
+
 /// Apply one protector decision. Keeping this pure lets the fail-closed
 /// contract be tested without installing a process-wide hook.
 fn protect_with(protector: Option<&dyn SocketProtector>, fd: i32) -> std::io::Result<()> {
@@ -91,7 +103,17 @@ fn protect_with(protector: Option<&dyn SocketProtector>, fd: i32) -> std::io::Re
 /// TUN, so a rejected descriptor is an error rather than a silent bypass.
 #[cfg(unix)]
 pub(crate) fn guard_socket<S: std::os::fd::AsRawFd + ?Sized>(socket: &S) -> std::io::Result<()> {
-    protect_fd(socket.as_raw_fd())
+    let fd = socket.as_raw_fd();
+    protect_fd(fd)?;
+    // Protection only bypasses the VPN routing table. On dual-SIM / VoLTE
+    // devices the descriptor can still inherit a stale interface without a
+    // route, so pin it to the live physical Network as a best-effort step.
+    if let Some(protector) = PROTECTOR.get()
+        && !protector.bind_fd(fd)
+    {
+        BIND_FAILURES.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 /// Non-Unix platforms have no file descriptors to protect.
@@ -140,5 +162,35 @@ mod tests {
     #[test]
     fn an_accepting_protector_leaves_the_socket_alone() {
         assert!(super::protect_with(Some(&NoopSocketProtector), 5).is_ok());
+    }
+
+    struct BindRecorder {
+        protected: std::sync::atomic::AtomicUsize,
+        bound: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SocketProtector for BindRecorder {
+        fn protect_fd(&self, _fd: i32) -> bool {
+            self.protected.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+
+        fn bind_fd(&self, _fd: i32) -> bool {
+            self.bound.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    }
+
+    #[test]
+    fn default_bind_is_best_effort_and_custom_bind_is_reported() {
+        let recorder = BindRecorder {
+            protected: std::sync::atomic::AtomicUsize::new(0),
+            bound: std::sync::atomic::AtomicUsize::new(0),
+        };
+        assert!(recorder.protect_fd(3));
+        assert!(recorder.bind_fd(3));
+        assert_eq!(recorder.protected.load(Ordering::Relaxed), 1);
+        assert_eq!(recorder.bound.load(Ordering::Relaxed), 1);
+        assert!(NoopSocketProtector.bind_fd(3));
     }
 }
