@@ -5215,7 +5215,7 @@ async fn connect_tcp(host: &str, port: u16, bind_ip: Option<Ipv4Addr>) -> io::Re
 /// recently returned ENETUNREACH/EHOSTUNREACH behind the working family.
 fn prioritize_demoted_families(candidates: &mut [SocketAddr], demoted: &[IpAddr]) {
     if !demoted.is_empty() {
-        candidates.sort_by_key(|address| (!address.is_ipv4(), demoted.contains(&address.ip())));
+        candidates.sort_by_key(|address| (demoted.contains(&address.ip()), !address.is_ipv4()));
     }
 }
 
