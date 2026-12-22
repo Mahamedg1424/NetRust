@@ -554,7 +554,8 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         return isUsablePhysicalNetwork(capabilities)
     }
 
-    private fun isUsablePhysicalNetwork(capabilities: NetworkCapabilities): Boolean {
+    private fun isUsablePhysicalNetwork(capabilities: NetworkCapabilities?): Boolean {
+        if (capabilities == null) return false
         val supportedTransport =
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
