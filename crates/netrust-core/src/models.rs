@@ -1414,15 +1414,16 @@ fn domain_suffix_matches(host: &str, suffix: &str) -> bool {
     if suffix.is_empty() {
         return false;
     }
+    let host = host.as_bytes();
+    let suffix = suffix.as_bytes();
     if host.len() == suffix.len() {
         return host.eq_ignore_ascii_case(suffix);
     }
     if host.len() < suffix.len() + 1 {
         return false;
     }
-    // `host` is ASCII for every real target, so the split is a char boundary.
-    let (head, tail) = host.split_at(host.len() - suffix.len());
-    head.ends_with('.') && tail.eq_ignore_ascii_case(suffix)
+    let split = host.len() - suffix.len();
+    host[split - 1] == b'.' && host[split..].eq_ignore_ascii_case(suffix)
 }
 
 /// Drop one trailing root dot so `google.com.` and `google.com` match alike.
@@ -2248,6 +2249,9 @@ pub struct AppState {
     pending_disconnect: bool,
     /// Status to restore if the disconnect command could not be queued.
     stop_resume: Option<ConnectionStatus>,
+    /// Connect request that was still queued when STOP was pressed, restored
+    /// alongside `stop_resume` if the engine rejects the disconnect command.
+    stop_resume_connect: Option<ConnectionRequest>,
     /// Profile whose tunnel the engine is actually serving. Captured when the
     /// connect request is queued, so selecting another row afterwards cannot
     /// move the ACTIVE badge or the Disconnect affordance onto that row.
@@ -2349,6 +2353,7 @@ impl AppState {
             last_auth_request: None,
             pending_disconnect: false,
             stop_resume: None,
+            stop_resume_connect: None,
             running_profile_id: None,
             running_local_port: None,
             running_allow_lan: false,
@@ -2884,6 +2889,7 @@ impl AppState {
         let profile = request.profile.clone();
         self.status = ConnectionStatus::Connecting;
         self.stop_resume = None;
+        self.stop_resume_connect = None;
         self.session_recovery_allowed = true;
         if !preserve_session {
             self.connected_since = None;
@@ -3216,7 +3222,7 @@ impl AppState {
         ) {
             return;
         }
-        self.pending_connect = None;
+        self.stop_resume_connect = self.pending_connect.take();
         self.last_auth_request = None;
         self.pending_disconnect = true;
         self.stop_resume = Some(self.status);
@@ -3248,6 +3254,11 @@ impl AppState {
                 .stop_resume
                 .take()
                 .unwrap_or(ConnectionStatus::Connected);
+            if self.status == ConnectionStatus::Connecting {
+                self.pending_connect = self.stop_resume_connect.take();
+            } else {
+                self.stop_resume_connect = None;
+            }
         }
     }
 
@@ -4042,6 +4053,7 @@ impl AppState {
         self.status = ConnectionStatus::Connected;
         self.running_local_port = Some(local_port);
         self.stop_resume = None;
+        self.stop_resume_connect = None;
         if let Some(id) = self.running_profile_id {
             self.settings.last_connected_profile_id = Some(id);
         }
@@ -4073,6 +4085,7 @@ impl AppState {
     fn mark_route_disconnected(&mut self) {
         self.status = ConnectionStatus::Disconnected;
         self.stop_resume = None;
+        self.stop_resume_connect = None;
         self.running_profile_id = None;
         self.running_local_port = None;
         self.running_allow_lan = false;
@@ -4255,12 +4268,12 @@ mod tests {
     #[test]
     fn dns_pair_normalizes_both_families_and_rejects_typos() {
         let mut settings = AppSettings {
-            primary_dns: String::from(" 2606:4700:4700::1111 "),
+            primary_dns: String::from(" 2001:db8::1111 "),
             secondary_dns: String::from(" 8.8.4.4 "),
             ..AppSettings::default()
         };
         settings.normalize();
-        assert_eq!(settings.primary_dns, "2606:4700:4700::1111");
+        assert_eq!(settings.primary_dns, "2001:db8::1111");
         assert_eq!(settings.secondary_dns, "8.8.4.4");
 
         settings.primary_dns = String::from("not-an-ip");
@@ -4313,7 +4326,7 @@ mod tests {
     fn bulk_import_counts_lines_and_applies_the_group() {
         let mut state = AppState::new();
         let summary = state.import_profiles(
-            "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@one.example.com:443#One\nbogus\nss://chacha20-ietf-poly1305:secret@two.example.com:443#Two\n",
+            "vless://00000000-0000-4000-8000-000000000002@one.example.com:443#One\nbogus\nss://chacha20-ietf-poly1305:secret@two.example.com:443#Two\n",
             "Work",
         );
         assert_eq!(summary.imported, 2);
@@ -4340,7 +4353,7 @@ mod tests {
         );
         // A blank group imports ungrouped.
         let summary = state.import_profiles(
-            "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@three.example.com:443#Three",
+            "vless://00000000-0000-4000-8000-000000000002@three.example.com:443#Three",
             "",
         );
         assert_eq!(summary.imported, 1);
@@ -4375,11 +4388,11 @@ mod tests {
     fn renaming_and_deleting_a_group_moves_then_removes_its_profiles() {
         let mut state = AppState::new();
         state.import_profiles(
-            "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@one.example.com:443#One",
+            "vless://00000000-0000-4000-8000-000000000002@one.example.com:443#One",
             "Work",
         );
         state.import_profiles(
-            "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@two.example.com:443#Two",
+            "vless://00000000-0000-4000-8000-000000000002@two.example.com:443#Two",
             "Home",
         );
         state.rename_group("Work", "Office");
@@ -4399,7 +4412,7 @@ mod tests {
         for (id, group) in [(1, "Work"), (2, "Home")] {
             let mut profile =
                 Profile::new(id, Protocol::Vless, format!("P{id}"), "example.com", 443);
-            profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+            profile.credential = String::from("00000000-0000-4000-8000-000000000002");
             profile.set_group(group);
             state.profiles.push(profile);
         }
@@ -4423,7 +4436,7 @@ mod tests {
         for (id, group) in [(1, "Work"), (2, "Home")] {
             let mut profile =
                 Profile::new(id, Protocol::Vless, format!("P{id}"), "example.com", 443);
-            profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+            profile.credential = String::from("00000000-0000-4000-8000-000000000002");
             profile.set_group(group);
             state.profiles.push(profile);
         }
@@ -4497,7 +4510,7 @@ mod tests {
     fn clipboard_import_trims_and_accepts_relaxed_id() {
         let mut state = AppState::new();
         let before = state.profiles.len();
-        let uri = "  \n vless://test@www.nagwa.com:443?alpn=http%2F1.1&host=www.nagwa.com.khartoshking.dpdns.org&path=%2Fasta&security=tls&sni=www.nagwa.com.khartoshking.dpdns.org&type=ws#Clipboard  \n";
+        let uri = "  \n vless://test@edge.example.com:443?alpn=http%2F1.1&host=cdn.example.com&path=%2Fasta&security=tls&sni=cdn.example.com&type=ws#Clipboard  \n";
 
         assert!(state.complete_clipboard_import(uri));
         assert_eq!(state.profiles.len(), before + 1);
@@ -4586,7 +4599,7 @@ mod tests {
     fn auto_connect_uses_the_restored_tun_mode_without_dialing() {
         let mut state = AppState::new();
         let mut profile = Profile::new(1, Protocol::Vless, "Test", "example.com", 443);
-        profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        profile.credential = String::from("00000000-0000-4000-8000-000000000002");
         state.profiles.push(profile);
         state.selected_profile_id = Some(1);
         state.settings.connection_mode = ConnectionMode::Tun;
@@ -4709,12 +4722,36 @@ mod tests {
     }
 
     #[test]
+    fn rejected_stop_while_connecting_restores_the_queued_connect() {
+        let mut state = AppState::new();
+        state
+            .profiles
+            .push(Profile::new(1, Protocol::Vless, "Edge", "example.com", 443));
+        state.selected_profile_id = Some(1);
+        state.start_connection();
+        assert_eq!(state.status, ConnectionStatus::Connecting);
+        assert!(state.pending_connect.is_some());
+
+        state.stop_connection();
+        assert_eq!(state.status, ConnectionStatus::Disconnecting);
+        assert!(state.take_pending_disconnect());
+        assert!(state.pending_connect.is_none());
+
+        state.restore_after_failed_stop();
+        assert_eq!(state.status, ConnectionStatus::Connecting);
+        assert!(
+            state.take_pending_connection().is_some(),
+            "the queued connect must be dispatched again after a rejected stop"
+        );
+    }
+
+    #[test]
     fn active_badge_stays_with_the_running_tunnel_when_selection_moves() {
         let mut state = AppState::new();
         for id in 1..=2 {
             let mut profile =
                 Profile::new(id, Protocol::Vless, format!("P{id}"), "example.com", 443);
-            profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+            profile.credential = String::from("00000000-0000-4000-8000-000000000002");
             state.profiles.push(profile);
         }
         state.selected_profile_id = Some(1);
@@ -4737,7 +4774,7 @@ mod tests {
         for (id, group) in [(1, "Work"), (2, "Work"), (3, "Home")] {
             let mut profile =
                 Profile::new(id, Protocol::Vless, format!("P{id}"), "example.com", 443);
-            profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+            profile.credential = String::from("00000000-0000-4000-8000-000000000002");
             profile.set_group(group);
             state.profiles.push(profile);
             state
@@ -4772,7 +4809,7 @@ mod tests {
         for id in 1..=2 {
             let mut profile =
                 Profile::new(id, Protocol::Vless, format!("P{id}"), "example.com", 443);
-            profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+            profile.credential = String::from("00000000-0000-4000-8000-000000000002");
             state.profiles.push(profile);
         }
         state.selected_profile_id = Some(1);
@@ -4859,7 +4896,7 @@ mod tests {
         }
         let mut state = AppState::new();
         let mut profile = Profile::new(1, Protocol::Vless, "Test", "example.com", 443);
-        profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        profile.credential = String::from("00000000-0000-4000-8000-000000000002");
         state.profiles.push(profile);
         state.selected_profile_id = Some(1);
         state.set_mode(ConnectionMode::Tun);
@@ -4928,7 +4965,7 @@ mod tests {
             "a first run must not invent demo profiles"
         );
         let mut profile = Profile::new(1, Protocol::Vless, "Test", "example.com", 443);
-        profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        profile.credential = String::from("00000000-0000-4000-8000-000000000002");
         state.profiles.push(profile);
         state.selected_profile_id = Some(1);
         state.set_mode(ConnectionMode::Tun);
@@ -5034,9 +5071,9 @@ mod tests {
     fn connected_profiles_are_probed_through_the_live_listener() {
         let mut state = AppState::new();
         let mut active = Profile::new(1, Protocol::Vless, "Active", "example.com", 443);
-        active.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        active.credential = String::from("00000000-0000-4000-8000-000000000002");
         let mut idle = Profile::new(2, Protocol::Vless, "Idle", "idle.example.com", 443);
-        idle.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        idle.credential = String::from("00000000-0000-4000-8000-000000000002");
         state.profiles.push(active);
         state.profiles.push(idle);
         state.selected_profile_id = Some(1);
@@ -5079,7 +5116,7 @@ mod tests {
     fn a_connecting_route_does_not_expose_a_listener_yet() {
         let mut state = AppState::new();
         let mut profile = Profile::new(1, Protocol::Vless, "Test", "example.com", 443);
-        profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        profile.credential = String::from("00000000-0000-4000-8000-000000000002");
         state.profiles.push(profile);
         state.selected_profile_id = Some(1);
         state.start_connection();
@@ -5100,7 +5137,7 @@ mod tests {
         let mut state = AppState::new();
         for id in [1u64, 2] {
             let mut profile = Profile::new(id, Protocol::Vless, "P", "example.com", 443);
-            profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+            profile.credential = String::from("00000000-0000-4000-8000-000000000002");
             state.profiles.push(profile);
         }
         state.selected_profile_id = Some(1);
@@ -5152,6 +5189,18 @@ mod tests {
         assert!(wildcard.matches("www.google.com"));
         assert!(wildcard.matches("google.com"));
         assert!(!wildcard.matches("notgoogle.com"));
+    }
+
+    #[test]
+    fn suffix_rule_handles_non_ascii_hosts_without_panicking() {
+        let google = rule(
+            "google.com",
+            RuleMatchType::DomainSuffix,
+            RouteAction::ProxyIpv4Only,
+        );
+        assert!(!google.matches("ééé"));
+        assert!(google.matches("é.google.com"));
+        assert!(!google.matches("مثال.شبكة"));
     }
 
     #[test]
@@ -5280,7 +5329,7 @@ mod tests {
         assert!(rules.iter().any(|rule| rule.matches("192.168.1.20")));
         assert!(rules.iter().any(|rule| rule.matches("172.20.0.1")));
         assert!(rules.iter().any(|rule| rule.matches("fd00::5")));
-        assert!(!rules.iter().any(|rule| rule.matches("8.8.8.8")));
+        assert!(!rules.iter().any(|rule| rule.matches("203.0.113.8")));
     }
 
     #[test]

@@ -1227,7 +1227,7 @@ mod tests {
 
     #[test]
     fn parses_vless_reality_uri() {
-        let uri = "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443?type=ws&security=reality&sni=www.microsoft.com&fp=chrome&pbk=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk%3D&sid=6ba7b810&spx=%2Ffallback&path=%2Fws&host=cdn.example.com&flow=xtls-rprx-vision&alpn=h2%2Chttp%2F1.1#Tokyo%20Edge";
+        let uri = "vless://00000000-0000-4000-8000-000000000002@example.com:443?type=ws&security=reality&sni=reality.example.com&fp=chrome&pbk=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk%3D&sid=6ba7b810&spx=%2Ffallback&path=%2Fws&host=cdn.example.com&flow=xtls-rprx-vision&alpn=h2%2Chttp%2F1.1#Tokyo%20Edge";
         let profile = parse_uri(uri).expect("VLESS URI should parse");
         assert_eq!(profile.protocol, Protocol::Vless);
         assert_eq!(profile.address, "example.com");
@@ -1235,7 +1235,7 @@ mod tests {
         assert_eq!(profile.name, "Tokyo Edge");
         assert_eq!(profile.transport, Transport::Ws);
         assert_eq!(profile.security, Security::Reality);
-        assert_eq!(profile.sni, "www.microsoft.com");
+        assert_eq!(profile.sni, "reality.example.com");
         assert_eq!(profile.fingerprint, "chrome");
         assert_eq!(
             profile.reality_public_key,
@@ -1247,12 +1247,12 @@ mod tests {
         assert_eq!(profile.host, "cdn.example.com");
         assert_eq!(profile.flow, "xtls-rprx-vision");
         assert_eq!(profile.alpn, "h2,http/1.1");
-        assert_eq!(profile.credential, "8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        assert_eq!(profile.credential, "00000000-0000-4000-8000-000000000002");
     }
 
     #[test]
     fn reality_uri_validation_rejects_bad_keys_and_short_ids() {
-        let base = "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443?security=reality&sni=www.microsoft.com&type=tcp";
+        let base = "vless://00000000-0000-4000-8000-000000000002@example.com:443?security=reality&sni=reality.example.com&type=tcp";
         let good_key = "pbk=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk%3D";
         let bad_key = parse_uri(&format!("{base}&pbk=abc")).expect_err("short key");
         assert!(bad_key.contains("32 bytes"), "{bad_key}");
@@ -1269,7 +1269,7 @@ mod tests {
     #[test]
     fn exported_reality_uri_preserves_pbk_sid_and_spx() {
         let mut profile = parse_uri(
-            "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443?security=reality&sni=www.microsoft.com&pbk=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk%3D&sid=6ba7b810&spx=%2Ffallback&fp=chrome#Reality",
+            "vless://00000000-0000-4000-8000-000000000002@example.com:443?security=reality&sni=reality.example.com&pbk=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk%3D&sid=6ba7b810&spx=%2Ffallback&fp=chrome#Reality",
         )
         .expect("reality fixture");
         let exported = export_uri(&profile).expect("export reality");
@@ -1297,7 +1297,7 @@ mod tests {
         let block = concat!(
             "# my servers\n",
             "\n",
-            "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@one.example.com:443?security=tls#One\n",
+            "vless://00000000-0000-4000-8000-000000000002@one.example.com:443?security=tls#One\n",
             "not-a-uri\n",
             "trojan://secret@two.example.com:443#Two\n",
             "   # indented comment\n",
@@ -1322,13 +1322,13 @@ mod tests {
     fn parses_vless_none_flow_as_empty() {
         for flow in ["none", "NONE", "NoNe", ""] {
             let uri = format!(
-                "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443?security=tls&flow={flow}#Flow"
+                "vless://00000000-0000-4000-8000-000000000002@example.com:443?security=tls&flow={flow}#Flow"
             );
             let profile = parse_uri(&uri).expect("VLESS flow URI should parse");
             assert_eq!(profile.flow, "");
         }
         let vision = parse_uri(
-            "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443?security=tls&flow=xtls-rprx-vision#Vision",
+            "vless://00000000-0000-4000-8000-000000000002@example.com:443?security=tls&flow=xtls-rprx-vision#Vision",
         )
         .expect("VLESS vision URI should parse");
         assert_eq!(vision.flow, "xtls-rprx-vision");
@@ -1367,11 +1367,11 @@ mod tests {
                 .expect("Trojan explicit insecure=0 should parse");
         assert!(!trojan_off.allow_insecure);
 
-        let json = r#"{"add":"vmess.example.com","port":443,"id":"4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42","tls":"tls"}"#;
+        let json = r#"{"add":"vmess.example.com","port":443,"id":"00000000-0000-4000-8000-000000000003","tls":"tls"}"#;
         let vmess = parse_uri(&format!("vmess://{}", STANDARD.encode(json)))
             .expect("VMess without allowInsecure should parse");
         assert!(vmess.allow_insecure);
-        let json_off = r#"{"add":"vmess.example.com","port":443,"id":"4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42","tls":"tls","allowInsecure":false}"#;
+        let json_off = r#"{"add":"vmess.example.com","port":443,"id":"00000000-0000-4000-8000-000000000003","tls":"tls","allowInsecure":false}"#;
         let vmess_off = parse_uri(&format!("vmess://{}", STANDARD.encode(json_off)))
             .expect("VMess explicit allowInsecure=false should parse");
         assert!(!vmess_off.allow_insecure);
@@ -1407,7 +1407,7 @@ mod tests {
         );
 
         let mut vmess = Profile::new(1, Protocol::Vmess, "Off", "vmess.example.com", 443);
-        vmess.credential = String::from("4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42");
+        vmess.credential = String::from("00000000-0000-4000-8000-000000000003");
         vmess.security = Security::Tls;
         vmess.allow_insecure = false;
         let uri = export_uri(&vmess).expect("VMess opt-out should export");
@@ -1422,7 +1422,7 @@ mod tests {
     fn parses_vmess_allow_insecure_json_values() {
         for flag in ["true", "1", "\"1\"", "\"true\""] {
             let json = format!(
-                r#"{{"add":"vmess.example.com","port":443,"id":"4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42","tls":"tls","allowInsecure":{flag}}}"#
+                r#"{{"add":"vmess.example.com","port":443,"id":"00000000-0000-4000-8000-000000000003","tls":"tls","allowInsecure":{flag}}}"#
             );
             let encoded = STANDARD.encode(json);
             let profile = parse_uri(&format!("vmess://{encoded}"))
@@ -1436,7 +1436,7 @@ mod tests {
 
     #[test]
     fn parses_vmess_base64_json() {
-        let json = r#"{"v":"2","ps":"Test VMess","add":"vmess.example.com","port":"8443","id":"4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42","net":"ws","tls":"tls","sni":"vmess.example.com","host":"cdn.example.com","path":"/ray","fp":"chrome"}"#;
+        let json = r#"{"v":"2","ps":"Test VMess","add":"vmess.example.com","port":"8443","id":"00000000-0000-4000-8000-000000000003","net":"ws","tls":"tls","sni":"vmess.example.com","host":"cdn.example.com","path":"/ray","fp":"chrome"}"#;
         let encoded = STANDARD.encode(json);
         let profile = parse_uri(&format!("vmess://{encoded}")).expect("VMess URI should parse");
         assert_eq!(profile.protocol, Protocol::Vmess);
@@ -1452,7 +1452,7 @@ mod tests {
 
     #[test]
     fn parses_ws_percent_encoded_path() {
-        let base = "vless://4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42@example.com:443?encryption=none&security=tls&type=ws";
+        let base = "vless://00000000-0000-4000-8000-000000000003@example.com:443?encryption=none&security=tls&type=ws";
 
         let profile =
             parse_uri(&format!("{base}&path=%2Fasta#Edge")).expect("ws path should parse");
@@ -1480,12 +1480,12 @@ mod tests {
 
     #[test]
     fn parses_vmess_ws_percent_encoded_path() {
-        let json = r#"{"v":"2","add":"vmess.example.com","port":"443","id":"4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42","net":"ws","path":"%2Fasta"}"#;
+        let json = r#"{"v":"2","add":"vmess.example.com","port":"443","id":"00000000-0000-4000-8000-000000000003","net":"ws","path":"%2Fasta"}"#;
         let encoded = STANDARD.encode(json);
         let profile = parse_uri(&format!("vmess://{encoded}")).expect("VMess ws path");
         assert_eq!(profile.path, "/asta");
 
-        let json = r#"{"v":"2","add":"vmess.example.com","port":"443","id":"4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42","net":"ws","path":"%252fvless"}"#;
+        let json = r#"{"v":"2","add":"vmess.example.com","port":"443","id":"00000000-0000-4000-8000-000000000003","net":"ws","path":"%252fvless"}"#;
         let encoded = STANDARD.encode(json);
         let profile =
             parse_uri(&format!("vmess://{encoded}")).expect("double-encoded VMess ws path");
@@ -1494,17 +1494,17 @@ mod tests {
 
     #[test]
     fn parses_vless_grpc_empty_authority_and_keeps_sni() {
-        let uri = "vless://4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42@www.nagwa.com:8443?encryption=none&security=tls&sni=www.nagwa.com.khartoshtop.qzz.io&type=grpc&authority=&serviceName=GunService#Edge";
+        let uri = "vless://00000000-0000-4000-8000-000000000003@edge.example.com:8443?encryption=none&security=tls&sni=cdn.example.com&type=grpc&authority=&serviceName=GunService#Edge";
         let profile = parse_uri(uri).expect("VLESS gRPC URI should parse");
         assert_eq!(profile.transport, Transport::Grpc);
-        assert_eq!(profile.sni, "www.nagwa.com.khartoshtop.qzz.io");
+        assert_eq!(profile.sni, "cdn.example.com");
         assert_eq!(profile.path, "GunService");
         assert!(
             profile.grpc_authority.is_empty(),
             "an empty authority= must stay empty so the engine can fall back to sni"
         );
         let exported = export_uri(&profile).expect("profile should export");
-        assert!(exported.contains("sni=www.nagwa.com.khartoshtop.qzz.io"));
+        assert!(exported.contains("sni=cdn.example.com"));
         assert!(
             !exported.contains("authority="),
             "an empty authority must not be exported as a query parameter"
@@ -1513,10 +1513,10 @@ mod tests {
 
     #[test]
     fn parses_vless_grpc_service_name_and_multi_mode() {
-        let uri = "vless://4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42@www.nagwa.com:8443?encryption=none&security=tls&sni=example.com&type=grpc&serviceName=vless-by-khartosh&mode=multi&authority=#Edge";
+        let uri = "vless://00000000-0000-4000-8000-000000000003@edge.example.com:8443?encryption=none&security=tls&sni=example.com&type=grpc&serviceName=test-service&mode=multi&authority=#Edge";
         let profile = parse_uri(uri).expect("VLESS gRPC URI should parse");
         assert_eq!(profile.transport, Transport::Grpc);
-        assert_eq!(profile.path, "vless-by-khartosh");
+        assert_eq!(profile.path, "test-service");
         assert_eq!(profile.grpc_mode, "multi");
         assert_eq!(profile.grpc_authority, "");
         assert_eq!(profile.sni, "example.com");
@@ -1587,7 +1587,7 @@ mod tests {
 
     #[test]
     fn preserves_plus_in_fragment() {
-        let profile = parse_uri("vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443#A+B")
+        let profile = parse_uri("vless://00000000-0000-4000-8000-000000000002@example.com:443#A+B")
             .expect("VLESS URI should parse");
         assert_eq!(profile.name, "A+B");
     }
@@ -1595,7 +1595,7 @@ mod tests {
     #[test]
     fn parses_ipv6_endpoints_with_brackets() {
         let profile =
-            parse_uri("vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@[2001:db8::1]:443#IPv6")
+            parse_uri("vless://00000000-0000-4000-8000-000000000002@[2001:db8::1]:443#IPv6")
                 .expect("IPv6 VLESS URI should parse");
         assert_eq!(profile.address, "2001:db8::1");
         assert_eq!(profile.endpoint(), "[2001:db8::1]:443");
@@ -1603,20 +1603,20 @@ mod tests {
 
     #[test]
     fn parses_cdn_fronted_vless_ws_tls_uri() {
-        let uri = "vless://test@www.nagwa.com:443?alpn=http%2F1.1&fp=chrome&host=www.nagwa.com.khartoshking.dpdns.org&path=%2Fasta&security=tls&sni=www.nagwa.com.khartoshking.dpdns.org&type=ws#2czt8ytd9o";
+        let uri = "vless://test@edge.example.com:443?alpn=http%2F1.1&fp=chrome&host=cdn.example.com&path=%2Fasta&security=tls&sni=cdn.example.com&type=ws#test-profile";
         let profile = parse_uri(uri).expect("CDN VLESS URI should parse");
         assert_eq!(profile.protocol, Protocol::Vless);
         assert_eq!(profile.credential, "test");
-        assert_eq!(profile.address, "www.nagwa.com");
+        assert_eq!(profile.address, "edge.example.com");
         assert_eq!(profile.port, 443);
         assert_eq!(profile.transport, Transport::Ws);
         assert_eq!(profile.security, Security::Tls);
-        assert_eq!(profile.sni, "www.nagwa.com.khartoshking.dpdns.org");
-        assert_eq!(profile.host, "www.nagwa.com.khartoshking.dpdns.org");
+        assert_eq!(profile.sni, "cdn.example.com");
+        assert_eq!(profile.host, "cdn.example.com");
         assert_eq!(profile.path, "/asta");
         assert_eq!(profile.alpn, "http/1.1");
         assert_eq!(profile.fingerprint, "chrome");
-        assert_eq!(profile.name, "2czt8ytd9o");
+        assert_eq!(profile.name, "test-profile");
     }
 
     #[test]
@@ -1631,9 +1631,9 @@ mod tests {
         assert_eq!(single.address, "chatgpt.com");
         assert_eq!(single.port, 80);
 
-        let uuid = parse_uri("vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443")
+        let uuid = parse_uri("vless://00000000-0000-4000-8000-000000000002@example.com:443")
             .expect("standard UUID should still parse");
-        assert_eq!(uuid.credential, "8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        assert_eq!(uuid.credential, "00000000-0000-4000-8000-000000000002");
 
         let thirty = "a".repeat(30);
         assert!(parse_uri(&format!("vless://{thirty}@example.com:443")).is_ok());
@@ -1645,7 +1645,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_security_and_transport() {
-        let base = "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443";
+        let base = "vless://00000000-0000-4000-8000-000000000002@example.com:443";
         assert!(parse_uri(&format!("{base}?security=xtls")).is_err());
         assert!(parse_uri(&format!("{base}?type=quic")).is_err());
     }
@@ -1662,7 +1662,7 @@ mod tests {
     }
     #[test]
     fn exported_vless_uri_round_trips_non_secret_fields() {
-        let uri = "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443?security=tls&type=ws&sni=www.example.com&host=cdn.example.com&path=%2Fws&fp=chrome&flow=xtls-rprx-vision&alpn=h2&insecure=1#Tokyo";
+        let uri = "vless://00000000-0000-4000-8000-000000000002@example.com:443?security=tls&type=ws&sni=www.example.com&host=cdn.example.com&path=%2Fws&fp=chrome&flow=xtls-rprx-vision&alpn=h2&insecure=1#Tokyo";
         let profile = parse_uri(uri).expect("vless parses");
         let exported = export_uri(&profile).expect("vless exports");
         assert!(exported.starts_with("vless://"));
@@ -1686,7 +1686,7 @@ mod tests {
 
     #[test]
     fn exported_vmess_uri_round_trips_non_secret_fields() {
-        let json = r#"{"v":"2","ps":"Test VMess","add":"vmess.example.com","port":"8443","id":"4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42","net":"ws","tls":"tls","sni":"vmess.example.com","host":"cdn.example.com","path":"/ray","fp":"chrome"}"#;
+        let json = r#"{"v":"2","ps":"Test VMess","add":"vmess.example.com","port":"8443","id":"00000000-0000-4000-8000-000000000003","net":"ws","tls":"tls","sni":"vmess.example.com","host":"cdn.example.com","path":"/ray","fp":"chrome"}"#;
         let profile =
             parse_uri(&format!("vmess://{}", STANDARD.encode(json))).expect("vmess parses");
         let exported = export_uri(&profile).expect("vmess exports");
@@ -1901,7 +1901,7 @@ mod tests {
         assert_eq!(reparsed.mux_concurrency, 16);
 
         // VMess carries mux inside its JSON body.
-        let json = r#"{"add":"m.example.com","port":443,"id":"4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42","mux":true,"mux_concurrency":"12"}"#;
+        let json = r#"{"add":"m.example.com","port":443,"id":"00000000-0000-4000-8000-000000000003","mux":true,"mux_concurrency":"12"}"#;
         let vmess = parse_uri(&format!("vmess://{}", STANDARD.encode(json))).expect("vmess parses");
         assert!(vmess.mux_enabled);
         assert_eq!(vmess.mux_concurrency, 12);
@@ -1951,7 +1951,7 @@ mod tests {
             ("", "auto"),
         ] {
             let uri = format!(
-                "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=xhttp&security=tls&sni=front.example.com&host=cdn.example.com&path=%2Fsplit&mode={mode}#node"
+                "vless://00000000-0000-4000-8000-000000000008@example.com:443?type=xhttp&security=tls&sni=front.example.com&host=cdn.example.com&path=%2Fsplit&mode={mode}#node"
             );
             let profile = parse_uri(&uri).expect("xhttp vless parses");
             assert_eq!(profile.transport, Transport::Xhttp);
@@ -1961,7 +1961,7 @@ mod tests {
             assert_eq!(profile.grpc_mode, "", "xhttp mode must not leak into grpc");
         }
 
-        let alias = "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=splithttp&security=tls&sni=front.example.com#node";
+        let alias = "vless://00000000-0000-4000-8000-000000000008@example.com:443?type=splithttp&security=tls&sni=front.example.com#node";
         let profile = parse_uri(alias).expect("splithttp alias parses");
         assert_eq!(profile.transport, Transport::Xhttp);
         assert_eq!(profile.path, "/");
@@ -1971,7 +1971,7 @@ mod tests {
 
     #[test]
     fn xhttp_extra_is_decoded_and_round_trips() {
-        let uri = "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=xhttp&security=tls&sni=front.example.com&host=cdn.example.com&path=%2Fsplit&mode=packet-up&extra=%7B%22xPaddingBytes%22%3A%22100-1000%22%2C%22scMaxEachPostBytes%22%3A1000000%7D#node";
+        let uri = "vless://00000000-0000-4000-8000-000000000008@example.com:443?type=xhttp&security=tls&sni=front.example.com&host=cdn.example.com&path=%2Fsplit&mode=packet-up&extra=%7B%22xPaddingBytes%22%3A%22100-1000%22%2C%22scMaxEachPostBytes%22%3A1000000%7D#node";
         let profile = parse_uri(uri).expect("xhttp vless parses");
         let extra = profile.xhttp_extra.as_deref().expect("extra");
         let value: serde_json::Value = serde_json::from_str(extra).expect("extra json");
@@ -1988,7 +1988,7 @@ mod tests {
         assert_eq!(reparsed.xhttp_extra, profile.xhttp_extra);
 
         let grpc = parse_uri(
-            "vless://11111111-1111-1111-1111-111111111111@example.com:443?type=grpc&security=tls&sni=front.example.com&path=svc&mode=multi#node",
+            "vless://00000000-0000-4000-8000-000000000008@example.com:443?type=grpc&security=tls&sni=front.example.com&path=svc&mode=multi#node",
         )
         .expect("grpc parses");
         assert_eq!(grpc.grpc_mode, "multi");
@@ -2024,7 +2024,7 @@ mod tests {
             "ps": "node",
             "add": "example.com",
             "port": "443",
-            "id": "11111111-1111-1111-1111-111111111111",
+            "id": "00000000-0000-4000-8000-000000000008",
             "net": "xhttp",
             "tls": "tls",
             "sni": "front.example.com",
@@ -2052,16 +2052,16 @@ mod tests {
 
     #[test]
     fn tolerant_share_links_normalize_fragment_query_and_path() {
-        let raw_fragment = "vless://767145c2-4bbc-427b-8d57-a23d91c531fa@www.nagwa.com:2096/?security=tls&encryption=none&headerType=none&type=ws&path=%252f&sni=www.nagwa.com.khartoshtop.qzz.io&flow=none&host=www.nagwa.com.khartoshtop.qzz.io&fp=chrome&alpn=http%2f1.1#e& By RA3D";
-        let encoded_fragment = "vless://767145c2-4bbc-427b-8d57-a23d91c531fa@www.nagwa.com:2096?security=tls&type=ws&sni=www.nagwa.com.khartoshtop.qzz.io&host=www.nagwa.com.khartoshtop.qzz.io&path=%2F&fp=chrome&alpn=http%2F1.1#e%26%20By%20RA3D";
+        let raw_fragment = "vless://00000000-0000-4000-8000-000000000005@edge.example.com:2096/?security=tls&encryption=none&headerType=none&type=ws&path=%252f&sni=cdn.example.com&flow=none&host=cdn.example.com&fp=chrome&alpn=http%2f1.1#e& By RA3D";
+        let encoded_fragment = "vless://00000000-0000-4000-8000-000000000005@edge.example.com:2096?security=tls&type=ws&sni=cdn.example.com&host=cdn.example.com&path=%2F&fp=chrome&alpn=http%2F1.1#e%26%20By%20RA3D";
         for uri in [raw_fragment, encoded_fragment] {
             let profile = parse_uri(uri).expect("tolerant share link parses");
             assert_eq!(profile.name, "e& By RA3D");
             assert_eq!(profile.path, "/");
             assert_eq!(profile.alpn, "http/1.1");
-            assert_eq!(profile.sni, "www.nagwa.com.khartoshtop.qzz.io");
+            assert_eq!(profile.sni, "cdn.example.com");
             assert!(profile.flow.is_empty(), "flow=none must map to no flow");
-            assert_eq!(profile.host, "www.nagwa.com.khartoshtop.qzz.io");
+            assert_eq!(profile.host, "cdn.example.com");
             assert_eq!(profile.transport, Transport::Ws);
         }
     }

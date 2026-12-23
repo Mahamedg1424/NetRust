@@ -741,7 +741,7 @@ mod tests {
             "keep.example.com",
             443,
         );
-        keep.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        keep.credential = String::from("00000000-0000-4000-8000-000000000002");
         let kept = serde_json::to_value(&keep).expect("profile serializes");
         let document = serde_json::json!({
             "schema_version": 2,
@@ -801,12 +801,12 @@ mod tests {
     fn round_trips_profile_groups() {
         let path = temp_path();
         let mut work =
-            parse_uri("vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443#Work")
+            parse_uri("vless://00000000-0000-4000-8000-000000000002@example.com:443#Work")
                 .expect("fixture should parse");
         work.id = 1;
         work.set_group("Work");
         let mut plain =
-            parse_uri("vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.org:443#Plain")
+            parse_uri("vless://00000000-0000-4000-8000-000000000002@example.org:443#Plain")
                 .expect("fixture should parse");
         plain.id = 2;
         save_profiles_to(&path, &[work, plain]).expect("profiles should save");
@@ -842,7 +842,7 @@ mod tests {
     fn round_trips_profiles_with_credentials() {
         let path = temp_path();
         let mut vless = parse_uri(
-            "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443?type=ws&security=reality&sni=example.com&pbk=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk%3D&sid=abcd&spx=%2Ffallback&path=%2Fws&host=cdn.example.com&alpn=http%2F1.1&flow=xtls-rprx-vision#Tokyo",
+            "vless://00000000-0000-4000-8000-000000000002@example.com:443?type=ws&security=reality&sni=example.com&pbk=CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk%3D&sid=abcd&spx=%2Ffallback&path=%2Fws&host=cdn.example.com&alpn=http%2F1.1&flow=xtls-rprx-vision#Tokyo",
         )
         .expect("fixture should parse");
         vless.id = 7;
@@ -853,7 +853,7 @@ mod tests {
         save_profiles_to(&path, &[vless.clone(), ssh.clone()]).expect("save should work");
         let raw = fs::read_to_string(&path).expect("file should exist");
         assert!(raw.contains("\"schema_version\": 2"));
-        assert!(raw.contains("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8"));
+        assert!(raw.contains("00000000-0000-4000-8000-000000000002"));
         assert!(raw.contains("s3cret"));
         assert!(raw.contains("reality_public_key"));
         assert!(raw.contains("reality_short_id"));
@@ -942,7 +942,7 @@ mod tests {
             lan_port: 18082,
             lan_username: Some(String::from("lan-user")),
             lan_password: Some(String::from("lan-secret")),
-            primary_dns: String::from("9.9.9.9"),
+            primary_dns: String::from("203.0.113.9"),
             secondary_dns: String::from("149.112.112.112"),
             selected_profile_id: Some(7),
             last_connected_profile_id: Some(7),
@@ -975,7 +975,7 @@ mod tests {
         assert!(raw.contains("\"lan_port\": 18082"));
         assert!(raw.contains("\"lan_username\": \"lan-user\""));
         assert!(raw.contains("\"lan_password\": \"lan-secret\""));
-        assert!(raw.contains("\"primary_dns\": \"9.9.9.9\""));
+        assert!(raw.contains("\"primary_dns\": \"203.0.113.9\""));
         assert!(raw.contains("\"secondary_dns\": \"149.112.112.112\""));
         assert!(raw.contains("\"selected_profile_id\": 7"));
         assert!(raw.contains("\"minimize_to_tray_on_close\": false"));
@@ -1151,7 +1151,7 @@ mod tests {
         fs::create_dir_all(parent).expect("test directory should be created");
         fs::write(
             &path,
-            br#"{"schema_version": 3, "save_sudo_password": false, "saved_sudo_password": "", "auto_set_system_proxy": true, "local_socks_port": 18080, "tun_dns_server": "9.9.9.9", "bypass_lan": false, "block_ipv6_in_tun": false, "minimize_to_tray_on_close": false}"#,
+            br#"{"schema_version": 3, "save_sudo_password": false, "saved_sudo_password": "", "auto_set_system_proxy": true, "local_socks_port": 18080, "tun_dns_server": "203.0.113.9", "bypass_lan": false, "block_ipv6_in_tun": false, "minimize_to_tray_on_close": false}"#,
         )
         .expect("fixture should be written");
 
@@ -1160,7 +1160,7 @@ mod tests {
             .expect("settings file should exist");
         assert_eq!(loaded.local_socks_port, 18080);
         assert_eq!(
-            loaded.primary_dns, "9.9.9.9",
+            loaded.primary_dns, "203.0.113.9",
             "the legacy tun_dns_server key migrates to the primary resolver"
         );
         assert_eq!(

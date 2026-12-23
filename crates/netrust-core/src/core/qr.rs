@@ -162,7 +162,7 @@ mod tests {
 
     #[test]
     fn generated_symbol_has_a_white_four_module_quiet_zone() {
-        let text = "vless://11111111-2222-4333-8444-555555555555@edge.example:443?security=tls&type=ws#Demo";
+        let text = "vless://00000000-0000-4000-8000-000000000009@edge.example:443?security=tls&type=ws#Demo";
         let matrix = generate_qr(text).expect("encode");
         assert_eq!(matrix.modules.len(), matrix.width * matrix.width);
         assert!(matrix.width >= 21 + 2 * QR_QUIET_ZONE);
@@ -182,7 +182,7 @@ mod tests {
 
     #[test]
     fn rendered_symbol_decodes_back_to_the_original_text() {
-        let text = "vless://11111111-2222-4333-8444-555555555555@edge.example:443#Demo";
+        let text = "vless://00000000-0000-4000-8000-000000000009@edge.example:443#Demo";
         let matrix = generate_qr(text).expect("encode");
         let scale = 4;
         let side = matrix.width as u32 * scale as u32;

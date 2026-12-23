@@ -58,6 +58,11 @@ const MAX_FEED_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SOURCES: usize = 1_024;
 const MAX_SOURCE_NAME: usize = 80;
 const MAX_SOURCE_URL: usize = 2048;
+/// Upper bound on the process-wide intern table. Source names come from the
+/// bounded source list, but a tampered cache file must not be able to leak an
+/// unbounded number of strings for the lifetime of the process.
+const MAX_INTERNED_SOURCE_NAMES: usize = 4096;
+const MAX_INTERNED_SOURCE_NAME_BYTES: usize = 256;
 const PING_CONCURRENCY: usize = 48;
 const FETCH_WORKERS: usize = 8;
 const NODE_CACHE_LIMIT: usize = 20_000;
@@ -144,11 +149,17 @@ fn source_name_table() -> &'static Mutex<Vec<&'static str>> {
 
 fn intern_source_id(name: &str) -> u16 {
     let name = name.trim();
+    if name.len() > MAX_INTERNED_SOURCE_NAME_BYTES {
+        return u16::MAX;
+    }
     let mut table = source_name_table()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if let Some(index) = table.iter().position(|candidate| *candidate == name) {
         return index as u16;
+    }
+    if table.len() >= MAX_INTERNED_SOURCE_NAMES {
+        return u16::MAX;
     }
     let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
     table.push(leaked);
@@ -683,6 +694,29 @@ fn normalize_source_filter(value: &str) -> Result<(), String> {
     }
 }
 
+/// Normalize an optional country selector to a two-letter code. The code is
+/// interpolated into the V2Nodes URL path, so anything else is rejected
+/// instead of allowing path or query injection.
+fn normalize_country_code(country_code: Option<String>) -> Result<Option<String>, String> {
+    let Some(code) = country_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+    else {
+        return Ok(None);
+    };
+    let code = code.to_ascii_uppercase();
+    if code == "ALL" || code == "UN" {
+        return Ok(None);
+    }
+    if code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return Err(String::from(
+            "invalid country code; use a two-letter ISO country code",
+        ));
+    }
+    Ok(Some(code))
+}
+
 /// One user-managed fallback subscription source.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FreeNodeSource {
@@ -1060,10 +1094,16 @@ pub fn free_node_source_label(url: &str) -> String {
 }
 
 fn truncate_source_label(label: &str) -> String {
-    if label.chars().count() <= MAX_SOURCE_NAME {
+    if label.len() <= MAX_SOURCE_NAME {
         return label.to_owned();
     }
-    let mut truncated: String = label.chars().take(MAX_SOURCE_NAME - 1).collect();
+    let mut truncated = String::new();
+    for character in label.chars() {
+        if truncated.len() + character.len_utf8() > MAX_SOURCE_NAME - '…'.len_utf8() {
+            break;
+        }
+        truncated.push(character);
+    }
     truncated.push('…');
     truncated
 }
@@ -1340,12 +1380,7 @@ pub fn fetch_free_nodes(
     source_filter: &str,
 ) -> Result<Vec<CompactFreeNode>, String> {
     normalize_source_filter(source_filter)?;
-    let requested = country_code
-        .as_deref()
-        .map(str::trim)
-        .filter(|code| !code.is_empty())
-        .map(|code| code.to_ascii_uppercase())
-        .filter(|code| code != "ALL" && code != "UN");
+    let requested = normalize_country_code(country_code)?;
     let country = requested
         .as_deref()
         .map(|code| (code.to_owned(), free_node_country_name(code)));
@@ -1421,12 +1456,7 @@ pub fn fetch_free_node_catalog_selected_with_control(
     progress: Option<Sender<FreeNodeFetchProgress>>,
     abort: Option<Arc<AtomicBool>>,
 ) -> Result<Vec<CompactFreeNode>, String> {
-    let requested = country_code
-        .as_deref()
-        .map(str::trim)
-        .filter(|code| !code.is_empty())
-        .map(|code| code.to_ascii_uppercase())
-        .filter(|code| code != "ALL" && code != "UN");
+    let requested = normalize_country_code(country_code)?;
 
     let selected: HashSet<String> = selected_sources
         .into_iter()
@@ -2661,7 +2691,11 @@ fn extract_v2nodes_key(html: &str) -> Option<String> {
                     !character.is_whitespace() && !matches!(character, '"' | '\'' | '<' | '>' | '&')
                 })
                 .collect();
-            if key.len() >= 8 {
+            if (8..=128).contains(&key.len())
+                && key
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+            {
                 return Some(key);
             }
         }
@@ -2722,14 +2756,26 @@ fn unique_source_name(existing: &[FreeNodeSource], base: &str) -> String {
     }
     for suffix_index in 2..1000 {
         let suffix = format!(" ({suffix_index})");
-        let max_base = MAX_SOURCE_NAME.saturating_sub(suffix.chars().count());
-        let shortened: String = base.chars().take(max_base).collect();
+        let max_base_bytes = MAX_SOURCE_NAME.saturating_sub(suffix.len());
+        let mut shortened = String::new();
+        for character in base.chars() {
+            if shortened.len() + character.len_utf8() > max_base_bytes {
+                break;
+            }
+            shortened.push(character);
+        }
         let candidate = format!("{shortened}{suffix}");
         if !existing.iter().any(|source| source.name == candidate) {
             return candidate;
         }
     }
-    String::from("Custom source")
+    let mut fallback = String::from("Custom source");
+    let mut suffix_index = 2;
+    while existing.iter().any(|source| source.name == fallback) {
+        fallback = format!("Custom source ({suffix_index})");
+        suffix_index += 1;
+    }
+    fallback
 }
 
 fn parse_payload(
@@ -3945,7 +3991,7 @@ vless://id@1.2.3.4:443?security=tls&type=ws&path=/vless&fp=chrome#IP host"#,
     #[test]
     fn legacy_free_node_json_deserializes_into_a_compact_node() {
         let profile = parser::parse_uri(
-            "vless://01234567-89ab-cdef-0123-456789abcdef@example.com:443?security=tls&type=tcp#Berlin",
+            "vless://00000000-0000-4000-8000-000000000006@example.com:443?security=tls&type=tcp#Berlin",
         )
         .expect("valid profile");
         let legacy = serde_json::json!({
@@ -3975,7 +4021,7 @@ vless://id@1.2.3.4:443?security=tls&type=ws&path=/vless&fp=chrome#IP host"#,
         assert_eq!(materialized.address, "example.com");
         assert_eq!(
             materialized.credential,
-            "01234567-89ab-cdef-0123-456789abcdef"
+            "00000000-0000-4000-8000-000000000006"
         );
     }
 
@@ -3997,7 +4043,7 @@ vless://id@1.2.3.4:443?security=tls&type=ws&path=/vless&fp=chrome#IP host"#,
 
     #[test]
     fn details_expose_parameters_and_a_share_uri() {
-        let uri = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=tls&type=tcp&sni=example.com#Paris";
+        let uri = "vless://00000000-0000-4000-8000-000000000007@example.com:443?security=tls&type=tcp&sni=example.com#Paris";
         let profile = parser::parse_uri(uri).expect("valid profile");
         let details = FreeNodeDetails::from_profile(&profile);
         assert_eq!(details.protocol_type, "VLESS");
@@ -4038,6 +4084,35 @@ vless://id@1.2.3.4:443?security=tls&type=ws&path=/vless&fp=chrome#IP host"#,
         normalize_source_filter("V2Nodes").expect("case-insensitive");
         normalize_source_filter("all").expect("all");
         assert!(normalize_source_filter("slow-feed").is_err());
+    }
+
+    #[test]
+    fn country_codes_are_restricted_to_two_ascii_letters() {
+        assert_eq!(normalize_country_code(None).expect("none"), None);
+        assert_eq!(
+            normalize_country_code(Some(String::from(" all "))).expect("all"),
+            None
+        );
+        assert_eq!(
+            normalize_country_code(Some(String::from("eg"))).expect("lowercase"),
+            Some(String::from("EG"))
+        );
+        for hostile in ["../../etc", "EG?key=x", "E", "EGY", "E1", "EG/"] {
+            assert!(
+                normalize_country_code(Some(hostile.to_owned())).is_err(),
+                "{hostile}"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_key_extraction_rejects_url_metacharacters() {
+        let html =
+            r#"<a href="https://www.v2nodes.com/subscriptions/country/all/?key=abc/def?x=1">x</a>"#;
+        assert_eq!(extract_v2nodes_key(html), None);
+        let html =
+            r#"<a href="https://www.v2nodes.com/subscriptions/country/all/?key=abc12345">x</a>"#;
+        assert_eq!(extract_v2nodes_key(html), Some(String::from("abc12345")));
     }
 
     #[test]
@@ -4103,6 +4178,27 @@ vless://id@1.2.3.4:443?security=tls&type=ws&path=/vless&fp=chrome#IP host"#,
         assert_eq!(normalized.len(), 2);
         assert_eq!(normalized[0].name, "same");
         assert_eq!(normalized[1].name, "same (2)");
+    }
+
+    #[test]
+    fn duplicate_unicode_source_names_stay_within_the_byte_limit() {
+        let name = "س".repeat(40);
+        assert_eq!(name.len(), 80);
+        let first = FreeNodeSource {
+            name: name.clone(),
+            url: String::from("https://example.com/a.txt"),
+            enabled: true,
+        };
+        let second = FreeNodeSource {
+            name: name.clone(),
+            url: String::from("https://example.com/b.txt"),
+            enabled: true,
+        };
+        let normalized = normalize_sources(vec![first, second]).expect("valid");
+        assert_eq!(normalized.len(), 2);
+        assert!(normalized[1].name.len() <= MAX_SOURCE_NAME);
+        assert!(normalized[1].name.ends_with(" (2)"));
+        assert!(normalize_sources(normalized).is_ok());
     }
 
     #[test]
