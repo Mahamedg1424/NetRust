@@ -1124,6 +1124,13 @@ impl NetRustEngine {
         control.is_some_and(|control| control.notify_network_changed(network_handle))
     }
 
+    /// Tell the engine whether the active physical network currently has a
+    /// non-link-local IPv6 address. Android derives this from `LinkProperties`;
+    /// direct IPv6 dials are skipped while the network is known IPv4-only.
+    pub fn set_physical_ipv6_available(&self, available: bool) {
+        netrust_core::core::xray_engine::set_physical_ipv6_available(available);
+    }
+
     /// Attach the Shizuku test-network TUN descriptor to a second tun2proxy
     /// bridge.
     ///

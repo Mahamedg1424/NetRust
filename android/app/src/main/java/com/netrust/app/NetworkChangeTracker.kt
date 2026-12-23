@@ -15,6 +15,7 @@ data class PhysicalNetworkIdentity(
     val interfaceName: String = "",
     val linkAddresses: List<String> = emptyList(),
     val dnsServers: List<String> = emptyList(),
+    val hasIpv6: Boolean = false,
 )
 
 sealed class NetworkDecision {

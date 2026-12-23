@@ -177,6 +177,14 @@ fn note_connect_failure(traffic: &TrafficCounters, error: &ConnectError) {
     }
 }
 
+fn connect_error_log_level(error: &ConnectError) -> LogLevel {
+    if error.expected {
+        LogLevel::Debug
+    } else {
+        LogLevel::Error
+    }
+}
+
 /// Run the mixed listener until the engine stops it.
 pub(crate) async fn serve(
     listener: TcpListener,
@@ -526,16 +534,7 @@ async fn handle_socks5(
             if !replied {
                 socks_reply(stream, socks_status(&error)).await;
             }
-            log(
-                events,
-                LogLevel::Error,
-                "CORE",
-                format!(
-                    "{} for {}: {error}",
-                    connector.describe(),
-                    target.authority()
-                ),
-            );
+            log_connect_failure(events, connector.as_ref(), &target, &error);
             return Ok(());
         }
         Err(_) => {
@@ -1247,16 +1246,7 @@ async fn handle_http(
         Ok(Err(error)) => {
             note_connect_failure(traffic, &error);
             write_http_status(stream, 502, "Bad Gateway", false).await?;
-            log(
-                events,
-                LogLevel::Error,
-                "CORE",
-                format!(
-                    "{} for {}: {error}",
-                    connector.describe(),
-                    target.authority()
-                ),
-            );
+            log_connect_failure(events, connector.as_ref(), &target, &error);
             return Ok(());
         }
         Err(_) => {
@@ -1630,16 +1620,7 @@ async fn handle_http_forward(
         Ok(Err(error)) => {
             note_connect_failure(traffic, &error);
             write_http_status(stream, 502, "Bad Gateway", false).await?;
-            log(
-                events,
-                LogLevel::Error,
-                "CORE",
-                format!(
-                    "{} for {}: {error}",
-                    connector.describe(),
-                    request.target.authority()
-                ),
-            );
+            log_connect_failure(events, connector.as_ref(), &request.target, &error);
             return Ok(());
         }
         Err(_) => {
@@ -2239,6 +2220,8 @@ impl ErrorLogLimiter {
 
 static ERROR_LOG_LIMITER: std::sync::Mutex<ErrorLogLimiter> =
     std::sync::Mutex::new(ErrorLogLimiter::new());
+static EXPECTED_DIRECT_LOG_LIMITER: std::sync::Mutex<ErrorLogLimiter> =
+    std::sync::Mutex::new(ErrorLogLimiter::new());
 
 fn log(events: &EventSender, level: LogLevel, target: &'static str, message: String) {
     if level == LogLevel::Error {
@@ -2261,6 +2244,35 @@ fn log(events: &EventSender, level: LogLevel, target: &'static str, message: Str
         target,
         message,
     });
+}
+
+fn log_expected_direct(events: &EventSender, target: &'static str, message: String) {
+    let now = Instant::now();
+    let lines = match EXPECTED_DIRECT_LOG_LIMITER.lock() {
+        Ok(mut limiter) => limiter.observe(message, now),
+        Err(poisoned) => poisoned.into_inner().observe(message, now),
+    };
+    for message in lines {
+        let _ = events.send(EngineEvent::Log {
+            level: LogLevel::Debug,
+            target,
+            message,
+        });
+    }
+}
+
+fn log_connect_failure(
+    events: &EventSender,
+    connector: &dyn OutboundConnector,
+    target: &Target,
+    error: &ConnectError,
+) {
+    let message = format!("{} for {}: {error}", connector.describe(), target.authority());
+    if connect_error_log_level(error) == LogLevel::Debug {
+        log_expected_direct(events, "CORE", message);
+    } else {
+        log(events, LogLevel::Error, "CORE", message);
+    }
 }
 
 #[cfg(test)]
@@ -2290,6 +2302,27 @@ mod tests {
         assert_eq!(lines.len(), 1, "one entry per window, with the count");
         assert!(lines[0].contains("2 identical repeats suppressed"));
         assert!(lines[0].contains("timed out after 25s"));
+    }
+
+    #[test]
+    fn expected_direct_ipv6_failures_log_at_debug_while_proxy_and_ipv4_stay_error() {
+        let expected = ConnectError::expected(
+            "direct connect",
+            "IPv6 is unavailable on the physical network (cached)",
+        );
+        assert_eq!(connect_error_log_level(&expected), LogLevel::Debug);
+
+        let direct_ipv4 = ConnectError::new(
+            "direct connect",
+            "Network is unreachable (os error 101)",
+        );
+        assert_eq!(connect_error_log_level(&direct_ipv4), LogLevel::Error);
+
+        let proxy_ipv6 = ConnectError::new(
+            "protocol handshake",
+            "Network is unreachable (os error 101) [stage=dial:connect family=v6 net_err=101]",
+        );
+        assert_eq!(connect_error_log_level(&proxy_ipv6), LogLevel::Error);
     }
 
     #[test]

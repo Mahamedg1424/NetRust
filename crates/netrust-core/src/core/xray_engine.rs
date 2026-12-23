@@ -12,7 +12,7 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -316,6 +316,10 @@ fn other_family_label(family: AddressFamily) -> &'static str {
 pub struct ConnectError {
     pub stage: &'static str,
     pub message: String,
+    /// Expected environmental failure (for example IPv6 on an IPv4-only
+    /// physical network). Callers log it at reduced severity instead of
+    /// treating it as an upstream outage.
+    pub expected: bool,
 }
 
 impl ConnectError {
@@ -323,6 +327,15 @@ impl ConnectError {
         Self {
             stage,
             message: message.into(),
+            expected: false,
+        }
+    }
+
+    pub fn expected(stage: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            stage,
+            message: message.into(),
+            expected: true,
         }
     }
 }
@@ -378,8 +391,18 @@ const ERR_UPSTREAM: u64 = 6;
 pub(crate) const ERR_DNS_TIMEOUT: u64 = 7;
 pub(crate) const ERR_TUN_WRITE: u64 = 8;
 const ERR_ENETUNREACH: u64 = 9;
+const ERR_DIRECT_V6_UNREACH: u64 = 10;
 
+/// Proxy/upstream ENETUNREACH failures only. Direct-dial failures must never
+/// increment this counter or feed the health-probe stall detector.
 static ENETUNREACH_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Separate diagnostic counter for direct IPv6 ENETUNREACH failures.
+static DIRECT_V6_UNREACH_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Monotonic deadline for the short-lived "direct IPv6 is unavailable" cache.
+static DIRECT_IPV6_UNAVAILABLE_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// 0 unknown, 1 available, 2 unavailable (Android LinkProperties hint).
+static PHYSICAL_IPV6_HINT: AtomicU8 = AtomicU8::new(0);
+const DIRECT_IPV6_COOLDOWN_MS: u64 = 45_000;
 /// 0 unknown, 1 IPv4, 2 IPv6.
 static DIAL_FAMILY: AtomicU64 = AtomicU64::new(0);
 /// 0 unknown, 1 resolve, 2 protect, 3 bind, 4 connect, 5 handshake.
@@ -405,11 +428,50 @@ pub(crate) fn note_protect_result(ok: bool) {
     LAST_PROTECT_OK.store(ok, Ordering::Relaxed);
 }
 
-/// Record one ENETUNREACH (os error 101) dial failure for lifecycle diagnostics.
+/// Record one proxy/upstream ENETUNREACH (os error 101) dial failure for
+/// lifecycle diagnostics and the health-probe stall detector.
 pub(crate) fn note_enetunreach(address: Option<SocketAddr>) {
     ENETUNREACH_COUNT.fetch_add(1, Ordering::Relaxed);
     note_global_error_class(ERR_ENETUNREACH);
     note_dial_context(address, 4);
+}
+
+fn direct_ipv6_unavailable(now_ms: u64) -> bool {
+    let until = DIRECT_IPV6_UNAVAILABLE_UNTIL_MS.load(Ordering::Relaxed);
+    until != 0 && now_ms < until
+}
+
+fn direct_ipv6_usable() -> bool {
+    PHYSICAL_IPV6_HINT.load(Ordering::Relaxed) != 2
+        && !direct_ipv6_unavailable(activity_clock_ms())
+}
+
+fn reset_direct_ipv6_cooldown() {
+    DIRECT_IPV6_UNAVAILABLE_UNTIL_MS.store(0, Ordering::Relaxed);
+}
+
+/// Tell the engine whether Android's active physical network currently has a
+/// non-link-local IPv6 address. `false` skips direct IPv6 candidates until the
+/// next network change; `true` clears the short-lived failure cache.
+pub fn set_physical_ipv6_available(available: bool) {
+    PHYSICAL_IPV6_HINT.store(if available { 1 } else { 2 }, Ordering::Relaxed);
+    if available {
+        reset_direct_ipv6_cooldown();
+    }
+}
+
+/// Record one direct-dial ENETUNREACH. IPv6 failures arm the short-lived
+/// cooldown and use a separate diagnostic class; IPv4 failures stay visible as
+/// real errors and never touch the proxy stall counter.
+fn note_direct_enetunreach(address: SocketAddr) {
+    if address.is_ipv6() {
+        DIRECT_V6_UNREACH_COUNT.fetch_add(1, Ordering::Relaxed);
+        let until = activity_clock_ms().saturating_add(DIRECT_IPV6_COOLDOWN_MS);
+        DIRECT_IPV6_UNAVAILABLE_UNTIL_MS.store(until, Ordering::Relaxed);
+        note_global_error_class(ERR_DIRECT_V6_UNREACH);
+    } else {
+        note_global_error_class(ERR_ENETUNREACH);
+    }
 }
 
 /// Whether a raw dial error is a routing-family failure that warrants
@@ -418,7 +480,7 @@ fn is_unreachable_error(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
         Some(101 | 113 | 99 | 10051 | 10065 | 10049)
-    )
+    ) || error_text_is_enetunreach(&error.to_string())
 }
 
 fn error_text_is_enetunreach(message: &str) -> bool {
@@ -426,6 +488,18 @@ fn error_text_is_enetunreach(message: &str) -> bool {
     lower.contains("network is unreachable")
         || lower.contains("os error 101")
         || lower.contains("10051")
+}
+
+/// Only proxy/upstream ENETUNREACH failures may confirm an upstream stall.
+/// Direct-dial IPv6 failures use a separate counter and never reach this gate.
+fn should_confirm_enetunreach_storm(
+    probe_error: Option<&str>,
+    candidate_kind_present: bool,
+    proxy_enetunreach_count: u64,
+) -> bool {
+    candidate_kind_present
+        && probe_error.is_some_and(error_text_is_enetunreach)
+        && proxy_enetunreach_count >= 3
 }
 
 fn note_cloudflare_525() {
@@ -456,6 +530,7 @@ fn error_class_label(code: u64) -> &'static str {
         ERR_DNS_TIMEOUT => "dns_timeout",
         ERR_TUN_WRITE => "tun_write_error",
         ERR_ENETUNREACH => "enetunreach",
+        ERR_DIRECT_V6_UNREACH => "direct_v6_unreach",
         _ => "none",
     }
 }
@@ -2048,7 +2123,7 @@ async fn ensure_tcp_reachable(profile: &Profile) -> Result<(), String> {
         if remaining.is_zero() {
             break;
         }
-        match timeout(remaining, connect_address(address, None)).await {
+        match timeout(remaining, connect_address(address, None, DialKind::Proxy)).await {
             Ok(Ok(stream)) => {
                 drop(stream);
                 return Ok(());
@@ -2610,6 +2685,7 @@ async fn run_engine(
                         reason,
                     }) => {
                         last_network_handle = network_handle;
+                        reset_direct_ipv6_cooldown();
                         let _ = events.send(EngineEvent::Lifecycle {
                             reason,
                             detail: String::from("engine accepted a connect command"),
@@ -2696,6 +2772,7 @@ async fn run_engine(
                             continue;
                         }
                         last_network_handle = network_handle;
+                        reset_direct_ipv6_cooldown();
                         if active.is_some() {
                             tun_failure = None;
                             probes.cancel_all().await;
@@ -2871,18 +2948,20 @@ async fn run_engine(
                     let _ = timeout(PROXY_ABORT_GRACE, &mut probe).await;
                 }
                 let now = Instant::now();
-                let enetunreach_storm = result
+                let candidate_kind_present = watchdog
                     .as_ref()
-                    .err()
-                    .is_some_and(|message| error_text_is_enetunreach(message))
-                    && ENETUNREACH_COUNT.load(Ordering::Relaxed) >= 3;
+                    .is_some_and(|state| state.candidate_kind.is_some());
+                let enetunreach_storm = should_confirm_enetunreach_storm(
+                    result.as_ref().err().map(String::as_str),
+                    candidate_kind_present,
+                    ENETUNREACH_COUNT.load(Ordering::Relaxed),
+                );
                 let confirmed = match (watchdog.as_mut(), active_spec.as_ref()) {
                     (Some(state), Some(spec)) => {
                         let (tx, rx, _last_tx, _last_rx, failures) =
                             spec.traffic.activity_snapshot();
                         let confirmed = state.on_probe_result(now, tx, rx, failures, result);
-                        if confirmed.is_none() && enetunreach_storm && state.candidate_kind.is_some()
-                        {
+                        if confirmed.is_none() && enetunreach_storm {
                             Some(ConfirmedStall {
                                 reason: LifecycleReason::UpstreamError,
                                 detail: format!(
@@ -4751,12 +4830,12 @@ impl PhysicalDialer {
 impl TcpDialer for PhysicalDialer {
     async fn dial(&self, host: &str, port: u16, _internal: bool) -> io::Result<Box<dyn Stream>> {
         let bind_ip = self.local_ip.or_else(outbound_iface::local_ipv4);
-        let stream = dial_host(host, port, bind_ip).await?;
+        let stream = dial_host(host, port, bind_ip, DialKind::Proxy).await?;
         Ok(Box::new(stream))
     }
 
     async fn dial_addr(&self, address: SocketAddr, _internal: bool) -> io::Result<Box<dyn Stream>> {
-        let stream = connect_address(address, self.local_ip).await?;
+        let stream = connect_address(address, self.local_ip, DialKind::Proxy).await?;
         Ok(Box::new(stream))
     }
 
@@ -5060,6 +5139,14 @@ fn target_socket_addr(target: &Target) -> SocketAddr {
     }
 }
 
+/// Whether a dial belongs to the proxy/upstream path or a routing-rule direct
+/// destination. Direct failures must not feed proxy stall counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DialKind {
+    Proxy,
+    Direct,
+}
+
 /// IPv4-first, duplicate-free dial order. Resolver order is preserved within
 /// each family because the system resolver may already rank the fastest edge
 /// first. When a physical IPv4 bind is in use (TUN mode), IPv6 candidates
@@ -5081,10 +5168,21 @@ fn dial_candidates(
     candidates
 }
 
+fn direct_dial_candidates(mut candidates: Vec<SocketAddr>, kind: DialKind) -> Vec<SocketAddr> {
+    if kind == DialKind::Direct && !direct_ipv6_usable() {
+        candidates.retain(|address| address.is_ipv4());
+    }
+    candidates
+}
+
 /// Create, protect, bind, and pin one socket before connecting. The stream is
 /// returned with `TCP_NODELAY` set so the protocol handshake and relay never
 /// sit in Nagle's queue on a proxy hop.
-async fn connect_address(address: SocketAddr, bind_ip: Option<Ipv4Addr>) -> io::Result<TcpStream> {
+async fn connect_address(
+    address: SocketAddr,
+    bind_ip: Option<Ipv4Addr>,
+    kind: DialKind,
+) -> io::Result<TcpStream> {
     // The explicit physical bind wins. If a TUN session pinned the physical
     // interface but a caller did not thread its address through, recover it
     // from the shared pin state: setting IP_UNICAST_IF on an unbound socket
@@ -5102,13 +5200,17 @@ async fn connect_address(address: SocketAddr, bind_ip: Option<Ipv4Addr>) -> io::
         TcpSocket::new_v6()?
     };
     // A mobile VPN must protect the descriptor before it can route.
-    note_dial_context(Some(address), 2);
+    if kind == DialKind::Proxy {
+        note_dial_context(Some(address), 2);
+    }
     if let Err(error) = socket_protect::guard_socket(&socket) {
         note_protect_result(false);
         return Err(error);
     }
     note_protect_result(true);
-    note_dial_stage(3);
+    if kind == DialKind::Proxy {
+        note_dial_stage(3);
+    }
     if let Some(bind_ip) = bind_ip {
         socket
             .bind(SocketAddr::new(IpAddr::V4(bind_ip), 0))
@@ -5122,12 +5224,21 @@ async fn connect_address(address: SocketAddr, bind_ip: Option<Ipv4Addr>) -> io::
     } else {
         outbound_iface::pin_ipv6(&socket)?;
     }
-    note_dial_stage(4);
+    if kind == DialKind::Proxy {
+        note_dial_stage(4);
+    }
     let stream = socket.connect(address).await.map_err(|error| {
         if error.raw_os_error() == Some(101) {
-            note_enetunreach(Some(address));
+            match kind {
+                DialKind::Proxy => note_enetunreach(Some(address)),
+                DialKind::Direct => note_direct_enetunreach(address),
+            }
         }
-        error
+        if kind == DialKind::Direct && address.is_ipv6() && error.raw_os_error() == Some(101) {
+            io::Error::new(error.kind(), format!("IPv6 direct connect: {error}"))
+        } else {
+            error
+        }
     })?;
     stream.set_nodelay(true)?;
     socket_config::configure_tcp_best_effort(&stream);
@@ -5153,6 +5264,7 @@ async fn race_addresses(
     addresses: Vec<SocketAddr>,
     bind_ip: Option<Ipv4Addr>,
     host: Option<&str>,
+    kind: DialKind,
 ) -> io::Result<TcpStream> {
     let mut tasks = tokio::task::JoinSet::new();
     let total = addresses.len();
@@ -5167,8 +5279,8 @@ async fn race_addresses(
                 if index > 0 {
                     tokio::time::sleep(DIAL_STAGGER * index as u32).await;
                 }
-                let result = match timeout(attempt_timeout, connect_address(address, bind_ip)).await
-                {
+                let attempt = timeout(attempt_timeout, connect_address(address, bind_ip, kind));
+                let result = match attempt.await {
                     Ok(result) => result,
                     Err(_) => Err(io::Error::new(
                         io::ErrorKind::TimedOut,
@@ -5191,6 +5303,7 @@ async fn race_addresses(
     }
     let mut last_error = None;
     let mut unreachable_error = None;
+    let mut direct_ipv4_unreachable = None;
     while let Some(joined) = tasks.join_next().await {
         match joined {
             Ok(Ok(stream)) => {
@@ -5199,7 +5312,13 @@ async fn race_addresses(
             }
             Ok(Err(error)) => {
                 if is_unreachable_error(&error) {
-                    unreachable_error = Some(error);
+                    if kind == DialKind::Direct
+                        && !error.to_string().contains("IPv6 direct connect")
+                    {
+                        direct_ipv4_unreachable = Some(error);
+                    } else {
+                        unreachable_error = Some(error);
+                    }
                 } else {
                     last_error = Some(error);
                 }
@@ -5209,46 +5328,73 @@ async fn race_addresses(
             }
         }
     }
-    // If every attempt failed and at least one hit a routing-family error,
-    // surface that error so dial_host performs its bounded re-resolve instead
-    // of being masked by a slower timeout on another family.
-    Err(unreachable_error
-        .or(last_error)
+    // For proxy dials, surface a routing-family error so dial_host performs
+    // its bounded re-resolve. For direct dials, prefer a real IPv4 failure
+    // over an expected IPv6 ENETUNREACH so IPv4 errors are never hidden.
+    let error = if kind == DialKind::Direct {
+        last_error.or(direct_ipv4_unreachable).or(unreachable_error)
+    } else {
+        unreachable_error.or(last_error)
+    };
+    Err(error
         .unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no dial address available")))
 }
 
 /// Resolve, race both families, demote unreachable families, and on a total
 /// routing-family failure invalidate the cache and re-resolve once.
-async fn dial_host(host: &str, port: u16, bind_ip: Option<Ipv4Addr>) -> io::Result<TcpStream> {
-    note_dial_stage(1);
+async fn dial_host(
+    host: &str,
+    port: u16,
+    bind_ip: Option<Ipv4Addr>,
+    kind: DialKind,
+) -> io::Result<TcpStream> {
+    if kind == DialKind::Proxy {
+        note_dial_stage(1);
+    }
     let resolved = dns::resolve(host, port).await?;
-    let mut candidates = dial_candidates(resolved, bind_ip);
+    let mut candidates = direct_dial_candidates(dial_candidates(resolved, bind_ip), kind);
     if candidates.is_empty() {
+        if kind == DialKind::Direct && !direct_ipv6_usable() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "IPv6 is unavailable on the physical network",
+            ));
+        }
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("no usable address available for {host}:{port}"),
         ));
     }
     prioritize_demoted_families(&mut candidates, &dns::demoted_addresses(host));
-    let first = race_addresses(candidates, bind_ip, Some(host)).await;
+    let first = race_addresses(candidates, bind_ip, Some(host), kind).await;
     if let Err(error) = &first
         && is_unreachable_error(error)
     {
+        if kind == DialKind::Direct && direct_ipv6_unavailable(activity_clock_ms()) {
+            return first;
+        }
         dns::invalidate_host(host);
-        note_dial_stage(1);
+        if kind == DialKind::Proxy {
+            note_dial_stage(1);
+        }
         let fresh = dns::resolve(host, port).await?;
-        let fresh_candidates = dial_candidates(fresh, bind_ip);
+        let fresh_candidates = direct_dial_candidates(dial_candidates(fresh, bind_ip), kind);
         if !fresh_candidates.is_empty() {
-            return race_addresses(fresh_candidates, bind_ip, Some(host)).await;
+            return race_addresses(fresh_candidates, bind_ip, Some(host), kind).await;
         }
     }
     first
 }
 
 /// Resolve and dial with IPv4-first failover.
-async fn connect_tcp(host: &str, port: u16, bind_ip: Option<Ipv4Addr>) -> io::Result<TcpStream> {
+async fn connect_tcp(
+    host: &str,
+    port: u16,
+    bind_ip: Option<Ipv4Addr>,
+    kind: DialKind,
+) -> io::Result<TcpStream> {
     let bind_ip = bind_ip.or_else(outbound_iface::local_ipv4);
-    dial_host(host, port, bind_ip).await
+    dial_host(host, port, bind_ip, kind).await
 }
 
 /// Keep IPv4-first ordering among healthy candidates, but move families that
@@ -5256,6 +5402,17 @@ async fn connect_tcp(host: &str, port: u16, bind_ip: Option<Ipv4Addr>) -> io::Re
 fn prioritize_demoted_families(candidates: &mut [SocketAddr], demoted: &[IpAddr]) {
     if !demoted.is_empty() {
         candidates.sort_by_key(|address| (demoted.contains(&address.ip()), !address.is_ipv4()));
+    }
+}
+
+fn direct_connect_error(error: io::Error) -> ConnectError {
+    let message = error.to_string();
+    if message.contains("IPv6 is unavailable")
+        || (message.contains("IPv6 direct connect") && error_text_is_enetunreach(&message))
+    {
+        ConnectError::expected("direct connect", message)
+    } else {
+        ConnectError::new("direct connect", message)
     }
 }
 
@@ -5268,9 +5425,15 @@ async fn direct_connect(
     target: &Target,
     bind_ip: Option<Ipv4Addr>,
 ) -> Result<BoxedStream, ConnectError> {
+    if target.host.parse::<std::net::Ipv6Addr>().is_ok() && !direct_ipv6_usable() {
+        return Err(ConnectError::expected(
+            "direct connect",
+            "IPv6 is unavailable on the physical network (cached)",
+        ));
+    }
     let stream = timeout(
         CONNECT_TIMEOUT,
-        connect_tcp(target.host.as_str(), target.port, bind_ip),
+        connect_tcp(target.host.as_str(), target.port, bind_ip, DialKind::Direct),
     )
     .await
     .map_err(|_| {
@@ -5279,7 +5442,7 @@ async fn direct_connect(
             format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
         )
     })?
-    .map_err(|error| ConnectError::new("direct connect", error.to_string()))?;
+    .map_err(direct_connect_error)?;
     socket_config::configure_tcp_best_effort(&stream);
     Ok(Box::new(stream))
 }
@@ -5315,6 +5478,12 @@ impl OutboundUdp for DirectUdp {
 /// Open a direct UDP association for a `Direct` rule.
 async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedUdp, ConnectError> {
     let bind_ip = bind_ip.or_else(outbound_iface::local_ipv4);
+    if target.host.parse::<std::net::Ipv6Addr>().is_ok() && !direct_ipv6_usable() {
+        return Err(ConnectError::expected(
+            "direct udp connect",
+            "IPv6 is unavailable on the physical network (cached)",
+        ));
+    }
     let remote = match target.host.parse::<IpAddr>() {
         Ok(address) => SocketAddr::new(address, target.port),
         Err(_) => {
@@ -5329,18 +5498,26 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
             let mut chosen = None;
             for address in addresses {
                 // A physical bind can only carry IPv4, so skip IPv6 candidates
-                // when TUN mode pinned the source address.
-                if bind_ip.is_some() && !address.is_ipv4() {
+                // when TUN mode pinned the source address. Direct IPv6 is also
+                // skipped while the physical network is known IPv4-only.
+                if (bind_ip.is_some() || !direct_ipv6_usable()) && !address.is_ipv4() {
                     continue;
                 }
                 chosen = Some(address);
                 break;
             }
             chosen.ok_or_else(|| {
-                ConnectError::new(
-                    "direct udp resolve",
-                    format!("{} has no usable address", target.host),
-                )
+                if !direct_ipv6_usable() {
+                    ConnectError::expected(
+                        "direct udp resolve",
+                        "IPv6 is unavailable on the physical network",
+                    )
+                } else {
+                    ConnectError::new(
+                        "direct udp resolve",
+                        format!("{} has no usable address", target.host),
+                    )
+                }
             })?
         }
     };
@@ -5372,10 +5549,16 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
         outbound_iface::pin_ipv6(&socket)
             .map_err(|error| ConnectError::new("direct udp interface", error.to_string()))?;
     }
-    socket
-        .connect(remote)
-        .await
-        .map_err(|error| ConnectError::new("direct udp connect", error.to_string()))?;
+    if let Err(error) = socket.connect(remote).await {
+        if error.raw_os_error() == Some(101) {
+            note_direct_enetunreach(remote);
+        }
+        return Err(if remote.is_ipv6() && error.raw_os_error() == Some(101) {
+            ConnectError::expected("direct udp connect", format!("IPv6 direct connect: {error}"))
+        } else {
+            ConnectError::new("direct udp connect", error.to_string())
+        });
+    }
     Ok(Box::new(DirectUdp {
         socket,
         target: Target::new(remote.ip().to_string(), target.port)?,
@@ -5561,7 +5744,7 @@ impl OutboundConnector for Socks5Route {
     async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
         let stream = timeout(
             CONNECT_TIMEOUT,
-            connect_tcp(self.host.as_str(), self.port, self.bind_ip),
+            connect_tcp(self.host.as_str(), self.port, self.bind_ip, DialKind::Proxy),
         )
         .await
         .map_err(|_| ConnectError::new("socks5 connect", "proxy TCP connect timed out"))?
@@ -5664,7 +5847,7 @@ impl OutboundConnector for Socks5Route {
     async fn connect_udp(&self, target: &Target) -> Result<BoxedUdp, ConnectError> {
         let stream = timeout(
             CONNECT_TIMEOUT,
-            connect_tcp(self.host.as_str(), self.port, self.bind_ip),
+            connect_tcp(self.host.as_str(), self.port, self.bind_ip, DialKind::Proxy),
         )
         .await
         .map_err(|_| ConnectError::new("socks5 connect", "proxy TCP connect timed out"))?
@@ -5872,7 +6055,7 @@ impl OutboundConnector for HttpRoute {
     async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
         let stream = timeout(
             CONNECT_TIMEOUT,
-            connect_tcp(self.host.as_str(), self.port, self.bind_ip),
+            connect_tcp(self.host.as_str(), self.port, self.bind_ip, DialKind::Proxy),
         )
         .await
         .map_err(|_| ConnectError::new("http connect", "proxy TCP connect timed out"))?
@@ -6240,6 +6423,8 @@ where
 mod tests {
     use super::*;
 
+    static DIRECT_IPV6_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn target_accepts_domains_and_bracketed_ipv6() {
         let domain = Target::new("example.com", 443).expect("domain");
@@ -6390,6 +6575,104 @@ mod tests {
             Some(Ipv4Addr::new(192, 0, 2, 10)),
         );
         assert_eq!(bound, vec![v4_slow, v4_fast], "resolver order is preserved");
+    }
+
+    #[test]
+    fn direct_ipv6_enetunreach_does_not_poison_proxy_stall_detection() {
+        let _guard = DIRECT_IPV6_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        reset_direct_ipv6_cooldown();
+        PHYSICAL_IPV6_HINT.store(0, Ordering::Relaxed);
+        let proxy_before = ENETUNREACH_COUNT.load(Ordering::Relaxed);
+        let direct_before = DIRECT_V6_UNREACH_COUNT.load(Ordering::Relaxed);
+        let ipv6: SocketAddr = "[2001:db8::1]:443".parse().expect("v6");
+        note_direct_enetunreach(ipv6);
+        assert_eq!(
+            ENETUNREACH_COUNT.load(Ordering::Relaxed),
+            proxy_before,
+            "direct IPv6 failure must not increment the proxy stall counter"
+        );
+        assert_eq!(DIRECT_V6_UNREACH_COUNT.load(Ordering::Relaxed), direct_before + 1);
+        assert!(direct_ipv6_unavailable(activity_clock_ms()));
+        assert!(!should_confirm_enetunreach_storm(
+            Some("Network is unreachable (os error 101)"),
+            true,
+            ENETUNREACH_COUNT.load(Ordering::Relaxed),
+        ));
+        assert!(should_confirm_enetunreach_storm(
+            Some("Network is unreachable (os error 101)"),
+            true,
+            3,
+        ));
+        reset_direct_ipv6_cooldown();
+    }
+
+    #[tokio::test]
+    async fn direct_ipv6_cooldown_skips_repeated_dials_and_resets_on_network_change() {
+        let _guard = DIRECT_IPV6_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        reset_direct_ipv6_cooldown();
+        PHYSICAL_IPV6_HINT.store(0, Ordering::Relaxed);
+        let v4: SocketAddr = "203.0.113.21:443".parse().expect("v4");
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().expect("v6");
+        let target = Target::new("2001:db8::1", 443).expect("target");
+
+        let before = direct_dial_candidates(dial_candidates(vec![v6, v4], None), DialKind::Direct);
+        assert_eq!(before, vec![v4, v6]);
+
+        note_direct_enetunreach(v6);
+        let after = direct_dial_candidates(dial_candidates(vec![v6, v4], None), DialKind::Direct);
+        assert_eq!(after, vec![v4]);
+        let proxy = direct_dial_candidates(dial_candidates(vec![v6, v4], None), DialKind::Proxy);
+        assert_eq!(proxy, vec![v4, v6]);
+
+        let error = direct_connect(&target, None)
+            .await
+            .err()
+            .expect("cached IPv6 failure");
+        assert!(error.expected);
+        assert!(error.message.contains("IPv6 is unavailable"));
+
+        reset_direct_ipv6_cooldown();
+        assert!(!direct_ipv6_unavailable(activity_clock_ms()));
+        let reset = direct_dial_candidates(dial_candidates(vec![v6, v4], None), DialKind::Direct);
+        assert_eq!(reset, vec![v4, v6]);
+
+        set_physical_ipv6_available(false);
+        assert!(!direct_ipv6_usable());
+        let hinted = direct_dial_candidates(dial_candidates(vec![v6, v4], None), DialKind::Direct);
+        assert_eq!(hinted, vec![v4]);
+        set_physical_ipv6_available(true);
+        assert!(direct_ipv6_usable());
+
+        PHYSICAL_IPV6_HINT.store(0, Ordering::Relaxed);
+        reset_direct_ipv6_cooldown();
+    }
+
+    #[test]
+    fn direct_connect_error_marks_only_expected_ipv6_failures() {
+        let expected = direct_connect_error(io::Error::new(
+            io::ErrorKind::Other,
+            "IPv6 direct connect: Network is unreachable (os error 101)",
+        ));
+        assert!(expected.expected);
+        let cached = direct_connect_error(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "IPv6 is unavailable on the physical network",
+        ));
+        assert!(cached.expected);
+        let ipv4 = direct_connect_error(io::Error::new(
+            io::ErrorKind::Other,
+            "Network is unreachable (os error 101)",
+        ));
+        assert!(!ipv4.expected);
+        let proxy = ConnectError::new(
+            "protocol handshake",
+            "Network is unreachable (os error 101)",
+        );
+        assert!(!proxy.expected);
     }
 
     #[test]

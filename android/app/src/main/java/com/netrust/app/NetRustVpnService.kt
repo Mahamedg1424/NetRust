@@ -53,6 +53,7 @@ import uniffi.netrust_ffi.FfiException
 import uniffi.netrust_ffi.NetRustEngine
 import uniffi.netrust_ffi.TunnelConfigHashes
 import uniffi.netrust_ffi.tunnelConfigHashes
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicLong
 
@@ -390,6 +391,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             val manager = getSystemService(ConnectivityManager::class.java) ?: return
             val capabilities = manager.getNetworkCapabilities(network)
             val identity = physicalIdentity(network, capabilities) ?: return
+            updatePhysicalIpv6Hint(identity)
             val usable = isUsablePhysicalNetwork(capabilities)
             if (usable) {
                 activePhysicalNetwork = network
@@ -410,6 +412,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             capabilities: NetworkCapabilities,
         ) {
             val identity = physicalIdentity(network, capabilities) ?: return
+            updatePhysicalIpv6Hint(identity)
             if (isUsablePhysicalNetwork(capabilities)) {
                 activePhysicalNetwork = network
                 resumeWaitingAutomaticStart()
@@ -431,6 +434,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             val capabilities = getSystemService(ConnectivityManager::class.java)
                 ?.getNetworkCapabilities(network)
             val identity = physicalIdentity(network, capabilities, linkProperties) ?: return
+            updatePhysicalIpv6Hint(identity)
             dispatchNetworkDecision(
                 networkTracker.onLinkPropertiesChanged(
                     identity,
@@ -537,7 +541,17 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 .map { "${it.address.hostAddress}/${it.prefixLength}" }
                 .sorted(),
             dnsServers = links.dnsServers.mapNotNull { it.hostAddress }.sorted(),
+            hasIpv6 = links.linkAddresses.any { link ->
+                val address = link.address
+                address is Inet6Address && !address.isLinkLocalAddress
+            },
         )
+    }
+
+    private fun updatePhysicalIpv6Hint(identity: PhysicalNetworkIdentity) {
+        if (identity.handle == activeNetworkHandle) {
+            runCatching { EngineHolder.active()?.setPhysicalIpv6Available(identity.hasIpv6) }
+        }
     }
 
     /** Seed the tracker from the pre-VPN physical default network, if any. */
@@ -694,6 +708,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         }.getOrDefault(false)
         if (accepted) {
             activeNetworkHandle = handle
+            networkTracker.currentIdentity()?.let { identity ->
+                runCatching { EngineHolder.active()?.setPhysicalIpv6Available(identity.hasIpv6) }
+            }
             reconnectAttempts = 0
             LifecycleDiag.record(
                 this,
@@ -1422,6 +1439,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                             }
                         }
                         try {
+                            engine.setPhysicalIpv6Available(
+                                networkTracker.currentIdentity()?.hasIpv6 ?: true,
+                            )
                             engine.startVpnWithLifecycle(
                                 profileJson,
                                 routingJson,
