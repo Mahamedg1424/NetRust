@@ -27,6 +27,13 @@ object LifecycleDiag {
     private const val MAX_LINES = 200
     private const val MAX_BYTES = 64 * 1024
     private const val MAX_DETAIL_CHARS = 360
+    private val URI_PATTERN = Regex("""[A-Za-z][A-Za-z0-9+.-]*://\S+""")
+    private val UUID_PATTERN =
+        Regex("""\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b""")
+    private val SECRET_ASSIGNMENT_PATTERN = Regex(
+        """(?i)\b(?:password|passwd|passphrase|secret|token|credential|uuid|authorization|private[_-]?key|auth[_-]?key|api[_-]?key|apikey)\s*[=:]\s*\S+""",
+    )
+    private val BEARER_PATTERN = Regex("""(?i)\bbearer\s+\S+""")
 
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "netrust-lifecycle-diag").apply { isDaemon = true }
@@ -77,7 +84,7 @@ object LifecycleDiag {
                 app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                     .edit()
                     .putLong(KEY_SESSION, next)
-                    .commit()
+                    .apply()
             }
             return next
         }
@@ -200,6 +207,12 @@ object LifecycleDiag {
         return (SystemClock.elapsedRealtime() - started).coerceAtLeast(0L)
     }
 
-    private fun sanitizeDetail(value: String): String =
-        value.replace('\n', ' ').replace('\r', ' ').take(MAX_DETAIL_CHARS)
+    private fun sanitizeDetail(value: String): String {
+        val bounded = value.take(MAX_DETAIL_CHARS * 4)
+        val redacted = URI_PATTERN.replace(bounded, "[redacted]")
+            .let { UUID_PATTERN.replace(it, "[redacted]") }
+            .let { SECRET_ASSIGNMENT_PATTERN.replace(it, "[redacted]") }
+            .let { BEARER_PATTERN.replace(it, "[redacted]") }
+        return redacted.replace('\n', ' ').replace('\r', ' ').take(MAX_DETAIL_CHARS)
+    }
 }

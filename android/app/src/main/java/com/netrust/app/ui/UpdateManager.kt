@@ -94,11 +94,22 @@ object UpdateManager {
         if (!trimmed.startsWith("https://") || trimmed != url || trimmed.length < 9) {
             return false
         }
-        if (trimmed.any { it.isWhitespace() || it.isISOControl() }) {
+        if (trimmed.any { it.isWhitespace() || it.isISOControl() } || trimmed.contains('\\')) {
+            return false
+        }
+        val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return false
+        if (uri.scheme != "https" || uri.host.isNullOrBlank() || uri.userInfo != null) {
+            return false
+        }
+        if (uri.encodedAuthority?.contains('@') == true) {
+            return false
+        }
+        val port = uri.port
+        if (port != -1 && port != 443) {
             return false
         }
         return runCatching {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed))
+            val intent = Intent(Intent.ACTION_VIEW, uri)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(intent)
             true
