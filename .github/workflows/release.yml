@@ -12,7 +12,7 @@ on:
       version:
         description: 'Version without the leading v; blank reads workspace Cargo.toml at the selected ref'
         required: false
-        default: '0.45.0-nightly.10'
+        default: '0.45.0-nightly.11'
         type: string
       ref:
         description: 'Git ref (branch, tag, or commit SHA) to build; blank uses the workflow ref'
@@ -104,9 +104,69 @@ jobs:
           echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
           echo "Resolved $CHANNEL version $VERSION at $COMMIT"
 
+  verify:
+    name: Verify formatting, metadata, workflows, and scripts
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 1
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check Cargo metadata
+        run: cargo metadata --locked --no-deps --format-version 1 > /dev/null
+
+      - name: Validate workflow YAML
+        run: |
+          set -euo pipefail
+          ruby -ryaml -e 'Dir[".github/workflows/*.yml"].sort.each { |path| YAML.load_file(path); puts "valid YAML: #{path}" }'
+
+      - name: Validate Android XML resources
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import xml.etree.ElementTree as ET
+
+          files = sorted(pathlib.Path("android/app/src/main").rglob("*.xml"))
+          if not files:
+              raise SystemExit("no Android XML files found")
+          for path in files:
+              ET.parse(path)
+              print(f"valid XML: {path}")
+          PY
+
+      - name: Validate PowerShell syntax
+        shell: pwsh
+        run: |
+          $failed = $false
+          $scripts = Get-ChildItem -Path packaging,.github -Filter *.ps1 -Recurse -File -ErrorAction SilentlyContinue
+          foreach ($script in $scripts) {
+            $tokens = $null
+            $parseErrors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$tokens, [ref]$parseErrors) | Out-Null
+            if ($parseErrors.Count -gt 0) {
+              $parseErrors | ForEach-Object { Write-Error "$($script.FullName): $($_.Message)" }
+              $failed = $true
+            } else {
+              Write-Host "valid PowerShell: $($script.FullName)"
+            }
+          }
+          if ($failed) { exit 1 }
+
   build-windows:
     name: Build Windows desktop
-    needs: version
+    needs: [version, verify]
     runs-on: windows-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -212,7 +272,7 @@ jobs:
 
   build-android:
     name: Build Android APK
-    needs: version
+    needs: [version, verify]
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -286,6 +346,43 @@ jobs:
           ./gradlew testDebugUnitTest
           ./gradlew assembleRelease
 
+      - name: Report Android unit test counts
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob
+          import os
+          import xml.etree.ElementTree as ET
+
+          files = sorted(glob.glob("android/app/build/test-results/testDebugUnitTest/*.xml"))
+          if not files:
+              raise SystemExit("no Android JUnit XML results found")
+          tests = failures = errors = skipped = 0
+          for path in files:
+              root = ET.parse(path).getroot()
+              tests += int(root.attrib.get("tests", 0))
+              failures += int(root.attrib.get("failures", 0))
+              errors += int(root.attrib.get("errors", 0))
+              skipped += int(root.attrib.get("skipped", 0))
+          print(
+              f"ANDROID_TEST_COUNTS files={len(files)} tests={tests} "
+              f"failures={failures} errors={errors} skipped={skipped}"
+          )
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as summary:
+                  summary.write("### Android unit test counts\n\n")
+                  summary.write(
+                      f"- JUnit files: {len(files)}\n"
+                      f"- Tests: {tests}\n"
+                      f"- Failures: {failures}\n"
+                      f"- Errors: {errors}\n"
+                      f"- Skipped: {skipped}\n"
+                  )
+          if failures or errors:
+              raise SystemExit("Android unit tests reported failures or errors")
+          PY
+
       - name: Verify both ARM ABIs are packaged
         run: |
           set -euo pipefail
@@ -320,7 +417,7 @@ jobs:
 
   build-linux:
     name: Build Linux desktop
-    needs: version
+    needs: [version, verify]
     runs-on: ubuntu-latest
     container: ubuntu:22.04
     env:
@@ -406,6 +503,51 @@ jobs:
           RUSTFLAGS: "-C target-cpu=x86-64"
         run: cargo build --release -p netrust-desktop --locked
 
+      - name: Test Rust workspace and report per-crate counts
+        env:
+          CFLAGS: "-march=x86-64 -mtune=generic"
+          CXXFLAGS: "-march=x86-64 -mtune=generic"
+          RUSTFLAGS: "-C target-cpu=x86-64"
+          CARGO_TERM_COLOR: never
+        run: |
+          set -euo pipefail
+          count_passed() {
+            awk '/^test result: ok\./ { sum += $4 } END { print sum + 0 }' "$1"
+          }
+          run_suite() {
+            local crate="$1" target="$2" kind="$3" log="/tmp/${crate}-${kind}.log"
+            cargo test -p "$crate" --all-features --locked "$target" 2>&1 | tee "$log"
+            local passed
+            passed="$(count_passed "$log")"
+            echo "RUST_TEST_COUNT crate=${crate} kind=${kind} passed=${passed}"
+          }
+          run_suite netrust-core --lib lib
+          run_suite netrust-core --doc doc
+          run_suite netrust-desktop --bins lib
+          run_suite netrust-ffi --lib lib
+          run_suite netrust-ffi --doc doc
+          core_lib=$(count_passed /tmp/netrust-core-lib.log)
+          core_doc=$(count_passed /tmp/netrust-core-doc.log)
+          desktop_lib=$(count_passed /tmp/netrust-desktop-lib.log)
+          desktop_doc=0
+          ffi_lib=$(count_passed /tmp/netrust-ffi-lib.log)
+          ffi_doc=$(count_passed /tmp/netrust-ffi-doc.log)
+          core_total=$((core_lib + core_doc))
+          desktop_total=$((desktop_lib + desktop_doc))
+          ffi_total=$((ffi_lib + ffi_doc))
+          doc_total=$((core_doc + desktop_doc + ffi_doc))
+          total=$((core_total + desktop_total + ffi_total))
+          echo "RUST_TEST_COUNTS core=${core_lib}+${core_doc}=${core_total} desktop=${desktop_lib}+${desktop_doc}=${desktop_total} ffi=${ffi_lib}+${ffi_doc}=${ffi_total} doc=${doc_total} total=${total}"
+          {
+            echo "### Rust test counts"
+            echo "| Crate | Unit/lib | Doc | Total |"
+            echo "| --- | ---: | ---: | ---: |"
+            echo "| netrust-core | ${core_lib} | ${core_doc} | ${core_total} |"
+            echo "| netrust-desktop | ${desktop_lib} | ${desktop_doc} | ${desktop_total} |"
+            echo "| netrust-ffi | ${ffi_lib} | ${ffi_doc} | ${ffi_total} |"
+            echo "| **Total** | $((core_lib + desktop_lib + ffi_lib)) | ${doc_total} | ${total} |"
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
       - name: Verify Linux binary GLIBC compatibility
         run: bash packaging/linux/verify_glibc.sh target/release/netrust GLIBC_2.35
 
@@ -439,7 +581,7 @@ jobs:
 
   publish:
     name: Publish release and channel manifest
-    needs: [version, build-linux, build-windows, build-android]
+    needs: [version, verify, build-linux, build-windows, build-android]
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -648,3 +790,71 @@ jobs:
             dist/android/netrust-${{ env.VERSION }}-android-armv7.apk
             nightly.json
           fail_on_unmatched_files: true
+
+      - name: Verify published asset SHA-256 digests against manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import tempfile
+          from pathlib import Path
+
+          tag = f"v{os.environ['VERSION']}"
+          manifest_name = "nightly.json" if os.environ["NIGHTLY"] == "true" else "latest.json"
+          manifest = json.loads(Path(manifest_name).read_text(encoding="utf-8"))
+          repo = os.environ["GITHUB_REPOSITORY"]
+          release = json.loads(
+              subprocess.check_output(
+                  ["gh", "api", f"repos/{repo}/releases/tags/{tag}"],
+                  text=True,
+              )
+          )
+          assets = {asset["name"]: asset for asset in release.get("assets", [])}
+          keys = (
+              "linux",
+              "linux_appimage",
+              "windows",
+              "windows_setup",
+              "android",
+              "android_armv7",
+          )
+          expected = {}
+          for key in keys:
+              entry = manifest[key]
+              name = entry["url"].rsplit("/", 1)[-1]
+              expected[name] = entry["sha256"]
+          expected[manifest_name] = hashlib.sha256(Path(manifest_name).read_bytes()).hexdigest()
+          with tempfile.TemporaryDirectory() as tmp:
+              for name, expected_sha in expected.items():
+                  asset = assets.get(name)
+                  if asset is None:
+                      raise SystemExit(f"published release is missing asset {name}")
+                  digest = asset.get("digest") or ""
+                  if digest.startswith("sha256:"):
+                      digest = digest[len("sha256:"):]
+                  if not digest:
+                      subprocess.check_call(
+                          [
+                              "gh",
+                              "release",
+                              "download",
+                              tag,
+                              "--pattern",
+                              name,
+                              "--dir",
+                              tmp,
+                              "--clobber",
+                          ]
+                      )
+                      digest = hashlib.sha256(Path(tmp, name).read_bytes()).hexdigest()
+                  if digest != expected_sha:
+                      raise SystemExit(
+                          f"SHA-256 mismatch for {name}: manifest={expected_sha} published={digest}"
+                      )
+                  print(f"verified published asset {name}: sha256={digest}")
+          PY
