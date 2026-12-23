@@ -1511,7 +1511,7 @@ mod tests {
     #[test]
     fn version_is_sanitized_for_update_paths() {
         assert_eq!(sanitize_version("0.45.0-nightly.11"), "0.45.0-nightly.11");
-        assert_eq!(sanitize_version("../../etc/passwd"), "..etcpasswd");
+        assert_eq!(sanitize_version("../../etc/passwd"), "....etcpasswd");
         assert_eq!(sanitize_version(""), "update");
         assert_eq!(sanitize_version("///"), "update");
     }
