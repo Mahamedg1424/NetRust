@@ -1351,6 +1351,7 @@ fn sudo_program() -> Result<std::path::PathBuf, String> {
 }
 
 /// Executable and leading arguments passed to the privileged launcher.
+#[derive(Debug)]
 struct PrivilegedLaunch {
     prefix_args: Vec<OsString>,
     staged: Option<StagedExecutable>,
@@ -1368,6 +1369,7 @@ impl PrivilegedLaunch {
 /// A copied executable inside a private staging directory. Dropping it removes
 /// the binary and its directory.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Debug)]
 struct StagedExecutable {
     dir: PathBuf,
 }
