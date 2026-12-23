@@ -45,7 +45,7 @@ static PROTECTOR: OnceLock<Arc<dyn SocketProtector>> = OnceLock::new();
 static PROTECT_FAILURES: AtomicU64 = AtomicU64::new(0);
 static BIND_FAILURES: AtomicU64 = AtomicU64::new(0);
 /// 0 = not attempted/skipped, 1 = bound, 2 = bind failed.
-static LAST_BIND: AtomicU64 = AtomicU64::new(0);
+static LAST_BIND: AtomicU8 = AtomicU8::new(0);
 
 tokio::task_local! {
     /// Per-dial bind outcome so concurrent dials do not overwrite each
