@@ -188,12 +188,16 @@ pub struct TunnelConfigHashes {
     pub combined: String,
 }
 
+fn redacted_if_present(value: &str) -> &'static str {
+    if value.is_empty() { "" } else { "<redacted>" }
+}
+
 /// Decoded `.nr` archive handed to the Android preview/import flow.
 ///
 /// `profiles_json` contains credentials and must stay in app-private storage;
 /// it is never logged. Display previews can read names, protocols and
 /// endpoints from the array without persisting the raw document.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct ProfileFileImport {
     pub encrypted: bool,
     pub exported_at: u64,
@@ -201,6 +205,18 @@ pub struct ProfileFileImport {
     /// Optional user note that was sealed with the archive payload.
     pub note: String,
     pub profiles_json: String,
+}
+
+impl std::fmt::Debug for ProfileFileImport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfileFileImport")
+            .field("encrypted", &self.encrypted)
+            .field("exported_at", &self.exported_at)
+            .field("app_version", &self.app_version)
+            .field("note", &redacted_if_present(&self.note))
+            .field("profiles_json", &"<redacted>")
+            .finish()
+    }
 }
 
 /// One artifact advertised by the selected release manifest.
@@ -244,7 +260,7 @@ pub struct UpdateCheck {
 }
 
 /// One free node returned to the Android directory.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FreeNodeInfo {
     /// Opaque node identifier used by `ping_free_nodes`.
     pub id: String,
@@ -264,6 +280,21 @@ pub struct FreeNodeInfo {
     pub has_sni: bool,
 }
 
+impl std::fmt::Debug for FreeNodeInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FreeNodeInfo")
+            .field("id", &self.id)
+            .field("profile_json", &"<redacted>")
+            .field("country_code", &self.country_code)
+            .field("country_name", &self.country_name)
+            .field("source_name", &self.source_name)
+            .field("latency_ms", &self.latency_ms)
+            .field("has_host", &self.has_host)
+            .field("has_sni", &self.has_sni)
+            .finish()
+    }
+}
+
 /// Live status of the independent secondary SOCKS5/HTTP listener.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct SecondaryProxyStatusInfo {
@@ -275,7 +306,7 @@ pub struct SecondaryProxyStatusInfo {
 }
 
 /// Every displayable field of one free-node profile.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FreeNodeDetailsInfo {
     pub protocol_type: String,
     pub server: String,
@@ -300,6 +331,34 @@ pub struct FreeNodeDetailsInfo {
     pub share_uri: String,
 }
 
+impl std::fmt::Debug for FreeNodeDetailsInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FreeNodeDetailsInfo")
+            .field("protocol_type", &self.protocol_type)
+            .field("server", &self.server)
+            .field("port", &self.port)
+            .field("credential", &redacted_if_present(&self.credential))
+            .field("method", &self.method)
+            .field("flow", &self.flow)
+            .field("encryption", &self.encryption)
+            .field("security", &self.security)
+            .field("sni", &self.sni)
+            .field("alpn", &self.alpn)
+            .field("network", &self.network)
+            .field("fingerprint", &self.fingerprint)
+            .field("header_type", &self.header_type)
+            .field("reality_public_key", &self.reality_public_key)
+            .field("reality_short_id", &self.reality_short_id)
+            .field("path", &self.path)
+            .field("host_header", &self.host_header)
+            .field("service_name", &self.service_name)
+            .field("mode", &self.mode)
+            .field("remark", &self.remark)
+            .field("share_uri", &redacted_if_present(&self.share_uri))
+            .finish()
+    }
+}
+
 /// One free-node latency result.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FreeNodePingInfo {
@@ -312,7 +371,7 @@ pub struct FreeNodePingInfo {
 }
 
 /// One user-managed fallback subscription source.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FreeNodeSourceInfo {
     /// Display name.
     pub name: String,
@@ -320,6 +379,16 @@ pub struct FreeNodeSourceInfo {
     pub url: String,
     /// Disabled sources are kept but skipped during a fetch.
     pub enabled: bool,
+}
+
+impl std::fmt::Debug for FreeNodeSourceInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FreeNodeSourceInfo")
+            .field("name", &self.name)
+            .field("url", &redacted_if_present(&self.url))
+            .field("enabled", &self.enabled)
+            .finish()
+    }
 }
 
 /// One entry in the country selector.
@@ -1075,6 +1144,12 @@ impl NetRustEngine {
                 message: format!("tun_fd must be a test-network descriptor, got {tun_fd}"),
             });
         }
+        // SAFETY: the host detaches the descriptor exactly once and hands it
+        // to this method. Wrapping it before any fallible work closes it on
+        // every error path instead of leaking a kernel handle.
+        #[cfg(unix)]
+        let descriptor =
+            unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(tun_fd) };
         if !(MIN_LOCAL_PORT..=u16::MAX).contains(&local_socks_port) {
             return Err(FfiError::InvalidArgument {
                 message: format!(
@@ -1087,11 +1162,6 @@ impl NetRustEngine {
 
         #[cfg(unix)]
         {
-            // SAFETY: the host detaches the descriptor exactly once and hands
-            // it to this method. Wrapping it before any fallible work closes it
-            // on every error path instead of leaking a kernel handle.
-            let descriptor =
-                unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(tun_fd) };
             let log_host = Arc::clone(&self.host);
             let logs: LogSink = Arc::new(move |level, message| {
                 log_host.on_log(
@@ -1298,14 +1368,22 @@ impl NetRustEngine {
         reason: String,
         network_handle: u64,
     ) -> Result<(), FfiError> {
-        if !(1280..=1500).contains(&mtu) {
-            return Err(FfiError::InvalidArgument {
-                message: format!("mtu must be between 1280 and 1500, got {mtu}"),
-            });
-        }
+        let start_epoch = self.callback_epoch.load(Ordering::Acquire);
         if tun_fd < 0 {
             return Err(FfiError::InvalidArgument {
                 message: format!("tun_fd must be a VpnService descriptor, got {tun_fd}"),
+            });
+        }
+        // SAFETY: `detachFd()` transfers the descriptor to the caller exactly
+        // once. Wrap it immediately so every later error closes it instead of
+        // leaking a kernel handle when the Android service retries.
+        #[cfg(target_os = "android")]
+        let tun_fd: TunDescriptor = unsafe { std::os::fd::FromRawFd::from_raw_fd(tun_fd) };
+        #[cfg(not(target_os = "android"))]
+        let tun_fd: TunDescriptor = tun_fd;
+        if !(1280..=1500).contains(&mtu) {
+            return Err(FfiError::InvalidArgument {
+                message: format!("mtu must be between 1280 and 1500, got {mtu}"),
             });
         }
         if allow_lan && !(MIN_LOCAL_PORT..=u16::MAX).contains(&lan_port) {
@@ -1330,13 +1408,6 @@ impl NetRustEngine {
                 });
             }
         };
-        // SAFETY: `detachFd()` transfers the descriptor to the caller exactly
-        // once. Wrap it immediately so every later error closes it instead of
-        // leaking a kernel handle when the Android service retries.
-        #[cfg(target_os = "android")]
-        let tun_fd: TunDescriptor = unsafe { std::os::fd::FromRawFd::from_raw_fd(tun_fd) };
-        #[cfg(not(target_os = "android"))]
-        let tun_fd: TunDescriptor = tun_fd;
 
         let profile = parse_profile(&profile_uri_or_json)?;
         let routing = parse_routing(&routing_json)?;
@@ -1357,7 +1428,6 @@ impl NetRustEngine {
         let _starting = StartingGuard {
             flag: &self.starting,
         };
-        self.stop_requested.store(false, Ordering::Release);
         if self
             .session
             .lock()
@@ -1365,6 +1435,10 @@ impl NetRustEngine {
             .is_some()
         {
             return Err(FfiError::AlreadyRunning);
+        }
+        self.stop_requested.store(false, Ordering::Release);
+        if self.callback_epoch.load(Ordering::Acquire) != start_epoch {
+            return Err(cancelled_startup());
         }
         self.begin_session(
             profile,
@@ -2498,8 +2572,8 @@ mod tests {
             IpAddr::V4(std::net::Ipv4Addr::new(1, 0, 0, 1))
         );
         assert_eq!(
-            parse_dns("2606:4700:4700::1111", DEFAULT_TUN_DNS).expect("IPv6 resolver"),
-            "2606:4700:4700::1111".parse::<IpAddr>().expect("literal")
+            parse_dns("2001:db8::1111", DEFAULT_TUN_DNS).expect("IPv6 resolver"),
+            "2001:db8::1111".parse::<IpAddr>().expect("literal")
         );
         assert!(parse_dns("not-an-ip", DEFAULT_TUN_DNS).is_err());
     }
@@ -2569,8 +2643,8 @@ mod tests {
             String::from(
                 r#"{"rules":[{"id":1,"enabled":true,"name":"label one","match_type":"domain_suffix","pattern":"example.com","action":"proxy_auto"}]}"#,
             ),
-            String::from("1.1.1.1"),
-            String::from("1.0.0.1"),
+            String::from("203.0.113.53"),
+            String::from("203.0.113.54"),
             1380,
             true,
             false,
@@ -2586,8 +2660,8 @@ mod tests {
             String::from(
                 r#"{"rules":[{"id":77,"enabled":true,"name":"renamed label","match_type":"domain_suffix","pattern":"example.com","action":"proxy_auto"}]}"#,
             ),
-            String::from("1.1.1.1"),
-            String::from("1.0.0.1"),
+            String::from("203.0.113.53"),
+            String::from("203.0.113.54"),
             1380,
             true,
             false,
@@ -2613,8 +2687,8 @@ mod tests {
             ))
             .expect("changed profile JSON"),
             String::new(),
-            String::from("1.1.1.1"),
-            String::from("1.0.0.1"),
+            String::from("203.0.113.53"),
+            String::from("203.0.113.54"),
             1380,
             true,
             false,
@@ -2657,8 +2731,8 @@ mod tests {
                 socks_uri(),
                 String::new(),
                 7,
-                String::from("1.1.1.1"),
-                String::from("8.8.8.8"),
+                String::from("203.0.113.53"),
+                String::from("203.0.113.8"),
                 900,
                 false,
                 false,
@@ -2675,8 +2749,8 @@ mod tests {
                 socks_uri(),
                 String::new(),
                 7,
-                String::from("1.1.1.1"),
-                String::from("8.8.8.8"),
+                String::from("203.0.113.53"),
+                String::from("203.0.113.8"),
                 1500,
                 false,
                 false,
@@ -2697,8 +2771,8 @@ mod tests {
                 socks_uri(),
                 String::new(),
                 7,
-                String::from("1.1.1.1"),
-                String::from("8.8.8.8"),
+                String::from("203.0.113.53"),
+                String::from("203.0.113.8"),
                 1500,
                 false,
                 false,
@@ -2722,8 +2796,8 @@ mod tests {
                 socks_uri(),
                 String::new(),
                 7,
-                String::from("1.1.1.1"),
-                String::from("8.8.8.8"),
+                String::from("203.0.113.53"),
+                String::from("203.0.113.8"),
                 1500,
                 false,
                 false,
@@ -2934,5 +3008,67 @@ mod tests {
         assert_eq!(health.active_flows, 0);
         assert_eq!(health.stream_timeout, 0);
         assert_eq!(health.reconnect_count, 0);
+    }
+
+    #[test]
+    fn debug_output_redacts_credentials_and_share_uris() {
+        let secret = "synthetic-secret-value";
+        let import = ProfileFileImport {
+            encrypted: true,
+            exported_at: 1,
+            app_version: String::from("test"),
+            note: String::from(secret),
+            profiles_json: String::from(secret),
+        };
+        let debug = format!("{import:?}");
+        assert!(!debug.contains(secret));
+        assert!(debug.contains("<redacted>"));
+
+        let node = FreeNodeInfo {
+            id: String::from("node"),
+            profile_json: String::from(secret),
+            country_code: String::from("US"),
+            country_name: String::from("United States"),
+            source_name: String::from("test"),
+            latency_ms: None,
+            has_host: false,
+            has_sni: false,
+        };
+        let debug = format!("{node:?}");
+        assert!(!debug.contains(secret));
+
+        let details = FreeNodeDetailsInfo {
+            protocol_type: String::from("vless"),
+            server: String::from("edge.example.com"),
+            port: String::from("443"),
+            credential: String::from(secret),
+            method: String::new(),
+            flow: String::new(),
+            encryption: String::new(),
+            security: String::from("tls"),
+            sni: String::new(),
+            alpn: String::new(),
+            network: String::from("tcp"),
+            fingerprint: String::new(),
+            header_type: String::new(),
+            reality_public_key: String::new(),
+            reality_short_id: String::new(),
+            path: String::new(),
+            host_header: String::new(),
+            service_name: String::new(),
+            mode: String::new(),
+            remark: String::new(),
+            share_uri: String::from(secret),
+        };
+        let debug = format!("{details:?}");
+        assert!(!debug.contains(secret));
+
+        let source = FreeNodeSourceInfo {
+            name: String::from("test"),
+            url: String::from(secret),
+            enabled: true,
+        };
+        let debug = format!("{source:?}");
+        assert!(!debug.contains(secret));
     }
 }
