@@ -1582,8 +1582,15 @@ mod tests {
             }"#,
         )
         .expect("manifest parses");
-        let check = resolve_update_check("0.30.1", None, false, Some(&manifest), None)
-            .expect("update check");
+        let check = resolve_update_check_for_target(
+            "0.30.1",
+            None,
+            false,
+            Some(&manifest),
+            None,
+            Some("windows"),
+        )
+        .expect("update check");
         assert_eq!(check.release_url, GITHUB_RELEASES_URL);
     }
 
