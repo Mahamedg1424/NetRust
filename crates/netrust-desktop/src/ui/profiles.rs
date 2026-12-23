@@ -1905,7 +1905,7 @@ fn editor_security_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
         |ui| {
             if security != Security::None {
                 field_label(ui, "SNI / SERVER NAME");
-                text_input(ui, &mut editor.profile.sni, "www.microsoft.com");
+                text_input(ui, &mut editor.profile.sni, "reality.example.com");
             } else {
                 editor_hint(ui, "No TLS layer — SNI and certificate options are hidden.");
             }
@@ -2782,7 +2782,7 @@ mod tests {
         );
         match protocol {
             Protocol::Vless | Protocol::Vmess => {
-                profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+                profile.credential = String::from("00000000-0000-4000-8000-000000000002");
                 profile.security = Security::Tls;
             }
             Protocol::Trojan => profile.credential = String::from("secret"),
@@ -2905,7 +2905,7 @@ mod tests {
         state.open_bulk_import();
         state.import.group = String::from("Work");
         state.import.text =
-            String::from("vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@one.example.com:443#One");
+            String::from("vless://00000000-0000-4000-8000-000000000002@one.example.com:443#One");
         state.import.summary = Some(String::from("Imported 1 server(s)"));
         state.import.errors = vec![String::from("line 3: unknown scheme")];
         let input = egui::RawInput {
@@ -2962,8 +2962,8 @@ mod tests {
         let mut state = AppState::new();
         state.apply_settings(crate::models::AppSettings::default());
 
-        let mut active = Profile::new(1, Protocol::Vless, "2czt8ytd9o", "www.nagwa.com", 443);
-        active.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+        let mut active = Profile::new(1, Protocol::Vless, "test-profile", "edge.example.com", 443);
+        active.credential = String::from("00000000-0000-4000-8000-000000000002");
         active.transport = Transport::Ws;
         active.security = Security::Tls;
         let mut idle = Profile::new(
@@ -3087,14 +3087,14 @@ mod tests {
         let mut profiles = Vec::new();
 
         let mut vless = Profile::new(31, Protocol::Vless, "V", "v.example.com", 443);
-        vless.credential = String::from("b831381d-6324-4d53-ad4f-8cda48b30811");
+        vless.credential = String::from("00000000-0000-4000-8000-000000000004");
         vless.security = Security::Tls;
         vless.transport = Transport::Ws;
         vless.path = String::from("/ws");
         profiles.push(vless);
 
         let mut vmess = Profile::new(32, Protocol::Vmess, "M", "m.example.com", 443);
-        vmess.credential = String::from("4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42");
+        vmess.credential = String::from("00000000-0000-4000-8000-000000000003");
         profiles.push(vmess);
 
         let mut trojan = Profile::new(33, Protocol::Trojan, "TJ", "t.example.com", 443);

@@ -170,6 +170,7 @@ pub struct UpdateUi {
     pub receive_nightly: bool,
     install_requested: bool,
     auto_check_done: bool,
+    worker_unavailable: bool,
     next_check: Instant,
     last_checked_epoch: u64,
 }
@@ -195,6 +196,7 @@ impl Default for UpdateUi {
             receive_nightly: updater::default_receive_nightly(env!("CARGO_PKG_VERSION")),
             install_requested: false,
             auto_check_done: false,
+            worker_unavailable: false,
             next_check: Instant::now() + CHECK_INTERVAL,
             last_checked_epoch: 0,
         }
@@ -210,7 +212,7 @@ fn now_epoch_secs() -> u64 {
 
 impl UpdateUi {
     fn ensure_worker(&mut self, state: &AppState) {
-        if self.worker.is_some() {
+        if self.worker.is_some() || self.worker_unavailable {
             return;
         }
         let receive_nightly = updater::effective_receive_nightly(
@@ -226,10 +228,15 @@ impl UpdateUi {
         let worker_cancel = Arc::clone(&cancel);
         let (command_tx, command_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
-        thread::Builder::new()
+        if let Err(error) = thread::Builder::new()
             .name(String::from("netrust-updater"))
             .spawn(move || worker(command_rx, event_tx, worker_cancel))
-            .ok();
+        {
+            self.worker_unavailable = true;
+            self.error = Some(format!("Could not start the update worker: {error}"));
+            self.status_message = String::from("Update check failed");
+            return;
+        }
         self.worker = Some(WorkerState { cancel });
         self.sender = Some(command_tx);
         self.receiver = Some(event_rx);
@@ -587,27 +594,84 @@ struct DownloadPlan {
     manual: bool,
 }
 
+fn sanitize_version(version: &str) -> String {
+    let safe: String = version
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+        .take(64)
+        .collect();
+    if safe.is_empty() {
+        String::from("update")
+    } else {
+        safe
+    }
+}
+
+fn update_temp_directory() -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    let user = std::env::var("UID")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| String::from("user"));
+    let safe_user: String = user
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+        .take(32)
+        .collect();
+    let safe_user = if safe_user.is_empty() {
+        String::from("user")
+    } else {
+        safe_user
+    };
+    let directory = base.join(format!("{UPDATE_FOLDER}-{safe_user}"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("Could not create the update folder: {error}")),
+        }
+        let metadata = std::fs::symlink_metadata(&directory)
+            .map_err(|error| format!("Could not inspect the update folder: {error}"))?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(String::from("The update folder is not a private directory"));
+        }
+        if let Ok(process) = std::fs::metadata("/proc/self")
+            && metadata.uid() != process.uid()
+        {
+            return Err(String::from("The update folder is owned by another user"));
+        }
+        if metadata.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))
+                .map_err(|error| format!("Could not secure the update folder: {error}"))?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| format!("Could not create the update folder: {error}"))?;
+    }
+    Ok(directory)
+}
+
 fn download_destination(kind: InstallKind, version: &str) -> Result<DownloadPlan, String> {
-    let temp_directory = std::env::temp_dir().join(UPDATE_FOLDER);
-    std::fs::create_dir_all(&temp_directory)
-        .map_err(|error| format!("Could not create the update folder: {error}"))?;
+    let safe_version = sanitize_version(version);
     if kind == InstallKind::LinuxAppImage {
         if let Some(appimage) = appimage_path()
             && let Some(directory) = appimage.parent()
             && directory_writable(directory)
         {
-            let safe_version: String = version
-                .chars()
-                .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
-                .collect();
             let path = directory.join(format!(".netrust-appimage-update-{safe_version}.AppImage"));
             return Ok(DownloadPlan {
                 path,
                 manual: false,
             });
         }
+        let temp_directory = update_temp_directory()?;
         return Ok(DownloadPlan {
-            path: temp_directory.join(format!("netrust-{version}-linux.AppImage")),
+            path: temp_directory.join(format!("netrust-{safe_version}-linux.AppImage")),
             manual: true,
         });
     }
@@ -616,10 +680,7 @@ fn download_destination(kind: InstallKind, version: &str) -> Result<DownloadPlan
         InstallKind::WindowsPortable | InstallKind::LinuxPortable => ".zip",
         InstallKind::LinuxAppImage => ".AppImage",
     };
-    let safe_version: String = version
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
-        .collect();
+    let temp_directory = update_temp_directory()?;
     Ok(DownloadPlan {
         path: temp_directory.join(format!("netrust-update-{safe_version}{suffix}")),
         manual: false,
@@ -657,7 +718,7 @@ pub(crate) fn validate_zip_bytes(bytes: &[u8]) -> Result<(), String> {
         .windows(4)
         .rposition(|window| window == b"PK\x05\x06")
         .ok_or_else(|| String::from("Update archive has no end-of-central-directory"))?;
-    if eocd + 22 > bytes.len() {
+    if eocd.checked_add(22).is_none_or(|end| end > bytes.len()) {
         return Err(String::from("Update archive directory is truncated"));
     }
     let entries = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
@@ -686,7 +747,10 @@ pub(crate) fn validate_zip_bytes(bytes: &[u8]) -> Result<(), String> {
     }
     let mut cursor = directory_offset;
     for _ in 0..entries {
-        if cursor + 46 > directory_end || &bytes[cursor..cursor + 4] != b"PK\x01\x02" {
+        let header_end = cursor
+            .checked_add(46)
+            .ok_or_else(|| String::from("Update archive directory entry overflows"))?;
+        if header_end > directory_end || &bytes[cursor..cursor + 4] != b"PK\x01\x02" {
             return Err(String::from(
                 "Update archive has a malformed directory entry",
             ));
@@ -872,9 +936,11 @@ fn replace_executable(new_executable: &Path) -> Result<(), String> {
         let _ = std::fs::rename(&old, &current);
         return Err(format!("Could not install the new executable: {error}"));
     }
-    ProcessCommand::new(&current)
-        .spawn()
-        .map_err(|error| format!("Could not start the updated NetRust: {error}"))?;
+    if let Err(error) = ProcessCommand::new(&current).spawn() {
+        let _ = std::fs::remove_file(&current);
+        let _ = std::fs::rename(&old, &current);
+        return Err(format!("Could not start the updated NetRust: {error}"));
+    }
     Ok(())
 }
 
@@ -915,15 +981,29 @@ pub fn install_update(downloaded: &Path) -> Result<(), String> {
                     "The AppImage must be replaced from its own folder",
                 ));
             }
-            std::fs::rename(downloaded, &target)
-                .map_err(|error| format!("Could not replace the AppImage: {error}"))?;
-            ProcessCommand::new(&target)
-                .spawn()
-                .map_err(|error| format!("Could not start the updated NetRust: {error}"))?;
+            let mut backup_name = target
+                .file_name()
+                .ok_or_else(|| String::from("The AppImage has no file name"))?
+                .to_os_string();
+            backup_name.push(".old");
+            let backup = target.with_file_name(backup_name);
+            let _ = std::fs::remove_file(&backup);
+            std::fs::rename(&target, &backup)
+                .map_err(|error| format!("Could not back up the AppImage: {error}"))?;
+            if let Err(error) = std::fs::rename(downloaded, &target) {
+                let _ = std::fs::rename(&backup, &target);
+                return Err(format!("Could not replace the AppImage: {error}"));
+            }
+            if let Err(error) = ProcessCommand::new(&target).spawn() {
+                let _ = std::fs::remove_file(&target);
+                let _ = std::fs::rename(&backup, &target);
+                return Err(format!("Could not start the updated NetRust: {error}"));
+            }
+            let _ = std::fs::remove_file(&backup);
             Ok(())
         }
         InstallKind::WindowsPortable | InstallKind::LinuxPortable => {
-            let directory = std::env::temp_dir().join(UPDATE_FOLDER);
+            let directory = update_temp_directory()?;
             let executable = extract_desktop_executable(downloaded, &directory)?;
             replace_executable(&executable)
         }
@@ -1426,6 +1506,14 @@ mod tests {
         assert_eq!(InstallKind::WindowsPortable.target(), "windows");
         assert_eq!(InstallKind::LinuxAppImage.target(), "linux-appimage");
         assert_eq!(InstallKind::LinuxPortable.target(), "linux");
+    }
+
+    #[test]
+    fn version_is_sanitized_for_update_paths() {
+        assert_eq!(sanitize_version("0.45.0-nightly.11"), "0.45.0-nightly.11");
+        assert_eq!(sanitize_version("../../etc/passwd"), "..etcpasswd");
+        assert_eq!(sanitize_version(""), "update");
+        assert_eq!(sanitize_version("///"), "update");
     }
 
     #[test]

@@ -1589,7 +1589,7 @@ mod tests {
                 "example.com",
                 443,
             );
-            profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+            profile.credential = String::from("00000000-0000-4000-8000-000000000002");
             state.profiles.push(profile);
             state.selected_profile_id = Some(1);
         }

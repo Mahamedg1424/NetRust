@@ -1161,7 +1161,7 @@ mod tests {
 
     #[test]
     fn scanned_uri_text_becomes_a_preview_without_writing_profiles() {
-        let text = b"vless://11111111-2222-4333-8444-555555555555@edge.example:443?security=tls&type=ws#Demo";
+        let text = b"vless://00000000-0000-4000-8000-000000000009@edge.example:443?security=tls&type=ws#Demo";
         let message = parse_text_profiles(text, String::from("qr.png"));
         match message {
             FileMessage::Preview(preview) => {

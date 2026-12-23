@@ -54,19 +54,24 @@ pub fn install_panic_hook() {
             location,
             redacted,
         );
-        eprintln!("netrust: fatal panic on {thread_name}: {redacted}");
+        eprintln!(
+            "netrust: fatal panic on {}: {redacted}",
+            redact(thread_name)
+        );
         append_entry(&entry);
     }));
 }
 
 /// Log a fatal startup/runtime error that is not a panic.
 pub fn record_fatal(context: &str, message: impl std::fmt::Display) {
+    let context = redact(context);
+    let message = redact(&message.to_string());
     let entry = format!(
         "[{}] netrust {} fatal {}: {}\n",
         utc_timestamp(),
         env!("CARGO_PKG_VERSION"),
-        redact(context),
-        redact(&message.to_string()),
+        context,
+        message,
     );
     eprintln!("netrust: {context}: {message}");
     append_entry(&entry);
@@ -133,8 +138,15 @@ fn is_sensitive(token: &str) -> bool {
     if lower.contains("://")
         || lower.contains("password")
         || lower.contains("passwd")
+        || lower.contains("passphrase")
         || lower.contains("secret")
         || lower.contains("token")
+        || lower.contains("credential")
+        || lower.contains("uuid")
+        || lower.contains("private_key")
+        || lower.contains("private-key")
+        || lower.contains("auth_key")
+        || lower.contains("auth-key")
         || lower.contains("api_key")
         || lower.contains("apikey")
         || lower.contains("authorization:")
@@ -209,12 +221,26 @@ mod tests {
     fn redacts_uris_uuids_and_secrets() {
         let redacted = redact(
             "failed vless://uuid@example.com:443 password=hunter2 \
-             550e8400-e29b-41d4-a716-446655440000",
+             00000000-0000-4000-8000-00000000000a",
         );
         assert!(!redacted.contains("example.com"));
         assert!(!redacted.contains("hunter2"));
-        assert!(!redacted.contains("550e8400"));
+        assert!(!redacted.contains("00000000-0000-4000"));
         assert_eq!(redacted.matches("[redacted]").count(), 3);
+    }
+
+    #[test]
+    fn redacts_credential_uuid_and_key_assignments() {
+        let redacted = redact(
+            "credential=opaque uuid=00000000-0000-4000-8000-00000000000a \
+             private_key=abc auth_key=def passphrase=ghi",
+        );
+        assert!(!redacted.contains("opaque"));
+        assert!(!redacted.contains("00000000-0000-4000"));
+        assert!(!redacted.contains("abc"));
+        assert!(!redacted.contains("def"));
+        assert!(!redacted.contains("ghi"));
+        assert_eq!(redacted.matches("[redacted]").count(), 5);
     }
 
     #[test]

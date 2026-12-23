@@ -1658,8 +1658,8 @@ mod tests {
         let mut state = AppState::new();
         state.apply_settings(AppSettings::default());
         let mut report = bulk_tester::parse_bulk_links(
-            "vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.com:443#One\n\
-             vless://8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8@example.org:443#Two",
+            "vless://00000000-0000-4000-8000-000000000002@example.com:443#One\n\
+             vless://00000000-0000-4000-8000-000000000002@example.org:443#Two",
             false,
         );
         assert_eq!(report.entries.len(), 2);
@@ -1729,7 +1729,7 @@ mod tests {
             state.apply_settings(AppSettings::default());
             let mut profile =
                 Profile::new(1, crate::models::Protocol::Vless, "T", "example.com", 443);
-            profile.credential = String::from("8e1f5b2c-43d8-4f9a-9c2e-67a1d0b3f4a8");
+            profile.credential = String::from("00000000-0000-4000-8000-000000000002");
             state.profiles.push(profile);
             state.selected_profile_id = Some(1);
             state.set_mode(mode);
