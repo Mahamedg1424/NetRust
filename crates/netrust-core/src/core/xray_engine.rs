@@ -442,8 +442,7 @@ fn direct_ipv6_unavailable(now_ms: u64) -> bool {
 }
 
 fn direct_ipv6_usable() -> bool {
-    PHYSICAL_IPV6_HINT.load(Ordering::Relaxed) != 2
-        && !direct_ipv6_unavailable(activity_clock_ms())
+    PHYSICAL_IPV6_HINT.load(Ordering::Relaxed) != 2 && !direct_ipv6_unavailable(activity_clock_ms())
 }
 
 fn reset_direct_ipv6_cooldown() {
@@ -5554,7 +5553,10 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
             note_direct_enetunreach(remote);
         }
         return Err(if remote.is_ipv6() && error.raw_os_error() == Some(101) {
-            ConnectError::expected("direct udp connect", format!("IPv6 direct connect: {error}"))
+            ConnectError::expected(
+                "direct udp connect",
+                format!("IPv6 direct connect: {error}"),
+            )
         } else {
             ConnectError::new("direct udp connect", error.to_string())
         });
@@ -6593,7 +6595,10 @@ mod tests {
             proxy_before,
             "direct IPv6 failure must not increment the proxy stall counter"
         );
-        assert_eq!(DIRECT_V6_UNREACH_COUNT.load(Ordering::Relaxed), direct_before + 1);
+        assert_eq!(
+            DIRECT_V6_UNREACH_COUNT.load(Ordering::Relaxed),
+            direct_before + 1
+        );
         assert!(direct_ipv6_unavailable(activity_clock_ms()));
         assert!(!should_confirm_enetunreach_storm(
             Some("Network is unreachable (os error 101)"),

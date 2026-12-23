@@ -1246,7 +1246,7 @@ async fn handle_http(
         Ok(Err(error)) => {
             note_connect_failure(traffic, &error);
             write_http_status(stream, 502, "Bad Gateway", false).await?;
-            log_connect_failure(events, connector.as_ref(), &target, &error);
+            log_connect_failure(events, connector, &target, &error);
             return Ok(());
         }
         Err(_) => {
@@ -1620,7 +1620,7 @@ async fn handle_http_forward(
         Ok(Err(error)) => {
             note_connect_failure(traffic, &error);
             write_http_status(stream, 502, "Bad Gateway", false).await?;
-            log_connect_failure(events, connector.as_ref(), &request.target, &error);
+            log_connect_failure(events, connector, &request.target, &error);
             return Ok(());
         }
         Err(_) => {
@@ -2267,7 +2267,11 @@ fn log_connect_failure(
     target: &Target,
     error: &ConnectError,
 ) {
-    let message = format!("{} for {}: {error}", connector.describe(), target.authority());
+    let message = format!(
+        "{} for {}: {error}",
+        connector.describe(),
+        target.authority()
+    );
     if connect_error_log_level(error) == LogLevel::Debug {
         log_expected_direct(events, "CORE", message);
     } else {
@@ -2312,10 +2316,8 @@ mod tests {
         );
         assert_eq!(connect_error_log_level(&expected), LogLevel::Debug);
 
-        let direct_ipv4 = ConnectError::new(
-            "direct connect",
-            "Network is unreachable (os error 101)",
-        );
+        let direct_ipv4 =
+            ConnectError::new("direct connect", "Network is unreachable (os error 101)");
         assert_eq!(connect_error_log_level(&direct_ipv4), LogLevel::Error);
 
         let proxy_ipv6 = ConnectError::new(
