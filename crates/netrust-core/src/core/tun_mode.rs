@@ -15,9 +15,10 @@
 //! the routes installed here, so STOP, startup failure, or a dropped engine
 //! restores the physical network.
 
+use std::ffi::OsString;
 use std::io::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 use std::process::Command;
@@ -741,6 +742,10 @@ where
         index += 1;
     }
 
+    if !worker {
+        return Ok(None);
+    }
+
     Ok(Some(WorkerOptions {
         socks_port: socks_port.ok_or_else(|| String::from("--tun-worker requires --socks-port"))?,
         server_host: server_host
@@ -888,6 +893,9 @@ pub struct SudoTunRuntime {
     failure: tokio::sync::watch::Receiver<Option<String>>,
     _failure_tx: tokio::sync::watch::Sender<Option<String>>,
     stopping: Arc<std::sync::atomic::AtomicBool>,
+    /// Private copy of an AppImage executable used to launch the worker.
+    /// Dropping it removes the staging directory after the worker exits.
+    staged: Option<StagedExecutable>,
     logs: LogSink,
 }
 
@@ -917,6 +925,7 @@ impl SudoTunRuntime {
         }
         let Some(mut task) = self.task.take() else {
             self.pid = 0;
+            let _ = self.staged.take();
             return;
         };
         match tokio::time::timeout(WORKER_STOP_GRACE, &mut task).await {
@@ -950,6 +959,7 @@ impl SudoTunRuntime {
             }
         }
         self.pid = 0;
+        let _ = self.staged.take();
     }
 }
 
@@ -1011,6 +1021,7 @@ impl Drop for SudoTunRuntime {
         {
             task.abort();
         }
+        let _ = self.staged.take();
     }
 }
 
@@ -1038,6 +1049,11 @@ pub async fn start_privileged_worker(
     let executable = std::env::current_exe().map_err(|error| {
         TunWorkerError::Failed(format!("cannot locate the netrust executable: {error}"))
     })?;
+    let launch = resolve_privileged_launch(&executable).map_err(TunWorkerError::Failed)?;
+    let PrivilegedLaunch {
+        prefix_args,
+        staged,
+    } = launch;
 
     emit(
         &logs,
@@ -1045,11 +1061,11 @@ pub async fn start_privileged_worker(
         format!("Starting privileged TUN worker through sudo for server {server_ip}."),
     );
     let mut command = TokioCommand::new(&sudo);
+    command.arg("-S").arg("-p").arg("");
+    for argument in &prefix_args {
+        command.arg(argument);
+    }
     command
-        .arg("-S")
-        .arg("-p")
-        .arg("")
-        .arg(&executable)
         .arg("--tun-worker")
         .arg("--socks-port")
         .arg(options.socks_port.to_string())
@@ -1180,6 +1196,7 @@ pub async fn start_privileged_worker(
         failure,
         _failure_tx: failure_tx,
         stopping,
+        staged,
         logs,
     })
 }
@@ -1331,6 +1348,401 @@ fn sudo_program() -> Result<std::path::PathBuf, String> {
     Err(String::from(
         "sudo was not found at /usr/bin/sudo, /bin/sudo, or /usr/local/bin/sudo",
     ))
+}
+
+/// Executable and leading arguments passed to the privileged launcher.
+struct PrivilegedLaunch {
+    prefix_args: Vec<OsString>,
+    staged: Option<StagedExecutable>,
+}
+
+impl PrivilegedLaunch {
+    fn direct(executable: PathBuf) -> Self {
+        Self {
+            prefix_args: vec![executable.into_os_string()],
+            staged: None,
+        }
+    }
+}
+
+/// A copied executable inside a private staging directory. Dropping it removes
+/// the binary and its directory.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct StagedExecutable {
+    dir: PathBuf,
+}
+
+impl Drop for StagedExecutable {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(target_os = "linux")]
+const APPIMAGE_FUSE_PREFIX: &str = "/tmp/.mount_";
+#[cfg(target_os = "linux")]
+const STAGING_DIR_PREFIX: &str = "netrust-tun-";
+#[cfg(target_os = "linux")]
+const STAGING_STALE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+fn resolve_privileged_launch(executable: &Path) -> Result<PrivilegedLaunch, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
+        let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+        let source = if Path::new("/proc/self/exe").exists() {
+            Path::new("/proc/self/exe")
+        } else {
+            executable
+        };
+        let candidates = staging_candidates();
+        resolve_privileged_launch_with(
+            executable,
+            source,
+            appdir.as_deref(),
+            appimage.as_deref(),
+            &candidates,
+            mount_point_is_noexec,
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(PrivilegedLaunch::direct(executable.to_path_buf()))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_appimage_fuse_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    text.starts_with(APPIMAGE_FUSE_PREFIX) || text.contains("/.mount_")
+}
+
+#[cfg(target_os = "linux")]
+fn is_appimage_launch(executable: &Path, appdir: Option<&Path>, appimage: Option<&Path>) -> bool {
+    if is_appimage_fuse_path(executable) {
+        return true;
+    }
+    let appdir = appdir
+        .filter(|dir| !dir.as_os_str().is_empty() && dir.as_os_str() != std::ffi::OsStr::new("/"));
+    if let Some(appdir) = appdir
+        && executable.starts_with(appdir)
+    {
+        return true;
+    }
+    appimage.is_some_and(|path| !path.as_os_str().is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn is_usable_appimage_fallback(path: &Path) -> bool {
+    path.is_absolute()
+        && !is_appimage_fuse_path(path)
+        && std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_privileged_launch_with(
+    executable: &Path,
+    source: &Path,
+    appdir: Option<&Path>,
+    appimage: Option<&Path>,
+    candidates: &[PathBuf],
+    is_noexec: impl Fn(&Path) -> bool,
+) -> Result<PrivilegedLaunch, String> {
+    if !is_appimage_launch(executable, appdir, appimage) {
+        return Ok(PrivilegedLaunch::direct(executable.to_path_buf()));
+    }
+    match stage_executable_with(source, candidates, is_noexec) {
+        Ok(staged) => {
+            let staged_path = staged.dir.join("netrust");
+            Ok(PrivilegedLaunch {
+                prefix_args: vec![staged_path.into_os_string()],
+                staged: Some(staged),
+            })
+        }
+        Err(stage_error) => {
+            if let Some(appimage) = appimage.filter(|path| is_usable_appimage_fallback(*path)) {
+                return Ok(PrivilegedLaunch {
+                    prefix_args: vec![
+                        OsString::from("env"),
+                        OsString::from("APPIMAGE_EXTRACT_AND_RUN=1"),
+                        appimage.as_os_str().to_os_string(),
+                    ],
+                    staged: None,
+                });
+            }
+            Err(format!(
+                "cannot stage the AppImage TUN worker in an executable directory ({stage_error}); \
+                 run the portable Linux .zip build or extract the AppImage with --appimage-extract and run squashfs-root/AppRun"
+            ))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn staging_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        && !runtime_dir.is_empty()
+    {
+        let runtime_dir = PathBuf::from(runtime_dir);
+        if runtime_dir.is_absolute() {
+            candidates.push(runtime_dir);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        let home = PathBuf::from(home);
+        if home.is_absolute() {
+            candidates.push(home.join(".local/share/netrust"));
+            candidates.push(home.join(".cache/netrust"));
+        }
+    }
+    let temp = std::env::temp_dir();
+    if temp.is_absolute() {
+        candidates.push(temp);
+    } else {
+        candidates.push(PathBuf::from("/tmp"));
+    }
+    candidates
+}
+
+#[cfg(target_os = "linux")]
+fn stage_executable_with(
+    source: &Path,
+    candidates: &[PathBuf],
+    is_noexec: impl Fn(&Path) -> bool,
+) -> Result<StagedExecutable, String> {
+    let mut errors = Vec::new();
+    for base in candidates {
+        if is_noexec(base) {
+            errors.push(format!("{} is mounted noexec", base.display()));
+            continue;
+        }
+        prune_stale_staging_dirs(base);
+        let dir = match create_private_staging_dir(base) {
+            Ok(dir) => dir,
+            Err(error) => {
+                errors.push(error);
+                continue;
+            }
+        };
+        let destination = dir.join("netrust");
+        match copy_executable_exclusive(source, &destination) {
+            Ok(_) => return Ok(StagedExecutable { dir }),
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                errors.push(error);
+            }
+        }
+    }
+    if errors.is_empty() {
+        Err(String::from(
+            "no staging directory candidates were available",
+        ))
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn create_private_staging_dir(base: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    std::fs::create_dir_all(base)
+        .map_err(|error| format!("cannot create {}: {error}", base.display()))?;
+    let base_metadata = std::fs::symlink_metadata(base)
+        .map_err(|error| format!("cannot inspect {}: {error}", base.display()))?;
+    if base_metadata.file_type().is_symlink() || !base_metadata.is_dir() {
+        return Err(format!("{} is not a real directory", base.display()));
+    }
+    let euid = unsafe { libc::geteuid() };
+    for _ in 0..32 {
+        let suffix = format!("{:016x}", rand::random::<u64>());
+        let dir = base.join(format!("{STAGING_DIR_PREFIX}{suffix}"));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                let metadata = std::fs::symlink_metadata(&dir)
+                    .map_err(|error| format!("cannot inspect {}: {error}", dir.display()))?;
+                if metadata.file_type().is_symlink() || !metadata.is_dir() || metadata.uid() != euid
+                {
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return Err(format!(
+                        "staging directory {} is not a private directory owned by the current user",
+                        dir.display()
+                    ));
+                }
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(
+                    |error| format!("cannot set permissions on {}: {error}", dir.display()),
+                )?;
+                return Ok(dir);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "cannot create a staging directory in {}: {error}",
+                    base.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "cannot allocate a unique staging directory in {}",
+        base.display()
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn copy_executable_exclusive(source: &Path, destination: &Path) -> Result<u64, String> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut source_file = std::fs::File::open(source)
+        .map_err(|error| format!("cannot open {}: {error}", source.display()))?;
+    let expected = source_file.metadata().ok().map(|metadata| metadata.len());
+    let mut destination_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o700)
+        .open(destination)
+        .map_err(|error| format!("cannot create {}: {error}", destination.display()))?;
+    let copied = std::io::copy(&mut source_file, &mut destination_file).map_err(|error| {
+        format!(
+            "cannot copy {} to {}: {error}",
+            source.display(),
+            destination.display()
+        )
+    })?;
+    destination_file
+        .sync_all()
+        .map_err(|error| format!("cannot sync {}: {error}", destination.display()))?;
+    drop(destination_file);
+    if let Some(expected) = expected
+        && copied != expected
+    {
+        return Err(format!(
+            "copied {copied} bytes from {} but expected {expected}",
+            source.display()
+        ));
+    }
+    let metadata = std::fs::symlink_metadata(destination)
+        .map_err(|error| format!("cannot inspect {}: {error}", destination.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() != copied {
+        return Err(format!(
+            "staged file {} is not a byte-accurate regular file",
+            destination.display()
+        ));
+    }
+    std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o700)).map_err(
+        |error| {
+            format!(
+                "cannot set permissions on {}: {error}",
+                destination.display()
+            )
+        },
+    )?;
+    Ok(copied)
+}
+
+#[cfg(target_os = "linux")]
+fn prune_stale_staging_dirs(base: &Path) {
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let euid = unsafe { libc::geteuid() };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with(STAGING_DIR_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() || !metadata.is_dir() || metadata.uid() != euid {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if now
+            .duration_since(modified)
+            .is_ok_and(|age| age >= STAGING_STALE_AGE)
+        {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn mount_point_is_noexec(path: &Path) -> bool {
+    let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    mountinfo_marks_noexec(&mountinfo, path).unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn mountinfo_marks_noexec(mountinfo: &str, path: &Path) -> Option<bool> {
+    let path = path.to_string_lossy();
+    let path: &str = path.as_ref();
+    let mut best: Option<(usize, bool)> = None;
+    for line in mountinfo.lines() {
+        let Some((mount_point, options)) = parse_mountinfo_line(line) else {
+            continue;
+        };
+        let matches = path == mount_point.as_str()
+            || (path.starts_with(mount_point.as_str())
+                && (mount_point.ends_with('/')
+                    || path.as_bytes().get(mount_point.len()) == Some(&b'/')));
+        if !matches {
+            continue;
+        }
+        let noexec = options.split(',').any(|option| option == "noexec");
+        let length = mount_point.len();
+        if best.is_none_or(|(best_length, _)| length >= best_length) {
+            best = Some((length, noexec));
+        }
+    }
+    best.map(|(_, noexec)| noexec)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_mountinfo_line(line: &str) -> Option<(String, String)> {
+    let mut fields = line.split(' ');
+    let _mount_id = fields.next()?;
+    let _parent_id = fields.next()?;
+    let _device = fields.next()?;
+    let _root = fields.next()?;
+    let mount_point = unescape_mountinfo(fields.next()?);
+    let mount_options = fields.next()?.to_owned();
+    let rest: Vec<&str> = fields.collect();
+    let super_options = rest
+        .iter()
+        .position(|field| *field == "-")
+        .and_then(|separator| rest.get(separator + 3))
+        .copied()
+        .unwrap_or("");
+    let options = if super_options.is_empty() {
+        mount_options
+    } else {
+        format!("{mount_options},{super_options}")
+    };
+    Some((mount_point, options))
+}
+
+#[cfg(target_os = "linux")]
+fn unescape_mountinfo(value: &str) -> String {
+    value
+        .replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
 }
 
 /// A running TUN bridge plus its route lease.
@@ -2570,6 +2982,10 @@ pub async fn start_with_fd(
             "VpnService returned an invalid TUN descriptor ({fd})"
         ));
     }
+    // SAFETY: the descriptor is a valid, exclusively owned VpnService fd and
+    // is wrapped before any fallible work, so every error path drops the
+    // guard and closes it.
+    let device_fd = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
     if !(1280..=1500).contains(&mtu) {
         return Err(format!(
             "the VpnService MTU must be between 1280 and 1500, got {mtu}"
@@ -2590,11 +3006,6 @@ pub async fn start_with_fd(
     // would otherwise leave the kernel fd open and the Android VPN key visible
     // after Disconnect. Callers detach their `ParcelFileDescriptor` exactly
     // once; this guard and nothing else closes the raw fd.
-    //
-    // SAFETY: the descriptor is a valid, exclusively owned VpnService fd and
-    // is wrapped before `create_as_async` can fail, so every error path drops
-    // the guard and closes it.
-    let device_fd = unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
     configuration
         .raw_fd(fd)
         .close_fd_on_drop(false)
@@ -3981,9 +4392,9 @@ mod tests {
             "--server-host",
             "203.0.113.7",
             "--bypass-ip",
-            "8.8.8.8",
+            "203.0.113.8",
             "--bypass-ip",
-            "9.9.9.9",
+            "203.0.113.9",
         ])
         .expect("worker arguments should parse")
         .expect("worker mode should be selected");
@@ -3991,7 +4402,7 @@ mod tests {
         assert_eq!(options.server_host, "203.0.113.7");
         assert_eq!(
             options.bypass_ips,
-            vec![Ipv4Addr::new(8, 8, 8, 8), Ipv4Addr::new(9, 9, 9, 9)]
+            vec![Ipv4Addr::new(203, 0, 113, 8), Ipv4Addr::new(203, 0, 113, 9)]
         );
     }
 
@@ -4001,15 +4412,23 @@ mod tests {
         assert_eq!(
             normalise_bypass_ips(
                 server,
-                &[Ipv4Addr::new(9, 9, 9, 9), server, Ipv4Addr::new(9, 9, 9, 9),]
+                &[
+                    Ipv4Addr::new(203, 0, 113, 9),
+                    server,
+                    Ipv4Addr::new(203, 0, 113, 9),
+                ]
             ),
-            vec![server, Ipv4Addr::new(9, 9, 9, 9)]
+            vec![server, Ipv4Addr::new(203, 0, 113, 9)]
         );
     }
 
     #[test]
     fn ignores_gui_arguments_without_the_worker_flag() {
         assert_eq!(parse_worker_args(["--some-desktop-flag"]), Ok(None));
+        assert_eq!(
+            parse_worker_args(["--server-host", "--tun-worker"]),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -4152,7 +4571,7 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
 
     #[test]
     fn pinning_keeps_original_sni_and_websocket_host() {
-        let mut profile = Profile::new(1, Protocol::Vless, "CDN", "www.nagwa.com", 443);
+        let mut profile = Profile::new(1, Protocol::Vless, "CDN", "edge.example.com", 443);
         profile.transport = Transport::Ws;
         profile.security = Security::Tls;
         profile.host = String::from("edge.example.com");
@@ -4160,9 +4579,9 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
 
         let pinned = pin_server_ip(&profile, Ipv4Addr::new(203, 0, 113, 10));
         assert_eq!(pinned.address, "203.0.113.10");
-        assert_eq!(pinned.sni, "www.nagwa.com");
+        assert_eq!(pinned.sni, "edge.example.com");
         assert_eq!(pinned.host, "edge.example.com");
-        assert_eq!(profile.address, "www.nagwa.com");
+        assert_eq!(profile.address, "edge.example.com");
     }
 
     #[test]
@@ -4573,5 +4992,288 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
             Poll::Ready(Err(_))
         ));
         assert!(tun_write_error_count() > before);
+    }
+
+    #[cfg(target_os = "linux")]
+    mod appimage_tests {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        struct TestDir(PathBuf);
+
+        impl TestDir {
+            fn new() -> Self {
+                let path = std::env::temp_dir().join(format!(
+                    "netrust-tun-test-{}-{:016x}",
+                    std::process::id(),
+                    rand::random::<u64>()
+                ));
+                std::fs::create_dir_all(&path).expect("create test directory");
+                Self(path)
+            }
+
+            fn path(&self) -> &Path {
+                &self.0
+            }
+        }
+
+        impl Drop for TestDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[test]
+        fn detects_appimage_launch_paths() {
+            assert!(is_appimage_fuse_path(Path::new(
+                "/tmp/.mount_abc123/usr/bin/netrust"
+            )));
+            assert!(!is_appimage_fuse_path(Path::new("/usr/bin/netrust")));
+            assert!(is_appimage_launch(
+                Path::new("/tmp/.mount_abc123/usr/bin/netrust"),
+                None,
+                None
+            ));
+            assert!(is_appimage_launch(
+                Path::new("/opt/app/usr/bin/netrust"),
+                Some(Path::new("/opt/app")),
+                None
+            ));
+            assert!(is_appimage_launch(
+                Path::new("/home/user/netrust"),
+                None,
+                Some(Path::new("/home/user/NetRust.AppImage"))
+            ));
+            assert!(!is_appimage_launch(
+                Path::new("/usr/bin/netrust"),
+                None,
+                None
+            ));
+            assert!(!is_appimage_launch(
+                Path::new("/home/user/squashfs-root/usr/bin/netrust"),
+                None,
+                None
+            ));
+        }
+
+        #[test]
+        fn passes_non_appimage_executable_unchanged() {
+            let dir = TestDir::new();
+            let executable = dir.path().join("netrust");
+            std::fs::write(&executable, b"binary").expect("write fake executable");
+            let staging = dir.path().join("staging");
+            let launch = resolve_privileged_launch_with(
+                &executable,
+                &executable,
+                None,
+                None,
+                std::slice::from_ref(&staging),
+                |_| false,
+            )
+            .expect("non-AppImage launch");
+            assert_eq!(
+                launch.prefix_args,
+                vec![executable.clone().into_os_string()]
+            );
+            assert!(launch.staged.is_none());
+            assert!(!staging.exists());
+        }
+
+        #[test]
+        fn stages_appimage_executable_privately_and_cleans_up() {
+            let dir = TestDir::new();
+            let source = dir.path().join("source-netrust");
+            let payload = vec![0x5a; 8192];
+            std::fs::write(&source, &payload).expect("write source binary");
+            let staging_base = dir.path().join("staging");
+            let launch = resolve_privileged_launch_with(
+                Path::new("/tmp/.mount_abc/usr/bin/netrust"),
+                &source,
+                None,
+                None,
+                std::slice::from_ref(&staging_base),
+                |_| false,
+            )
+            .expect("staged launch");
+            let staged_path = PathBuf::from(launch.prefix_args[0].as_os_str());
+            assert!(staged_path.starts_with(&staging_base));
+            assert_eq!(std::fs::read(&staged_path).expect("read staged"), payload);
+            let staged_dir = staged_path.parent().expect("staged parent").to_path_buf();
+            let dir_metadata =
+                std::fs::symlink_metadata(&staged_dir).expect("inspect staging directory");
+            assert!(dir_metadata.is_dir());
+            assert_eq!(dir_metadata.permissions().mode() & 0o777, 0o700);
+            let file_metadata =
+                std::fs::symlink_metadata(&staged_path).expect("inspect staged binary");
+            assert!(file_metadata.is_file());
+            assert_eq!(file_metadata.permissions().mode() & 0o777, 0o700);
+            assert!(launch.staged.is_some());
+            drop(launch);
+            assert!(!staged_dir.exists());
+        }
+
+        #[test]
+        fn rejects_symlink_or_existing_staging_target() {
+            let dir = TestDir::new();
+            let source = dir.path().join("source");
+            std::fs::write(&source, b"payload").expect("write source");
+            let victim = dir.path().join("victim");
+            std::fs::write(&victim, b"untouched").expect("write victim");
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&victim, &link).expect("create symlink");
+            assert!(copy_executable_exclusive(&source, &link).is_err());
+            assert_eq!(std::fs::read(&victim).expect("read victim"), b"untouched");
+            let existing = dir.path().join("existing");
+            std::fs::write(&existing, b"existing").expect("write existing");
+            assert!(copy_executable_exclusive(&source, &existing).is_err());
+            assert_eq!(
+                std::fs::read(&existing).expect("read existing"),
+                b"existing"
+            );
+        }
+
+        #[test]
+        fn skips_noexec_staging_candidates() {
+            let dir = TestDir::new();
+            let source = dir.path().join("source");
+            std::fs::write(&source, b"payload").expect("write source");
+            let noexec_base = dir.path().join("noexec");
+            let exec_base = dir.path().join("exec");
+            let launch = resolve_privileged_launch_with(
+                Path::new("/tmp/.mount_abc/usr/bin/netrust"),
+                &source,
+                None,
+                None,
+                &[noexec_base.clone(), exec_base.clone()],
+                |path| path == noexec_base.as_path(),
+            )
+            .expect("second candidate should be used");
+            let staged_path = PathBuf::from(launch.prefix_args[0].as_os_str());
+            assert!(staged_path.starts_with(&exec_base));
+            assert!(!noexec_base.exists());
+        }
+
+        #[test]
+        fn falls_back_to_on_disk_appimage_when_staging_fails() {
+            let dir = TestDir::new();
+            let source = dir.path().join("source");
+            std::fs::write(&source, b"payload").expect("write source");
+            let appimage = dir.path().join("NetRust.AppImage");
+            std::fs::write(&appimage, b"appimage").expect("write AppImage");
+            let blocker = dir.path().join("blocker");
+            std::fs::write(&blocker, b"not a directory").expect("write blocker");
+            let launch = resolve_privileged_launch_with(
+                Path::new("/tmp/.mount_abc/usr/bin/netrust"),
+                &source,
+                None,
+                Some(appimage.as_path()),
+                &[blocker.join("staging")],
+                |_| false,
+            )
+            .expect("fallback launch");
+            assert_eq!(
+                launch.prefix_args,
+                vec![
+                    OsString::from("env"),
+                    OsString::from("APPIMAGE_EXTRACT_AND_RUN=1"),
+                    appimage.clone().into_os_string(),
+                ]
+            );
+            assert!(launch.staged.is_none());
+        }
+
+        #[test]
+        fn rejects_fuse_or_missing_appimage_fallback() {
+            let dir = TestDir::new();
+            let source = dir.path().join("source");
+            std::fs::write(&source, b"payload").expect("write source");
+            let blocker = dir.path().join("blocker");
+            std::fs::write(&blocker, b"not a directory").expect("write blocker");
+            let candidates = [blocker.join("staging")];
+            let error = resolve_privileged_launch_with(
+                Path::new("/tmp/.mount_abc/usr/bin/netrust"),
+                &source,
+                None,
+                Some(Path::new("/tmp/.mount_abc/NetRust.AppImage")),
+                &candidates,
+                |_| false,
+            )
+            .expect_err("FUSE APPIMAGE must not be used as fallback");
+            assert!(error.contains("portable Linux .zip"));
+            assert!(error.contains("--appimage-extract"));
+            let missing = dir.path().join("missing.AppImage");
+            let error = resolve_privileged_launch_with(
+                Path::new("/tmp/.mount_abc/usr/bin/netrust"),
+                &source,
+                None,
+                Some(missing.as_path()),
+                &candidates,
+                |_| false,
+            )
+            .expect_err("missing APPIMAGE must not be used as fallback");
+            assert!(error.contains("portable Linux .zip"));
+        }
+
+        #[test]
+        fn creates_unique_private_staging_directories() {
+            let dir = TestDir::new();
+            let first = create_private_staging_dir(dir.path()).expect("first staging dir");
+            let second = create_private_staging_dir(dir.path()).expect("second staging dir");
+            assert_ne!(first, second);
+            for path in [&first, &second] {
+                let metadata = std::fs::symlink_metadata(path).expect("inspect staging dir");
+                assert!(metadata.is_dir());
+                assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+            }
+        }
+
+        #[test]
+        fn prunes_only_stale_owned_staging_directories() {
+            let dir = TestDir::new();
+            let stale = dir.path().join(format!("{STAGING_DIR_PREFIX}stale"));
+            std::fs::create_dir(&stale).expect("create stale dir");
+            let stale_file = std::fs::File::open(&stale).expect("open stale dir");
+            let old = std::time::SystemTime::now() - STAGING_STALE_AGE - Duration::from_secs(60);
+            stale_file
+                .set_times(std::fs::FileTimes::new().set_modified(old))
+                .expect("age stale dir");
+            let fresh = dir.path().join(format!("{STAGING_DIR_PREFIX}fresh"));
+            std::fs::create_dir(&fresh).expect("create fresh dir");
+            let target = dir.path().join("target");
+            std::fs::create_dir(&target).expect("create symlink target");
+            let link = dir.path().join(format!("{STAGING_DIR_PREFIX}link"));
+            std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+            prune_stale_staging_dirs(dir.path());
+            assert!(!stale.exists());
+            assert!(fresh.exists());
+            assert!(target.exists());
+            assert!(link.symlink_metadata().is_ok());
+        }
+
+        #[test]
+        fn parses_mountinfo_noexec_flags() {
+            let mountinfo = "\
+36 35 98:0 / / rw,noatime - ext4 /dev/root rw,errors=remount-ro
+37 36 0:31 / /tmp rw,nosuid,nodev,noexec,relatime - tmpfs tmpfs rw
+38 36 0:32 / /home rw,relatime - ext4 /dev/sda2 rw
+";
+            assert_eq!(
+                mountinfo_marks_noexec(mountinfo, Path::new("/tmp/netrust-tun-abc")),
+                Some(true)
+            );
+            assert_eq!(
+                mountinfo_marks_noexec(mountinfo, Path::new("/home/user/.cache/netrust")),
+                Some(false)
+            );
+            assert_eq!(
+                mountinfo_marks_noexec(mountinfo, Path::new("/usr/bin/netrust")),
+                Some(false)
+            );
+            let escaped = "40 36 0:40 / /run/user/1000/my\\040dir rw,noexec - tmpfs tmpfs rw\n";
+            assert_eq!(
+                mountinfo_marks_noexec(escaped, Path::new("/run/user/1000/my dir/netrust-tun-x")),
+                Some(true)
+            );
+        }
     }
 }
