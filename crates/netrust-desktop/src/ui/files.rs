@@ -1024,6 +1024,7 @@ fn pick_open_file(title: &str, filter: &str) -> Result<Option<PathBuf>, String> 
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = filter;
         let output = std::process::Command::new("zenity")
             .args([
                 "--file-selection",
@@ -1066,6 +1067,7 @@ fn pick_open_file(title: &str, filter: &str) -> Result<Option<PathBuf>, String> 
 fn pick_save_file(title: &str, filename: &str) -> Result<Option<PathBuf>, String> {
     let filename = profile_file::export_file_name(filename.trim_end_matches(".nr"));
     let title = title.replace(['\'', '\n', '\r'], " ");
+    #[cfg(windows)]
     let filename_ps = filename.replace(['\'', '\n', '\r'], " ");
     #[cfg(windows)]
     {

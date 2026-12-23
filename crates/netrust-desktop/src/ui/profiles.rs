@@ -1876,7 +1876,7 @@ fn editor_security_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
     }
     editor_section(ui, CHECK, "TLS / SECURITY");
     let fixed_security =
-        (editor.profile.protocol == Protocol::Trojan && editor.profile.transport == Transport::Tcp);
+        editor.profile.protocol == Protocol::Trojan && editor.profile.transport == Transport::Tcp;
     let security = editor.profile.security;
     two_columns(
         ui,

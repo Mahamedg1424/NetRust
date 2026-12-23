@@ -515,7 +515,8 @@ jobs:
             awk '/^test result: ok\./ { sum += $4 } END { print sum + 0 }' "$1"
           }
           run_suite() {
-            local crate="$1" target="$2" kind="$3" log="/tmp/${crate}-${kind}.log"
+            local crate="$1" target="$2" kind="$3"
+            local log="/tmp/${crate}-${kind}.log"
             cargo test -p "$crate" --all-features --locked "$target" 2>&1 | tee "$log"
             local passed
             passed="$(count_passed "$log")"
