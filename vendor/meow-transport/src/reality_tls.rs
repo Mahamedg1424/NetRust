@@ -238,6 +238,53 @@ impl Drop for SharedSecret {
     }
 }
 
+/// Fixed-size secret bytes erased on every exit path, including early `?`
+/// returns from the handshake.
+struct SecretArray<const N: usize>([u8; N]);
+
+impl<const N: usize> std::ops::Deref for SecretArray<N> {
+    type Target = [u8; N];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<const N: usize> std::ops::DerefMut for SecretArray<N> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<const N: usize> Drop for SecretArray<N> {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
+/// Heap secret bytes erased on drop, including early `?` returns.
+struct SecretVec(Vec<u8>);
+
+impl std::ops::Deref for SecretVec {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for SecretVec {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for SecretVec {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
 async fn reality_handshake(
     mut inner: Box<dyn Stream>,
     server_name: &str,
@@ -245,10 +292,10 @@ async fn reality_handshake(
     reality: &RealityConfig,
     profile: HelloProfile,
 ) -> Result<RealityConnected> {
-    let mut client_private = rand::random::<[u8; 32]>();
+    let mut client_private = SecretArray(rand::random::<[u8; 32]>());
     clamp_x25519_private(&mut client_private);
     let client_public = x25519_public_from_private(&client_private);
-    let auth_key = x25519(&client_private, &reality.public_key)?;
+    let auth_key = SecretArray(x25519(&client_private, &reality.public_key)?);
     // `support-x25519mlkem768`: offer the hybrid share (current Xray REALITY
     // servers reject a ClientHello without it). The REALITY auth stays on
     // the standalone X25519 key.
@@ -269,7 +316,7 @@ async fn reality_handshake(
         None
     };
 
-    let mut client_random = rand::random::<[u8; 32]>();
+    let mut client_random = SecretArray(rand::random::<[u8; 32]>());
     let (client_hello, reality_auth_key) = build_reality_client_hello(
         server_name,
         alpn,
@@ -282,6 +329,7 @@ async fn reality_handshake(
         reality,
         profile,
     )?;
+    let reality_auth_key = SecretArray(reality_auth_key);
     inner
         .write_all(&wrap_plain_record(TLS_RECORD_HANDSHAKE, &client_hello)?)
         .await?;
@@ -431,9 +479,6 @@ async fn reality_handshake(
     inner.write_all(&encrypted_finished).await?;
     inner.flush().await?;
 
-    client_random.fill(0);
-    client_private.fill(0);
-
     tracing::debug!("Reality TLS handshake complete");
     Ok(RealityConnected {
         inner,
@@ -544,6 +589,9 @@ impl AsyncRead for RealityTlsStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
         // Plaintext already opened from the last record comes before any
         // raw byte, so it must drain first even after the raw switch.
         if this.drain_read_plain(buf) {
@@ -1287,9 +1335,9 @@ impl CipherSuite {
 struct HandshakeKeys {
     client: RecordKey,
     server: RecordKey,
-    client_secret: Vec<u8>,
-    server_secret: Vec<u8>,
-    master_secret: Vec<u8>,
+    client_secret: SecretVec,
+    server_secret: SecretVec,
+    master_secret: SecretVec,
 }
 
 impl HandshakeKeys {
@@ -1297,22 +1345,26 @@ impl HandshakeKeys {
         let hash = cipher.hash();
         let zero = vec![0u8; hash.len()];
         let empty_hash = hash.digest(&[]);
-        let early_secret = hkdf_extract(hash, &zero, &zero);
-        let derived = derive_secret(hash, &early_secret, b"derived", &empty_hash);
-        let handshake_secret = hkdf_extract(hash, &derived, shared_secret);
+        let mut early_secret = hkdf_extract(hash, &zero, &zero);
+        let mut derived = derive_secret(hash, &early_secret, b"derived", &empty_hash);
+        early_secret.fill(0);
+        let mut handshake_secret = hkdf_extract(hash, &derived, shared_secret);
+        derived.fill(0);
         let transcript_hash = hash.digest(transcript);
         let client_secret =
             derive_secret(hash, &handshake_secret, b"c hs traffic", &transcript_hash);
         let server_secret =
             derive_secret(hash, &handshake_secret, b"s hs traffic", &transcript_hash);
-        let derived = derive_secret(hash, &handshake_secret, b"derived", &empty_hash);
+        let mut derived = derive_secret(hash, &handshake_secret, b"derived", &empty_hash);
+        handshake_secret.fill(0);
         let master_secret = hkdf_extract(hash, &derived, &zero);
+        derived.fill(0);
         Self {
             client: RecordKey::new(cipher, &client_secret),
             server: RecordKey::new(cipher, &server_secret),
-            client_secret,
-            server_secret,
-            master_secret,
+            client_secret: SecretVec(client_secret),
+            server_secret: SecretVec(server_secret),
+            master_secret: SecretVec(master_secret),
         }
     }
 }
@@ -1326,12 +1378,17 @@ impl ApplicationKeys {
     fn derive(cipher: CipherSuite, master_secret: &[u8], transcript: &[u8]) -> Self {
         let hash = cipher.hash();
         let transcript_hash = hash.digest(transcript);
-        let client_secret = derive_secret(hash, master_secret, b"c ap traffic", &transcript_hash);
-        let server_secret = derive_secret(hash, master_secret, b"s ap traffic", &transcript_hash);
-        Self {
+        let mut client_secret =
+            derive_secret(hash, master_secret, b"c ap traffic", &transcript_hash);
+        let mut server_secret =
+            derive_secret(hash, master_secret, b"s ap traffic", &transcript_hash);
+        let keys = Self {
             client: RecordKey::new(cipher, &client_secret),
             server: RecordKey::new(cipher, &server_secret),
-        }
+        };
+        client_secret.fill(0);
+        server_secret.fill(0);
+        keys
     }
 }
 
@@ -1359,8 +1416,8 @@ impl RecordKey {
     /// `secret` is a traffic secret of the suite's hash length.
     fn new(cipher_suite: CipherSuite, secret: &[u8]) -> Self {
         let hash = cipher_suite.hash();
-        let key = hkdf_expand_label(hash, secret, b"key", &[], cipher_suite.key_len());
-        let iv = hkdf_expand_label(hash, secret, b"iv", &[], 12);
+        let mut key = hkdf_expand_label(hash, secret, b"key", &[], cipher_suite.key_len());
+        let mut iv = hkdf_expand_label(hash, secret, b"iv", &[], 12);
         let mut iv_arr = [0u8; 12];
         iv_arr.copy_from_slice(&iv);
         let algorithm = match cipher_suite {
@@ -1368,9 +1425,12 @@ impl RecordKey {
             CipherSuite::Aes256GcmSha384 => Algorithm::aes_256_gcm(),
             CipherSuite::ChaCha20Poly1305Sha256 => Algorithm::chacha20_poly1305(),
         };
+        let aead = AeadCtx::new_default_tag(&algorithm, &key)
+            .expect("TLS 1.3 key length matches the suite");
+        key.fill(0);
+        iv.fill(0);
         Self {
-            aead: AeadCtx::new_default_tag(&algorithm, &key)
-                .expect("TLS 1.3 key length matches the suite"),
+            aead,
             iv: iv_arr,
             seq: 0,
         }
@@ -1459,8 +1519,10 @@ fn verify_finished(hash: HashAlg, secret: &[u8], transcript: &[u8], received: &[
 }
 
 fn finished_verify_data(hash: HashAlg, secret: &[u8], transcript: &[u8]) -> Vec<u8> {
-    let finished_key = hkdf_expand_label(hash, secret, b"finished", &[], hash.len());
-    hash.hmac(&finished_key, &[&hash.digest(transcript)])
+    let mut finished_key = hkdf_expand_label(hash, secret, b"finished", &[], hash.len());
+    let verify_data = hash.hmac(&finished_key, &[&hash.digest(transcript)]);
+    finished_key.fill(0);
+    verify_data
 }
 
 fn derive_secret(hash: HashAlg, secret: &[u8], label: &[u8], transcript_hash: &[u8]) -> Vec<u8> {

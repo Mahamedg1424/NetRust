@@ -15,6 +15,9 @@ use url::Url;
 
 const MAX_REDIRECTS: u8 = 6;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// Bound on one chunk-size line so a hostile feed cannot make `read_line`
+/// allocate without limit before the socket timeout fires.
+const MAX_CHUNK_LINE_BYTES: usize = 1024;
 
 #[derive(Clone, Copy)]
 struct Timeouts {
@@ -256,9 +259,14 @@ fn read_chunked(
     let mut out = Vec::new();
     loop {
         let mut line = String::new();
-        reader
+        let read = reader
+            .by_ref()
+            .take((MAX_CHUNK_LINE_BYTES + 1) as u64)
             .read_line(&mut line)
             .map_err(|error| format!("could not read the feed chunk header: {error}"))?;
+        if read > MAX_CHUNK_LINE_BYTES || !line.ends_with('\n') {
+            return Err(String::from("feed sent an oversized chunk header"));
+        }
         let size_text = line
             .trim()
             .split(';')
@@ -292,6 +300,9 @@ fn read_chunked(
         reader
             .read_exact(&mut terminator)
             .map_err(|error| format!("could not read the feed chunk terminator: {error}"))?;
+        if terminator != *b"\r\n" {
+            return Err(String::from("feed sent an invalid chunk terminator"));
+        }
     }
     if truncate {
         return Ok(truncate_feed_body(out, max_bytes));
@@ -373,4 +384,35 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
         })
         .clone()
         .ok_or_else(|| String::from("HTTPS is unavailable: no trusted root certificates"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn chunked_reader_rejects_an_oversized_header_line() {
+        let mut input = vec![b'a'; MAX_CHUNK_LINE_BYTES + 10];
+        input.extend_from_slice(b"\r\n");
+        let mut reader = BufReader::new(Cursor::new(input));
+        assert!(read_chunked(&mut reader, 1024, false).is_err());
+    }
+
+    #[test]
+    fn chunked_reader_rejects_an_invalid_terminator() {
+        let mut reader = BufReader::new(Cursor::new(b"4\r\nabcdXX".to_vec()));
+        assert!(read_chunked(&mut reader, 1024, false).is_err());
+    }
+
+    #[test]
+    fn chunked_reader_accepts_a_valid_body() {
+        let mut reader = BufReader::new(Cursor::new(b"4\r\nabcd\r\n0\r\n\r\n".to_vec()));
+        assert_eq!(
+            read_chunked(&mut reader, 1024, false)
+                .expect("body")
+                .as_slice(),
+            b"abcd"
+        );
+    }
 }

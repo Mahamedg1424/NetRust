@@ -119,6 +119,12 @@ impl AddressCache {
         entry.demoted_until.insert(address, until);
         if entry.demoted_until.len() > MAX_RESOLVED_ADDRESSES {
             entry.demoted_until.retain(|_, until| *until > now);
+            while entry.demoted_until.len() > MAX_RESOLVED_ADDRESSES {
+                let Some(key) = entry.demoted_until.keys().next().copied() else {
+                    break;
+                };
+                entry.demoted_until.remove(&key);
+            }
         }
     }
 
@@ -229,7 +235,33 @@ pub(crate) fn invalidate_host(host: &str) {
         .invalidate(host);
 }
 
-fn lookup_gate(host: &str) -> Arc<tokio::sync::Mutex<()>> {
+struct LookupGate {
+    key: String,
+    gate: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl LookupGate {
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.gate.lock().await
+    }
+}
+
+impl Drop for LookupGate {
+    fn drop(&mut self) {
+        let Some(map) = IN_FLIGHT.get() else {
+            return;
+        };
+        let mut map = map.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let is_current = map
+            .get(&self.key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.gate));
+        if is_current && Arc::strong_count(&self.gate) == 2 {
+            map.remove(&self.key);
+        }
+    }
+}
+
+fn lookup_gate(host: &str) -> LookupGate {
     let key = normalize_host(host);
     let mut map = IN_FLIGHT
         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -238,10 +270,11 @@ fn lookup_gate(host: &str) -> Arc<tokio::sync::Mutex<()>> {
     if map.len() >= MAX_IN_FLIGHT_LOOKUPS && !map.contains_key(&key) {
         map.clear();
     }
-    Arc::clone(
-        map.entry(key)
+    let gate = Arc::clone(
+        map.entry(key.clone())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-    )
+    );
+    LookupGate { key, gate }
 }
 
 /// Resolve a dial target to one or more socket addresses.
@@ -648,11 +681,44 @@ mod tests {
         assert!(cache.get("example.test", now).is_none());
     }
 
-    #[test]
-    fn in_flight_lookup_gate_is_shared_per_normalized_host() {
+    #[cfg(test)]
+    fn in_flight_gate_present(host: &str) -> bool {
+        IN_FLIGHT.get().is_some_and(|map| {
+            map.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&normalize_host(host))
+        })
+    }
+
+    #[tokio::test]
+    async fn in_flight_lookup_gate_is_shared_and_cleaned_up() {
         let first = lookup_gate("Gate.Example.");
         let second = lookup_gate("gate.example");
-        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first.gate, &second.gate));
+        drop(first);
+        assert!(in_flight_gate_present("gate.example"));
+        drop(second);
+        assert!(!in_flight_gate_present("gate.example"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_lookup_releases_singleflight_gate() {
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let gate = lookup_gate("cancel.example");
+            let _guard = gate.lock().await;
+            let _ = started_tx.send(());
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        started_rx.await.expect("task acquired gate");
+        assert!(in_flight_gate_present("cancel.example"));
+        task.abort();
+        let _ = task.await;
+        assert!(!in_flight_gate_present("cancel.example"));
+        let next = lookup_gate("cancel.example");
+        let _guard = tokio::time::timeout(Duration::from_millis(100), next.lock())
+            .await
+            .expect("gate released after cancellation");
     }
 
     #[test]

@@ -178,6 +178,7 @@ fn signal_unix(path: &Path, open_file: Option<&Path>) -> bool {
         return false;
     };
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
     if stream.write_all(&request_bytes(open_file)).is_err() {
         return false;
     }
@@ -283,6 +284,7 @@ fn signal_windows(port: u16, open_file: Option<&Path>) -> bool {
         return false;
     };
     let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
     if stream.write_all(&request_bytes(open_file)).is_err() {
         return false;
     }

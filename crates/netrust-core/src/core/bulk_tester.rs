@@ -1135,11 +1135,21 @@ fn decode_chunked(input: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             break;
         }
-        if remaining.len() < size + 2 {
+        let Some(chunk_end) = size.checked_add(2) else {
+            return Err(String::from(
+                "chunked GeoIP response has an oversized chunk",
+            ));
+        };
+        if remaining.len() < chunk_end {
             return Err(String::from("chunked GeoIP response is truncated"));
         }
+        if &remaining[size..chunk_end] != b"\r\n" {
+            return Err(String::from(
+                "chunked GeoIP response has an invalid chunk terminator",
+            ));
+        }
         output.extend_from_slice(&remaining[..size]);
-        remaining = &remaining[size + 2..];
+        remaining = &remaining[chunk_end..];
     }
     Ok(output)
 }
@@ -1160,7 +1170,7 @@ mod tests {
     /// plus legacy JSON keys (alterId, scy, type) that must survive renaming
     /// even though `Profile` only models the modern fields.
     fn vmess_fixture_uri() -> String {
-        let json = r#"{"v":"2","ps":"Node A","add":"vmess.example.com","port":"443","id":"4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42","aid":"0","alterId":"0","scy":"auto","net":"ws","type":"none","headerType":"none","tls":"tls","host":"cdn.example.com","path":"/ray","sni":"sni.example.com","fp":"chrome","alpn":"h2,http/1.1","mux":true,"mux_concurrency":"4"}"#;
+        let json = r#"{"v":"2","ps":"Node A","add":"vmess.example.com","port":"443","id":"00000000-0000-4000-8000-000000000003","aid":"0","alterId":"0","scy":"auto","net":"ws","type":"none","headerType":"none","tls":"tls","host":"cdn.example.com","path":"/ray","sni":"sni.example.com","fp":"chrome","alpn":"h2,http/1.1","mux":true,"mux_concurrency":"4"}"#;
         format!("vmess://{}", STANDARD.encode(json))
     }
 
@@ -1189,6 +1199,18 @@ mod tests {
         assert_eq!(report.errors[0].line, 4);
         assert_eq!(report.error_count, 1);
         assert!(report.skipped >= 2);
+    }
+
+    #[test]
+    fn chunked_geoip_decoder_rejects_overflow_and_bad_terminators() {
+        assert!(decode_chunked(b"ffffffffffffffff\r\n").is_err());
+        assert!(decode_chunked(b"4\r\nabcdXX").is_err());
+        assert_eq!(
+            decode_chunked(b"4\r\nabcd\r\n0\r\n\r\n")
+                .expect("valid chunked body")
+                .as_slice(),
+            b"abcd"
+        );
     }
 
     #[test]
@@ -1321,7 +1343,7 @@ mod tests {
 
     #[test]
     fn renames_vmess_ps_in_the_base64_json() {
-        let json = r#"{"v":"2","ps":"Old","add":"vmess.example.com","port":"443","id":"4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42","net":"ws","tls":"tls","sni":"vmess.example.com","host":"cdn.example.com","path":"/ray","fp":"chrome"}"#;
+        let json = r#"{"v":"2","ps":"Old","add":"vmess.example.com","port":"443","id":"00000000-0000-4000-8000-000000000003","net":"ws","tls":"tls","sni":"vmess.example.com","host":"cdn.example.com","path":"/ray","fp":"chrome"}"#;
         let uri = format!("vmess://{}", STANDARD.encode(json));
         let mut profile = parser::parse_uri(&uri).expect("fixture VMess URI should parse");
         assert_eq!(profile.protocol, Protocol::Vmess);

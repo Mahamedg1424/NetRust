@@ -267,14 +267,18 @@ pub fn decode_gun_frame(frame: &[u8]) -> std::result::Result<&[u8], TransportErr
         )));
     }
     let inner_len = u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize;
-    if frame.len() < 5 + inner_len {
+    let frame_end = 5usize.checked_add(inner_len).ok_or_else(|| {
+        TransportError::Grpc(format!(
+            "grpc: frame length overflow (inner_len {inner_len})"
+        ))
+    })?;
+    if frame.len() < frame_end {
         return Err(TransportError::Grpc(format!(
-            "grpc: frame body truncated (need {} bytes, have {})",
-            5 + inner_len,
+            "grpc: frame body truncated (need {frame_end} bytes, have {})",
             frame.len()
         )));
     }
-    let inner = &frame[5..5 + inner_len];
+    let inner = &frame[5..frame_end];
     if inner.is_empty() || inner[0] != 0x0A {
         return Err(TransportError::Grpc(format!(
             "grpc: expected proto field tag 0x0A at inner[0], got {:#04x}",
@@ -365,6 +369,8 @@ fn decode_varint(src: &[u8]) -> std::result::Result<(u64, usize), String> {
 /// realistic relay frame while bounding worst-case in-flight buffering per
 /// connection. Mirrors the WebSocket `max_frame_size` cap in `ws.rs`.
 const MAX_GUN_FRAME_LEN: usize = 16 * 1024 * 1024;
+/// Largest caller slice encoded into one gun frame per `poll_write`.
+const MAX_GUN_WRITE_CHUNK: usize = 64 * 1024;
 
 /// A bidirectional gRPC-framed stream over a single h2 request/response pair.
 struct GunStream {
@@ -415,13 +421,20 @@ impl AsyncRead for GunStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
 
         loop {
             // ── Drain any decoded payload from the current frame ──────────────
             if !this.read_buf.is_empty() {
                 let n = this.read_buf.len().min(buf.remaining());
                 buf.put_slice(&this.read_buf[..n]);
-                let _ = this.read_buf.split_to(n);
+                if n == this.read_buf.len() {
+                    this.read_buf = Bytes::new();
+                } else {
+                    let _ = this.read_buf.split_to(n);
+                }
                 return Poll::Ready(Ok(()));
             }
 
@@ -447,20 +460,23 @@ impl AsyncRead for GunStream {
                 let frame_len = 5 + inner_len;
 
                 if this.pending_frame.len() >= frame_len {
-                    // Drain exactly one frame.
-                    let frame: Vec<u8> = this.pending_frame.drain(..frame_len).collect();
-                    match decode_gun_frame(&frame) {
-                        Ok(payload) => {
-                            this.read_buf = Bytes::copy_from_slice(payload);
-                            continue; // loop → drain read_buf
-                        }
+                    // Decode before draining so the frame is not copied into
+                    // a temporary Vec; then release peak capacity when empty.
+                    let payload = match decode_gun_frame(&this.pending_frame[..frame_len]) {
+                        Ok(payload) => Bytes::copy_from_slice(payload),
                         Err(e) => {
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 e.to_string(),
                             )));
                         }
+                    };
+                    this.pending_frame.drain(..frame_len);
+                    if this.pending_frame.is_empty() {
+                        this.pending_frame = Vec::new();
                     }
+                    this.read_buf = payload;
+                    continue; // loop → drain read_buf
                 }
 
                 // Incomplete frame, but the gun header already told us the
@@ -531,8 +547,9 @@ impl AsyncWrite for GunStream {
         // Unlike H2Stream there is no offset to track: the success arm below
         // always sends the whole stashed frame, so an exact comparison of the
         // stashed frame's payload against `buf` is correct.
+        let accepted = buf.len().min(MAX_GUN_WRITE_CHUNK);
         if let Some(encoded) = &this.pending_write {
-            if !gun_frame_matches(encoded, buf) {
+            if !gun_frame_matches(encoded, &buf[..accepted]) {
                 this.pending_write = None;
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -541,7 +558,7 @@ impl AsyncWrite for GunStream {
                 )));
             }
         } else {
-            let encoded = Bytes::from(encode_gun_frame(buf));
+            let encoded = Bytes::from(encode_gun_frame(&buf[..accepted]));
             this.send.reserve_capacity(encoded.len());
             this.pending_write = Some(encoded);
         }
@@ -566,7 +583,7 @@ impl AsyncWrite for GunStream {
                 this.send
                     .send_data(encoded, false)
                     .map_err(crate::h2_common::h2_to_io)?;
-                Poll::Ready(Ok(buf.len()))
+                Poll::Ready(Ok(accepted))
             }
         }
     }
@@ -598,3 +615,34 @@ impl AsyncWrite for GunStream {
 }
 
 impl Unpin for GunStream {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_gun_frame_rejects_oversized_length_without_overflow() {
+        let mut frame = vec![0u8; 5];
+        frame[1..5].copy_from_slice(&u32::MAX.to_be_bytes());
+        let error = decode_gun_frame(&frame).expect_err("oversized frame must fail");
+        assert!(error.to_string().contains("truncated") || error.to_string().contains("overflow"));
+    }
+
+    #[test]
+    fn gun_frame_matches_accepts_prefix_and_rejects_changed_buffer() {
+        let payload = vec![7u8; 128];
+        let encoded = encode_gun_frame(&payload[..64]);
+        assert!(gun_frame_matches(&encoded, &payload[..64]));
+        assert!(!gun_frame_matches(&encoded, &payload[..63]));
+        let mut changed = payload.clone();
+        changed[0] = 8;
+        assert!(!gun_frame_matches(&encoded, &changed[..64]));
+    }
+
+    #[test]
+    fn gun_frame_roundtrip_preserves_payload() {
+        let payload = b"hello gun transport";
+        let encoded = encode_gun_frame(payload);
+        assert_eq!(decode_gun_frame(&encoded).expect("decode"), payload);
+    }
+}

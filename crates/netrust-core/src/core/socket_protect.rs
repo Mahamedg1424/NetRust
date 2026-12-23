@@ -13,7 +13,7 @@
 //! transports that own their sockets internally stay outside this hook and are
 //! documented at their call sites.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Protects an outbound socket from the VPN routing table.
@@ -46,6 +46,46 @@ static PROTECT_FAILURES: AtomicU64 = AtomicU64::new(0);
 static BIND_FAILURES: AtomicU64 = AtomicU64::new(0);
 /// 0 = not attempted/skipped, 1 = bound, 2 = bind failed.
 static LAST_BIND: AtomicU64 = AtomicU64::new(0);
+
+tokio::task_local! {
+    /// Per-dial bind outcome so concurrent dials do not overwrite each
+    /// other's diagnostic state.
+    static DIAL_BIND_OUTCOME: Arc<AtomicU8>;
+}
+
+/// Run `future` with a fresh per-dial bind-outcome slot.
+pub(crate) async fn with_dial_bind_outcome<F: std::future::Future>(future: F) -> F::Output {
+    DIAL_BIND_OUTCOME
+        .scope(Arc::new(AtomicU8::new(0)), future)
+        .await
+}
+
+/// Capture the current per-dial slot for a spawned child task.
+pub(crate) fn current_dial_bind_outcome() -> Option<Arc<AtomicU8>> {
+    DIAL_BIND_OUTCOME
+        .try_with(|outcome| Arc::clone(outcome))
+        .ok()
+}
+
+/// Run `future` with an inherited per-dial slot, or without one.
+pub(crate) async fn scope_dial_bind_outcome<F: std::future::Future>(
+    outcome: Option<Arc<AtomicU8>>,
+    future: F,
+) -> F::Output {
+    match outcome {
+        Some(outcome) => DIAL_BIND_OUTCOME.scope(outcome, future).await,
+        None => future.await,
+    }
+}
+
+fn record_bind_outcome(value: u8) {
+    if DIAL_BIND_OUTCOME
+        .try_with(|outcome| outcome.store(value, Ordering::Relaxed))
+        .is_err()
+    {
+        LAST_BIND.store(value, Ordering::Relaxed);
+    }
+}
 
 /// Install the process-wide protector.
 ///
@@ -89,7 +129,10 @@ pub fn bind_failure_count() -> u64 {
 
 /// Outcome of the most recent best-effort physical-network bind attempt.
 pub fn last_bind_outcome() -> &'static str {
-    match LAST_BIND.load(Ordering::Relaxed) {
+    let value = DIAL_BIND_OUTCOME
+        .try_with(|outcome| outcome.load(Ordering::Relaxed))
+        .unwrap_or_else(|_| LAST_BIND.load(Ordering::Relaxed));
+    match value {
         1 => "ok",
         2 => "fail",
         _ => "skip",
@@ -116,7 +159,7 @@ fn protect_with(protector: Option<&dyn SocketProtector>, fd: i32) -> std::io::Re
 pub(crate) fn guard_socket<S: std::os::fd::AsRawFd + ?Sized>(socket: &S) -> std::io::Result<()> {
     let fd = socket.as_raw_fd();
     if let Err(error) = protect_fd(fd) {
-        LAST_BIND.store(0, Ordering::Relaxed);
+        record_bind_outcome(0);
         return Err(error);
     }
     // Protection only bypasses the VPN routing table. On dual-SIM / VoLTE
@@ -124,14 +167,14 @@ pub(crate) fn guard_socket<S: std::os::fd::AsRawFd + ?Sized>(socket: &S) -> std:
     // route, so pin it to the live physical Network as a best-effort step.
     match PROTECTOR.get() {
         Some(protector) if protector.bind_fd(fd) => {
-            LAST_BIND.store(1, Ordering::Relaxed);
+            record_bind_outcome(1);
         }
         Some(_) => {
-            LAST_BIND.store(2, Ordering::Relaxed);
+            record_bind_outcome(2);
             BIND_FAILURES.fetch_add(1, Ordering::Relaxed);
         }
         None => {
-            LAST_BIND.store(0, Ordering::Relaxed);
+            record_bind_outcome(0);
         }
     }
     Ok(())
@@ -140,7 +183,7 @@ pub(crate) fn guard_socket<S: std::os::fd::AsRawFd + ?Sized>(socket: &S) -> std:
 /// Non-Unix platforms have no file descriptors to protect.
 #[cfg(not(unix))]
 pub(crate) fn guard_socket<S: ?Sized>(_socket: &S) -> std::io::Result<()> {
-    LAST_BIND.store(0, Ordering::Relaxed);
+    record_bind_outcome(0);
     Ok(())
 }
 
@@ -222,5 +265,22 @@ mod tests {
         let (socket, _peer) = std::os::unix::net::UnixStream::pair().expect("unix socket pair");
         assert!(guard_socket(&socket).is_ok());
         assert_eq!(last_bind_outcome(), "skip");
+    }
+
+    #[tokio::test]
+    async fn per_dial_bind_outcome_is_task_local_and_inheritable() {
+        let (outcome, inherited) = with_dial_bind_outcome(async {
+            record_bind_outcome(2);
+            (last_bind_outcome(), current_dial_bind_outcome())
+        })
+        .await;
+        assert_eq!(outcome, "fail");
+        let inherited = inherited.expect("task-local slot present");
+        let child = scope_dial_bind_outcome(Some(inherited), async {
+            record_bind_outcome(1);
+            last_bind_outcome()
+        })
+        .await;
+        assert_eq!(child, "ok");
     }
 }

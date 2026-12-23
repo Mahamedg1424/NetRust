@@ -247,12 +247,7 @@ fn upgrade_error_to_io(
 ) -> io::Error {
     match error {
         tokio_tungstenite::tungstenite::Error::Io(io) => io,
-        other => io::Error::other(upgrade_error_message(
-            &other,
-            host,
-            path,
-            diagnostic_alpn,
-        )),
+        other => io::Error::other(upgrade_error_message(&other, host, path, diagnostic_alpn)),
     }
 }
 
@@ -610,15 +605,18 @@ impl ConnectedState {
             match Pin::new(&mut self.ws).poll_ready(cx) {
                 Poll::Pending => {
                     // Respect write backpressure; retry shortly without
-                    // counting this as a missed Pong.
+                    // counting this as a missed Pong. Poll the reset timer so
+                    // the task wakes even if the sink never signals readiness.
                     self.ping_timer
                         .as_mut()
                         .reset(tokio::time::Instant::now() + Duration::from_millis(100));
+                    let _ = self.ping_timer.as_mut().poll(cx);
                     return None;
                 }
                 Poll::Ready(Err(error)) => return Some(tung_to_io(error)),
                 Poll::Ready(Ok(())) => {
-                    if let Err(error) = Pin::new(&mut self.ws).start_send(Message::Ping(Bytes::new()))
+                    if let Err(error) =
+                        Pin::new(&mut self.ws).start_send(Message::Ping(Bytes::new()))
                     {
                         return Some(tung_to_io(error));
                     }
@@ -628,8 +626,7 @@ impl ConnectedState {
                         Poll::Pending => self.flush_pending = true,
                     }
                     self.pong_pending = true;
-                    self.pong_deadline =
-                        Some(Box::pin(tokio::time::sleep(self.pong_timeout)));
+                    self.pong_deadline = Some(Box::pin(tokio::time::sleep(self.pong_timeout)));
                     self.reset_ping_timer();
                 }
             }
@@ -826,7 +823,7 @@ impl AsyncRead for WsStream {
                         buf.put_slice(&rem[..n]);
                         state.read_pos += n;
                         if state.read_pos == state.read_buf.len() {
-                            state.read_buf.clear();
+                            state.read_buf = Bytes::new();
                             state.read_pos = 0;
                         }
                         return Poll::Ready(Ok(()));
@@ -975,7 +972,12 @@ impl AsyncWrite for WsStream {
                     // both sides deadlock.
                     match Pin::new(&mut state.ws).poll_flush(cx) {
                         Poll::Ready(Ok(())) => state.flush_pending = false,
-                        Poll::Pending => state.flush_pending = true,
+                        Poll::Pending => {
+                            state.flush_pending = true;
+                            if let Some(error) = state.poll_pong_deadline(cx) {
+                                return Poll::Ready(Err(error));
+                            }
+                        }
                         Poll::Ready(Err(e)) => return Poll::Ready(Err(tung_to_io(e))),
                     }
                     return Poll::Ready(Ok(accepted));
@@ -1035,9 +1037,9 @@ impl AsyncWrite for WsStream {
                 }
                 WsInner::Upgrading(_) => {
                     match poll_upgrade(&mut self.inner, cx, ping_interval, pong_timeout) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Ready(Ok(())) => {}
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Ready(Ok(())) => {}
                     }
                 }
                 WsInner::Connected(state) => {

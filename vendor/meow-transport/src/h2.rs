@@ -97,10 +97,11 @@ impl Transport for H2Layer {
 
         // Drive the h2 connection (SETTINGS, WINDOW_UPDATE, PING, …) in a
         // background task so control frames keep flowing while we stream data.
-        let driver_task = tokio::spawn(async move {
+        // The guard aborts the driver if this future is cancelled before the
+        // stream takes ownership of the handle.
+        let mut driver_task = AbortTaskOnDrop(Some(tokio::spawn(async move {
             let _ = conn.await;
-        });
-        let abort_handle = driver_task.abort_handle();
+        })));
 
         // h2 requires poll_ready/ready before send_request: sending
         // without readiness is rejected once MAX_CONCURRENT_STREAMS is
@@ -108,11 +109,9 @@ impl Transport for H2Layer {
         h2 = match tokio::time::timeout(OPEN_TIMEOUT, h2.ready()).await {
             Ok(Ok(ready_h2)) => ready_h2,
             Ok(Err(e)) => {
-                abort_handle.abort();
                 return Err(crate::h2_common::h2_to_transport(e, TransportError::H2));
             }
             Err(_) => {
-                abort_handle.abort();
                 return Err(TransportError::H2(
                     "timed out waiting for send readiness (open)".into(),
                 ));
@@ -123,7 +122,6 @@ impl Transport for H2Layer {
         let (response_future, send_stream) = match h2.send_request(request, false) {
             Ok(parts) => parts,
             Err(e) => {
-                abort_handle.abort();
                 return Err(crate::h2_common::h2_to_transport(e, TransportError::H2));
             }
         };
@@ -132,9 +130,45 @@ impl Transport for H2Layer {
         // client's first DATA frame before it writes anything, so awaiting
         // would deadlock the tunnel (issue #377). The response is resolved on
         // the first read instead — see `h2_common::RecvState`.
+        let driver_task = driver_task.0.take().expect("driver handle present");
         Ok(Box::new(
             H2Stream::new(send_stream, RecvState::new(response_future))
                 .with_conn_driver(driver_task),
         ))
+    }
+}
+
+/// Aborts a spawned h2 driver task if the owning future is dropped before it
+/// hands the handle to the stream.
+struct AbortTaskOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortTaskOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn abort_task_on_drop_cancels_unclaimed_driver() {
+        let handle = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        let abort_handle = handle.abort_handle();
+        {
+            let _guard = AbortTaskOnDrop(Some(handle));
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !abort_handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("dropping the guard must abort the driver task");
     }
 }

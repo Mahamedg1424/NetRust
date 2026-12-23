@@ -329,7 +329,7 @@ pub(crate) fn build_root_store(
 /// Cache key for [`CONNECTOR_CACHE`] — the [`TlsConfig`] fields that shape
 /// the `SSL_CTX`.  SNI and ECH are per-connection (`ConnectConfiguration`),
 /// so they stay out of the key.
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct ConnectorKey {
     fingerprint: Option<String>,
     curves: Option<String>,
@@ -391,6 +391,23 @@ static VERIFY_OVERRIDE: LazyLock<boring::ex_data::Index<boring::ssl::Ssl, bool>>
 static CONNECTOR_CACHE: OnceLock<Mutex<HashMap<ConnectorKey, Arc<SharedConnector>>>> =
     OnceLock::new();
 
+/// Upper bound on distinct cached `SSL_CTX` shaping keys. Active connections
+/// keep their `Arc<SharedConnector>` alive after eviction; only future dials
+/// rebuild a context.
+const CONNECTOR_CACHE_CAP: usize = 64;
+
+fn insert_capped<K, V>(map: &mut HashMap<K, V>, key: K, value: V, cap: usize)
+where
+    K: Eq + std::hash::Hash + Clone,
+{
+    if map.len() >= cap && !map.contains_key(&key) {
+        if let Some(oldest) = map.keys().next().cloned() {
+            map.remove(&oldest);
+        }
+    }
+    map.entry(key).or_insert(value);
+}
+
 /// Return a shared [`SharedConnector`] for `config`, building (and caching)
 /// it on first use.
 ///
@@ -425,7 +442,8 @@ fn shared_connector(config: &TlsConfig) -> Result<Arc<SharedConnector>> {
     // or loses harmlessly.
     let built = Arc::new(BoringInner::build_connector(config)?);
     let mut map = cache.lock().expect("boring connector cache poisoned");
-    Ok(Arc::clone(map.entry(key).or_insert(built)))
+    insert_capped(&mut map, key.clone(), built, CONNECTOR_CACHE_CAP);
+    Ok(Arc::clone(map.get(&key).expect("connector inserted above")))
 }
 
 /// Fold a bracketed IP literal (`[::1]` — e.g. a `server:` display form
@@ -835,7 +853,11 @@ impl BoringInner {
 
         // Snapshot the current ECH config before consuming `inner`. The lock
         // is held only across this snapshot — never across the await.
-        let ech_snapshot = self.ech.lock().expect("ech mutex poisoned").clone();
+        let ech_snapshot = self
+            .ech
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         let ech_requested = ech_snapshot.is_some();
 
         // ECH inline path — per-connection setup on ConnectConfiguration.
@@ -987,7 +1009,10 @@ impl BoringInner {
                                 .iter()
                                 .map(|b| format!("{b:02x}"))
                                 .collect::<String>();
-                            *self.ech.lock().expect("ech mutex poisoned") =
+                            *self
+                                .ech
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
                                 Some(EchOpts::Config(new_bytes));
                             tracing::warn!(
                                 sni = %self.server_name,
@@ -1218,6 +1243,16 @@ mod tests {
 
     fn same_ctx(a: &SharedConnector, b: &SharedConnector) -> bool {
         std::ptr::eq(a.connector.context(), b.connector.context())
+    }
+
+    #[test]
+    fn connector_cache_cap_evicts_instead_of_growing() {
+        let mut map = HashMap::new();
+        for key in 0..(CONNECTOR_CACHE_CAP + 8) {
+            insert_capped(&mut map, key, key, CONNECTOR_CACHE_CAP);
+        }
+        assert!(map.len() <= CONNECTOR_CACHE_CAP);
+        assert!(map.contains_key(&(CONNECTOR_CACHE_CAP + 7)));
     }
 
     /// Same (fingerprint, curves, alpn, skip_cert_verify) → same shared

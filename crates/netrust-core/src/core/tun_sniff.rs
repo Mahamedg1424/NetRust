@@ -61,7 +61,7 @@ pub fn extract_sni(bytes: &[u8]) -> Option<String> {
     }
     let record_length = u16::from_be_bytes([bytes[3], bytes[4]]) as usize;
     let record = bytes.get(5..5 + record_length)?;
-    if record.first() != Some(&TLS_CLIENT_HELLO) {
+    if record.len() < 4 || record.first() != Some(&TLS_CLIENT_HELLO) {
         return None;
     }
     let body_length = u32::from_be_bytes([0, record[1], record[2], record[3]]) as usize;
@@ -334,6 +334,22 @@ mod tests {
         let mut wrong_version = hello;
         wrong_version[1] = 0x02;
         assert_eq!(extract_sni(&wrong_version), None);
+
+        // A handshake record shorter than its 4-byte handshake header must be
+        // rejected instead of indexing past the record.
+        let short_record = [TLS_HANDSHAKE, 0x03, 0x01, 0x00, 0x01, TLS_CLIENT_HELLO];
+        assert_eq!(extract_sni(&short_record), None);
+        let short_record = [
+            TLS_HANDSHAKE,
+            0x03,
+            0x01,
+            0x00,
+            0x03,
+            TLS_CLIENT_HELLO,
+            0,
+            0,
+        ];
+        assert_eq!(extract_sni(&short_record), None);
     }
 
     #[test]

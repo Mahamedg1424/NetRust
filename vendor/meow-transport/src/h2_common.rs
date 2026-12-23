@@ -786,7 +786,11 @@ impl AsyncRead for H2Stream {
             if !this.read_buf.is_empty() {
                 let count = this.read_buf.len().min(buf.remaining());
                 buf.put_slice(&this.read_buf[..count]);
-                let _ = this.read_buf.split_to(count);
+                if count == this.read_buf.len() {
+                    this.read_buf = Bytes::new();
+                } else {
+                    let _ = this.read_buf.split_to(count);
+                }
                 return Poll::Ready(Ok(()));
             }
             let recv = this.recv.as_mut().expect("receive state present");

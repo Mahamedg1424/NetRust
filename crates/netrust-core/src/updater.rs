@@ -730,6 +730,13 @@ pub fn resolve_update_check_for_target(
     let release_url = selected
         .tag
         .as_deref()
+        .filter(|tag| {
+            !tag.is_empty()
+                && tag.len() <= 128
+                && tag
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+        })
         .map(|tag| format!("{GITHUB_REPO_URL}/releases/tag/{tag}"))
         .unwrap_or_else(|| GITHUB_RELEASES_URL.to_owned());
     let assets = selected.all_assets();
@@ -1358,9 +1365,8 @@ impl BodyStream {
                 return Err(String::from("unexpected end of chunked update response"));
             }
             let available = self.buffered.len() - self.pending;
-            let copy = available
-                .min(self.chunk_remaining as usize)
-                .min(output.len());
+            let chunk_remaining = usize::try_from(self.chunk_remaining).unwrap_or(usize::MAX);
+            let copy = available.min(chunk_remaining).min(output.len());
             output[..copy].copy_from_slice(&self.buffered[self.pending..self.pending + copy]);
             self.pending += copy;
             self.chunk_remaining -= copy as u64;
@@ -1445,7 +1451,14 @@ fn connect_tls(
     Ok(StreamOwned::new(connection, tcp))
 }
 
+static TLS_CONFIG: std::sync::OnceLock<Result<Arc<rustls::ClientConfig>, String>> =
+    std::sync::OnceLock::new();
+
 fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    TLS_CONFIG.get_or_init(build_tls_config).clone()
+}
+
+fn build_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
@@ -1557,6 +1570,21 @@ mod tests {
         assert_eq!(check.sha256, "c".repeat(64));
         #[cfg(windows)]
         assert_eq!(check.sha256, "a".repeat(64));
+    }
+
+    #[test]
+    fn release_url_rejects_unsafe_manifest_tags() {
+        let manifest = parse_manifest(
+            br#"{
+                "version": "0.30.2",
+                "tag": "../../evil?x=1",
+                "windows": { "url": "https://github.com/Mahamedg1424/NetRust/releases/download/v0.30.2/windows.zip", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+            }"#,
+        )
+        .expect("manifest parses");
+        let check = resolve_update_check("0.30.1", None, false, Some(&manifest), None)
+            .expect("update check");
+        assert_eq!(check.release_url, GITHUB_RELEASES_URL);
     }
 
     #[test]

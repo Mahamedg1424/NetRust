@@ -808,6 +808,16 @@ async fn handle_socks5_udp_associate(
                     failures.retain(|_, failed_at| {
                         failed_at.elapsed() < UDP_FAILURE_COOLDOWN
                     });
+                    while failures.len() >= MAX_UDP_TARGETS * 2 {
+                        let Some(oldest) = failures
+                            .iter()
+                            .min_by_key(|(_, failed_at)| **failed_at)
+                            .map(|(target, _)| target.clone())
+                        else {
+                            break;
+                        };
+                        failures.remove(&oldest);
+                    }
                 }
 
                 let (sender, receiver) = mpsc::channel(UDP_QUEUE_CAPACITY);

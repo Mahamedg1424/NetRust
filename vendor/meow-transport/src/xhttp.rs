@@ -32,6 +32,8 @@ pub const MIN_POST_BYTES: usize = 64;
 const MAX_POST_RESPONSE: usize = 64 * 1024;
 /// Buffer between the caller write half and the POST pump.
 const UPLINK_BUFFER: usize = 64 * 1024;
+/// Largest caller slice buffered into one HTTP/1.1 chunk per `poll_write`.
+const H1_WRITE_CHUNK: usize = 16 * 1024;
 /// Bound on an HTTP/1.1 response head.
 const MAX_HTTP1_HEAD: usize = 16 * 1024;
 /// Default browser-ish User-Agent, matching Xray's fetch defaults.
@@ -606,6 +608,12 @@ impl AsyncRead for H1Stream {
                             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                         }
                     }
+                    if &self.read_buf[..2] != b"\r\n" {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "xhttp: invalid HTTP/1.1 chunk terminator",
+                        )));
+                    }
                     self.read_buf.drain(..2);
                     self.state = H1ReadState::ChunkSize;
                 }
@@ -631,18 +639,19 @@ impl AsyncWrite for H1Stream {
                 Poll::Ready(Ok(())) => {}
             }
         }
+        let accepted = buf.len().min(H1_WRITE_CHUNK);
         if self.pending.is_empty() {
             self.pending_ptr = ptr;
-            self.pending_len = buf.len();
-            let header = format!("{:x}\r\n", buf.len());
+            self.pending_len = accepted;
+            let header = format!("{accepted:x}\r\n");
             self.pending.extend_from_slice(header.as_bytes());
-            self.pending.extend_from_slice(buf);
+            self.pending.extend_from_slice(&buf[..accepted]);
             self.pending.extend_from_slice(b"\r\n");
         }
         match self.poll_flush_pending(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(buf.len())),
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(accepted)),
         }
     }
 

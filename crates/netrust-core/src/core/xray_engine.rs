@@ -2505,7 +2505,7 @@ where
         return Ok(false);
     }
     let Some(total) = response.content_length else {
-        return Ok(true);
+        return Ok(matches!(response.status, 204 | 304));
     };
     if total == 0 {
         return Ok(true);
@@ -3218,6 +3218,7 @@ fn spawn_health_probe(
                     drop(stream);
                     Ok(())
                 }
+                Ok(Err(error)) if probe_error_proves_transport_alive(&error) => Ok(()),
                 Ok(Err(error)) => Err(error.to_string()),
                 Err(_) => Err(format!(
                     "upstream handshake probe timed out after {}s",
@@ -3226,8 +3227,20 @@ fn spawn_health_probe(
             },
             Err(error) => Err(error),
         };
-        let _ = results.try_send((seq, result));
+        let _ = results.send((seq, result)).await;
     })
+}
+
+/// A proxy-level rejection (for example a SOCKS5/HTTP proxy refusing a
+/// self-connect to its own listener) still proves the upstream transport and
+/// proxy protocol are alive; it must not count toward the three-strike route
+/// rebuild.
+fn probe_error_proves_transport_alive(error: &ConnectError) -> bool {
+    matches!(
+        error.stage,
+        "socks5 greeting" | "socks5 auth" | "socks5 reply" | "http reply"
+    ) || error.message.contains("proxy returned status")
+        || error.message.contains("proxy returned ")
 }
 
 /// Map the connection's network snapshot onto the TUN runtime options.
@@ -4133,6 +4146,10 @@ impl OutboundConnector for TrojanChainRoute {
             .write_all(&header)
             .await
             .map_err(|error| ConnectError::new("protocol handshake", error.to_string()))?;
+        stream
+            .flush()
+            .await
+            .map_err(|error| ConnectError::new("protocol handshake", error.to_string()))?;
         Ok(Box::new(stream))
     }
 
@@ -4680,8 +4697,7 @@ fn json_usize(value: &serde_json::Value) -> Option<usize> {
 fn xhttp_uses_http1(profile: &Profile) -> bool {
     match profile.security {
         Security::None => true,
-        Security::Reality => false,
-        Security::Tls => {
+        Security::Tls | Security::Reality => {
             let mut has_h2 = false;
             let mut has_h1 = false;
             for protocol in profile.alpn.split(',') {
@@ -4885,7 +4901,7 @@ struct MeowRoute {
 /// Encode a literal destination as an address rather than a domain.
 ///
 /// The meow encoders prefer a non-empty `host` and emit it as a domain name.
-/// Sending `2606:4700::6810:84e5` that way would make the upstream server
+/// Sending `2001:db8::6810:84e5` that way would make the upstream server
 /// resolve a bogus domain, so literal IPv4 and IPv6 targets populate `dst_ip`
 /// and leave `host` empty; real domains keep the host-only form.
 fn meow_metadata(target: &Target, network: Network) -> Metadata {
@@ -4904,57 +4920,60 @@ fn meow_metadata(target: &Target, network: Network) -> Metadata {
 #[async_trait]
 impl OutboundConnector for MeowRoute {
     async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
-        let metadata = meow_metadata(target, Network::Tcp);
-        let _permit = self
-            .handshake_limiter
-            .acquire()
-            .await
-            .map_err(|_| ConnectError::new("protocol handshake", "handshake limiter closed"))?;
-        let dial = timeout(CONNECT_TIMEOUT, self.adapter.dial_tcp(&metadata))
-            .await
-            .map_err(|_| {
-                ConnectError::new(
-                    "protocol handshake",
-                    format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
-                )
-            })?
-            .map_err(|error| {
-                let mut message = error.to_string();
-                if cloudflare_status_in(&message) == Some(525) {
-                    note_cloudflare_525();
-                }
-                if error_text_is_enetunreach(&message) {
-                    let family = match DIAL_FAMILY.load(Ordering::Relaxed) {
-                        1 => "v4",
-                        2 => "v6",
-                        _ => "unknown",
-                    };
-                    let stage = match DIAL_STAGE.load(Ordering::Relaxed) {
-                        1 => "resolve",
-                        2 => "protect",
-                        3 => "bind",
-                        4 => "connect",
-                        5 => "handshake",
-                        _ => "unknown",
-                    };
-                    let protect = if LAST_PROTECT_OK.load(Ordering::Relaxed) {
-                        "ok"
+        socket_protect::with_dial_bind_outcome(async {
+            let metadata = meow_metadata(target, Network::Tcp);
+            let _permit = self
+                .handshake_limiter
+                .acquire()
+                .await
+                .map_err(|_| ConnectError::new("protocol handshake", "handshake limiter closed"))?;
+            let dial = timeout(CONNECT_TIMEOUT, self.adapter.dial_tcp(&metadata))
+                .await
+                .map_err(|_| {
+                    ConnectError::new(
+                        "protocol handshake",
+                        format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
+                    )
+                })?
+                .map_err(|error| {
+                    let mut message = error.to_string();
+                    if cloudflare_status_in(&message) == Some(525) {
+                        note_cloudflare_525();
+                    }
+                    if error_text_is_enetunreach(&message) {
+                        let family = match DIAL_FAMILY.load(Ordering::Relaxed) {
+                            1 => "v4",
+                            2 => "v6",
+                            _ => "unknown",
+                        };
+                        let stage = match DIAL_STAGE.load(Ordering::Relaxed) {
+                            1 => "resolve",
+                            2 => "protect",
+                            3 => "bind",
+                            4 => "connect",
+                            5 => "handshake",
+                            _ => "unknown",
+                        };
+                        let protect = if LAST_PROTECT_OK.load(Ordering::Relaxed) {
+                            "ok"
+                        } else {
+                            "fail"
+                        };
+                        let bind = crate::core::socket_protect::last_bind_outcome();
+                        message.push_str(&format!(
+                            " [stage=dial:{stage} family={family} net_err=101 protect={protect} bind={bind}]"
+                        ));
+                    }
+                    let message = if self.label.starts_with("Shadowsocks") {
+                        probe_failure_message(&self.label, message)
                     } else {
-                        "fail"
+                        message
                     };
-                    let bind = crate::core::socket_protect::last_bind_outcome();
-                    message.push_str(&format!(
-                        " [stage=dial:{stage} family={family} net_err=101 protect={protect} bind={bind}]"
-                    ));
-                }
-                let message = if self.label.starts_with("Shadowsocks") {
-                    probe_failure_message(&self.label, message)
-                } else {
-                    message
-                };
-                ConnectError::new("protocol handshake", message)
-            })?;
-        Ok(Box::new(dial))
+                    ConnectError::new("protocol handshake", message)
+                })?;
+            Ok::<BoxedStream, ConnectError>(Box::new(dial))
+        })
+        .await
     }
 
     fn supports_udp(&self) -> bool {
@@ -4962,29 +4981,32 @@ impl OutboundConnector for MeowRoute {
     }
 
     async fn connect_udp(&self, target: &Target) -> Result<BoxedUdp, ConnectError> {
-        if !self.adapter.support_udp() {
-            return Err(ConnectError::new(
-                "udp",
-                format!(
-                    "{} does not support UDP with the selected flow or transport",
-                    self.label
-                ),
-            ));
-        }
-        let metadata = meow_metadata(target, Network::Udp);
-        let conn = timeout(CONNECT_TIMEOUT, self.adapter.dial_udp(&metadata))
-            .await
-            .map_err(|_| {
-                ConnectError::new(
-                    "udp handshake",
-                    format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
-                )
-            })?
-            .map_err(|error| ConnectError::new("udp handshake", error.to_string()))?;
-        Ok(Box::new(MeowUdp {
-            conn,
-            target: target.clone(),
-        }))
+        socket_protect::with_dial_bind_outcome(async {
+            if !self.adapter.support_udp() {
+                return Err(ConnectError::new(
+                    "udp",
+                    format!(
+                        "{} does not support UDP with the selected flow or transport",
+                        self.label
+                    ),
+                ));
+            }
+            let metadata = meow_metadata(target, Network::Udp);
+            let conn = timeout(CONNECT_TIMEOUT, self.adapter.dial_udp(&metadata))
+                .await
+                .map_err(|_| {
+                    ConnectError::new(
+                        "udp handshake",
+                        format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
+                    )
+                })?
+                .map_err(|error| ConnectError::new("udp handshake", error.to_string()))?;
+            Ok::<BoxedUdp, ConnectError>(Box::new(MeowUdp {
+                conn,
+                target: target.clone(),
+            }))
+        })
+        .await
     }
 
     fn describe(&self) -> String {
@@ -5135,30 +5157,36 @@ async fn race_addresses(
     let mut tasks = tokio::task::JoinSet::new();
     let total = addresses.len();
     let host = host.map(str::to_owned);
+    let bind_outcome = socket_protect::current_dial_bind_outcome();
     for (index, address) in addresses.into_iter().enumerate() {
         let attempt_timeout = dial_attempt_timeout(index, total);
         let host = host.clone();
+        let bind_outcome = bind_outcome.clone();
         tasks.spawn(async move {
-            if index > 0 {
-                tokio::time::sleep(DIAL_STAGGER * index as u32).await;
-            }
-            let result = match timeout(attempt_timeout, connect_address(address, bind_ip)).await {
-                Ok(result) => result,
-                Err(_) => Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!(
-                        "connect to {address} timed out after {}s",
-                        attempt_timeout.as_secs()
-                    ),
-                )),
+            let attempt = async move {
+                if index > 0 {
+                    tokio::time::sleep(DIAL_STAGGER * index as u32).await;
+                }
+                let result = match timeout(attempt_timeout, connect_address(address, bind_ip)).await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "connect to {address} timed out after {}s",
+                            attempt_timeout.as_secs()
+                        ),
+                    )),
+                };
+                if let Err(error) = &result
+                    && is_unreachable_error(error)
+                    && let Some(host) = host.as_deref()
+                {
+                    dns::demote_address(host, address.ip());
+                }
+                result
             };
-            if let Err(error) = &result
-                && is_unreachable_error(error)
-                && let Some(host) = host.as_deref()
-            {
-                dns::demote_address(host, address.ip());
-            }
-            result
+            socket_protect::scope_dial_bind_outcome(bind_outcome, attempt).await
         });
     }
     let mut last_error = None;
@@ -5300,14 +5328,13 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
                 })?;
             let mut chosen = None;
             for address in addresses {
-                // A physical bind can only carry IPv4, so prefer that family
+                // A physical bind can only carry IPv4, so skip IPv6 candidates
                 // when TUN mode pinned the source address.
-                if chosen.is_none() || (bind_ip.is_some() && address.is_ipv4()) {
-                    chosen = Some(address);
+                if bind_ip.is_some() && !address.is_ipv4() {
+                    continue;
                 }
-                if bind_ip.is_some() && address.is_ipv4() {
-                    break;
-                }
+                chosen = Some(address);
+                break;
             }
             chosen.ok_or_else(|| {
                 ConnectError::new(
@@ -5317,6 +5344,12 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
             })?
         }
     };
+    if bind_ip.is_some() && remote.is_ipv6() {
+        return Err(ConnectError::new(
+            "direct udp bind",
+            "physical IPv4 bind cannot carry IPv6 UDP",
+        ));
+    }
     let local = match remote {
         SocketAddr::V4(_) => SocketAddr::new(
             bind_ip
@@ -5731,6 +5764,12 @@ impl OutboundConnector for Socks5Route {
         .map_err(|_| ConnectError::new("socks5 handshake", "proxy handshake timed out"))??;
 
         let bind_ip = self.bind_ip.or_else(outbound_iface::local_ipv4);
+        if endpoint.is_ipv6() && bind_ip.is_some() {
+            return Err(ConnectError::new(
+                "socks5 udp socket",
+                "physical IPv4 bind cannot carry an IPv6 UDP relay endpoint",
+            ));
+        }
         let bind = match (endpoint.is_ipv4(), bind_ip) {
             (true, Some(address)) => SocketAddr::new(IpAddr::V4(address), 0),
             (true, None) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
@@ -6250,9 +6289,9 @@ mod tests {
                 .is_local_only()
         );
         for host in [
-            "1.1.1.1",
-            "93.184.216.34",
-            "2606:4700:4700::1111",
+            "203.0.113.53",
+            "203.0.113.10",
+            "2001:db8::1111",
             "example.com",
         ] {
             let target = Target::new(host, 443).expect("routable target");
@@ -6270,11 +6309,11 @@ mod tests {
 
     #[test]
     fn uuid_resolution_accepts_canonical_and_derives_v5() {
-        let uuid = resolve_xray_uuid("b831381d-6324-4d53-ad4f-8cda48b30811");
-        assert_eq!(uuid[0], 0xb8);
-        assert_eq!(uuid[15], 0x11);
+        let uuid = resolve_xray_uuid("00000000-0000-4000-8000-000000000004");
+        assert_eq!(uuid[0], 0x00);
+        assert_eq!(uuid[15], 0x04);
 
-        let compact = resolve_xray_uuid("b831381d63244d53ad4f8cda48b30811");
+        let compact = resolve_xray_uuid("00000000000040008000000000000004");
         assert_eq!(compact, uuid);
 
         let custom = resolve_xray_uuid("test");
@@ -6341,9 +6380,9 @@ mod tests {
 
     #[test]
     fn dial_candidates_prefer_ipv4_and_drop_ipv6_when_bound() {
-        let v4_fast: SocketAddr = "104.21.1.1:443".parse().expect("v4 fast");
-        let v4_slow: SocketAddr = "172.67.69.52:443".parse().expect("v4 slow");
-        let v6: SocketAddr = "[2606:4700::1]:443".parse().expect("v6");
+        let v4_fast: SocketAddr = "203.0.113.21:443".parse().expect("v4 fast");
+        let v4_slow: SocketAddr = "203.0.113.52:443".parse().expect("v4 slow");
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().expect("v6");
         let candidates = dial_candidates(vec![v6, v4_fast, v4_slow, v4_fast], None);
         assert_eq!(candidates, vec![v4_fast, v4_slow, v6]);
         let bound = dial_candidates(
@@ -6403,7 +6442,7 @@ mod tests {
     #[test]
     fn reality_ws_profile_builds_a_two_layer_chain() {
         let mut profile = Profile::new(1, Protocol::Vless, "test", "example.com", 443);
-        profile.credential = String::from("b831381d-6324-4d53-ad4f-8cda48b30811");
+        profile.credential = String::from("00000000-0000-4000-8000-000000000004");
         profile.security = Security::Reality;
         profile.transport = Transport::Ws;
         profile.sni = String::from("www.example.com");
@@ -6421,7 +6460,7 @@ mod tests {
     #[test]
     fn vmess_tls_ws_profile_builds() {
         let mut profile = Profile::new(2, Protocol::Vmess, "test", "example.com", 443);
-        profile.credential = String::from("b831381d-6324-4d53-ad4f-8cda48b30811");
+        profile.credential = String::from("00000000-0000-4000-8000-000000000004");
         profile.security = Security::Tls;
         profile.transport = Transport::Ws;
         profile.sni = String::from("example.com");
@@ -6434,12 +6473,12 @@ mod tests {
 
     #[test]
     fn cdn_fronted_vless_ws_tls_profile_builds() {
-        let mut profile = Profile::new(5, Protocol::Vless, "2czt8ytd9o", "www.nagwa.com", 443);
+        let mut profile = Profile::new(5, Protocol::Vless, "test-profile", "edge.example.com", 443);
         profile.credential = String::from("test");
         profile.transport = Transport::Ws;
         profile.security = Security::Tls;
-        profile.sni = String::from("www.nagwa.com.khartoshking.dpdns.org");
-        profile.host = String::from("www.nagwa.com.khartoshking.dpdns.org");
+        profile.sni = String::from("cdn.example.com");
+        profile.host = String::from("cdn.example.com");
         profile.path = String::from("/asta");
         profile.alpn = String::from("http/1.1");
         profile.fingerprint = String::from("chrome");
@@ -6469,7 +6508,7 @@ mod tests {
     fn vless_none_and_empty_flow_build_standard_adapters() {
         for flow in ["none", "NONE", " none ", ""] {
             let mut profile = Profile::new(6, Protocol::Vless, "test", "example.com", 443);
-            profile.credential = String::from("b831381d-6324-4d53-ad4f-8cda48b30811");
+            profile.credential = String::from("00000000-0000-4000-8000-000000000004");
             profile.security = Security::Tls;
             profile.sni = String::from("example.com");
             profile.flow = String::from(flow);
@@ -6483,7 +6522,7 @@ mod tests {
     #[test]
     fn vision_requires_tls_and_tcp() {
         let mut profile = Profile::new(3, Protocol::Vless, "test", "example.com", 443);
-        profile.credential = String::from("b831381d-6324-4d53-ad4f-8cda48b30811");
+        profile.credential = String::from("00000000-0000-4000-8000-000000000004");
         profile.flow = String::from("xtls-rprx-vision");
 
         let error = build_connector(&profile, None)
@@ -6938,7 +6977,7 @@ mod tests {
     #[test]
     fn mux_options_apply_to_meow_adapters_and_skip_multiplexed_transports() {
         let mut vless = Profile::new(41, Protocol::Vless, "M", "m.example.com", 443);
-        vless.credential = String::from("b831381d-6324-4d53-ad4f-8cda48b30811");
+        vless.credential = String::from("00000000-0000-4000-8000-000000000004");
         vless.security = Security::Tls;
         vless.mux_enabled = true;
         vless.mux_concurrency = 24;
@@ -6963,7 +7002,7 @@ mod tests {
 
         // Mux is available for every meow-backed protocol.
         for (protocol, credential) in [
-            (Protocol::Vmess, "4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42"),
+            (Protocol::Vmess, "00000000-0000-4000-8000-000000000001"),
             (Protocol::Trojan, "secret"),
         ] {
             let mut profile = Profile::new(42, protocol, "P", "p.example.com", 443);
@@ -6980,7 +7019,7 @@ mod tests {
     #[test]
     fn reality_requires_a_valid_public_key() {
         let mut profile = Profile::new(4, Protocol::Vless, "test", "example.com", 443);
-        profile.credential = String::from("b831381d-6324-4d53-ad4f-8cda48b30811");
+        profile.credential = String::from("00000000-0000-4000-8000-000000000004");
         profile.security = Security::Reality;
         profile.reality_public_key = String::from("not-a-key");
 
@@ -7169,12 +7208,12 @@ mod tests {
     async fn proxy_auto_forwards_ipv6_literals_and_domains() {
         let (route, tunnel, _events) =
             recording_guarded_route(routing_policy(Vec::new(), RouteAction::ProxyAuto));
-        let literal = Target::new("[2606:4700:4700::1111]", 443).expect("target");
+        let literal = Target::new("[2001:db8::1111]", 443).expect("target");
         let Err(error) = route.connect(&literal).await else {
             panic!("the recording tunnel is only reached, never returned");
         };
         assert_eq!(error.stage, "recording");
-        assert_eq!(literal.host, "2606:4700:4700::1111");
+        assert_eq!(literal.host, "2001:db8::1111");
 
         let domain = Target::new("ipv6.example", 8443).expect("target");
         let Err(error) = route.connect(&domain).await else {
@@ -7186,11 +7225,11 @@ mod tests {
 
     #[test]
     fn meow_metadata_encodes_ip_literals_as_addresses() {
-        let v6 = Target::new("2606:4700:4700::1111", 443).expect("target");
+        let v6 = Target::new("2001:db8::1111", 443).expect("target");
         let metadata = meow_metadata(&v6, Network::Tcp);
         assert_eq!(
             metadata.dst_ip,
-            Some("2606:4700:4700::1111".parse().unwrap()),
+            Some("2001:db8::1111".parse().unwrap()),
             "an IPv6 literal must travel as ATYP 0x04, not as a bogus domain"
         );
         assert!(metadata.host.is_empty());
@@ -7239,7 +7278,7 @@ mod tests {
             )],
             RouteAction::Block,
         ));
-        let resolver = Target::new("1.1.1.1", 53).expect("target");
+        let resolver = Target::new("203.0.113.53", 53).expect("target");
         let Err(blocked) = route.connect(&resolver).await else {
             panic!("a Block policy must reject the dial");
         };
@@ -7368,8 +7407,8 @@ mod tests {
 
     fn grpc_test_profile() -> Profile {
         crate::parser::parse_uri(
-            "vless://4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42@www.nagwa.com:8443\
-             ?encryption=none&security=tls&sni=www.nagwa.com.khartoshtop.qzz.io\
+            "vless://00000000-0000-4000-8000-000000000001@edge.example.com:8443\
+             ?encryption=none&security=tls&sni=cdn.example.com\
              &type=grpc&authority=&serviceName=GunService#edge",
         )
         .expect("VLESS gRPC URI parses")
@@ -7382,7 +7421,7 @@ mod tests {
         assert!(profile.grpc_authority.is_empty());
         assert_eq!(
             grpc_authority(&profile),
-            "www.nagwa.com.khartoshtop.qzz.io",
+            "cdn.example.com",
             "the CDN edge routes the HTTP/2 stream by :authority, so it must name the origin SNI"
         );
     }
@@ -7403,7 +7442,7 @@ mod tests {
     #[tokio::test]
     async fn grpc_outbound_sends_xray_compatible_headers() {
         let profile = grpc_test_profile();
-        assert_eq!(grpc_authority(&profile), "www.nagwa.com.khartoshtop.qzz.io");
+        assert_eq!(grpc_authority(&profile), "cdn.example.com");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -7452,7 +7491,7 @@ mod tests {
                 .expect("headers delivered");
         server.await.expect("server task");
 
-        assert_eq!(authority, "www.nagwa.com.khartoshtop.qzz.io");
+        assert_eq!(authority, "cdn.example.com");
         assert_eq!(
             headers
                 .get(http::header::CONTENT_TYPE)
@@ -7475,19 +7514,19 @@ mod tests {
     #[test]
     fn grpc_uri_resolves_exact_xray_gun_path_and_hostname_authority() {
         let profile = crate::parser::parse_uri(
-            "vless://4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42@www.nagwa.com:8443?encryption=none&security=tls&sni=example.com&type=grpc&serviceName=vless-by-khartosh&mode=gun&authority=#Edge",
+            "vless://00000000-0000-4000-8000-000000000001@edge.example.com:8443?encryption=none&security=tls&sni=example.com&type=grpc&serviceName=test-service&mode=gun&authority=#Edge",
         )
         .expect("VLESS gRPC URI parses");
-        assert_eq!(grpc_path(&profile), "/vless-by-khartosh/Tun");
+        assert_eq!(grpc_path(&profile), "/test-service/Tun");
         assert_eq!(grpc_authority(&profile), "example.com");
 
         // `multi` switches the method path, and an explicit authority still
         // loses its port while winning over sni.
         let multi = crate::parser::parse_uri(
-            "vless://4b9d2f10-7c6e-4a21-8f3d-1e5c9a0b7d42@www.nagwa.com:8443?encryption=none&security=tls&sni=example.com&type=grpc&serviceName=/vless-by-khartosh/&mode=multi&authority=origin.example.net:8443#Edge",
+            "vless://00000000-0000-4000-8000-000000000001@edge.example.com:8443?encryption=none&security=tls&sni=example.com&type=grpc&serviceName=/test-service/&mode=multi&authority=origin.example.net:8443#Edge",
         )
         .expect("multi-mode profile parses");
-        assert_eq!(grpc_path(&multi), "/vless-by-khartosh/TunMulti");
+        assert_eq!(grpc_path(&multi), "/test-service/TunMulti");
         assert_eq!(grpc_authority(&multi), "origin.example.net");
     }
 
@@ -7575,7 +7614,7 @@ mod tests {
             .expect("dial local h2 server");
         let layer = GrpcLayer::new(GrpcConfig {
             service_name: String::from("GunService"),
-            authority: String::from("www.nagwa.com"),
+            authority: String::from("edge.example.com"),
             path: Some(String::from("/GunService/Tun")),
         });
         use meow_transport::Transport as _;
@@ -8198,7 +8237,7 @@ mod tests {
             .try_into()
             .expect("X25519 key bytes");
         let short_id = [0x6b, 0xa7, 0xb8, 0x10, 0, 0, 0, 0];
-        let mut config = TlsConfig::new("www.microsoft.com");
+        let mut config = TlsConfig::new("reality.example.com");
         config.fingerprint = Some(String::from("chrome"));
         config.reality = Some(RealityConfig {
             public_key: server_public,
@@ -8302,8 +8341,8 @@ mod tests {
         // The configured SNI must be the one carried in the hello.
         assert!(
             hello
-                .windows(b"www.microsoft.com".len())
-                .any(|window| window == b"www.microsoft.com"),
+                .windows(b"reality.example.com".len())
+                .any(|window| window == b"reality.example.com"),
             "configured sni missing from the ClientHello"
         );
     }
@@ -8455,11 +8494,11 @@ mod tests {
         let client = MuxClient::new(dial, options);
 
         let mut first = client
-            .open_stream("10.0.0.1", 80)
+            .open_stream("203.0.113.1", 80)
             .await
             .expect("first stream");
         let mut second = client
-            .open_stream("10.0.0.2", 80)
+            .open_stream("203.0.113.2", 80)
             .await
             .expect("second stream");
         let (a, b) = tokio::join!(
@@ -8765,7 +8804,7 @@ mod tests {
     async fn vless_ws_tls_forces_http11_preserves_query_and_uses_single_host() {
         let (port, capture) = spawn_ws_tls_mock(WsMockReply::Upgrade);
         let mut profile = Profile::new(902, Protocol::Vless, "VLESS WS", "127.0.0.1", port);
-        profile.credential = String::from("b831381d-6324-4d53-ad4f-8cda48b30811");
+        profile.credential = String::from("00000000-0000-4000-8000-000000000004");
         profile.transport = Transport::Ws;
         profile.security = Security::Tls;
         profile.sni = String::from("wrong.example.test");
@@ -8819,7 +8858,7 @@ mod tests {
     async fn ws_tls_502_reports_safe_context_and_maps_to_actionable_hint() {
         let (port, capture) = spawn_ws_tls_mock(WsMockReply::BadGateway);
         let mut profile = Profile::new(903, Protocol::Vless, "VLESS WS", "127.0.0.1", port);
-        profile.credential = String::from("b831381d-6324-4d53-ad4f-8cda48b30811");
+        profile.credential = String::from("00000000-0000-4000-8000-000000000004");
         profile.transport = Transport::Ws;
         profile.security = Security::Tls;
         profile.sni = String::from("wrong.example.test");
@@ -8863,7 +8902,7 @@ mod tests {
         assert!(error.contains("cf-ray=present"), "{error}");
         assert!(!error.contains("super-secret-token"), "{error}");
         assert!(
-            !error.contains("b831381d-6324-4d53-ad4f-8cda48b30811"),
+            !error.contains("00000000-0000-4000-8000-000000000004"),
             "{error}"
         );
 
@@ -9202,6 +9241,30 @@ mod tests {
     }
 
     #[test]
+    fn proxy_rejection_proves_transport_alive_for_health_probe() {
+        assert!(probe_error_proves_transport_alive(&ConnectError::new(
+            "socks5 reply",
+            "proxy returned status 0x05",
+        )));
+        assert!(probe_error_proves_transport_alive(&ConnectError::new(
+            "http reply",
+            "proxy returned HTTP/1.1 502 Bad Gateway",
+        )));
+        assert!(probe_error_proves_transport_alive(&ConnectError::new(
+            "socks5 greeting",
+            "proxy requires an unsupported authentication method",
+        )));
+        assert!(probe_error_proves_transport_alive(&ConnectError::new(
+            "socks5 auth",
+            "proxy rejected the credentials",
+        )));
+        assert!(!probe_error_proves_transport_alive(&ConnectError::new(
+            "protocol handshake",
+            "timed out after 10s",
+        )));
+    }
+
+    #[test]
     fn watchdog_discards_destination_failures_when_rx_progress_arrives() {
         let start = Instant::now();
         let mut watchdog = UpstreamWatchdog::new(start, 0, 0, 0);
@@ -9249,5 +9312,42 @@ mod tests {
         assert_eq!(snapshot.quic_drop, 0);
         assert_eq!(snapshot.udp_err, 0);
         assert_eq!(snapshot.route_rebuild_count, 0);
+    }
+
+    #[test]
+    fn xhttp_uses_http1_honors_reality_alpn() {
+        let mut profile = Profile::new(5, Protocol::Vless, "test", "edge.example.com", 443);
+        profile.security = Security::Reality;
+        profile.alpn = String::from("http/1.1");
+        assert!(xhttp_uses_http1(&profile));
+        profile.alpn = String::from("h2,http/1.1");
+        assert!(!xhttp_uses_http1(&profile));
+        profile.alpn = String::from("h2");
+        assert!(!xhttp_uses_http1(&profile));
+        profile.security = Security::None;
+        assert!(xhttp_uses_http1(&profile));
+    }
+
+    #[tokio::test]
+    async fn close_delimited_probe_body_is_not_reused() {
+        let (mut stream, _server) = tokio::io::duplex(64);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let mut response = ProbeResponse {
+            status: 200,
+            content_length: None,
+            chunked: false,
+            connection_close: false,
+        };
+        assert!(
+            !drain_probe_body(&mut stream, &response, 0, deadline)
+                .await
+                .expect("close-delimited body")
+        );
+        response.status = 204;
+        assert!(
+            drain_probe_body(&mut stream, &response, 0, deadline)
+                .await
+                .expect("204 has no body")
+        );
     }
 }
