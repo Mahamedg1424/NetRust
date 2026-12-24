@@ -294,19 +294,25 @@ object UpdateManager {
             return
         }
         val directory = File(context.cacheDir, "updates")
-        if (!directory.isDirectory && !directory.mkdirs()) {
+        val apk = withContext(Dispatchers.IO) {
+            if (!directory.isDirectory && !directory.mkdirs()) {
+                null
+            } else {
+                // Scoped FileProvider cache: remove stale APKs from previous
+                // attempts so only the fresh verified artifact remains.
+                directory.listFiles()
+                    ?.filter { it.isFile && it.name.endsWith(".apk") }
+                    ?.forEach { it.delete() }
+                val safeVersion = snapshot.latestVersion.filter {
+                    it.isLetterOrDigit() || it == '.' || it == '-' || it == '_'
+                }
+                File(directory, "netrust-$safeVersion.apk")
+            }
+        }
+        if (apk == null) {
             _state.update { it.copy(error = "Could not create the update folder.") }
             return
         }
-        // Scoped FileProvider cache: remove stale APKs from previous attempts
-        // so only the freshly verified artifact remains shareable.
-        directory.listFiles()
-            ?.filter { it.isFile && it.name.endsWith(".apk") }
-            ?.forEach { it.delete() }
-        val safeVersion = snapshot.latestVersion.filter {
-            it.isLetterOrDigit() || it == '.' || it == '-' || it == '_'
-        }
-        val apk = File(directory, "netrust-$safeVersion.apk")
         verifiedDigest = null
         cancelRequested.set(false)
         _state.update {

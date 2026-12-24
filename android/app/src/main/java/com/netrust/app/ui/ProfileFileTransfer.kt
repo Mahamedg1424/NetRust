@@ -221,12 +221,19 @@ object ProfileFileTransfer {
         password: String?,
         note: String?,
     ): Uri {
-        val outcome = runFfiIo(TRANSFER_TIMEOUT_MS) {
-            exportProfileFileWithNote(
-                profilesJson,
-                password?.takeIf { it.isNotEmpty() },
-                note?.trim()?.takeIf { it.isNotEmpty() },
-            )
+        var passwordRef: String? = password
+        val outcome = try {
+            runFfiIo(TRANSFER_TIMEOUT_MS) {
+                exportProfileFileWithNote(
+                    profilesJson,
+                    passwordRef?.takeIf { it.isNotEmpty() },
+                    note?.trim()?.takeIf { it.isNotEmpty() },
+                )
+            }
+        } finally {
+            // Release the local password reference before disk I/O and
+            // FileProvider handoff, even when the FFI call throws or times out.
+            passwordRef = null
         } ?: throw IOException("Timed out while preparing the shared archive.")
         val bytes = outcome.getOrThrow()
         try {

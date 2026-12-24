@@ -844,6 +844,7 @@ fun SettingsScreen() {
 
         Surface(color = NetRustSurface, shape = RoundedCornerShape(18.dp)) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                val telegramUrl = remember { UpdateManager.telegramUrl() }
                 Text("ABOUT & UPDATES", fontSize = 10.sp, letterSpacing = 1.2.sp, color = NetRustMuted)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(Modifier.weight(1f)) {
@@ -854,14 +855,13 @@ fun SettingsScreen() {
                             color = NetRustMuted,
                         )
                     }
-                    val telegramUrl = UpdateManager.telegramUrl()
                     if (telegramUrl.isNotBlank()) {
                         TextButton(
                             onClick = { UpdateManager.openExternal(context, telegramUrl) },
                         ) { Text("@net_rust") }
                     }
                 }
-                if (UpdateManager.telegramUrl().isNotBlank()) {
+                if (telegramUrl.isNotBlank()) {
                     Text(
                         "Official Telegram channel: @net_rust",
                         fontSize = 11.sp,
@@ -870,15 +870,15 @@ fun SettingsScreen() {
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
-                        onClick = { scope.launch { UpdateManager.check(context) } },
+                        onClick = {
+                            scope.launch { UpdateManager.check(context, manual = true) }
+                        },
                         enabled = !updateState.checking && updateState.progress == null,
                     ) {
                         Text(if (updateState.checking) "Checking..." else "Check for Updates")
                     }
                 }
-                if (updateState.checked && !updateState.available &&
-                    updateState.error == null && !updateState.checking
-                ) {
+                if (updateState.upToDate) {
                     val status = updateState.statusMessage.ifBlank {
                         "Up to date (v" + BuildConfig.VERSION_NAME + ")"
                     }

@@ -541,11 +541,34 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 .map { "${it.address.hostAddress}/${it.prefixLength}" }
                 .sorted(),
             dnsServers = links.dnsServers.mapNotNull { it.hostAddress }.sorted(),
-            hasIpv6 = links.linkAddresses.any { link ->
-                val address = link.address
-                address is Inet6Address && !address.isLinkLocalAddress
-            },
+            hasIpv6 = Ipv6ReachabilityPolicy.hasGlobalIpv6(
+                addresses = links.linkAddresses.map { it.address },
+                routes = ipv6RoutesFor(links),
+            ),
         )
+    }
+
+    /**
+     * IPv6 route prefixes when `LinkProperties` exposes a non-empty route
+     * table, otherwise `null` so reachability falls back to addresses alone.
+     * A non-empty route table with only IPv4 routes yields an empty list,
+     * which deliberately fails route verification for IPv6 candidates.
+     */
+    private fun ipv6RoutesFor(links: LinkProperties): List<Ipv6RoutePrefix>? {
+        val routes = links.routes
+        if (routes.isNullOrEmpty()) return null
+        return routes.mapNotNull { route ->
+            runCatching {
+                val destination = route.destination
+                val address = destination.address as? Inet6Address
+                val host = address?.hostAddress
+                if (host == null) {
+                    null
+                } else {
+                    Ipv6RoutePrefix(host, destination.prefixLength)
+                }
+            }.getOrNull()
+        }
     }
 
     private fun updatePhysicalIpv6Hint(identity: PhysicalNetworkIdentity) {
@@ -1684,6 +1707,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                                 "tun_write_err=${health.tunWriteErr} " +
                                 "route_rebuild_count=${health.routeRebuildCount} " +
                                 "enetunreach_count=${health.enetunreachCount} " +
+                                "direct_v6_unreach=${health.directV6Unreach} " +
                                 "dial_family=${health.dialFamily} " +
                                 "dial_stage=${health.dialStage} " +
                                 "last_err_class=${health.lastErrClass}",

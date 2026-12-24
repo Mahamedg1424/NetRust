@@ -9,6 +9,9 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -27,6 +30,7 @@ object LifecycleDiag {
     private const val MAX_LINES = 200
     private const val MAX_BYTES = 64 * 1024
     private const val MAX_DETAIL_CHARS = 360
+    private const val MAX_PENDING_WRITES = 256
     private val URI_PATTERN = Regex("""[A-Za-z][A-Za-z0-9+.-]*://\S+""")
     private val UUID_PATTERN =
         Regex("""\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b""")
@@ -35,9 +39,7 @@ object LifecycleDiag {
     )
     private val BEARER_PATTERN = Regex("""(?i)\bbearer\s+\S+""")
 
-    private val executor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "netrust-lifecycle-diag").apply { isDaemon = true }
-    }
+    private val executor = boundedDiagExecutor(MAX_PENDING_WRITES)
     private val writeLock = Any()
     private val sessionGuard = Any()
     private val sessionCounter = AtomicLong(0L)
@@ -215,4 +217,22 @@ object LifecycleDiag {
             .let { BEARER_PATTERN.replace(it, "[redacted]") }
         return redacted.replace('\n', ' ').replace('\r', ' ').take(MAX_DETAIL_CHARS)
     }
+}
+
+/**
+ * Single-thread serialized writer with a hard bound on queued tasks. Under a
+ * callback storm the oldest pending task is discarded rather than growing an
+ * unbounded LinkedBlockingQueue in RAM or blocking the caller thread.
+ */
+internal fun boundedDiagExecutor(queueCapacity: Int): ThreadPoolExecutor {
+    val factory = Executors.defaultThreadFactory()
+    return ThreadPoolExecutor(
+        1,
+        1,
+        0L,
+        TimeUnit.MILLISECONDS,
+        LinkedBlockingQueue(queueCapacity.coerceAtLeast(1)),
+        { runnable -> factory.newThread(runnable).apply { name = "netrust-lifecycle-diag"; isDaemon = true } },
+        ThreadPoolExecutor.DiscardOldestPolicy(),
+    )
 }

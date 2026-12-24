@@ -544,7 +544,7 @@ fun ProfilesScreen(
 
     fun shareExport() {
         val prepared = prepareExport() ?: return
-        val password = exportPassword.takeIf { it.isNotEmpty() }
+        var password: String? = exportPassword.takeIf { it.isNotEmpty() }
         val note = exportNote.takeIf { it.isNotBlank() }
         val fileName = exportFileName
         exportPassword = ""
@@ -571,6 +571,10 @@ fun ProfilesScreen(
             } catch (error: Throwable) {
                 exportError = describeThrowable(error)
             } finally {
+                // Drop the coroutine closure's reference to the immutable
+                // String password as soon as archive work and chooser launch
+                // finish, instead of holding it for the frame's GC lifetime.
+                password = null
                 busy = false
             }
         }

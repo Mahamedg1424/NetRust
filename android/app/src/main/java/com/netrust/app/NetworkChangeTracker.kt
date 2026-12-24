@@ -1,5 +1,8 @@
 package com.netrust.app
 
+import java.net.Inet6Address
+import java.net.InetAddress
+
 /**
  * Pure, testable identity tracker for Android's default physical network.
  *
@@ -136,5 +139,77 @@ class NetworkChangeTracker(
             return NetworkDecision.Lost(lost)
         }
         return NetworkDecision.None
+    }
+}
+
+/** IPv6 route destination prefix used by pure reachability checks. */
+data class Ipv6RoutePrefix(
+    val address: String,
+    val prefixLength: Int,
+)
+
+/**
+ * Pure reachability policy behind `hasIpv6`.
+ *
+ * A globally reachable IPv6 candidate must be an IPv6 unicast address that is
+ * not loopback, link-local, multicast, unspecified, deprecated site-local, or
+ * unique-local (`fc00::/7` covers `0xfc` and `0xfd`). RFC 3849 documentation
+ * addresses (`2001:db8::/32`) are NOT special-cased. When `LinkProperties`
+ * exposes routes (`routes != null`), at least one IPv6 route (`::/0` or another
+ * prefix) must cover the candidate; `routes == null` means routes were not
+ * exposed yet and only the address check applies.
+ */
+object Ipv6ReachabilityPolicy {
+    fun isGlobalUnicastIpv6(address: InetAddress): Boolean {
+        if (address !is Inet6Address) return false
+        if (
+            address.isAnyLocalAddress ||
+            address.isLoopbackAddress ||
+            address.isLinkLocalAddress ||
+            address.isMulticastAddress ||
+            address.isSiteLocalAddress
+        ) {
+            return false
+        }
+        val bytes = address.address
+        if (bytes.size != 16) return false
+        return (bytes[0].toInt() and 0xFE) != 0xFC
+    }
+
+    fun hasGlobalIpv6(
+        addresses: Collection<InetAddress>,
+        routes: List<Ipv6RoutePrefix>? = null,
+    ): Boolean {
+        val candidates = addresses.filter(::isGlobalUnicastIpv6)
+        if (candidates.isEmpty()) return false
+        val exposedRoutes = routes ?: return true
+        return candidates.any { candidate ->
+            exposedRoutes.any { route -> routeCoversAddress(route, candidate) }
+        }
+    }
+
+    private fun routeCoversAddress(route: Ipv6RoutePrefix, address: InetAddress): Boolean {
+        if (route.prefixLength !in 0..128) return false
+        val destination = runCatching { InetAddress.getByName(route.address) }.getOrNull()
+        if (
+            destination !is Inet6Address ||
+            destination.isLinkLocalAddress ||
+            destination.isMulticastAddress ||
+            address.address.size != 16
+        ) {
+            return false
+        }
+        if (route.prefixLength == 0) return true
+        val destBytes = destination.address
+        val addrBytes = address.address
+        val fullBytes = route.prefixLength / 8
+        for (index in 0 until fullBytes) {
+            if (destBytes[index] != addrBytes[index]) return false
+        }
+        val remainingBits = route.prefixLength % 8
+        if (remainingBits == 0) return true
+        val mask = (0xFF shl (8 - remainingBits)) and 0xFF
+        return (destBytes[fullBytes].toInt() and mask) ==
+            (addrBytes[fullBytes].toInt() and mask)
     }
 }

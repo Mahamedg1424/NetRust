@@ -369,7 +369,7 @@ private fun ColumnScope.InfoSegmentContent(
                 OutlinedButton(onClick = { UpdateManager.openExternal(context, UpdateManager.repoUrl()) }) {
                     Text("GitHub Repository", fontSize = 12.sp)
                 }
-                val telegram = UpdateManager.telegramUrl()
+                val telegram = remember { UpdateManager.telegramUrl() }
                 if (telegram.isNotBlank()) {
                     OutlinedButton(onClick = { UpdateManager.openExternal(context, telegram) }) {
                         Text("Telegram Channel", fontSize = 12.sp)
