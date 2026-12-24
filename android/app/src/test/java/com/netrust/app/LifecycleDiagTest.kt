@@ -23,8 +23,8 @@ class LifecycleDiagTest {
             "last_err_class must remain intact: $sanitized",
             sanitized.contains("last_err_class=upstream_error"),
         )
-        assertTrue(sanitized.contains("direct_v6_unreach=444"), sanitized)
-        assertTrue(sanitized.contains("dial_stage=handshake"), sanitized)
+        assertTrue(sanitized, sanitized.contains("direct_v6_unreach=444"))
+        assertTrue(sanitized, sanitized.contains("dial_stage=handshake"))
     }
 
     @Test

@@ -546,7 +546,10 @@ struct OriginBackoffState {
 
 impl OriginBackoff {
     fn next_delay(&self) -> Duration {
-        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state
             .next_allowed_at
             .map(|at| at.saturating_duration_since(Instant::now()))
@@ -561,7 +564,10 @@ impl OriginBackoff {
     }
 
     fn note_origin_failure(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.consecutive_failures = state.consecutive_failures.saturating_add(1);
         let exponent = state.consecutive_failures.saturating_sub(1).min(3);
         let delay = ORIGIN_BACKOFF_BASE
@@ -571,7 +577,10 @@ impl OriginBackoff {
     }
 
     fn note_success(&self) {
-        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.consecutive_failures = 0;
         state.next_allowed_at = None;
     }
@@ -4366,7 +4375,10 @@ impl OutboundConnector for TrojanChainRoute {
             } else {
                 self.origin_backoff.note_other_failure();
             }
-            ConnectError::new("protocol handshake", format_connect_error_message(&raw_message))
+            ConnectError::new(
+                "protocol handshake",
+                format_connect_error_message(&raw_message),
+            )
         })?;
         let header = self.header(target)?;
         stream
@@ -7208,7 +7220,11 @@ mod tests {
         let now = activity_clock_ms();
         let last = CLOUDFLARE_525_AT_MS.load(Ordering::Relaxed);
         assert!(!health_probe_allowed_at(now, last, 0));
-        assert!(health_probe_allowed_at(now + CLOUDFLARE_525_PROBE_COOLDOWN_MS + 1, last, 0));
+        assert!(health_probe_allowed_at(
+            now + CLOUDFLARE_525_PROBE_COOLDOWN_MS + 1,
+            last,
+            0
+        ));
     }
 
     #[test]
@@ -7216,7 +7232,10 @@ mod tests {
         let raw = "websocket handshake: HTTP error: 525 [host_header=ws.example.test:443 path=/ws alpn=http/1.1 server=cloudflare cf-ray=present]";
         assert!(error_text_is_origin_http_failure(raw));
         let formatted = format_connect_error_message(raw);
-        assert!(formatted.contains("HTTP error: 525 [host_header="), "{formatted}");
+        assert!(
+            formatted.contains("HTTP error: 525 [host_header="),
+            "{formatted}"
+        );
         assert!(
             formatted.contains("Origin SSL handshake failed (Cloudflare 525)"),
             "{formatted}"
@@ -7225,8 +7244,12 @@ mod tests {
             map_cloudflare_error("HTTP error: 500 Internal Server Error"),
             "Server/origin returned 500 Internal Server Error — retry later or switch node"
         );
-        assert!(error_text_is_origin_http_failure("HTTP error: 500 Internal Server Error"));
-        assert!(!error_text_is_origin_http_failure("dial port 50025 refused"));
+        assert!(error_text_is_origin_http_failure(
+            "HTTP error: 500 Internal Server Error"
+        ));
+        assert!(!error_text_is_origin_http_failure(
+            "dial port 50025 refused"
+        ));
     }
 
     #[test]
@@ -7237,7 +7260,10 @@ mod tests {
         }
         let delay = backoff.next_delay();
         assert!(!delay.is_zero());
-        assert!(delay <= ORIGIN_BACKOFF_MAX, "delay must stay bounded: {delay:?}");
+        assert!(
+            delay <= ORIGIN_BACKOFF_MAX,
+            "delay must stay bounded: {delay:?}"
+        );
         backoff.note_success();
         assert!(backoff.next_delay().is_zero());
 
@@ -7262,7 +7288,11 @@ mod tests {
         let last = now - 1_000;
         assert!(!health_probe_allowed_at(now, last, 2));
         assert!(health_probe_allowed_at(now, last, 3));
-        assert!(health_probe_allowed_at(now + CLOUDFLARE_525_PROBE_COOLDOWN_MS, last, 0));
+        assert!(health_probe_allowed_at(
+            now + CLOUDFLARE_525_PROBE_COOLDOWN_MS,
+            last,
+            0
+        ));
         assert!(should_confirm_enetunreach_storm(
             Some("Network is unreachable (os error 101)"),
             true,

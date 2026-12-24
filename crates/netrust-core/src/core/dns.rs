@@ -843,8 +843,16 @@ mod tests {
     #[test]
     fn only_the_queried_resolver_is_trusted() {
         let server = Ipv4Addr::new(1, 1, 1, 1);
-        assert!(is_expected_source_port(server, DNS_PORT, SocketAddr::from((server, 53))));
-        assert!(!is_expected_source_port(server, DNS_PORT, SocketAddr::from((server, 5353))));
+        assert!(is_expected_source_port(
+            server,
+            DNS_PORT,
+            SocketAddr::from((server, 53))
+        ));
+        assert!(!is_expected_source_port(
+            server,
+            DNS_PORT,
+            SocketAddr::from((server, 5353))
+        ));
         assert!(!is_expected_source_port(
             server,
             DNS_PORT,
