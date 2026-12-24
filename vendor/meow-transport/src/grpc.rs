@@ -342,13 +342,11 @@ fn encode_varint(mut n: u64) -> Vec<u8> {
 /// Returns `(value, bytes_consumed)` or `Err` on overflow / truncation.
 fn decode_varint(src: &[u8]) -> std::result::Result<(u64, usize), String> {
     let mut value: u64 = 0;
-    let mut shift: u32 = 0;
     for (i, &byte) in src.iter().enumerate() {
-        if shift >= 64 {
+        if i >= 10 || (i == 9 && byte > 1) {
             return Err("grpc varint overflow".into());
         }
-        value |= ((byte & 0x7F) as u64) << shift;
-        shift += 7;
+        value |= ((byte & 0x7F) as u64) << (7 * i);
         if byte & 0x80 == 0 {
             return Ok((value, i + 1));
         }
@@ -392,6 +390,12 @@ struct GunStream {
     /// still stashed at `poll_shutdown` (i.e. the parked write was cancelled)
     /// is flushed together with the closing EOS frame, never discarded.
     pending_write: Option<Bytes>,
+    /// Bytes of `pending_write` already handed to `send_data`. Tracking the
+    /// offset lets `poll_write` stop at the granted h2 flow-control window
+    /// instead of queueing whole frames into h2's unbounded send buffer.
+    pending_offset: usize,
+    /// Caller payload byte count represented by `pending_write`.
+    pending_payload_len: usize,
     /// h2 conn driver lease. The conn owns the inner stream's fd: dropping
     /// this stream's send/recv refs makes the driver self-terminate, but
     /// only if its closing flush can make progress — the lease keeps the
@@ -409,7 +413,35 @@ impl GunStream {
             read_buf: Bytes::new(),
             pending_frame: Vec::new(),
             pending_write: None,
+            pending_offset: 0,
+            pending_payload_len: 0,
             conn_driver,
+        }
+    }
+
+    fn clear_pending_write(&mut self) {
+        self.pending_write = None;
+        self.pending_offset = 0;
+        self.pending_payload_len = 0;
+    }
+
+    fn unsent_pending_bytes(&self) -> Bytes {
+        self.pending_write.as_ref().map_or_else(Bytes::new, |encoded| {
+            let start = self.pending_offset.min(encoded.len());
+            encoded.slice(start..)
+        })
+    }
+}
+
+impl Drop for GunStream {
+    fn drop(&mut self) {
+        // Never drop the tail of a gun frame that was partially queued while
+        // the caller's write future was cancelled. One frame tail is bounded
+        // by MAX_GUN_WRITE_CHUNK plus framing bytes.
+        if self.pending_write.is_some() {
+            let remaining = self.unsent_pending_bytes();
+            let _ = self.send.send_data(remaining, true);
+            self.clear_pending_write();
         }
     }
 }
@@ -506,7 +538,15 @@ impl AsyncRead for GunStream {
             let recv = this.recv.stream().expect("poll_ready resolved Ok");
             match recv.poll_data(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(Ok(())), // clean EOF
+                Poll::Ready(None) => {
+                    if this.pending_frame.is_empty() {
+                        return Poll::Ready(Ok(())); // clean EOF on a frame boundary
+                    }
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "grpc: stream closed mid-frame",
+                    )));
+                }
                 Poll::Ready(Some(Err(e))) => {
                     return Poll::Ready(Err(crate::h2_common::h2_to_io(e)));
                 }
@@ -540,17 +580,20 @@ impl AsyncWrite for GunStream {
 
         // Encode buf into a gun frame exactly once per logical write.
         // If pending_write is already set, a previous poll returned Pending;
-        // capacity has been reserved — don't encode or reserve again.  A
-        // Pending poll must be retried with the same buffer; reject a changed
-        // buffer rather than silently sending the stale frame under the new
-        // buffer's reported length (mirrors the H2Stream guard in h2_common).
-        // Unlike H2Stream there is no offset to track: the success arm below
-        // always sends the whole stashed frame, so an exact comparison of the
-        // stashed frame's payload against `buf` is correct.
-        let accepted = buf.len().min(MAX_GUN_WRITE_CHUNK);
+        // capacity has been reserved — don't encode or reserve again.  Only
+        // `poll_capacity` window grants are handed to `send_data` per turn so
+        // a slow peer applies real flow-control backpressure.  Because a gun
+        // frame has an internal length prefix, only acknowledge the stashed
+        // payload once its whole encoded frame is queued; a retry must carry
+        // that same payload prefix (the `AsyncWrite` retry contract).
         if let Some(encoded) = &this.pending_write {
-            if !gun_frame_matches(encoded, &buf[..accepted]) {
-                this.pending_write = None;
+            let payload_len = this.pending_payload_len;
+            let matches = payload_len > 0
+                && buf.len() >= payload_len
+                && gun_frame_matches(encoded, &buf[..payload_len]);
+            if !matches {
+                this.clear_pending_write();
+                this.send.reserve_capacity(0);
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "grpc: write buffer changed after Pending; \
@@ -558,32 +601,63 @@ impl AsyncWrite for GunStream {
                 )));
             }
         } else {
-            let encoded = Bytes::from(encode_gun_frame(&buf[..accepted]));
+            let payload_len = buf.len().min(MAX_GUN_WRITE_CHUNK);
+            let encoded = Bytes::from(encode_gun_frame(&buf[..payload_len]));
             this.send.reserve_capacity(encoded.len());
+            this.pending_payload_len = payload_len;
+            this.pending_offset = 0;
             this.pending_write = Some(encoded);
         }
 
-        // Wait for the h2 send window to open.
-        match this.send.poll_capacity(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => {
-                this.pending_write = None;
-                Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "grpc: h2 send stream closed",
-                )))
-            }
-            Poll::Ready(Some(Err(e))) => {
-                this.pending_write = None;
-                Poll::Ready(Err(crate::h2_common::h2_to_io(e)))
-            }
-            Poll::Ready(Some(Ok(_capacity))) => {
-                // Capacity granted — send the frame.
-                let encoded = this.pending_write.take().expect("set above");
-                this.send
-                    .send_data(encoded, false)
-                    .map_err(crate::h2_common::h2_to_io)?;
-                Poll::Ready(Ok(accepted))
+        loop {
+            match this.send.poll_capacity(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    this.clear_pending_write();
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "grpc: h2 send stream closed",
+                    )));
+                }
+                Poll::Ready(Some(Err(e))) => {
+                    this.clear_pending_write();
+                    return Poll::Ready(Err(crate::h2_common::h2_to_io(e)));
+                }
+                Poll::Ready(Some(Ok(capacity))) => {
+                    let accepted = this.pending_payload_len;
+                    let Some(encoded) = this.pending_write.as_ref() else {
+                        this.clear_pending_write();
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "grpc: h2 send stream closed",
+                        )));
+                    };
+                    let remaining = encoded.len() - this.pending_offset;
+                    let allowed = capacity.min(remaining);
+                    if allowed == 0 {
+                        // poll_capacity yields Some(Ok(n)) only with n > 0;
+                        // re-arm capacity wait defensively without spinning.
+                        this.send.reserve_capacity(remaining);
+                        continue;
+                    }
+                    let next_offset = this.pending_offset + allowed;
+                    let chunk = encoded.slice(this.pending_offset..next_offset);
+                    if let Err(error) = this.send.send_data(chunk, false) {
+                        this.clear_pending_write();
+                        return Poll::Ready(Err(crate::h2_common::h2_to_io(error)));
+                    }
+                    this.pending_offset = next_offset;
+                    if next_offset < encoded.len() {
+                        // Loop to send more only from the next granted window;
+                        // poll_capacity registers the waker and returns Pending
+                        // once available capacity reaches zero.
+                        continue;
+                    }
+                    this.clear_pending_write();
+                    // Release any excess reservation above queued bytes.
+                    this.send.reserve_capacity(0);
+                    return Poll::Ready(Ok(accepted));
+                }
             }
         }
     }
@@ -596,17 +670,11 @@ impl AsyncWrite for GunStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        // Flush a frame stashed by a write that was cancelled at its Pending
-        // await before signalling end-of-stream: the caller handed those
-        // bytes to `write()` and they were encoded, so discarding them here
-        // would silently truncate the stream behind an empty DATA+EOS.  Only
-        // a cancelled write can leave `pending_write` set — the
-        // changed-buffer guard clears it before returning `InvalidInput`, so
-        // shutdown never resurrects a rejected frame.  `send_data` queues
-        // beyond the granted flow-control window inside h2, so this completes
-        // in a single poll (cancellation-safe) and is bounded to one frame.
-        let frame = this.pending_write.take().unwrap_or_default();
-        // DATA (possibly empty) + EOS signals end of the request stream.
+        // Flush only the unsent tail of a cancelled parked write before EOS:
+        // bytes before `pending_offset` were already handed to `send_data` and
+        // re-sending them would duplicate bytes in the gun byte stream.
+        let frame = this.unsent_pending_bytes();
+        this.clear_pending_write();
         this.send
             .send_data(frame, true)
             .map_err(crate::h2_common::h2_to_io)?;

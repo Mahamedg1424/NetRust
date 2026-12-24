@@ -27,3 +27,6 @@ pub mod tun_dns;
 pub mod tun_mode;
 pub mod tun_sniff;
 pub mod xray_engine;
+
+#[cfg(test)]
+mod transport_regression_tests;

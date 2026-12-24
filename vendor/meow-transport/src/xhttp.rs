@@ -378,12 +378,14 @@ enum H1ReadState {
 struct H1Stream {
     inner: Box<dyn Stream>,
     pending: Vec<u8>,
-    /// Address and length of the caller buffer stashed across a
-    /// `poll_write` Pending. A retry with the same slice continues that
-    /// write; a different slice flushes the stash first, so no frame is
-    /// lost or duplicated (the same contract `h2_common` enforces).
-    pending_ptr: usize,
-    pending_len: usize,
+    /// Bytes of `pending` already written to `inner`. Never drained while a
+    /// frame is in flight so the stashed payload can still be verified.
+    pending_offset: usize,
+    /// Offset of the payload inside `pending` (length of the chunk-size line).
+    pending_start: usize,
+    /// Caller payload bytes represented by the stashed chunk. Returned once
+    /// the whole chunk has flushed so retries never re-send or drop bytes.
+    pending_accepted: usize,
     read_buf: Vec<u8>,
     chunked: bool,
     head_done: bool,
@@ -397,8 +399,9 @@ impl H1Stream {
         Self {
             inner,
             pending: Vec::new(),
-            pending_ptr: 0,
-            pending_len: 0,
+            pending_offset: 0,
+            pending_start: 0,
+            pending_accepted: 0,
             read_buf: Vec::new(),
             chunked: false,
             head_done: false,
@@ -485,29 +488,31 @@ impl H1Stream {
     }
 
     fn poll_flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut written = 0;
-        while written < self.pending.len() {
-            match Pin::new(&mut self.inner).poll_write(cx, &self.pending[written..]) {
-                Poll::Pending => {
-                    if written > 0 {
-                        self.pending.drain(..written);
-                    }
-                    return Poll::Pending;
-                }
+        while self.pending_offset < self.pending.len() {
+            match Pin::new(&mut self.inner).poll_write(cx, &self.pending[self.pending_offset..]) {
+                Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(0)) => {
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "xhttp: HTTP/1.1 write returned zero",
                     )));
                 }
-                Poll::Ready(Ok(count)) => written += count,
+                Poll::Ready(Ok(count)) => self.pending_offset += count,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
             }
         }
         self.pending.clear();
-        self.pending_ptr = 0;
-        self.pending_len = 0;
+        self.pending_offset = 0;
+        self.pending_start = 0;
+        self.pending_accepted = 0;
         Poll::Ready(Ok(()))
+    }
+
+    fn clear_pending_frame(&mut self) {
+        self.pending.clear();
+        self.pending_offset = 0;
+        self.pending_start = 0;
+        self.pending_accepted = 0;
     }
 }
 
@@ -631,23 +636,36 @@ impl AsyncWrite for H1Stream {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let ptr = buf.as_ptr() as usize;
-        if !self.pending.is_empty() && (self.pending_ptr != ptr || self.pending_len != buf.len()) {
+        if !self.pending.is_empty() {
+            // A prior poll_write parked before its chunk finished flushing.
+            // Acknowledge exactly that stashed payload once it finishes;
+            // re-encoding `buf` here would send the prefix a second time.
+            let done = self.pending_accepted;
+            if done == 0
+                || buf.len() < done
+                || buf[..done] != self.pending[self.pending_start..self.pending_start + done]
+            {
+                self.clear_pending_frame();
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "xhttp: HTTP/1.1 write buffer changed after Pending; \
+                     AsyncWrite requires retrying with the same buffer",
+                )));
+            }
             match self.poll_flush_pending(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Ok(())) => return Poll::Ready(Ok(done)),
             }
         }
         let accepted = buf.len().min(H1_WRITE_CHUNK);
-        if self.pending.is_empty() {
-            self.pending_ptr = ptr;
-            self.pending_len = accepted;
-            let header = format!("{accepted:x}\r\n");
-            self.pending.extend_from_slice(header.as_bytes());
-            self.pending.extend_from_slice(&buf[..accepted]);
-            self.pending.extend_from_slice(b"\r\n");
-        }
+        let header = format!("{accepted:x}\r\n");
+        self.pending_start = header.len();
+        self.pending_accepted = accepted;
+        self.pending_offset = 0;
+        self.pending.extend_from_slice(header.as_bytes());
+        self.pending.extend_from_slice(&buf[..accepted]);
+        self.pending.extend_from_slice(b"\r\n");
         match self.poll_flush_pending(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),

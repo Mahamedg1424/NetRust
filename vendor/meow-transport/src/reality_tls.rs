@@ -316,7 +316,7 @@ async fn reality_handshake(
         None
     };
 
-    let mut client_random = SecretArray(rand::random::<[u8; 32]>());
+    let client_random = SecretArray(rand::random::<[u8; 32]>());
     let (client_hello, reality_auth_key) = build_reality_client_hello(
         server_name,
         alpn,
