@@ -38,17 +38,26 @@ fun splitProxyLinks(text: String): List<String> {
 
 private fun proxySchemeStarts(line: String): List<Int> {
     val fragmentStart = line.indexOf('#')
-    val starts = sortedSetOf<Int>()
+    val occurrences = ArrayList<Pair<Int, Int>>()
     for (scheme in SPLIT_PROXY_SCHEMES) {
         var from = 0
         while (true) {
             val index = line.indexOf(scheme, from, ignoreCase = true)
             if (index < 0) break
-            val boundary = index == 0 || line[index - 1].isWhitespace()
-            val afterFragment = fragmentStart >= 0 && index > fragmentStart
-            if (boundary || afterFragment) starts += index
+            occurrences += index to scheme.length
             from = index + 1
         }
+    }
+    val starts = sortedSetOf<Int>()
+    for ((index, length) in occurrences) {
+        val contained = occurrences.any { (otherIndex, otherLength) ->
+            val startsEarlier = otherIndex < index || (otherIndex == index && otherLength > length)
+            startsEarlier && index + length <= otherIndex + otherLength
+        }
+        if (contained) continue
+        val boundary = index == 0 || line[index - 1].isWhitespace()
+        val afterFragment = fragmentStart >= 0 && index > fragmentStart
+        if (boundary || afterFragment) starts += index
     }
     return starts.toList()
 }

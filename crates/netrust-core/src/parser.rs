@@ -164,22 +164,31 @@ pub fn split_link_lines(text: &str) -> Vec<(usize, String)> {
 pub(crate) fn proxy_scheme_starts(line: &str, include_inline_delimiters: bool) -> Vec<usize> {
     let lower = line.to_ascii_lowercase();
     let fragment_start = line.find('#');
-    let mut starts = Vec::new();
+    let mut occurrences = Vec::new();
     for scheme in PROXY_URI_SCHEMES {
         for (index, _) in lower.match_indices(scheme) {
-            let preceded_by_boundary = index == 0
-                || line[..index]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|character| {
-                        character.is_whitespace()
-                            || (include_inline_delimiters
-                                && matches!(character, '"' | '\'' | '<' | '>' | '`' | '\\'))
-                    });
-            let after_fragment = fragment_start.is_some_and(|hash| index > hash);
-            if preceded_by_boundary || after_fragment {
-                starts.push(index);
-            }
+            occurrences.push((index, scheme.len()));
+        }
+    }
+    occurrences.sort_unstable();
+    let mut starts = Vec::new();
+    for &(index, length) in &occurrences {
+        let contained = occurrences.iter().any(|&(other_index, other_length)| {
+            (other_index < index || (other_index == index && other_length > length))
+                && index + length <= other_index + other_length
+        });
+        if contained {
+            continue;
+        }
+        let preceded_by_boundary = index == 0
+            || line[..index].chars().next_back().is_some_and(|character| {
+                character.is_whitespace()
+                    || (include_inline_delimiters
+                        && matches!(character, '"' | '\'' | '<' | '>' | '`' | '\\'))
+            });
+        let after_fragment = fragment_start.is_some_and(|hash| index > hash);
+        if preceded_by_boundary || after_fragment {
+            starts.push(index);
         }
     }
     starts.sort_unstable();
@@ -2128,7 +2137,10 @@ mod tests {
             assert_eq!(split_link_text(text).len(), 1);
             let report = parse_profiles(text);
             assert_eq!(report.profiles.len(), 1);
-            assert_eq!(report.profiles[0].name, text.split_once('#').expect("fragment").1);
+            assert_eq!(
+                report.profiles[0].name,
+                text.split_once('#').expect("fragment").1
+            );
         }
     }
 
@@ -2151,13 +2163,22 @@ mod tests {
         assert!(!clean.contains("ss://"));
         assert!(!clean.contains("00000000-0000-4000-8000-000000000001"));
         assert!(!clean.contains("YWVzLTEyOC1nY206dGVzdA"));
-        assert_eq!(sanitize_display_name("  سيرفر\tالرياض\n🚀  "), "سيرفر الرياض 🚀");
+        assert_eq!(
+            sanitize_display_name("  سيرفر\tالرياض\n🚀  "),
+            "سيرفر الرياض 🚀"
+        );
         let long = "سيرفر 🚀 ".repeat(20);
         let bounded = sanitize_display_name(&long);
-        assert_eq!(bounded.chars().count(), crate::models::MAX_DISPLAY_NAME_CHARS);
+        assert_eq!(
+            bounded.chars().count(),
+            crate::models::MAX_DISPLAY_NAME_CHARS
+        );
         assert!(bounded.ends_with("..."));
         assert!(bounded.contains("سيرفر"));
         assert!(bounded.contains("🚀"));
-        assert_eq!(sanitize_display_name("Name https://example.com"), "Name https://example.com");
+        assert_eq!(
+            sanitize_display_name("Name https://example.com"),
+            "Name https://example.com"
+        );
     }
 }

@@ -3095,7 +3095,11 @@ impl AppState {
             self.push_log(
                 LogLevel::Success,
                 "PROFILES",
-                format!("Added profile {} ({})", profile.display_name(), profile.endpoint()),
+                format!(
+                    "Added profile {} ({})",
+                    profile.display_name(),
+                    profile.endpoint()
+                ),
             );
             self.profiles.push(profile);
             self.bump_profile_revision();
@@ -3109,7 +3113,11 @@ impl AppState {
             self.push_log(
                 LogLevel::Info,
                 "PROFILES",
-                format!("Saved profile {} ({})", profile.display_name(), profile.endpoint()),
+                format!(
+                    "Saved profile {} ({})",
+                    profile.display_name(),
+                    profile.endpoint()
+                ),
             );
         }
     }
@@ -3212,7 +3220,11 @@ impl AppState {
         self.push_log(
             LogLevel::Warn,
             "PROFILES",
-            format!("Deleted profile {} ({})", removed.display_name(), removed.endpoint()),
+            format!(
+                "Deleted profile {} ({})",
+                removed.display_name(),
+                removed.endpoint()
+            ),
         );
     }
 

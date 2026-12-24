@@ -2072,7 +2072,12 @@ pub fn show_details_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
                     ui.allocate_exact_size(vec2(FLAG_WIDTH, FLAG_HEIGHT), Sense::hover());
                 paint_country_flag(ui, rect, node.country_code());
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(display_name.as_str()).size(17.0).strong().color(TEXT));
+                    ui.label(
+                        RichText::new(display_name.as_str())
+                            .size(17.0)
+                            .strong()
+                            .color(TEXT),
+                    );
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!(
