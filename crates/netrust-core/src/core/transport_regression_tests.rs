@@ -191,17 +191,23 @@ async fn grpc_gun_write_stops_at_flow_control_window_until_released() {
         .expect("server phase signal");
     let _ = release_tx.send(());
 
-    let (written, client_stream) = tokio::time::timeout(Duration::from_secs(5), &mut client_write)
+    let (written, mut client_stream) = tokio::time::timeout(Duration::from_secs(5), &mut client_write)
         .await
         .expect("client write completed after window release")
         .expect("client write succeeded");
     assert_eq!(written, 65_536);
-    drop(client_stream);
+    // Graceful half-close flushes DATA then EOS; dropping an h2 SendStream
+    // before the peer drains its queue sends RST_STREAM and truncates reads.
+    tokio::time::timeout(Duration::from_secs(5), client_stream.shutdown())
+        .await
+        .expect("client shutdown finished")
+        .expect("client shutdown succeeded");
 
     let received = tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .expect("server finished reading")
         .expect("server task joined");
+    drop(client_stream);
     assert_eq!(
         received, expected_wire,
         "one write must arrive as one complete gun frame without duplication"
