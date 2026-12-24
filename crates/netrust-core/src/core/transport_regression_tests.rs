@@ -180,7 +180,8 @@ async fn grpc_gun_write_stops_at_flow_control_window_until_released() {
     // A single write() of 64 KiB must stay Pending while window is withheld:
     // fixed code only acknowledges once the whole gun frame has granted window,
     // whereas unbounded code returns Ok(65 536) on the first partial grant.
-    let mut client_write = Box::pin(async move { stream.write(&payload).await.map(|n| (n, stream)) });
+    let mut client_write =
+        Box::pin(async move { stream.write(&payload).await.map(|n| (n, stream)) });
     tokio::select! {
         result = &mut client_write => {
             panic!("client write completed while peer window was withheld: {result:?}");
