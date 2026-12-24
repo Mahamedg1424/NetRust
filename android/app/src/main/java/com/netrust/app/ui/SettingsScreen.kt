@@ -674,7 +674,7 @@ fun SettingsScreen() {
                         }
                     }
                     if (shizukuStatus == ShizukuHotspotStatus.ServiceStopped) {
-                        OutlinedButton(onClick = { refreshShizukuStatus() }) {
+                        OutlinedButton(onClick = { scope.launch { refreshShizukuStatus() } }) {
                             Text("Re-check")
                         }
                         val managerPackage = shizukuManagerPackage

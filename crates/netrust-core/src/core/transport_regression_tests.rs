@@ -191,10 +191,11 @@ async fn grpc_gun_write_stops_at_flow_control_window_until_released() {
         .expect("server phase signal");
     let _ = release_tx.send(());
 
-    let (written, mut client_stream) = tokio::time::timeout(Duration::from_secs(5), &mut client_write)
-        .await
-        .expect("client write completed after window release")
-        .expect("client write succeeded");
+    let (written, mut client_stream) =
+        tokio::time::timeout(Duration::from_secs(5), &mut client_write)
+            .await
+            .expect("client write completed after window release")
+            .expect("client write succeeded");
     assert_eq!(written, 65_536);
     // Graceful half-close flushes DATA then EOS; dropping an h2 SendStream
     // before the peer drains its queue sends RST_STREAM and truncates reads.
