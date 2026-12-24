@@ -103,11 +103,13 @@ async fn grpc_gun_write_stops_at_flow_control_window_until_released() {
         .await
         .expect("bind local h2 server");
     let address = listener.local_addr().expect("local addr");
-    let payload = vec![0xABu8; 32 * 1024];
-    let expected_wire = encode_gun_frame(&payload);
+    // One poll_write chunk is capped at 64 KiB payload (65 545 encoded bytes),
+    // which exceeds both a 4096 server window and a 65 535 default window.
+    let payload = vec![0xABu8; 65_536];
+    let expected_wire = encode_gun_frame(&payload[..65_536]);
     let expected_len = expected_wire.len();
 
-    let (initial_done_tx, initial_done_rx) = tokio::sync::oneshot::channel();
+    let (phase1_done_tx, phase1_done_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
 
     let server = tokio::spawn(async move {
@@ -142,30 +144,12 @@ async fn grpc_gun_write_stops_at_flow_control_window_until_released() {
 
         let mut body = request.into_body();
         let mut received = Vec::new();
-        let mut held = Vec::new();
-        let initial_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
-        loop {
-            let now = tokio::time::Instant::now();
-            if now >= initial_deadline {
-                break;
-            }
-            let remaining = initial_deadline.saturating_duration_since(now);
-            match tokio::time::timeout(remaining, body.data()).await {
-                Ok(Some(Ok(bytes))) => {
-                    received.extend_from_slice(&bytes);
-                    held.push(bytes);
-                }
-                Ok(Some(Err(error))) => panic!("server body error: {error}"),
-                Ok(None) | Err(_) => break,
-            }
-        }
-        let initial_count = received.len();
-        let _ = initial_done_tx.send(initial_count);
+        // Phase 1: do not poll body.data() and do not release window capacity.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = phase1_done_tx.send(());
 
         let _ = release_rx.await;
-        for chunk in held.drain(..) {
-            let _ = body.flow_control().release_capacity(chunk.len());
-        }
+        // Phase 2: read and release window until the whole gun frame arrives.
         while received.len() < expected_len {
             match tokio::time::timeout(Duration::from_secs(5), body.data())
                 .await
@@ -193,33 +177,28 @@ async fn grpc_gun_write_stops_at_flow_control_window_until_released() {
     });
     let mut stream = layer.connect(Box::new(tcp)).await.expect("gRPC connect");
 
-    let write_finished = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&write_finished);
-    let client_write = tokio::spawn(async move {
-        let result = stream.write(&payload).await;
-        flag.store(true, Ordering::SeqCst);
-        result.map(|_| stream)
-    });
+    // A single write() of 64 KiB must stay Pending while window is withheld:
+    // fixed code only acknowledges once the whole gun frame has granted window,
+    // whereas unbounded code returns Ok(65 536) on the first partial grant.
+    let mut client_write = Box::pin(async move { stream.write(&payload).await.map(|n| (n, stream)) });
+    tokio::select! {
+        result = &mut client_write => {
+            panic!("client write completed while peer window was withheld: {result:?}");
+        }
+        _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+    }
 
-    let initial_bytes = tokio::time::timeout(Duration::from_secs(5), initial_done_rx)
+    let _ = tokio::time::timeout(Duration::from_secs(5), phase1_done_rx)
         .await
-        .expect("initial window phase finished")
-        .expect("initial count delivered");
-    assert!(
-        initial_bytes <= 4_096,
-        "server received {initial_bytes} bytes beyond 4096 window without WINDOW_UPDATE"
-    );
-    assert!(
-        !write_finished.load(Ordering::SeqCst),
-        "client write reported completion before peer released flow-control window"
-    );
-
+        .expect("server completed window-withheld phase")
+        .expect("server phase signal");
     let _ = release_tx.send(());
-    let client_stream = tokio::time::timeout(Duration::from_secs(5), client_write)
+
+    let (written, client_stream) = tokio::time::timeout(Duration::from_secs(5), &mut client_write)
         .await
         .expect("client write completed after window release")
-        .expect("client write task joined")
         .expect("client write succeeded");
+    assert_eq!(written, 65_536);
     drop(client_stream);
 
     let received = tokio::time::timeout(Duration::from_secs(5), server)
@@ -228,7 +207,7 @@ async fn grpc_gun_write_stops_at_flow_control_window_until_released() {
         .expect("server task joined");
     assert_eq!(
         received, expected_wire,
-        "one write of one payload must arrive as one complete gun frame"
+        "one write must arrive as one complete gun frame without duplication"
     );
 }
 
