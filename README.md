@@ -93,16 +93,16 @@ Long sessions are supervised rather than assumed healthy. The desktop app keeps 
 ### Release channels and nightly builds
 
 - **Stable channel:** tags and manual releases that resolve to a stable `X.Y.Z` version publish the six platform artifacts plus `latest.json`. Stable-mode updaters read only `latest.json`, nightly-mode updaters compare `latest.json` against the newest `nightly.json` and choose the newer SemVer, and stable releases remain eligible to become GitHub's latest release.
-- **Nightly pre-releases:** `.github/workflows/nightly.yml` runs on tags matching `v*-nightly*` (for example `v0.45.0-nightly.12`) and on manual `workflow_dispatch` with optional `version` and `ref` inputs. It calls the shared `.github/workflows/release.yml` pipeline through `workflow_call` with `nightly: true`, so version resolution, builds, packaging, signing fallback, and publishing are not duplicated. A stable version supplied to the Nightly workflow is rejected before any build or publish.
+- **Nightly pre-releases:** `.github/workflows/nightly.yml` runs on tags matching `v*-nightly*` (for example `v0.45.0-nightly.13`) and on manual `workflow_dispatch` with optional `version` and `ref` inputs. It calls the shared `.github/workflows/release.yml` pipeline through `workflow_call` with `nightly: true`, so version resolution, builds, packaging, signing fallback, and publishing are not duplicated. A stable version supplied to the Nightly workflow is rejected before any build or publish.
 - Nightly runs publish with `prerelease: true` and `make_latest: false`. They upload the six versioned Linux, Windows, and Android artifacts plus a separate `nightly.json` containing `channel: "nightly"`, `prerelease: true`, `tag`, `android_version_code`, and the same URL/SHA-256 artifact entries as the stable manifest. Nightly runs never generate, upload, or delete `latest.json`, and the stable release line is never touched.
-- To publish a nightly manually, open **Actions → Nightly pre-release → Run workflow** and optionally provide a `version` (without the leading `v`) and a `ref` (branch, tag, or commit SHA). A blank `version` reads the workspace version from `Cargo.toml` at the selected ref; a blank `ref` builds the workflow ref. A nightly tag push such as `v0.45.0-nightly.12` uses the same pipeline automatically.
+- To publish a nightly manually, open **Actions → Nightly pre-release → Run workflow** and optionally provide a `version` (without the leading `v`) and a `ref` (branch, tag, or commit SHA). A blank `version` reads the workspace version from `Cargo.toml` at the selected ref; a blank `ref` builds the workflow ref. A nightly tag push such as `v0.45.0-nightly.13` uses the same pipeline automatically.
 
 ### Android background, boot, and diagnostics
 
 - **Auto-connect on boot** (Settings, default off) dispatches a foreground service immediately from the boot receiver; profile loading, VPN consent, and network waits happen off the main thread. If Wi-Fi/cellular is not ready yet, the service waits for the first `onAvailable` and connects with zero retries spent. Boot retries ramp 1 s → 2 s → 4 s and reset when a network appears.
 - **Always-on VPN:** enable Android's system Always-on VPN for NetRust, or use the Settings shortcut. The framework `VpnService.SERVICE_INTERFACE` start is handled as `AlwaysOnVpnStart` with the remembered profile and honors an explicit in-app Stop. Direct Boot before first unlock is intentionally unsupported because profiles live in credential-encrypted storage. Use the **Unrestricted battery** shortcut to exempt NetRust from OEM background limits.
 - **Transport health:** TCP uses 30 s keepalive idle / 10 s interval / 4 probes and a 30 s `TCP_USER_TIMEOUT` where supported; WebSockets send a Ping every 20 s and fail a half-open stream after 10 s without a Pong or other inbound frame. Idle tunnels are never restarted by the wake-safe watchdog, and dial attempts allow 4 s per address (12 s final) inside a 20 s connect deadline for congested LTE.
-- **Diagnostics:** Logs → **Copy diag** exports the bounded `filesDir/lifecycle_diag.log` tail. Boot lines include `boot_to_receiver_ms`, `receiver_to_service_ms`, `service_to_network_ms`, and `network_to_connected_ms`. A `PeriodicHealth` line every 30 s while connected carries only non-secret counters: `protect_fail`, `dns_err`, `ws_ping_timeout`, `stream_timeout`, `half_open_reset`, `active_flows`, `dropped_flows_full`, `reconnect_count`, `backoff_ms`, and `mtu`.
+- **Diagnostics:** Logs → **Copy diag** exports the bounded `filesDir/lifecycle_diag.log` tail. Boot lines include `boot_to_receiver_ms`, `receiver_to_service_ms`, `service_to_network_ms`, and `network_to_connected_ms`. A `PeriodicHealth` line every 30 s while connected carries only non-secret counters: `protect_fail`, `dns_err`, `ws_ping_timeout`, `stream_timeout`, `half_open_reset`, `active_flows`, `dropped_flows_full`, `reconnect_count`, `backoff_ms`, `mtu`, `enetunreach_count`, and `direct_v6_unreach` (direct IPv6 `101` never overwrites `last_err_class`).
 
 ## Project Architecture
 
@@ -129,7 +129,7 @@ The workspace is Rust 2024, pinned to Rust 1.95 or newer, with three members. Ve
 | **Linux** | x86-64, Ubuntu 22.04 / GLIBC 2.35 baseline or newer, X11 or Wayland desktop libraries. TUN mode uses a sudo worker unless the process already runs as root. | `netrust-<version>-desktop-linux-x86_64.AppImage` or `netrust-<version>-desktop-linux-x86_64.zip` from GitHub Releases. |
 | **Android** | Android 8.0+ (API 26), arm64-v8a, armeabi-v7a (32-bit ARM), or x86_64. Android 11+ for the Shizuku hotspot bridge. | `netrust-<version>-android-arm64.apk` or `netrust-<version>-android-armv7.apk` from GitHub Releases (both are the universal APK containing all three ABIs). |
 
-Current build version: **NetRust 0.45.0-nightly.12** (pre-release), Android `versionCode = 4511`, spec version **0.30**.
+Current build version: **NetRust 0.45.0-nightly.13** (pre-release), Android `versionCode = 4512`, spec version **0.30**.
 
 ## Installation and First Run
 
@@ -210,7 +210,7 @@ New-Item -ItemType Directory -Force staging | Out-Null
 Copy-Item target\release\netrust.exe staging\
 Copy-Item SPEC.md staging\
 Copy-Item release_builds\wintun.dll staging\
-$version = "0.45.0-nightly.12"
+$version = "0.45.0-nightly.13"
 Compress-Archive -Path staging\* -DestinationPath "netrust-$version-desktop-windows-x86_64.zip" -Force
 powershell -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 `
   -Version $version `
@@ -218,7 +218,7 @@ powershell -ExecutionPolicy Bypass -File packaging\windows\build_installer.ps1 `
   -OutputDir (Get-Location).Path
 ```
 
-Building the installer requires Inno Setup 6 (`ISCC.exe` on `PATH`); `build_installer.ps1` also looks in the standard install directory and tries Chocolatey when it is absent. Pre-release versions such as `0.45.0-nightly.12` stay intact in the installer filename and display strings, while the helper passes only the numeric `0.45.0` core to Inno's fixed PE version fields. The release workflow builds with `RUSTFLAGS="-C target-cpu=x86-64"` so the binary runs on pre-AVX2 CPUs.
+Building the installer requires Inno Setup 6 (`ISCC.exe` on `PATH`); `build_installer.ps1` also looks in the standard install directory and tries Chocolatey when it is absent. Pre-release versions such as `0.45.0-nightly.13` stay intact in the installer filename and display strings, while the helper passes only the numeric `0.45.0` core to Inno's fixed PE version fields. The release workflow builds with `RUSTFLAGS="-C target-cpu=x86-64"` so the binary runs on pre-AVX2 CPUs.
 
 ### Linux
 
@@ -289,8 +289,8 @@ Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `AND
 
 | Component | Value |
 |---|---|
-| NetRust application and workspace | 0.45.0-nightly.12 |
-| Android `versionCode` / `versionName` | 4511 / `0.45.0-nightly.12` |
+| NetRust application and workspace | 0.45.0-nightly.13 |
+| Android `versionCode` / `versionName` | 4512 / `0.45.0-nightly.13` |
 | Spec version | 0.30 |
 | Rust edition / minimum toolchain | 2024 / 1.95 |
 | Android min / target SDK | 26 / 35 |
