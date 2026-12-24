@@ -22,7 +22,10 @@ fn decode_http_chunks(raw: &[u8]) -> Option<Vec<u8>> {
     let mut pos = 0;
     let mut out = Vec::new();
     loop {
-        let line_end = body[pos..].windows(2).position(|window| window == b"\r\n")? + pos;
+        let line_end = body[pos..]
+            .windows(2)
+            .position(|window| window == b"\r\n")?
+            + pos;
         let line = std::str::from_utf8(&body[pos..line_end]).ok()?;
         let size = usize::from_str_radix(line.split(';').next().unwrap_or("").trim(), 16).ok()?;
         pos = line_end + 2;
@@ -88,7 +91,10 @@ async fn xhttp_h1_large_chunk_backpressure_never_duplicates_payload() {
         .await
         .expect("writer task joined")
         .expect("writer flushed cleanly");
-    assert_eq!(decoded, payload, "chunked body bytes must match exactly once");
+    assert_eq!(
+        decoded, payload,
+        "chunked body bytes must match exactly once"
+    );
 }
 
 #[tokio::test]
@@ -109,7 +115,10 @@ async fn grpc_gun_write_stops_at_flow_control_window_until_released() {
         builder
             .initial_window_size(4_096)
             .initial_connection_window_size(4_096);
-        let mut connection = builder.handshake(socket).await.expect("h2 server handshake");
+        let mut connection = builder
+            .handshake::<_, &'static [u8]>(socket)
+            .await
+            .expect("h2 server handshake");
         let (request, mut respond) = connection
             .accept()
             .await
@@ -232,7 +241,9 @@ async fn grpc_gun_partial_frame_then_eof_is_unexpected_eof() {
 
     let server = tokio::spawn(async move {
         let (socket, _) = listener.accept().await.expect("accept gRPC client");
-        let mut connection = h2::server::handshake(socket).await.expect("h2 server handshake");
+        let mut connection = h2::server::handshake(socket)
+            .await
+            .expect("h2 server handshake");
         let (request, mut respond) = connection
             .accept()
             .await

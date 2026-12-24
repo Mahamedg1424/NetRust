@@ -79,10 +79,12 @@ impl BoundedLog {
         self.lines.push_back(line);
     }
 
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.lines.len()
     }
 
+    #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }

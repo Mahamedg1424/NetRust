@@ -6694,7 +6694,9 @@ mod tests {
 
         LAST_GLOBAL_ERR_CLASS.store(ERR_ENETUNREACH, Ordering::Relaxed);
         assert_eq!(
-            TrafficCounters::default().stability_snapshot().last_err_class,
+            TrafficCounters::default()
+                .stability_snapshot()
+                .last_err_class,
             "enetunreach"
         );
         assert_eq!(

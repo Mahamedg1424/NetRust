@@ -298,7 +298,10 @@ mod tests {
             tokio::task::yield_now().await;
             last_bind_outcome()
         };
-        let (one, two) = tokio::join!(with_dial_bind_outcome(first), with_dial_bind_outcome(second));
+        let (one, two) = tokio::join!(
+            with_dial_bind_outcome(first),
+            with_dial_bind_outcome(second)
+        );
         assert_eq!(one, "ok");
         assert_eq!(two, "fail");
 
@@ -322,6 +325,9 @@ mod tests {
         })
         .await;
         assert_eq!(raced, "fail");
-        assert_eq!(with_dial_bind_outcome(async { last_bind_outcome() }).await, "skip");
+        assert_eq!(
+            with_dial_bind_outcome(async { last_bind_outcome() }).await,
+            "skip"
+        );
     }
 }

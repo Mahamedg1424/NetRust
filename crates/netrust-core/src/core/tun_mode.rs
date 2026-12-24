@@ -861,7 +861,7 @@ impl WorkerSignalPipe {
             saved: Vec::new(),
         };
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
-        action.sa_sigaction = worker_signal_handler as usize;
+        action.sa_sigaction = worker_signal_handler as *const () as usize;
         // SAFETY: action.sa_mask is a valid sigset_t field in our stack struct.
         unsafe { libc::sigemptyset(&mut action.sa_mask) };
         action.sa_flags = 0;
@@ -874,7 +874,9 @@ impl WorkerSignalPipe {
             }
             pipe.saved.push((signal, unsafe { old.assume_init() }));
         }
-        let reader = match tokio::io::unix::AsyncFd::new(read_fd) {
+        // SAFETY: `read_fd` is an owned pipe descriptor held by OwnedFd inside
+        // the returned AsyncFd for its whole lifetime; nothing else closes it.
+        let reader = match unsafe { tokio::io::unix::AsyncFd::register(read_fd) } {
             Ok(reader) => reader,
             Err(_) => return None,
         };
@@ -917,7 +919,11 @@ async fn wait_worker_signal_pipe(reader: &tokio::io::unix::AsyncFd<std::os::fd::
         let mut buf = [0u8; 64];
         // SAFETY: buf has 64 writable bytes and the pipe fd is nonblocking.
         let read = unsafe {
-            libc::read(reader.get_ref().as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+            libc::read(
+                reader.get_ref().as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
         };
         ready.clear_ready();
         if read > 0 {
@@ -5489,8 +5495,8 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
             let source = dir.path().join("source");
             std::fs::write(&source, b"payload").expect("write source");
             let candidates = [base_one.clone(), base_two.clone()];
-            let staged =
-                stage_executable_with(&source, &candidates, |_| false).expect("stage into first base");
+            let staged = stage_executable_with(&source, &candidates, |_| false)
+                .expect("stage into first base");
 
             assert!(staged.dir.starts_with(&base_one));
             assert!(!stale_dirs[0].exists());

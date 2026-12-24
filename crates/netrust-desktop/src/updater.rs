@@ -1527,7 +1527,10 @@ mod tests {
         assert_eq!(sanitize_version(""), "update");
         assert_eq!(sanitize_version("///"), "update");
         let hostile = sanitize_version("v0.45.0.../../../etc/passwd.../../");
-        assert!(!hostile.contains(".."), "{hostile} contains consecutive dots");
+        assert!(
+            !hostile.contains(".."),
+            "{hostile} contains consecutive dots"
+        );
         assert!(!hostile.starts_with('.') && !hostile.ends_with('.'));
         let long = sanitize_version(&"a.".repeat(100));
         assert!(long.len() <= 64);
