@@ -2778,6 +2778,7 @@ fn unique_source_name(existing: &[FreeNodeSource], base: &str) -> String {
     fallback
 }
 
+#[cfg(test)]
 fn parse_payload(
     payload: &str,
     source_name: &str,

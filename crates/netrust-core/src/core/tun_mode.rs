@@ -799,16 +799,183 @@ pub async fn run_worker(options: WorkerOptions) -> Result<(), String> {
         runtime.stop().await;
         return Err(format!("cannot report TUN readiness on stdout: {error}"));
     }
+    drop(stdout);
     emit(
         &logs,
         LogLevel::Success,
         "TUN_READY written; waiting for STOP or EOF on stdin.",
     );
 
-    let wait_result = wait_for_worker_stop().await;
+    let wait_result = tokio::select! {
+        result = wait_for_worker_stop() => result,
+        _ = worker_signal_wait() => Ok::<(), String>(()),
+    };
     runtime.stop().await;
+    // Reclaim our own staged copy even if the GUI exited via SIGTERM/SIGKILL
+    // without running StagedExecutable::drop (which is idempotent on retry).
+    cleanup_own_staged_dir();
     wait_result
 }
+
+#[cfg(target_os = "linux")]
+static WORKER_SIGNAL_PIPE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+#[cfg(target_os = "linux")]
+extern "C" fn worker_signal_handler(_signal: libc::c_int) {
+    let fd = WORKER_SIGNAL_PIPE_FD.load(Ordering::Relaxed);
+    if fd < 0 {
+        return;
+    }
+    let byte: u8 = 1;
+    // SAFETY: write(2) is async-signal-safe. The pipe write end is closed only
+    // after the previous sigaction dispositions are restored in Drop, and the
+    // fd is nonblocking so a full pipe leaves an existing wakeup byte queued.
+    unsafe {
+        let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct WorkerSignalPipe {
+    reader: Option<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
+    writer: Option<std::os::fd::OwnedFd>,
+    saved: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+#[cfg(target_os = "linux")]
+impl WorkerSignalPipe {
+    fn install() -> Option<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: pipe2 writes two fresh descriptors into `fds`. Both are
+        // immediately wrapped in OwnedFd so every return path closes them.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+            return None;
+        }
+        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        let mut pipe = Self {
+            reader: None,
+            writer: Some(write_fd),
+            saved: Vec::new(),
+        };
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = worker_signal_handler as usize;
+        // SAFETY: action.sa_mask is a valid sigset_t field in our stack struct.
+        unsafe { libc::sigemptyset(&mut action.sa_mask) };
+        action.sa_flags = 0;
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            let mut old = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+            // SAFETY: action and old point to valid sigaction storage; old is
+            // initialized by sigaction on success before assume_init below.
+            if unsafe { libc::sigaction(signal, &action, old.as_mut_ptr()) } != 0 {
+                return None;
+            }
+            pipe.saved.push((signal, unsafe { old.assume_init() }));
+        }
+        let reader = match tokio::io::unix::AsyncFd::new(read_fd) {
+            Ok(reader) => reader,
+            Err(_) => return None,
+        };
+        pipe.reader = Some(reader);
+        let fd = pipe.writer.as_ref().map_or(-1, |writer| writer.as_raw_fd());
+        WORKER_SIGNAL_PIPE_FD.store(fd, Ordering::Relaxed);
+        Some(pipe)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for WorkerSignalPipe {
+    fn drop(&mut self) {
+        WORKER_SIGNAL_PIPE_FD.store(-1, Ordering::Relaxed);
+        for (signal, action) in &self.saved {
+            // SAFETY: each action was returned by sigaction for this signal
+            // number, so restoring it before closing pipe fds is always valid.
+            unsafe {
+                libc::sigaction(*signal, action, std::ptr::null_mut());
+            }
+        }
+        self.saved.clear();
+        drop(self.reader.take());
+        drop(self.writer.take());
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_worker_signal_pipe(reader: &tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>) {
+    use std::os::fd::AsRawFd as _;
+
+    loop {
+        let mut ready = match reader.readable().await {
+            Ok(ready) => ready,
+            Err(_) => {
+                std::future::pending::<()>().await;
+                continue;
+            }
+        };
+        let mut buf = [0u8; 64];
+        // SAFETY: buf has 64 writable bytes and the pipe fd is nonblocking.
+        let read = unsafe {
+            libc::read(reader.get_ref().as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+        };
+        ready.clear_ready();
+        if read > 0 {
+            return;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn worker_signal_wait() {
+    let Some(pipe) = WorkerSignalPipe::install() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if let Some(reader) = pipe.reader.as_ref() {
+        wait_worker_signal_pipe(reader).await;
+    }
+    drop(pipe);
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn worker_signal_wait() {
+    std::future::pending::<()>().await;
+}
+
+#[cfg(target_os = "linux")]
+fn staged_cleanup_dir_for_exe(executable: &Path) -> Option<PathBuf> {
+    if executable.file_name()? != std::ffi::OsStr::new("netrust") {
+        return None;
+    }
+    let parent = executable.parent()?;
+    let name = parent.file_name()?.to_str()?;
+    let suffix = name.strip_prefix(STAGING_DIR_PREFIX)?;
+    if suffix.len() != 16 || !suffix.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(parent.to_path_buf())
+}
+
+#[cfg(target_os = "linux")]
+fn cleanup_own_staged_dir() {
+    let Ok(executable) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = staged_cleanup_dir_for_exe(&executable) else {
+        return;
+    };
+    let Ok(metadata) = std::fs::symlink_metadata(&dir) else {
+        return;
+    };
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cleanup_own_staged_dir() {}
 
 async fn wait_for_worker_stop() -> Result<(), String> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -1515,13 +1682,15 @@ fn stage_executable_with(
     candidates: &[PathBuf],
     is_noexec: impl Fn(&Path) -> bool,
 ) -> Result<StagedExecutable, String> {
+    // Prune stale copies across every candidate base, not just the first base
+    // that happens to accept this session's staged binary.
+    prune_stale_staging_in_bases(candidates);
     let mut errors = Vec::new();
     for base in candidates {
         if is_noexec(base) {
             errors.push(format!("{} is mounted noexec", base.display()));
             continue;
         }
-        prune_stale_staging_dirs(base);
         let dir = match create_private_staging_dir(base) {
             Ok(dir) => dir,
             Err(error) => {
@@ -1544,6 +1713,13 @@ fn stage_executable_with(
         ))
     } else {
         Err(errors.join("; "))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn prune_stale_staging_in_bases(candidates: &[PathBuf]) {
+    for base in candidates {
+        prune_stale_staging_dirs(base);
     }
 }
 
@@ -5276,6 +5452,169 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
                 mountinfo_marks_noexec(escaped, Path::new("/run/user/1000/my dir/netrust-tun-x")),
                 Some(true)
             );
+        }
+
+        #[test]
+        fn prunes_stale_dirs_across_all_candidate_bases() {
+            let dir = TestDir::new();
+            let base_one = dir.path().join("base1");
+            let base_two = dir.path().join("base2");
+            std::fs::create_dir_all(&base_one).expect("create base1");
+            std::fs::create_dir_all(&base_two).expect("create base2");
+
+            let old = std::time::SystemTime::now() - STAGING_STALE_AGE - Duration::from_secs(60);
+            let mut stale_dirs = Vec::new();
+            for (base, label) in [(&base_one, "stale1"), (&base_two, "stale2")] {
+                let stale = base.join(format!("{STAGING_DIR_PREFIX}{label}"));
+                std::fs::create_dir(&stale).expect("create stale dir");
+                std::fs::File::open(&stale)
+                    .expect("open stale dir")
+                    .set_times(std::fs::FileTimes::new().set_modified(old))
+                    .expect("age stale dir");
+                stale_dirs.push(stale);
+            }
+
+            // A symlink to an aged target directory must never be followed or
+            // deleted during pruning.
+            let victim = dir.path().join("victim");
+            std::fs::create_dir(&victim).expect("create victim");
+            std::fs::write(victim.join("marker.txt"), b"keep").expect("write marker");
+            std::fs::File::open(&victim)
+                .expect("open victim")
+                .set_times(std::fs::FileTimes::new().set_modified(old))
+                .expect("age victim");
+            let link = base_two.join(format!("{STAGING_DIR_PREFIX}0123456789abcdef"));
+            std::os::unix::fs::symlink(&victim, &link).expect("create symlink");
+
+            let source = dir.path().join("source");
+            std::fs::write(&source, b"payload").expect("write source");
+            let candidates = [base_one.clone(), base_two.clone()];
+            let staged =
+                stage_executable_with(&source, &candidates, |_| false).expect("stage into first base");
+
+            assert!(staged.dir.starts_with(&base_one));
+            assert!(!stale_dirs[0].exists());
+            assert!(
+                !stale_dirs[1].exists(),
+                "second candidate base stale dirs must also be pruned"
+            );
+            assert!(link.symlink_metadata().is_ok());
+            assert_eq!(
+                std::fs::read(victim.join("marker.txt")).expect("read marker"),
+                b"keep"
+            );
+
+            let staged_dir = staged.dir.clone();
+            drop(staged);
+            assert!(!staged_dir.exists());
+        }
+
+        #[test]
+        fn staged_cleanup_dir_matches_only_exact_staging_paths() {
+            assert_eq!(
+                staged_cleanup_dir_for_exe(Path::new(
+                    "/run/user/1000/netrust-tun-0123456789abcdef/netrust"
+                )),
+                Some(PathBuf::from("/run/user/1000/netrust-tun-0123456789abcdef"))
+            );
+            assert_eq!(
+                staged_cleanup_dir_for_exe(Path::new("/tmp/.mount_ab12/usr/bin/netrust")),
+                None
+            );
+            assert_eq!(
+                staged_cleanup_dir_for_exe(Path::new("/tmp/netrust-tun-short/netrust")),
+                None
+            );
+            assert_eq!(
+                staged_cleanup_dir_for_exe(Path::new("/tmp/netrust-tun-0123456789abcg/netrust")),
+                None
+            );
+            assert_eq!(
+                staged_cleanup_dir_for_exe(Path::new("/tmp/netrust-tun-0123456789abcdef/other")),
+                None
+            );
+        }
+
+        #[test]
+        fn appimage_fallback_argv_keeps_special_characters_discrete() {
+            let dir = TestDir::new();
+            let folder = dir.path().join("Apps $with; spaces 'quotes'");
+            std::fs::create_dir_all(&folder).expect("create special folder");
+            let appimage = folder.join("NetRust (v2).AppImage");
+            std::fs::write(&appimage, b"appimage").expect("write appimage file");
+            let blocker = dir.path().join("blocker");
+            std::fs::write(&blocker, b"not a directory").expect("write blocker");
+
+            let launch = resolve_privileged_launch_with(
+                Path::new("/tmp/.mount_abc/usr/bin/netrust"),
+                Path::new("/nonexistent-source"),
+                None,
+                Some(appimage.as_path()),
+                &[blocker.join("staging")],
+                |_| false,
+            )
+            .expect("fallback launch");
+            assert!(launch.staged.is_none());
+            assert_eq!(
+                launch.prefix_args,
+                vec![
+                    OsString::from("env"),
+                    OsString::from("APPIMAGE_EXTRACT_AND_RUN=1"),
+                    appimage.clone().into_os_string(),
+                ]
+            );
+
+            let mut worker_argv: Vec<String> = launch
+                .prefix_args
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            for arg in [
+                "--tun-worker",
+                "--socks-port",
+                "18080",
+                "--server-host",
+                "203.0.113.5",
+                "--dns-server",
+                "1.1.1.1",
+                "--bypass-lan",
+                "true",
+                "--block-ipv6",
+                "true",
+                "--block-quic",
+                "false",
+            ] {
+                worker_argv.push(arg.to_owned());
+            }
+            let options = parse_worker_args(&worker_argv[3..])
+                .expect("parse worker tail")
+                .expect("worker mode");
+            assert_eq!(options.socks_port, 18080);
+        }
+
+        #[test]
+        fn worker_signal_pipe_wakes_without_terminating_process() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build test runtime");
+            runtime.block_on(async {
+                let pipe = WorkerSignalPipe::install().expect("install signal pipe");
+                let reader = pipe.reader.as_ref().expect("signal reader");
+                let mut wait = Box::pin(wait_worker_signal_pipe(reader));
+                tokio::select! {
+                    _ = &mut wait => panic!("signal pipe fired before any signal was sent"),
+                    _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+                }
+                // SAFETY: kill(2) on getpid() with our handler installed sends
+                // SIGTERM to this process without invoking the default exit.
+                unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+                tokio::time::timeout(Duration::from_secs(2), &mut wait)
+                    .await
+                    .expect("signal pipe delivered SIGTERM notification");
+                drop(wait);
+                drop(pipe);
+            });
         }
     }
 }

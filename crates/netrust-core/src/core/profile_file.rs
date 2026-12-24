@@ -284,6 +284,7 @@ fn derive_key(
     Ok(key)
 }
 
+#[cfg(test)]
 fn export_with_kdf(
     profiles: &[Profile],
     password: Option<&str>,

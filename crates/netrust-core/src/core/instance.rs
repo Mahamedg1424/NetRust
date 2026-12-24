@@ -34,6 +34,8 @@ const REPLY: &[u8] = b"OK\n";
 const MAX_REQUEST: usize = 4096;
 /// Longest path accepted by the secondary → primary `OPEN` message.
 const MAX_OPEN_PATH: usize = 2048;
+/// Bound on queued forwarded file paths between UI polls.
+const MAX_PENDING_OPEN_PATHS: usize = 32;
 
 /// Outcome of claiming the instance endpoint.
 pub enum Claim {
@@ -252,8 +254,14 @@ fn claim_windows(dir: &Path, open_file: Option<&Path>) -> Claim {
                     let Ok(mut stream) = stream else {
                         continue;
                     };
-                    let _ = handle_request(&mut stream, &wake, &open_paths);
-                    let _ = stream.write_all(REPLY);
+                    // Match Unix serve_unix: a silent local client must never
+                    // pin the accept thread and hang InstanceGuard::drop's
+                    // thread join on application exit.
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+                    if handle_request(&mut stream, &wake, &open_paths) {
+                        let _ = stream.write_all(REPLY);
+                    }
                 }
             })
             .ok()
@@ -344,10 +352,14 @@ fn handle_request(
         if forwardable_open_path(&path).is_none() {
             return false;
         }
-        open_paths
+        let mut pending = open_paths
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(path);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pending.len() >= MAX_PENDING_OPEN_PATHS {
+            return false;
+        }
+        pending.push(path);
+        drop(pending);
         wake.store(true, Ordering::SeqCst);
         return true;
     }
@@ -482,5 +494,20 @@ mod tests {
             request_bytes(Some(Path::new("ignored.exe"))),
             SHOW_WINDOW.as_bytes()
         );
+    }
+
+    #[test]
+    fn open_requests_bound_the_pending_path_queue() {
+        let wake = AtomicBool::new(false);
+        let open_paths = Mutex::new(Vec::new());
+        for index in 0..(MAX_PENDING_OPEN_PATHS + 20) {
+            let request = format!("OPEN C:\\drops\\file-{index}.nr\n");
+            let mut reader = request.as_bytes();
+            let accepted = handle_request(&mut reader, &wake, &open_paths);
+            assert_eq!(accepted, index < MAX_PENDING_OPEN_PATHS);
+        }
+        let pending = open_paths.lock().expect("lock");
+        assert_eq!(pending.len(), MAX_PENDING_OPEN_PATHS);
+        assert_eq!(pending[0], PathBuf::from(r"C:\drops\file-0.nr"));
     }
 }

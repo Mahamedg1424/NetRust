@@ -391,7 +391,6 @@ const ERR_UPSTREAM: u64 = 6;
 pub(crate) const ERR_DNS_TIMEOUT: u64 = 7;
 pub(crate) const ERR_TUN_WRITE: u64 = 8;
 const ERR_ENETUNREACH: u64 = 9;
-const ERR_DIRECT_V6_UNREACH: u64 = 10;
 
 /// Proxy/upstream ENETUNREACH failures only. Direct-dial failures must never
 /// increment this counter or feed the health-probe stall detector.
@@ -449,9 +448,9 @@ fn reset_direct_ipv6_cooldown() {
     DIRECT_IPV6_UNAVAILABLE_UNTIL_MS.store(0, Ordering::Relaxed);
 }
 
-/// Tell the engine whether Android's active physical network currently has a
-/// non-link-local IPv6 address. `false` skips direct IPv6 candidates until the
-/// next network change; `true` clears the short-lived failure cache.
+/// Tell the engine whether Android's active physical network currently has
+/// global-reachable IPv6 (non-link-local and non-ULA). `false` skips direct IPv6
+/// candidates until the next network change; `true` clears the cooldown.
 pub fn set_physical_ipv6_available(available: bool) {
     PHYSICAL_IPV6_HINT.store(if available { 1 } else { 2 }, Ordering::Relaxed);
     if available {
@@ -460,16 +459,14 @@ pub fn set_physical_ipv6_available(available: bool) {
 }
 
 /// Record one direct-dial ENETUNREACH. IPv6 failures arm the short-lived
-/// cooldown and use a separate diagnostic class; IPv4 failures stay visible as
-/// real errors and never touch the proxy stall counter.
+/// cooldown and increment a separate diagnostic counter; neither direct IPv6
+/// nor direct IPv4 ENETUNREACH writes `last_err_class` (reserved for unexpected
+/// proxy, DNS, and TUN errors), and neither touches the proxy stall counter.
 fn note_direct_enetunreach(address: SocketAddr) {
     if address.is_ipv6() {
         DIRECT_V6_UNREACH_COUNT.fetch_add(1, Ordering::Relaxed);
         let until = activity_clock_ms().saturating_add(DIRECT_IPV6_COOLDOWN_MS);
         DIRECT_IPV6_UNAVAILABLE_UNTIL_MS.store(until, Ordering::Relaxed);
-        note_global_error_class(ERR_DIRECT_V6_UNREACH);
-    } else {
-        note_global_error_class(ERR_ENETUNREACH);
     }
 }
 
@@ -529,7 +526,6 @@ fn error_class_label(code: u64) -> &'static str {
         ERR_DNS_TIMEOUT => "dns_timeout",
         ERR_TUN_WRITE => "tun_write_error",
         ERR_ENETUNREACH => "enetunreach",
-        ERR_DIRECT_V6_UNREACH => "direct_v6_unreach",
         _ => "none",
     }
 }
@@ -547,7 +543,7 @@ impl Drop for ActiveFlowGuard {
         } else {
             &self.counters.active_udp
         };
-        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
             Some(n.saturating_sub(1))
         });
     }
@@ -577,6 +573,8 @@ pub struct StabilitySnapshot {
     pub route_rebuild_count: u64,
     /// Observed ENETUNREACH dial failures (diagnostics only).
     pub enetunreach_count: u64,
+    /// Direct-dial IPv6 ENETUNREACH failures (excluded from `last_err_class`).
+    pub direct_v6_unreach: u64,
     /// Last outbound dial address family: `v4`, `v6`, or `unknown`.
     pub dial_family: &'static str,
     /// Last outbound dial stage: `resolve`, `protect`, `bind`, `connect`,
@@ -608,6 +606,7 @@ impl Default for StabilitySnapshot {
             tun_write_err: 0,
             route_rebuild_count: 0,
             enetunreach_count: 0,
+            direct_v6_unreach: 0,
             dial_family: "unknown",
             dial_stage: "unknown",
             last_err_class: "none",
@@ -792,6 +791,7 @@ impl TrafficCounters {
             tun_write_err: crate::core::tun_mode::tun_write_error_count(),
             route_rebuild_count: self.route_rebuilds.load(Ordering::Relaxed),
             enetunreach_count: ENETUNREACH_COUNT.load(Ordering::Relaxed),
+            direct_v6_unreach: DIRECT_V6_UNREACH_COUNT.load(Ordering::Relaxed),
             dial_family: match DIAL_FAMILY.load(Ordering::Relaxed) {
                 1 => "v4",
                 2 => "v6",
@@ -857,7 +857,7 @@ impl Drop for ActiveConnectionGuard {
         // A route replacement can let an old session drop its guard around the
         // same time as a new session starts. Saturate so a late drop can never
         // wrap the unsigned counter to `u64::MAX`.
-        let _ = self.traffic.active_connections.fetch_update(
+        let _ = self.traffic.active_connections.try_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |active| Some(active.saturating_sub(1)),
@@ -6657,6 +6657,58 @@ mod tests {
     }
 
     #[test]
+    fn direct_enetunreach_never_sets_last_err_class_and_has_own_counter() {
+        let _guard = DIRECT_IPV6_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        reset_direct_ipv6_cooldown();
+        PHYSICAL_IPV6_HINT.store(0, Ordering::Relaxed);
+        let direct_v6_before = DIRECT_V6_UNREACH_COUNT.load(Ordering::Relaxed);
+        let proxy_enet_before = ENETUNREACH_COUNT.load(Ordering::Relaxed);
+        let v6: SocketAddr = "[2001:db8::9]:443".parse().expect("v6");
+        let v4: SocketAddr = "203.0.113.9:443".parse().expect("v4");
+
+        note_direct_enetunreach(v6);
+        note_direct_enetunreach(v4);
+
+        let traffic = TrafficCounters::default();
+        let snapshot = traffic.stability_snapshot();
+        assert_ne!(snapshot.last_err_class, "direct_v6_unreach");
+        assert_eq!(
+            DIRECT_V6_UNREACH_COUNT.load(Ordering::Relaxed),
+            direct_v6_before + 1,
+            "only IPv6 direct ENETUNREACH increments the dedicated counter"
+        );
+        assert!(snapshot.direct_v6_unreach >= direct_v6_before + 1);
+        assert!(direct_ipv6_unavailable(activity_clock_ms()));
+        assert!(!should_confirm_enetunreach_storm(
+            Some("Network is unreachable (os error 101)"),
+            true,
+            2,
+        ));
+        assert!(should_confirm_enetunreach_storm(
+            Some("Network is unreachable (os error 101)"),
+            true,
+            3,
+        ));
+
+        LAST_GLOBAL_ERR_CLASS.store(ERR_ENETUNREACH, Ordering::Relaxed);
+        assert_eq!(
+            TrafficCounters::default().stability_snapshot().last_err_class,
+            "enetunreach"
+        );
+        assert_eq!(
+            ENETUNREACH_COUNT.load(Ordering::Relaxed),
+            proxy_enet_before,
+            "direct dial never incremented the proxy ENETUNREACH counter"
+        );
+
+        LAST_GLOBAL_ERR_CLASS.store(ERR_NONE, Ordering::Relaxed);
+        reset_direct_ipv6_cooldown();
+        PHYSICAL_IPV6_HINT.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
     fn direct_connect_error_marks_only_expected_ipv6_failures() {
         let expected = direct_connect_error(io::Error::new(
             io::ErrorKind::Other,
@@ -8825,7 +8877,6 @@ mod tests {
         );
     }
 
-    use base64::Engine as _;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use std::io::{Read as StdRead, Write as StdWrite};
     use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};

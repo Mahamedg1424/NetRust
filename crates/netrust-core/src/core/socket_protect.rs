@@ -283,4 +283,45 @@ mod tests {
         .await;
         assert_eq!(child, "ok");
     }
+
+    #[tokio::test]
+    async fn interleaved_dials_and_spawned_legs_keep_bind_outcomes_isolated() {
+        let first = async {
+            record_bind_outcome(1);
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            last_bind_outcome()
+        };
+        let second = async {
+            record_bind_outcome(2);
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
+            last_bind_outcome()
+        };
+        let (one, two) = tokio::join!(with_dial_bind_outcome(first), with_dial_bind_outcome(second));
+        assert_eq!(one, "ok");
+        assert_eq!(two, "fail");
+
+        // Mirror race_addresses: spawned JoinSet legs inherit the parent slot
+        // explicitly via scope_dial_bind_outcome.
+        let raced = with_dial_bind_outcome(async {
+            assert_eq!(last_bind_outcome(), "skip");
+            let slot = current_dial_bind_outcome();
+            let mut legs = tokio::task::JoinSet::new();
+            for index in 0..4 {
+                let inherited = slot.clone();
+                legs.spawn(scope_dial_bind_outcome(inherited, async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(4 * (index + 1))).await;
+                    record_bind_outcome(2);
+                }));
+            }
+            while let Some(joined) = legs.join_next().await {
+                joined.expect("race leg");
+            }
+            last_bind_outcome()
+        })
+        .await;
+        assert_eq!(raced, "fail");
+        assert_eq!(with_dial_bind_outcome(async { last_bind_outcome() }).await, "skip");
+    }
 }
