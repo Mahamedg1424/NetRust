@@ -47,7 +47,7 @@ on:
         required: false
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -584,6 +584,8 @@ jobs:
     name: Publish release and channel manifest
     needs: [version, verify, build-linux, build-windows, build-android]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     env:
       VERSION: ${{ needs.version.outputs.version }}
       NIGHTLY: ${{ needs.version.outputs.nightly }}
@@ -801,6 +803,7 @@ jobs:
           import hashlib
           import json
           import os
+          import re
           import subprocess
           import tempfile
           from pathlib import Path
@@ -808,6 +811,16 @@ jobs:
           tag = f"v{os.environ['VERSION']}"
           manifest_name = "nightly.json" if os.environ["NIGHTLY"] == "true" else "latest.json"
           manifest = json.loads(Path(manifest_name).read_text(encoding="utf-8"))
+          nightly = os.environ["NIGHTLY"] == "true"
+          if manifest.get("version") != os.environ["VERSION"]:
+              raise SystemExit("manifest version mismatch")
+          if bool(manifest.get("prerelease")) != nightly:
+              raise SystemExit("manifest prerelease flag mismatch")
+          gradle = Path("android/app/build.gradle.kts").read_text(encoding="utf-8")
+          code_match = re.search(r"versionCode\s*=\s*(\d+)", gradle)
+          expected_code = int(code_match.group(1)) if code_match else -1
+          if expected_code <= 0 or manifest.get("android_version_code") != expected_code:
+              raise SystemExit("manifest android_version_code mismatch")
           repo = os.environ["GITHUB_REPOSITORY"]
           release = json.loads(
               subprocess.check_output(

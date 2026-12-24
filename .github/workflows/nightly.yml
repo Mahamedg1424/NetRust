@@ -18,11 +18,16 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   nightly:
     name: Build and publish nightly
+    # Reusable workflow_call jobs cannot exceed caller token permissions, so
+    # grant write on this caller job only; release.yml narrows non-publish jobs
+    # back to contents: read and grants write only to its publish job.
+    permissions:
+      contents: write
     # Reuse the complete version/build/package/publish pipeline from release.yml.
     # The resolved version selects prerelease isolation; passing the optional
     # ref and the four Android signing secrets keeps manual feature builds and
