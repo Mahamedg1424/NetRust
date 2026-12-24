@@ -6,8 +6,6 @@
 //! against real local sockets / pipes in every workspace test run.
 
 use std::io;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use meow_transport::Transport as _;
@@ -183,9 +181,7 @@ async fn grpc_gun_write_stops_at_flow_control_window_until_released() {
     let mut client_write =
         Box::pin(async move { stream.write(&payload).await.map(|n| (n, stream)) });
     tokio::select! {
-        result = &mut client_write => {
-            panic!("client write completed while peer window was withheld: {result:?}");
-        }
+        result = &mut client_write => panic!("client write completed before window release"),
         _ = tokio::time::sleep(Duration::from_millis(300)) => {}
     }
 
