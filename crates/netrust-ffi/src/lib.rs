@@ -695,6 +695,7 @@ pub struct EngineStabilitySnapshot {
     pub tun_write_err: u64,
     pub route_rebuild_count: u64,
     pub enetunreach_count: u64,
+    pub direct_v6_unreach: u64,
     pub dial_family: String,
     pub dial_stage: String,
     pub last_err_class: String,
@@ -1060,6 +1061,7 @@ impl NetRustEngine {
             tun_write_err: snapshot.tun_write_err,
             route_rebuild_count: snapshot.route_rebuild_count,
             enetunreach_count: snapshot.enetunreach_count,
+            direct_v6_unreach: snapshot.direct_v6_unreach,
             dial_family: snapshot.dial_family.to_string(),
             dial_stage: snapshot.dial_stage.to_string(),
             last_err_class: snapshot.last_err_class.to_string(),
@@ -1125,8 +1127,9 @@ impl NetRustEngine {
     }
 
     /// Tell the engine whether the active physical network currently has a
-    /// non-link-local IPv6 address. Android derives this from `LinkProperties`;
-    /// direct IPv6 dials are skipped while the network is known IPv4-only.
+    /// globally reachable IPv6 address (excluding link-local and ULA). Android
+    /// derives this from `LinkProperties`; direct IPv6 dials are skipped while
+    /// the network is known IPv4-only.
     pub fn set_physical_ipv6_available(&self, available: bool) {
         netrust_core::core::xray_engine::set_physical_ipv6_available(available);
     }
@@ -3015,6 +3018,9 @@ mod tests {
         assert_eq!(health.active_flows, 0);
         assert_eq!(health.stream_timeout, 0);
         assert_eq!(health.reconnect_count, 0);
+        let core_counters = netrust_core::core::xray_engine::TrafficCounters::default();
+        let core_snapshot = core_counters.stability_snapshot();
+        assert_eq!(health.direct_v6_unreach, core_snapshot.direct_v6_unreach);
     }
 
     #[test]
