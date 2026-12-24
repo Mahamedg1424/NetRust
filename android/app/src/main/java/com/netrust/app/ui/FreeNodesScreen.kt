@@ -1,5 +1,6 @@
 package com.netrust.app.ui
 
+import com.netrust.app.sanitizeDisplayName
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -747,7 +748,7 @@ private fun FreeNodeCard(
             }
             Spacer(Modifier.height(6.dp))
             Text(
-                node.name,
+                sanitizeDisplayName(node.name),
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
@@ -850,7 +851,13 @@ private fun FreeNodeDetailsSheet(
                 overflow = TextOverflow.Ellipsis,
             )
             details != null -> {
-                Text(node.name, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    sanitizeDisplayName(node.name),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
                 if (snapshot.connected) {
                     Spacer(Modifier.height(5.dp))
                     Text(
@@ -883,7 +890,7 @@ private fun FreeNodeDetailsSheet(
                 DetailRow("Host Header", details.hostHeader)
                 DetailRow("Service Name", details.serviceName)
                 DetailRow("Mode", details.mode)
-                DetailRow("Remark", details.remark)
+                DetailRow("Remark", sanitizeDisplayName(details.remark))
                 if (details.shareUri.isNotBlank()) {
                     Spacer(Modifier.height(8.dp))
                     Text(

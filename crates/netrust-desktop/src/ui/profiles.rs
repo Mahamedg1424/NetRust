@@ -507,7 +507,7 @@ impl ProfileRow {
     fn new(profile: &Profile) -> Self {
         Self {
             id: profile.id,
-            name: profile.name.clone(),
+            name: profile.display_name(),
             group: profile.group_name().to_owned(),
             endpoint: profile.endpoint(),
             protocol: profile.protocol,
@@ -622,7 +622,7 @@ fn profile_matches(profile: &Profile, query: &str) -> bool {
     }
     let haystack = format!(
         "{} {} {} {} {} {}",
-        profile.name,
+        profile.display_name(),
         profile.group_name(),
         profile.endpoint(),
         profile.protocol.label(),
@@ -1038,11 +1038,7 @@ fn open_qr(state: &mut AppState, profile_id: u64) {
     let Some(profile) = state.profiles.iter().find(|entry| entry.id == profile_id) else {
         return;
     };
-    let title = if profile.name.trim().is_empty() {
-        profile.endpoint()
-    } else {
-        profile.name.clone()
-    };
+    let title = profile.display_name();
     match crate::parser::export_uri(profile) {
         Ok(uri) => state.show_qr(profile_id, title, uri),
         Err(error) => state.notify(ToastKind::Warning, error),
@@ -2043,7 +2039,7 @@ fn validate_editor(editor: &mut ProfileEditor) -> Result<Profile, String> {
     let group = editor.group.clone();
     let profile = &mut editor.profile;
     profile.set_group(&group);
-    profile.name = profile.name.trim().to_string();
+    profile.name = crate::models::sanitize_display_name(&profile.name);
     profile.address = profile.address.trim().to_string();
     if profile.address.is_empty() {
         return Err(String::from("Server address is required"));
@@ -2217,7 +2213,7 @@ pub fn show_delete_modal(ctx: &egui::Context, state: &mut AppState) {
         .profiles
         .iter()
         .find(|profile| profile.id == id)
-        .map(|profile| (profile.name.clone(), profile.endpoint()))
+        .map(|profile| (profile.display_name(), profile.endpoint()))
     else {
         state.delete_confirm = None;
         return;
@@ -2836,6 +2832,18 @@ mod tests {
         editor.group = String::from("   ");
         let saved = validate_editor(&mut editor).expect("profile should validate");
         assert!(saved.group.is_none(), "a blank group means ungrouped");
+    }
+
+    #[test]
+    fn profile_rows_sanitize_embedded_uris() {
+        let mut profile = sample_profile(Protocol::Vless);
+        profile.name = String::from(
+            "YFZ 840 @Outline_Vpnvless://00000000-0000-4000-8000-000000000001@node1.example.com:443#Node1",
+        );
+        let row = ProfileRow::new(&profile);
+        assert_eq!(row.name, "YFZ 840 @Outline_Vpn");
+        assert!(!row.name.contains("vless://"));
+        assert!(!row.name.contains("00000000-0000-4000-8000-000000000001"));
     }
 
     #[test]

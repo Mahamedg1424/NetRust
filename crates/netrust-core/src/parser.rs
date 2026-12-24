@@ -18,7 +18,8 @@ use url::Url;
 
 use crate::core::xray_engine::validate_reality_profile;
 use crate::models::{
-    Profile, Protocol, Security, Transport, normalize_connection_id, normalize_vless_flow,
+    PROXY_URI_SCHEMES, Profile, Protocol, Security, Transport, normalize_connection_id,
+    normalize_vless_flow, sanitize_display_name,
 };
 
 /// Hard input limit from SPEC.md 6.2.
@@ -124,29 +125,12 @@ pub fn parse_uri(input: &str) -> Result<Profile, String> {
     }
 }
 
-/// Scheme prefixes recognized while splitting pasted text.
-///
-/// `ssr://` and `https://` are boundaries even though the parser does not
-/// create profiles for them: a pasted block may mix supported and unsupported
-/// links, and an unsupported segment should be reported instead of swallowed
-/// into the previous link's remark.
-const LINK_SCHEMES: [&str; 9] = [
-    "vless://",
-    "vmess://",
-    "trojan://",
-    "socks5://",
-    "socks://",
-    "ssr://",
-    "ss://",
-    "https://",
-    "http://",
-];
-
 /// Extract every supported link from pasted text.
 ///
 /// Lines are the primary separator. A line containing several links is split
-/// only where another recognized scheme starts, never on whitespace, so a
-/// remark such as `#e& By RA3D` survives intact.
+/// at recognized proxy scheme starts, including concatenated links immediately
+/// after a `#remark` with no whitespace, while `http://`/`https://` links in a
+/// remark stay intact.
 pub fn split_link_text(text: &str) -> Vec<String> {
     split_link_lines(text)
         .into_iter()
@@ -171,26 +155,43 @@ pub fn split_link_lines(text: &str) -> Vec<(usize, String)> {
     links
 }
 
-/// Split one line at recognized scheme starts, dropping prose before the first
-/// link. A line with no recognized scheme is returned whole so the caller can
-/// report a useful parse error.
-fn split_links_on_line(line: &str) -> Vec<&str> {
+/// Return byte offsets where a proxy URI scheme starts a new link.
+///
+/// Before the first `#`, a scheme must be at the start of the line or preceded
+/// by whitespace so query values such as `?path=vless://...` are not split.
+/// After the fragment marker, any proxy scheme starts a concatenated link even
+/// with zero preceding whitespace.
+pub(crate) fn proxy_scheme_starts(line: &str, include_inline_delimiters: bool) -> Vec<usize> {
     let lower = line.to_ascii_lowercase();
+    let fragment_start = line.find('#');
     let mut starts = Vec::new();
-    for scheme in LINK_SCHEMES {
+    for scheme in PROXY_URI_SCHEMES {
         for (index, _) in lower.match_indices(scheme) {
-            let preceded_by_space = index == 0
+            let preceded_by_boundary = index == 0
                 || line[..index]
                     .chars()
                     .next_back()
-                    .is_some_and(char::is_whitespace);
-            if preceded_by_space {
+                    .is_some_and(|character| {
+                        character.is_whitespace()
+                            || (include_inline_delimiters
+                                && matches!(character, '"' | '\'' | '<' | '>' | '`' | '\\'))
+                    });
+            let after_fragment = fragment_start.is_some_and(|hash| index > hash);
+            if preceded_by_boundary || after_fragment {
                 starts.push(index);
             }
         }
     }
     starts.sort_unstable();
     starts.dedup();
+    starts
+}
+
+/// Split one line at recognized scheme starts, dropping prose before the first
+/// link. A line with no recognized scheme is returned whole so the caller can
+/// report a useful parse error.
+fn split_links_on_line(line: &str) -> Vec<&str> {
+    let starts = proxy_scheme_starts(line, false);
     if starts.is_empty() {
         return vec![line];
     }
@@ -437,7 +438,12 @@ fn parse_vmess(input: &str, fragment: Option<&str>) -> Result<Profile, String> {
     let name = json_string(&value, "ps")
         .filter(|name| !name.trim().is_empty())
         .unwrap_or(fallback_name);
-    let name = name.trim().to_string();
+    let name = sanitize_display_name(&name);
+    let name = if name.is_empty() {
+        format!("VMESS | {address}")
+    } else {
+        name
+    };
 
     let net = json_string(&value, "net").unwrap_or_default();
     let transport = transport_from_name(&net, "VMess")?;
@@ -694,7 +700,13 @@ fn profile_name(
 ) -> Result<String, String> {
     match fragment {
         Some(fragment) if !fragment.trim().is_empty() => {
-            decode_component(fragment.trim(), "remark")
+            let decoded = decode_component(fragment.trim(), "remark")?;
+            let sanitized = sanitize_display_name(&decoded);
+            if sanitized.is_empty() {
+                Ok(format!("{} | {address}", protocol.label()))
+            } else {
+                Ok(sanitized)
+            }
         }
         _ => Ok(format!("{} | {address}", protocol.label())),
     }
@@ -831,7 +843,8 @@ fn parse_shadowsocks_uri(input: &str, fragment: Option<&str>) -> Result<Profile,
         .ok_or_else(|| String::from("invalid Shadowsocks URI"))?;
     let name = match fragment {
         Some(fragment) if !fragment.trim().is_empty() => {
-            decode_component(fragment.trim(), "Shadowsocks name")?
+            let decoded = decode_component(fragment.trim(), "Shadowsocks name")?;
+            sanitize_display_name(&decoded)
         }
         _ => String::new(),
     };
@@ -2078,5 +2091,73 @@ mod tests {
         assert_eq!(report.profiles.len(), 2);
         assert_eq!(report.profiles[0].name, "e& By RA3D");
         assert_eq!(report.profiles[1].name, "Second");
+    }
+
+    #[test]
+    fn concatenated_links_after_remarks_split_without_whitespace() {
+        let text = "vless://00000000-0000-4000-8000-000000000001@node1.example.com:443?security=tls#Node1vless://00000000-0000-4000-8000-000000000002@node2.example.com:443?security=tls#Node2ss://YWVzLTEyOC1nY206dGVzdA@node3.example.com:8388#Node3";
+        let report = parse_profiles(text);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert_eq!(report.profiles.len(), 3);
+        assert_eq!(report.profiles[0].name, "Node1");
+        assert_eq!(report.profiles[1].name, "Node2");
+        assert_eq!(report.profiles[2].name, "Node3");
+        assert_eq!(report.profiles[0].address, "node1.example.com");
+        assert_eq!(report.profiles[1].address, "node2.example.com");
+        assert_eq!(report.profiles[2].address, "node3.example.com");
+        assert_eq!(report.profiles[2].protocol, Protocol::Shadowsocks);
+    }
+
+    #[test]
+    fn concatenated_links_split_case_insensitively() {
+        let text = "VLESS://00000000-0000-4000-8000-000000000001@node1.example.com:443?security=tls#Upper1VLESS://00000000-0000-4000-8000-000000000002@node2.example.com:443?security=tls#Upper2SS://YWVzLTEyOC1nY206dGVzdA@node3.example.com:8388#Upper3";
+        let report = parse_profiles(text);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert_eq!(report.profiles.len(), 3);
+        assert_eq!(report.profiles[0].name, "Upper1");
+        assert_eq!(report.profiles[1].name, "Upper2");
+        assert_eq!(report.profiles[2].name, "Upper3");
+    }
+
+    #[test]
+    fn remarks_keep_http_links_without_false_splits() {
+        for text in [
+            "vless://00000000-0000-4000-8000-000000000001@node1.example.com:443?security=tls#Name https://example.com",
+            "vless://00000000-0000-4000-8000-000000000001@node1.example.com:443?security=tls#Name http://example.com",
+        ] {
+            assert_eq!(split_link_text(text).len(), 1);
+            let report = parse_profiles(text);
+            assert_eq!(report.profiles.len(), 1);
+            assert_eq!(report.profiles[0].name, text.split_once('#').expect("fragment").1);
+        }
+    }
+
+    #[test]
+    fn query_values_containing_proxy_schemes_are_not_split() {
+        let text = "vless://00000000-0000-4000-8000-000000000001@node1.example.com:443?security=tls&type=tcp&path=vless://foo&sni=example.com#Query";
+        assert_eq!(split_link_text(text).len(), 1);
+        let profile = parse_uri(text).expect("query with scheme-like path parses");
+        assert_eq!(profile.name, "Query");
+        assert_eq!(profile.path, "vless://foo");
+        assert_eq!(profile.sni, "example.com");
+    }
+
+    #[test]
+    fn display_sanitizer_strips_legacy_embedded_uris_and_bounds_unicode() {
+        let dirty = "YFZ 840 @Outline_Vpnvless://00000000-0000-4000-8000-000000000001@node1.example.com:443?security=reality#Node1ss://YWVzLTEyOC1nY206dGVzdA@node2.example.com:8388#Node2";
+        let clean = sanitize_display_name(dirty);
+        assert_eq!(clean, "YFZ 840 @Outline_Vpn");
+        assert!(!clean.contains("vless://"));
+        assert!(!clean.contains("ss://"));
+        assert!(!clean.contains("00000000-0000-4000-8000-000000000001"));
+        assert!(!clean.contains("YWVzLTEyOC1nY206dGVzdA"));
+        assert_eq!(sanitize_display_name("  سيرفر\tالرياض\n🚀  "), "سيرفر الرياض 🚀");
+        let long = "سيرفر 🚀 ".repeat(20);
+        let bounded = sanitize_display_name(&long);
+        assert_eq!(bounded.chars().count(), crate::models::MAX_DISPLAY_NAME_CHARS);
+        assert!(bounded.ends_with("..."));
+        assert!(bounded.contains("سيرفر"));
+        assert!(bounded.contains("🚀"));
+        assert_eq!(sanitize_display_name("Name https://example.com"), "Name https://example.com");
     }
 }

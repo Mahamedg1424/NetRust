@@ -12,6 +12,7 @@ import android.util.Log
 import com.netrust.app.NetRustTileService
 import com.netrust.app.NetRustVpnService
 import com.netrust.app.LifecycleDiag
+import com.netrust.app.sanitizeDisplayName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -765,7 +766,7 @@ object ProfileStore {
             if (profileJson.isBlank()) continue
             val profile = SavedProfile(
                 id = item.optLong("id", index + 1L),
-                name = item.optString("name", "Profile").ifBlank { "Profile" },
+                name = sanitizeDisplayName(item.optString("name", "Profile")).ifBlank { "Profile" },
                 json = profileJson,
                 latencyMs = item.optInt("latency", -1).takeIf { it >= 0 },
                 group = profileGroupName(profileJson),
@@ -795,7 +796,7 @@ object ProfileStore {
     @Synchronized
     fun add(context: Context, profileJson: String): SavedProfile {
         val parsed = JSONObject(profileJson)
-        val name = parsed.optString("name").trim().ifEmpty {
+        val name = sanitizeDisplayName(parsed.optString("name")).ifEmpty {
             val address = parsed.optString("address")
             if (address.isEmpty()) "Imported profile" else address
         }
@@ -820,7 +821,7 @@ object ProfileStore {
         val base = maxOf(System.currentTimeMillis(), (existing.maxOfOrNull { it.id } ?: 0L) + 1L)
         val added = profileJsons.mapIndexed { index, profileJson ->
             val parsed = JSONObject(profileJson)
-            val name = parsed.optString("name").trim().ifEmpty {
+            val name = sanitizeDisplayName(parsed.optString("name")).ifEmpty {
                 parsed.optString("address").ifEmpty { "Imported profile" }
             }
             SavedProfile(
@@ -840,17 +841,17 @@ object ProfileStore {
     fun update(context: Context, id: Long, name: String, profileJson: String) {
         write(
             context,
-            all(context).map {
-                if (it.id == id) {
-                    it.copy(
-                        name = name,
+            all(context).map { profile ->
+                if (profile.id == id) {
+                    profile.copy(
+                        name = sanitizeDisplayName(name).ifEmpty { profile.name },
                         json = profileJson,
                         latencyMs = null,
                         group = profileGroupName(profileJson),
                         countryCode = profileCountryCode(profileJson),
                     )
                 } else {
-                    it
+                    profile
                 }
             },
         )

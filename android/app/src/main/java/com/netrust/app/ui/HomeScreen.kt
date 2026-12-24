@@ -1,5 +1,6 @@
 package com.netrust.app.ui
 
+import com.netrust.app.sanitizeDisplayName
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -58,6 +59,7 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -212,10 +214,12 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
                         color = NetRustMuted,
                     )
                     Text(
-                        text = selected?.name ?: "No profile selected",
+                        text = selected?.let { sanitizeDisplayName(it.name) } ?: "No profile selected",
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Medium,
                         color = if (selected == null) NetRustMuted else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = selected?.let { profile ->
@@ -253,7 +257,13 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
                     DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
                         profiles.forEach { profile ->
                             DropdownMenuItem(
-                                text = { Text("${profile.name}  ·  ${profile.group}") },
+                                text = {
+                                    Text(
+                                        "${sanitizeDisplayName(profile.name)}  ·  ${profile.group}",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                },
                                 onClick = {
                                     scope.launch {
                                         withContext(Dispatchers.IO) {

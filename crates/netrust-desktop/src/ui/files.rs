@@ -135,14 +135,7 @@ impl ProfileFilesUi {
         }
         self.export_candidates = selected
             .iter()
-            .map(|profile| {
-                let label = if profile.name.trim().is_empty() {
-                    profile.endpoint()
-                } else {
-                    profile.name.clone()
-                };
-                (profile.id, label)
-            })
+            .map(|profile| (profile.id, profile.display_name()))
             .collect();
         self.export_selected = selected.iter().map(|profile| profile.id).collect();
         self.export_scope_title = match &scope {
@@ -710,7 +703,7 @@ impl ProfileFilesUi {
                                 ui.horizontal(|ui| {
                                     protocol_badge(ui, profile.protocol);
                                     ui.label(
-                                        RichText::new(profile.name.as_str())
+                                        RichText::new(profile.display_name())
                                             .size(11.0)
                                             .color(TEXT),
                                     );
@@ -957,10 +950,11 @@ fn parse_text_profiles(bytes: &[u8], source: String) -> FileMessage {
         ));
     }
     if !text.starts_with('{') {
-        if let Ok(profile) = crate::parser::parse_uri(text) {
+        let report = crate::parser::parse_profiles(text);
+        if !report.profiles.is_empty() {
             return FileMessage::Preview(PreviewData {
                 source,
-                profiles: vec![profile],
+                profiles: report.profiles,
                 encrypted: false,
                 app_version: String::new(),
             });
@@ -992,8 +986,8 @@ fn scan_png(bytes: &[u8]) -> Result<(Vec<Profile>, bool, String), String> {
                 app_version = imported.app_version;
             }
             profiles.extend(imported.profiles);
-        } else if let Ok(profile) = crate::parser::parse_uri(&text) {
-            profiles.push(profile);
+        } else {
+            profiles.extend(crate::parser::parse_profiles(&text).profiles);
         }
     }
     Ok((profiles, encrypted, app_version))
@@ -1177,6 +1171,19 @@ mod tests {
             parse_text_profiles(b"not a profile", String::from("bad.txt")),
             FileMessage::ImportFailed(_)
         ));
+    }
+
+    #[test]
+    fn scanned_concatenated_uris_become_one_preview() {
+        let text = b"vless://00000000-0000-4000-8000-000000000009@node1.example.com:443?security=tls#Node1vless://00000000-0000-4000-8000-000000000010@node2.example.com:443?security=tls#Node2";
+        match parse_text_profiles(text, String::from("qr.png")) {
+            FileMessage::Preview(preview) => {
+                assert_eq!(preview.profiles.len(), 2);
+                assert_eq!(preview.profiles[0].name, "Node1");
+                assert_eq!(preview.profiles[1].name, "Node2");
+            }
+            _ => panic!("concatenated URIs must produce a preview"),
+        }
     }
 
     #[test]

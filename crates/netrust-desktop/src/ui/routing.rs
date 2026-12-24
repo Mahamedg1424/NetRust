@@ -261,7 +261,7 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
                         .iter()
                         .find(|profile| profile.id.to_string() == id)
                 })
-                .map(|profile| profile.name.clone())
+                .map(|profile| profile.display_name())
                 .unwrap_or_else(|| String::from("Select a profile"));
             let mut next = selected.clone();
             ComboBox::from_id_salt("secondary_profile")
@@ -274,7 +274,7 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
                         if ui
                             .selectable_label(
                                 next.as_deref() == Some(id.as_str()),
-                                profile.name.as_str(),
+                                profile.display_name(),
                             )
                             .clicked()
                         {

@@ -173,7 +173,7 @@ fn show_inner(
         .map(|profile| {
             format!(
                 "{} {} / {}",
-                profile.name,
+                profile.display_name(),
                 profile.protocol.label(),
                 profile.transport.display()
             )

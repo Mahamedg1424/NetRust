@@ -151,14 +151,94 @@ pub(crate) fn strip_leading_bracket_artifact(name: &str) -> String {
     rest.to_owned()
 }
 
+/// Proxy URI schemes that begin a new node when concatenated after a remark.
+/// `http://` and `https://` are intentionally excluded so channel/source links
+/// inside a remark stay intact.
+pub const PROXY_URI_SCHEMES: [&str; 14] = [
+    "vless://",
+    "vmess://",
+    "trojan://",
+    "ss://",
+    "ssr://",
+    "hysteria://",
+    "hysteria2://",
+    "hy2://",
+    "tuic://",
+    "wireguard://",
+    "wg://",
+    "socks://",
+    "socks5://",
+    "ssh://",
+];
+
+/// Maximum characters kept in a sanitized profile or node display name.
+pub const MAX_DISPLAY_NAME_CHARS: usize = 80;
+
+fn normalize_display_whitespace(raw: &str) -> String {
+    let mut normalized = String::with_capacity(raw.len());
+    for character in raw.chars() {
+        if character.is_whitespace() {
+            if !normalized.is_empty() && !normalized.ends_with(' ') {
+                normalized.push(' ');
+            }
+        } else if !character.is_control() {
+            normalized.push(character);
+        }
+    }
+    normalized.trim().to_owned()
+}
+
+fn embedded_proxy_uri_start(name: &str) -> Option<usize> {
+    let lower = name.to_ascii_lowercase();
+    PROXY_URI_SCHEMES
+        .iter()
+        .copied()
+        .filter_map(|scheme| lower.find(scheme))
+        .min()
+}
+
+fn strip_embedded_proxy_uri(name: &str) -> String {
+    match embedded_proxy_uri_start(name) {
+        Some(index) => name[..index].trim_end().to_owned(),
+        None => name.to_owned(),
+    }
+}
+
+fn truncate_display_name(name: &str) -> String {
+    if name.chars().count() <= MAX_DISPLAY_NAME_CHARS {
+        return name.to_owned();
+    }
+    let keep = MAX_DISPLAY_NAME_CHARS.saturating_sub(3);
+    let mut truncated: String = name.chars().take(keep).collect();
+    truncated.push_str("...");
+    truncated
+}
+
+fn normalize_display_name(raw: &str) -> String {
+    let normalized = normalize_display_whitespace(raw);
+    let stripped = strip_embedded_proxy_uri(&normalized);
+    strip_leading_bracket_artifact(&stripped).trim().to_owned()
+}
+
+/// Sanitize a profile or node display name for UI labels and logs.
+///
+/// Whitespace runs collapse to one space, embedded raw proxy URIs are cut off
+/// at the first proxy scheme marker, leading bracket artifacts are removed, and
+/// long names are truncated on a UTF-8 character boundary with `...`.
+pub fn sanitize_display_name(raw: &str) -> String {
+    truncate_display_name(&normalize_display_name(raw))
+}
+
 /// Reduce a node/profile remark to a displayable name: flag emojis and
 /// pictographs anywhere in the string are removed, whitespace runs collapse,
-/// leading separators and broken bracket artifacts are stripped. An empty
-/// result means the remark carried no usable text; callers substitute the
-/// profile address or endpoint.
+/// embedded raw proxy URIs are cut off, leading separators and broken bracket
+/// artifacts are stripped, and the result is bounded. An empty result means
+/// the remark carried no usable text; callers substitute the profile address
+/// or endpoint.
 pub(crate) fn clean_display_name(name: &str) -> String {
-    let mut filtered = String::with_capacity(name.len());
-    for character in name.chars() {
+    let normalized = normalize_display_name(name);
+    let mut filtered = String::with_capacity(normalized.len());
+    for character in normalized.chars() {
         if is_stripped_name_glyph(character) {
             continue;
         }
@@ -171,7 +251,7 @@ pub(crate) fn clean_display_name(name: &str) -> String {
         }
     }
     let artifact_free = strip_leading_bracket_artifact(filtered.trim_end());
-    artifact_free
+    let cleaned = artifact_free
         .trim_start_matches(|character: char| {
             character.is_whitespace()
                 || matches!(
@@ -180,7 +260,8 @@ pub(crate) fn clean_display_name(name: &str) -> String {
                 )
         })
         .trim()
-        .to_owned()
+        .to_owned();
+    truncate_display_name(&cleaned)
 }
 
 /// One executable the Routing page can launch through the secondary proxy.
@@ -631,7 +712,7 @@ impl std::fmt::Debug for ConnectionRequest {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ConnectionRequest")
-            .field("profile", &self.profile.name)
+            .field("profile", &self.profile.display_name())
             .field("mode", &self.mode)
             .field("network", &self.network)
             .field("routing", &self.routing_plan.rule_count())
@@ -1767,6 +1848,17 @@ impl Profile {
         }
     }
 
+    /// Sanitized display label for UI and logs, falling back to the endpoint
+    /// when the stored name is empty or only carried a raw proxy URI.
+    pub fn display_name(&self) -> String {
+        let sanitized = sanitize_display_name(&self.name);
+        if sanitized.is_empty() {
+            self.endpoint()
+        } else {
+            sanitized
+        }
+    }
+
     /// Effective XHTTP mode: an absent or blank field means `auto`.
     pub fn xhttp_mode_value(&self) -> &str {
         self.xhttp_mode
@@ -2694,7 +2786,7 @@ impl AppState {
             return Err(String::from("The selected profile no longer exists"));
         };
         profile.custom_payload = payload;
-        let name = profile.name.clone();
+        let name = profile.display_name();
         self.bump_profile_revision();
         Ok(name)
     }
@@ -3003,7 +3095,7 @@ impl AppState {
             self.push_log(
                 LogLevel::Success,
                 "PROFILES",
-                format!("Added profile {} ({})", profile.name, profile.endpoint()),
+                format!("Added profile {} ({})", profile.display_name(), profile.endpoint()),
             );
             self.profiles.push(profile);
             self.bump_profile_revision();
@@ -3017,7 +3109,7 @@ impl AppState {
             self.push_log(
                 LogLevel::Info,
                 "PROFILES",
-                format!("Saved profile {} ({})", profile.name, profile.endpoint()),
+                format!("Saved profile {} ({})", profile.display_name(), profile.endpoint()),
             );
         }
     }
@@ -3120,7 +3212,7 @@ impl AppState {
         self.push_log(
             LogLevel::Warn,
             "PROFILES",
-            format!("Deleted profile {} ({})", removed.name, removed.endpoint()),
+            format!("Deleted profile {} ({})", removed.display_name(), removed.endpoint()),
         );
     }
 
@@ -3823,7 +3915,7 @@ impl AppState {
                 .profiles
                 .iter()
                 .find(|profile| profile.id == profile_id)
-                .map(|profile| profile.name.clone())
+                .map(|profile| profile.display_name())
                 .unwrap_or_else(|| format!("profile {profile_id}"));
             self.push_log(level, "PING", format!("{}: {}", name, outcome.summary()));
         }

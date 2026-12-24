@@ -1102,8 +1102,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             ?: selectedProfile?.takeIf { it.json == profileJson }?.id
             ?: allProfiles.firstOrNull { it.json == profileJson }?.id
             ?: -1L
-        val profileName = allProfiles.firstOrNull { it.id == profileId }?.name
-            ?: selectedProfile?.name
+        val profileName = allProfiles.firstOrNull { it.id == profileId }
+            ?.let { sanitizeDisplayName(it.name) }
+            ?: selectedProfile?.let { sanitizeDisplayName(it.name) }
             ?: "Active server"
         val routingJson = extras?.getStringExtra(EXTRA_ROUTING_JSON)
             ?.takeIf { it.isNotBlank() }
@@ -2659,7 +2660,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     /** Server, live rates, and monotonic session uptime for the shade. */
     private fun connectedDetail(): String {
         val snapshot = NetRustState.snapshot.value
-        val server = lastProfileName.ifBlank { "Active server" }
+        val server = sanitizeDisplayName(lastProfileName).ifBlank { "Active server" }
         val duration = formatSessionDuration(snapshot.sessionUptimeSeconds())
         return "$server · ↓ ${humanRate(snapshot.downloadBytesPerSecond)}" +
             " · ↑ ${humanRate(snapshot.uploadBytesPerSecond)} · $duration"

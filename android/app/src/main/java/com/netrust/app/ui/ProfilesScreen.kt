@@ -5,6 +5,8 @@ import android.net.Uri
 import android.os.SystemClock
 import android.util.Base64
 import com.netrust.app.ProfileSecurityDefaults
+import com.netrust.app.sanitizeDisplayName
+import com.netrust.app.splitProxyLinks
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -176,20 +178,29 @@ fun ProfilesScreen(
         scope.launch {
             try {
                 val decoded = decodeSubscription(raw)
-                val lines = decoded.split(Regex("\\r?\\n"))
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() && !it.startsWith("#") && !it.startsWith("//") }
+                val lines = decoded.lines()
+                    .mapIndexedNotNull { index, rawLine ->
+                        val line = rawLine.trim()
+                        if (line.isEmpty() || line.startsWith("#") || line.startsWith("//")) {
+                            null
+                        } else if (line.startsWith("{")) {
+                            listOf(index + 1 to line)
+                        } else {
+                            splitProxyLinks(line).map { link -> index + 1 to link }
+                        }
+                    }
+                    .flatten()
                 val (parsed, invalid) = runFfiIo(PROFILE_BATCH_PARSE_TIMEOUT_MS) {
                     val engine = EngineHolder.engine()
                     val result = mutableListOf<String>()
                     val rejected = mutableListOf<String>()
-                    for ((index, line) in lines.withIndex()) {
+                    for ((lineNumber, line) in lines) {
                         if (line.startsWith("meow://", ignoreCase = true)) {
-                            rejected += "line ${index + 1}: meow:// is the transport library, not a profile URI"
+                            rejected += "line $lineNumber: meow:// is the transport library, not a profile URI"
                         } else if (PROFILE_SCHEMES.none { line.startsWith(it, ignoreCase = true) } &&
                             !line.startsWith("{")
                         ) {
-                            rejected += "line ${index + 1}: unsupported scheme"
+                            rejected += "line $lineNumber: unsupported scheme"
                         } else {
                             try {
                                 result += engine.parseProfileUri(line)
@@ -238,17 +249,18 @@ fun ProfilesScreen(
     fun testLatency(profile: SavedProfile) {
         if (busy) return
         busy = true
-        report("Testing ${profile.name}…", false)
+        val displayName = sanitizeDisplayName(profile.name)
+        report("Testing $displayName…", false)
         scope.launch {
             try {
                 val latency = runFfiIo(PROFILE_PING_TIMEOUT_MS) {
                     EngineHolder.engine().testProfilePing(profile.json)
-                }.orTimeout("Timed out while testing ${profile.name}.").getOrThrow()
+                }.orTimeout("Timed out while testing $displayName.").getOrThrow()
                 withContext(Dispatchers.IO) {
                     ProfileStore.setLatency(context, profile.id, latency.toInt())
                 }
                 refresh()
-                report("${profile.name}: $latency ms.", false)
+                report("$displayName: $latency ms.", false)
             } catch (error: Throwable) {
                 report(describeThrowable(error), true)
             } finally {
@@ -266,16 +278,19 @@ fun ProfilesScreen(
                 val normalized = runFfiIo(PROFILE_PARSE_TIMEOUT_MS) {
                     EngineHolder.engine().parseProfileUri(json)
                 }.orTimeout("Timed out while updating the profile.").getOrThrow()
+                val updatedName = sanitizeDisplayName(name).ifEmpty {
+                    sanitizeDisplayName(profile.name)
+                }
                 withContext(Dispatchers.IO) {
                     ProfileStore.update(
                         context,
                         profile.id,
-                        name.trim().ifEmpty { profile.name },
+                        updatedName,
                         normalized,
                     )
                 }
                 refresh()
-                report("Updated ${name.trim().ifEmpty { profile.name }}.", false)
+                report("Updated $updatedName.", false)
             } catch (error: Throwable) {
                 report("Could not update profile: ${describeThrowable(error)}", true)
             } finally {
@@ -303,7 +318,7 @@ fun ProfilesScreen(
                 }
                 activeGroup = saved.group
                 refresh()
-                report("Created ${saved.name} in ${saved.group}.", false)
+                report("Created ${sanitizeDisplayName(saved.name)} in ${saved.group}.", false)
             } catch (error: Throwable) {
                 report("Could not create profile: ${describeThrowable(error)}", true)
             } finally {
@@ -801,7 +816,7 @@ fun ProfilesScreen(
                                     ProfileStore.remove(context, profile.id)
                                 }
                                 refresh()
-                                report("Removed ${profile.name}.", false)
+                                report("Removed ${sanitizeDisplayName(profile.name)}.", false)
                             }
                         },
                     )
@@ -948,7 +963,12 @@ fun ProfilesScreen(
                                 },
                                 enabled = !busy,
                             )
-                            Text(candidate.name.ifBlank { "Unnamed server" }, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                sanitizeDisplayName(candidate.name).ifBlank { "Unnamed server" },
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                     OutlinedTextField(
@@ -1071,7 +1091,12 @@ fun ProfilesScreen(
                     }
                     preview?.items?.forEach { item ->
                         Column {
-                            Text(item.name, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(
+                                sanitizeDisplayName(item.name),
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                             Text(
                                 ltr("${item.protocol} · ${item.endpoint}"),
                                 fontSize = 11.sp,
@@ -1178,6 +1203,7 @@ private fun ProfileQrDialog(
     onShare: (QrCodec.Matrix) -> Unit,
 ) {
     val clipboard = LocalClipboardManager.current
+    val displayName = sanitizeDisplayName(profile.name)
     var copied by remember(profile.id) { mutableStateOf(false) }
     val encoded by produceState<Result<RenderedProfileQr>?>(
         initialValue = null,
@@ -1203,14 +1229,14 @@ private fun ProfileQrDialog(
     val qrBitmap = rendered?.bitmap
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("QR · ${profile.name}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+        title = { Text("QR · $displayName", maxLines = 1, overflow = TextOverflow.Ellipsis) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 when {
                     qrBitmap != null -> {
                         Image(
                             bitmap = qrBitmap.asImageBitmap(),
-                            contentDescription = "QR code for ${profile.name}",
+                            contentDescription = "QR code for $displayName",
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .aspectRatio(1f)
@@ -2295,6 +2321,7 @@ private fun ProfileCard(
     onDelete: () -> Unit,
 ) {
     val context = LocalContext.current
+    val displayName = sanitizeDisplayName(profile.name)
     val motion = motionDurationMs(context, 160)
     val containerColor by animateColorAsState(
         targetValue = if (selected) NetRustBlue.copy(alpha = 0.10f) else NetRustSurface,
@@ -2324,7 +2351,7 @@ private fun ProfileCard(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 val flag = countryFlagEmoji(profile.countryCode)
                 Text(
-                    text = if (flag.isEmpty()) profile.name else "$flag ${profile.name}",
+                    text = if (flag.isEmpty()) displayName else "$flag $displayName",
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1,
@@ -2364,18 +2391,18 @@ private fun ProfileCard(
                     Icon(Icons.Default.Refresh, contentDescription = "Test latency", tint = NetRustMuted)
                 }
                 IconButton(onClick = onQr, enabled = !busy) {
-                    Icon(Icons.Default.QrCode2, contentDescription = "Show QR for ${profile.name}", tint = NetRustMuted)
+                    Icon(Icons.Default.QrCode2, contentDescription = "Show QR for $displayName", tint = NetRustMuted)
                 }
                 IconButton(onClick = onExport, enabled = !busy) {
-                    Icon(Icons.Default.FileDownload, contentDescription = "Export ${profile.name} as a .nr file", tint = NetRustMuted)
+                    Icon(Icons.Default.FileDownload, contentDescription = "Export $displayName as a .nr file", tint = NetRustMuted)
                 }
                 IconButton(onClick = onEdit, enabled = !busy) {
-                    Icon(Icons.Default.Edit, contentDescription = "Edit ${profile.name}", tint = NetRustMuted)
+                    Icon(Icons.Default.Edit, contentDescription = "Edit $displayName", tint = NetRustMuted)
                 }
                 IconButton(onClick = onDelete, enabled = !busy) {
                     Icon(
                         Icons.Default.Delete,
-                        contentDescription = "Delete ${profile.name}",
+                        contentDescription = "Delete $displayName",
                         tint = NetRustMuted,
                     )
                 }
@@ -2395,7 +2422,7 @@ private fun ProfileEditDialog(
         runCatching { JSONObject(profile.json) }.getOrElse { JSONObject() }
     }
     val form = remember(profile.id) {
-        ProfileFormState(original, profile.name, profile.group)
+        ProfileFormState(original, sanitizeDisplayName(profile.name), profile.group)
     }
     // One JSON draft backs both tabs: Fields rebuilds it from the form, and
     // Raw JSON rehydrates the form when switching back, so neither direction

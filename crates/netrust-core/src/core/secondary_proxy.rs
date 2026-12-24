@@ -85,7 +85,7 @@ pub fn start_secondary_proxy(profile_id: &str, port: u16) -> Result<(), String> 
         ));
     }
     let profile = resolve_profile(profile_id)?;
-    let profile_name = profile.name.clone();
+    let profile_name = profile.display_name();
     let profile_id = profile.id.to_string();
 
     // A hot switch must not leave the old listener or its route behind.

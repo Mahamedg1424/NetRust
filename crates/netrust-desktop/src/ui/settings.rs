@@ -870,7 +870,7 @@ pub fn show_sudo_modal(ctx: &egui::Context, state: &mut AppState) {
         ui.label(
             RichText::new(format!(
                 "Netrust needs administrator rights to create the TUN device for {}.",
-                prompt.request.profile.name
+                prompt.request.profile.display_name()
             ))
             .size(12.0)
             .color(TEXT),

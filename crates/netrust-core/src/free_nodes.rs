@@ -2810,22 +2810,28 @@ fn parse_payload_limited(
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
         }
-        let lower = line.to_ascii_lowercase();
+        let decoded_line = decode_html_entities(line);
+        let lower = decoded_line.to_ascii_lowercase();
         if lower.starts_with("vless://")
             || lower.starts_with("vmess://")
             || lower.starts_with("trojan://")
             || lower.starts_with("ss://")
         {
-            add_config_uri(&decode_html_entities(line), source_id, forced_country, out);
+            for uri in parser::split_link_text(&decoded_line) {
+                if out.len() >= max_len {
+                    break;
+                }
+                add_config_uri(&uri, source_id, forced_country, out);
+            }
             continue;
         }
-        if !line.contains("://") {
+        if !decoded_line.contains("://") {
             continue;
         }
         // A subscription endpoint can return an HTML page wrapping the same
         // URIs in anchors or textareas. Pull every supported inline URI out of
         // that markup instead of requiring one bare URI per line.
-        for uri in inline_config_uris(line) {
+        for uri in inline_config_uris(&decoded_line) {
             if out.len() >= max_len {
                 break;
             }
@@ -2865,23 +2871,22 @@ fn add_config_uri(
     }
 }
 
-fn inline_config_uris(line: &str) -> Vec<String> {
-    let mut uris = Vec::new();
-    for scheme in ["vless://", "vmess://", "trojan://", "ss://"] {
-        let mut offset = 0usize;
-        while let Some(found) = line[offset..].find(scheme) {
-            let start = offset + found;
-            let tail = &line[start..];
-            let end = tail
-                .find(|character: char| {
-                    character.is_whitespace()
-                        || matches!(character, '"' | '\'' | '<' | '>' | '`' | '\\')
-                })
-                .unwrap_or(tail.len());
-            if end > scheme.len() {
-                uris.push(decode_html_entities(&tail[..end]).into_owned());
-            }
-            offset = start + scheme.len();
+fn inline_config_uris(text: &str) -> Vec<String> {
+    let starts = parser::proxy_scheme_starts(text, true);
+    let mut uris = Vec::with_capacity(starts.len());
+    for (position, start) in starts.iter().copied().enumerate() {
+        let next_start = starts.get(position + 1).copied().unwrap_or(text.len());
+        let tail = &text[start..next_start];
+        let end = tail
+            .find(|character: char| {
+                character.is_whitespace()
+                    || matches!(character, '"' | '\'' | '<' | '>' | '`' | '\\')
+            })
+            .map(|offset| start + offset)
+            .unwrap_or(next_start);
+        let uri = text[start..end].trim();
+        if !uri.is_empty() {
+            uris.push(uri.to_owned());
         }
     }
     uris
@@ -3744,6 +3749,35 @@ mod tests {
     }
 
     #[test]
+    fn splits_concatenated_uris_in_plain_and_base64_feeds() {
+        let plain = "vless://00000000-0000-4000-8000-000000000001@node1.example.com:443?security=tls#Node1vless://00000000-0000-4000-8000-000000000002@node2.example.com:443?security=tls#Node2ss://YWVzLTEyOC1nY206dGVzdA@node3.example.com:8388#Node3";
+        let mut nodes = Vec::new();
+        parse_payload(plain, "plain", None, &mut nodes);
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(&*nodes[0].name, "Node1");
+        assert_eq!(&*nodes[1].name, "Node2");
+        assert_eq!(&*nodes[2].name, "Node3");
+
+        let encoded = STANDARD.encode(plain);
+        let mut decoded = Vec::new();
+        parse_payload(&encoded, "base64", None, &mut decoded);
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(&*decoded[0].name, "Node1");
+        assert_eq!(&*decoded[1].name, "Node2");
+        assert_eq!(&*decoded[2].name, "Node3");
+    }
+
+    #[test]
+    fn extracts_concatenated_uris_from_html_markup() {
+        let html = r#"<div><a href="vless://00000000-0000-4000-8000-000000000001@node1.example.com:443?security=tls#Node1vless://00000000-0000-4000-8000-000000000002@node2.example.com:443?security=tls#Node2">nodes</a></div>"#;
+        let mut nodes = Vec::new();
+        parse_payload(html, "html-feed", None, &mut nodes);
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(&*nodes[0].name, "Node1");
+        assert_eq!(&*nodes[1].name, "Node2");
+    }
+
+    #[test]
     fn infers_country_from_flags_names_and_codes() {
         assert_eq!(infer_country("🇫🇷 Paris"), ("FR", "France"));
         assert_eq!(infer_country("Amsterdam NL"), ("NL", "Netherlands"));
@@ -4040,6 +4074,12 @@ vless://id@1.2.3.4:443?security=tls&type=ws&path=/vless&fp=chrome#IP host"#,
         assert_eq!(clean_remark("[www.v2nodes.com] Berlin"), "Berlin");
         assert_eq!(clean_remark("🇯🇵 日本語 東京"), "日本語 東京");
         assert_eq!(clean_remark("👨‍💻 Dev"), "Dev");
+        assert_eq!(
+            clean_remark(
+                "YFZ 840 @Outline_Vpnvless://00000000-0000-4000-8000-000000000001@node1.example.com:443#Node1",
+            ),
+            "YFZ 840 @Outline_Vpn"
+        );
     }
 
     #[test]

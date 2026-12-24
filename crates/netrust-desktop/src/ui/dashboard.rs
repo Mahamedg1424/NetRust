@@ -202,6 +202,15 @@ fn control_strip(
 // Row 1, column 1: endpoint selection
 // ---------------------------------------------------------------------------
 
+fn safe_display_name(name: &str, fallback: &str) -> String {
+    let sanitized = crate::models::sanitize_display_name(name);
+    if sanitized.is_empty() {
+        fallback.to_owned()
+    } else {
+        sanitized
+    }
+}
+
 /// Shorten a selector label to fit `combo_w` pixels: egui's
 /// `ComboBox::width` is only a minimum and its button still grows with
 /// long text, so the displayed string itself is ellipsized (full name
@@ -227,6 +236,7 @@ fn endpoint_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache
             // Hard clamp: fixed-width container capped at the column, and
             // the label itself ellipsized to fit it.
             let combo_w = (col_w - 4.0).max(95.0);
+            let popup_w = combo_w.max(240.0);
             let combo_label = ellipsize_label(profile.title.as_str(), combo_w);
             ui.allocate_ui_with_layout(
                 vec2(combo_w, 32.0),
@@ -239,8 +249,14 @@ fn endpoint_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache
                         .truncate()
                         .show_ui(ui, |ui| {
                             for candidate in &state.profiles {
-                                let label =
-                                    format!("{}  ({})", candidate.name, candidate.protocol.label());
+                                let label = ellipsize_label(
+                                    &format!(
+                                        "{}  ({})",
+                                        safe_display_name(&candidate.name, &candidate.endpoint()),
+                                        candidate.protocol.label()
+                                    ),
+                                    popup_w,
+                                );
                                 ui.selectable_value(&mut next_id, Some(candidate.id), label);
                             }
                         });
@@ -758,7 +774,7 @@ fn second_proxy_block(
                     .iter()
                     .find(|profile| profile.id.to_string() == id)
             })
-            .map(|profile| profile.name.clone())
+            .map(|profile| safe_display_name(&profile.name, &profile.endpoint()))
             .unwrap_or_else(|| String::from("No profiles"));
         // Combo + item spacing + Start/Stop toggle (+ spinner while busy)
         // must fit the column exactly; the 95 px floor is well under the
@@ -766,6 +782,7 @@ fn second_proxy_block(
         let spacing = ui.spacing().item_spacing.x;
         let spinner_reserve = if busy { 26.0 } else { 0.0 };
         let combo_w = (col_w - TOGGLE_WIDTH - spacing - spinner_reserve).max(95.0);
+        let popup_w = combo_w.max(240.0);
         let combo_label = ellipsize_label(&label, combo_w);
         let mut next = selected.clone();
         // Hard clamp: egui's ComboBox::width is only a minimum, so the
@@ -783,7 +800,14 @@ fn second_proxy_block(
                     .show_ui(ui, |ui| {
                         for profile in &state.profiles {
                             let id = profile.id.to_string();
-                            let text = format!("{}  ({})", profile.name, profile.protocol.label());
+                            let text = ellipsize_label(
+                                &format!(
+                                    "{}  ({})",
+                                    safe_display_name(&profile.name, &profile.endpoint()),
+                                    profile.protocol.label()
+                                ),
+                                popup_w,
+                            );
                             if ui
                                 .selectable_label(next.as_deref() == Some(id.as_str()), text)
                                 .clicked()
@@ -852,25 +876,36 @@ fn second_proxy_block(
     }
     if active {
         let endpoint = format!("127.0.0.1:{}", state.secondary_proxy_port);
-        let label = if state.secondary_proxy_name.trim().is_empty() {
+        let safe_name = safe_display_name(&state.secondary_proxy_name, "");
+        let label = if safe_name.is_empty() {
             format!("2nd Proxy: Active · :{}", state.secondary_proxy_port)
         } else {
-            format!(
-                "2nd Proxy: {} · :{}",
-                state.secondary_proxy_name, state.secondary_proxy_port
-            )
+            format!("2nd Proxy: {} · :{}", safe_name, state.secondary_proxy_port)
         };
+        let bounded = ellipsize_label(&label, col_w);
+        let truncated = bounded != label;
         ui.add_space(2.0);
-        let response = ui.add(
-            egui::Button::new(RichText::new(label).monospace().size(9.5).color(GREEN))
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::new(1.0, GREEN.gamma_multiply(0.45)))
-                .corner_radius(CornerRadius::same(6)),
-        );
-        if response
-            .on_hover_text("Click to copy the secondary proxy address")
-            .clicked()
-        {
+        let text = RichText::new(bounded.as_str())
+            .monospace()
+            .size(9.5)
+            .color(GREEN);
+        let response = ui
+            .scope(|ui| {
+                ui.set_max_width(col_w);
+                ui.add(
+                    egui::Button::new(text)
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::new(1.0, GREEN.gamma_multiply(0.45)))
+                        .corner_radius(CornerRadius::same(6)),
+                )
+            })
+            .inner;
+        let hover = if truncated {
+            format!("{safe_name}\nClick to copy the secondary proxy address")
+        } else {
+            String::from("Click to copy the secondary proxy address")
+        };
+        if response.on_hover_text(hover).clicked() {
             ui.ctx().copy_text(endpoint);
             state.notify(ToastKind::Success, "Secondary proxy address copied");
         }
@@ -1261,11 +1296,7 @@ fn selected_profile_summary(ui: &Ui, state: &AppState) -> Arc<ProfileCardCache> 
                 let endpoint = profile.endpoint();
                 DashboardProfile {
                     id: profile.id,
-                    title: if profile.name.trim().is_empty() {
-                        endpoint.clone()
-                    } else {
-                        profile.name.clone()
-                    },
+                    title: safe_display_name(&profile.name, &endpoint),
                     endpoint,
                     protocol: profile.protocol,
                     security: profile.security,
@@ -1744,6 +1775,28 @@ mod tests {
             rail.card.max.y
         );
         assert!(!rail.state_text.intersects(rail.mode_pill));
+    }
+
+    #[test]
+    fn display_names_strip_embedded_uris_and_bound_length() {
+        let dirty = "YFZ 840 @Outline_Vpnvless://00000000-0000-4000-8000-000000000001@node1.example.com:443#Node1ss://YWVzLTEyOC1nY206dGVzdA@node2.example.com:8388#Node2";
+        let clean = safe_display_name(dirty, "fallback");
+        assert_eq!(clean, "YFZ 840 @Outline_Vpn");
+        assert!(!clean.contains("vless://"));
+        assert!(!clean.contains("00000000-0000-4000-8000-000000000001"));
+        assert_eq!(
+            safe_display_name(
+                "vless://00000000-0000-4000-8000-000000000001@node.example.com:443#Only",
+                "fallback",
+            ),
+            "fallback"
+        );
+        let long = "سيرفر 🚀 ".repeat(20);
+        let bounded = safe_display_name(&long, "fallback");
+        assert!(bounded.chars().count() <= crate::models::MAX_DISPLAY_NAME_CHARS);
+        assert!(bounded.ends_with("..."));
+        assert!(bounded.contains("سيرفر"));
+        assert!(bounded.contains("🚀"));
     }
 
     #[test]

@@ -2018,6 +2018,7 @@ pub fn show_details_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
     let Some(node) = this.details.clone() else {
         return;
     };
+    let display_name = crate::models::sanitize_display_name(&node.name);
     // Materialize the full profile only while the inspector is open; the
     // fallback renders from compact fields if the URI no longer parses.
     let details = match node.to_profile() {
@@ -2042,7 +2043,7 @@ pub fn show_details_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
             host_header: String::new(),
             service_name: String::new(),
             mode: String::new(),
-            remark: node.name.to_string(),
+            remark: display_name.clone(),
             share_uri: node.raw_uri.to_string(),
         },
     };
@@ -2071,7 +2072,7 @@ pub fn show_details_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
                     ui.allocate_exact_size(vec2(FLAG_WIDTH, FLAG_HEIGHT), Sense::hover());
                 paint_country_flag(ui, rect, node.country_code());
                 ui.vertical(|ui| {
-                    ui.label(RichText::new(&*node.name).size(17.0).strong().color(TEXT));
+                    ui.label(RichText::new(display_name.as_str()).size(17.0).strong().color(TEXT));
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!(
@@ -2244,6 +2245,7 @@ fn node_card(
     speed: Option<u32>,
     dead: bool,
 ) -> Option<NodeAction> {
+    let display_name = crate::models::sanitize_display_name(&node.name);
     let mut action = None;
     Frame::new()
         .fill(CARD)
@@ -2307,12 +2309,14 @@ fn node_card(
                     Layout::top_down(Align::Min),
                     |ui| {
                         let title = ui.add(
-                            egui::Label::new(RichText::new(&*node.name).size(13.0).color(TEXT))
-                                .sense(Sense::click())
-                                .truncate(),
+                            egui::Label::new(
+                                RichText::new(display_name.as_str()).size(13.0).color(TEXT),
+                            )
+                            .sense(Sense::click())
+                            .truncate(),
                         );
                         if title
-                            .on_hover_text(format!("{} — Open Server Details", &*node.name))
+                            .on_hover_text(format!("{display_name} — Open Server Details"))
                             .clicked()
                         {
                             action = Some(NodeAction::Details);

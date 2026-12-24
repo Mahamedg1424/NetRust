@@ -1,5 +1,7 @@
 package com.netrust.app.ui
 
+import com.netrust.app.sanitizeDisplayName
+import com.netrust.app.splitProxyLinks
 import android.content.Context
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
@@ -107,7 +109,7 @@ object ProfileFileTransfer {
             val address = profile.optString("address")
             val port = profile.optInt("port", 0)
             items += ProfileFilePreviewItem(
-                name = profile.optString("name").trim().ifEmpty { "Imported profile" },
+                name = sanitizeDisplayName(profile.optString("name")).ifEmpty { "Imported profile" },
                 protocol = protocol,
                 endpoint = if (port > 0) "$address:$port" else address,
             )
@@ -127,24 +129,32 @@ object ProfileFileTransfer {
         if (!isNrText(text)) {
             // A scanned share link is normalized by the same native parser as
             // clipboard import, so its protocol fields are guaranteed current.
-            val normalized = runFfiIo(TRANSFER_TIMEOUT_MS) {
-                EngineHolder.engine().parseProfileUri(text)
-            }?.getOrThrow() ?: throw IOException("Timed out while reading the QR code.")
-            val profile = JSONObject(normalized)
-            val address = profile.optString("address")
-            val port = profile.optInt("port", 0)
-            val item = ProfileFilePreviewItem(
-                name = profile.optString("name").ifBlank { "Scanned profile" },
-                protocol = protocolLabel(profile.optString("protocol")),
-                endpoint = if (port > 0) "$address:$port" else address,
-            )
+            val links = splitProxyLinks(text)
+            if (links.isEmpty()) throw IOException("No readable profile URI was found in the QR code.")
+            val normalizedProfiles = ArrayList<String>(links.size)
+            for (link in links) {
+                val normalized = runFfiIo(TRANSFER_TIMEOUT_MS) {
+                    EngineHolder.engine().parseProfileUri(link)
+                }?.getOrThrow() ?: throw IOException("Timed out while reading the QR code.")
+                normalizedProfiles += normalized
+            }
+            val items = normalizedProfiles.map { normalized ->
+                val profile = JSONObject(normalized)
+                val address = profile.optString("address")
+                val port = profile.optInt("port", 0)
+                ProfileFilePreviewItem(
+                    name = sanitizeDisplayName(profile.optString("name")).ifBlank { "Scanned profile" },
+                    protocol = protocolLabel(profile.optString("protocol")),
+                    endpoint = if (port > 0) "$address:$port" else address,
+                )
+            }
             return ProfileFilePreview(
                 encrypted = false,
                 exportedAt = 0uL,
                 appVersion = "",
-                profilesJson = "[$normalized]",
-                items = listOf(item),
-                totalCount = 1,
+                profilesJson = normalizedProfiles.joinToString(prefix = "[", postfix = "]", separator = ","),
+                items = items,
+                totalCount = items.size,
                 source = source,
             )
         }

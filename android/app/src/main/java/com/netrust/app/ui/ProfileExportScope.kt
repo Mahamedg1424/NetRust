@@ -1,5 +1,7 @@
 package com.netrust.app.ui
 
+import com.netrust.app.sanitizeDisplayName
+
 /** Strictly scoped archive selection shared by the Profiles UI and unit tests. */
 sealed interface ProfileExportScope {
     data object All : ProfileExportScope
@@ -16,7 +18,12 @@ sealed interface ProfileExportScope {
         val selected = select(all)
         return when (this) {
             All -> "All profiles (${selected.size} ${if (selected.size == 1) "server" else "servers"})"
-            is Single -> "1 server: ${selected.firstOrNull()?.name?.ifBlank { "Unnamed server" } ?: "Unavailable"}"
+            is Single -> {
+                val label = selected.firstOrNull()?.let { sanitizeDisplayName(it.name) }
+                    ?.ifBlank { "Unnamed server" }
+                    ?: "Unavailable"
+                "1 server: $label"
+            }
             is Group -> "Group: $name (${selected.size} ${if (selected.size == 1) "server" else "servers"})"
         }
     }
@@ -64,10 +71,14 @@ object ProfileExportFiles {
     fun selected(all: List<SavedProfile>, selectedIds: Set<Long>): List<SavedProfile> =
         all.filter { it.id in selectedIds }
 
-    private fun selectedLabel(all: List<SavedProfile>, fallback: String): String =
-        all.firstOrNull()?.name?.trim()?.takeIf { it.isNotEmpty() } ?: fallback
+    private fun selectedLabel(all: List<SavedProfile>, fallback: String): String {
+        val name = all.firstOrNull()?.let { sanitizeDisplayName(it.name) }?.trim()
+        return name?.takeIf { it.isNotEmpty() } ?: fallback
+    }
 }
 
-private fun ProfileExportScope.selectedLabel(all: List<SavedProfile>, fallback: String): String =
-    ProfileExportFiles.selected(all, select(all).map { it.id }.toSet())
-        .firstOrNull()?.name?.trim()?.takeIf { it.isNotEmpty() } ?: fallback
+private fun ProfileExportScope.selectedLabel(all: List<SavedProfile>, fallback: String): String {
+    val name = ProfileExportFiles.selected(all, select(all).map { it.id }.toSet())
+        .firstOrNull()?.let { sanitizeDisplayName(it.name) }?.trim()
+    return name?.takeIf { it.isNotEmpty() } ?: fallback
+}

@@ -1,5 +1,6 @@
 package com.netrust.app.ui
 
+import com.netrust.app.sanitizeDisplayName
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -360,8 +361,9 @@ fun RoutingScreen() {
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
-                                profiles.firstOrNull { it.id == settings.secondaryProfileId }?.name
-                                    ?: profiles.firstOrNull()?.name
+                                profiles.firstOrNull { it.id == settings.secondaryProfileId }
+                                    ?.let { sanitizeDisplayName(it.name) }
+                                    ?: profiles.firstOrNull()?.let { sanitizeDisplayName(it.name) }
                                     ?: "Select a profile",
                                 fontSize = 11.sp,
                                 maxLines = 1,
@@ -374,7 +376,14 @@ fun RoutingScreen() {
                         ) {
                             profiles.forEach { profile ->
                                 DropdownMenuItem(
-                                    text = { Text(profile.name, fontSize = 12.sp) },
+                                    text = {
+                                        Text(
+                                            sanitizeDisplayName(profile.name),
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    },
                                     onClick = {
                                         secondaryProfileMenu = false
                                         persist(settings.copy(secondaryProfileId = profile.id))
