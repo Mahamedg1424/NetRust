@@ -3520,6 +3520,7 @@ mod tests {
                 upstream_secondary: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 policy: Arc::new(crate::models::CompiledRoutingPolicy::compile(&policy)),
                 cache: Arc::new(crate::core::dns_cache::DnsCache::new(8)),
+                upstream_pool: Arc::new(tun_dns::DnsUpstreamPool::new()),
             }),
             sniff_domains: false,
             block_quic: true,
@@ -3536,9 +3537,9 @@ mod tests {
         .await;
         let mut client = socks5_connect(proxy, "198.18.0.1", tun_dns::DNS_PORT).await;
 
-        let query = |query_type: u16| {
+        let query = |name: &str, query_type: u16| {
             let mut message = vec![0x4e, 0x52, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
-            for label in "gemini.google.com".split('.') {
+            for label in name.split('.') {
                 message.push(label.len() as u8);
                 message.extend_from_slice(label.as_bytes());
             }
@@ -3554,7 +3555,7 @@ mod tests {
             message
         };
 
-        let aaaa = query(tun_dns::TYPE_AAAA);
+        let aaaa = query("gemini.google.com", tun_dns::TYPE_AAAA);
         let mut wire = (aaaa.len() as u16).to_be_bytes().to_vec();
         wire.extend_from_slice(&aaaa);
         client.write_all(&wire).await.expect("aaaa query");
@@ -3580,7 +3581,7 @@ mod tests {
             "the suppressed AAAA must not reach the upstream resolver"
         );
 
-        let a = query(tun_dns::TYPE_A);
+        let a = query("gemini.google.com", tun_dns::TYPE_A);
         let mut wire = (a.len() as u16).to_be_bytes().to_vec();
         wire.extend_from_slice(&a);
         client.write_all(&wire).await.expect("a query");
@@ -3600,6 +3601,36 @@ mod tests {
             answered.load(Ordering::Relaxed),
             1,
             "the A query reached the upstream resolver"
+        );
+
+        drop(client);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut client = socks5_connect(proxy, "198.18.0.1", tun_dns::DNS_PORT).await;
+        let second = query("example.com", tun_dns::TYPE_A);
+        let mut wire = (second.len() as u16).to_be_bytes().to_vec();
+        wire.extend_from_slice(&second);
+        client.write_all(&wire).await.expect("second client query");
+        let read = timeout(Duration::from_secs(5), client.read(&mut chunk))
+            .await
+            .expect("second client reply timeout")
+            .expect("second client reply");
+        pending.extend_from_slice(&chunk[..read]);
+        let response = read_frame(&mut pending);
+        assert_eq!(response[3] & 0x0F, 0, "second query NOERROR");
+        assert_eq!(
+            u16::from_be_bytes([response[6], response[7]]),
+            1,
+            "the second client's answer is relayed back"
+        );
+        assert_eq!(
+            answered.load(Ordering::Relaxed),
+            2,
+            "the second query reached the upstream resolver"
+        );
+        assert_eq!(
+            dials.load(Ordering::Relaxed),
+            1,
+            "a new DNS client must reuse the pooled upstream stream"
         );
 
         drop(client);

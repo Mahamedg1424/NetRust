@@ -225,8 +225,13 @@ fn upgrade_error_message(
             } else {
                 "absent"
             };
+            let status = if reason.is_empty() {
+                format!("HTTP error: {code}")
+            } else {
+                format!("HTTP error: {code} {reason}")
+            };
             format!(
-                "websocket handshake: HTTP error: {code} {reason} \
+                "websocket handshake: {status} \
                  [host_header={} path={} alpn={} server={} cf-ray={}]",
                 safe_diagnostic_text(host, 120),
                 sanitized_diagnostic_path(path),
@@ -1107,6 +1112,28 @@ mod tests {
         config.early_data_header_name = Some("Bad Header".into());
 
         assert_invalid_config(config, "invalid request config");
+    }
+
+    #[test]
+    fn ws_http_error_without_reason_has_single_space() {
+        let response = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(525)
+            .body(None)
+            .expect("525 response");
+        let error = tokio_tungstenite::tungstenite::Error::Http(response);
+        let message = upgrade_error_message(
+            &error,
+            "ws.example.test:443",
+            "/ws?ed=2048",
+            Some("http/1.1"),
+        );
+        assert!(
+            message.contains("HTTP error: 525 [host_header=ws.example.test:443"),
+            "{message}"
+        );
+        assert!(!message.contains("525  ["), "{message}");
+        assert!(message.contains("path=/ws?ed=2048"), "{message}");
+        assert!(message.contains("alpn=http/1.1"), "{message}");
     }
 
     fn liveness_config() -> WsConfig {

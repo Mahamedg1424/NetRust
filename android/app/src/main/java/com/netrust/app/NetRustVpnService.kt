@@ -1691,27 +1691,26 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                             this@NetRustVpnService,
                             "stability",
                             "PeriodicHealth",
-                            "protect_fail=${health.protectFail} bind_fail=${health.bindFail} " +
-                                "dns_err=${health.dnsErr} " +
+                            "last_err_class=${health.lastErrClass} " +
+                                "protect_fail=${health.protectFail} bind_fail=${health.bindFail} " +
+                                "dns_err=${health.dnsErr} dns_timeout=${health.dnsTimeout} " +
+                                "reconnect_count=${health.reconnectCount} " +
+                                "route_rebuild_count=${health.routeRebuildCount} " +
+                                "enetunreach_count=${health.enetunreachCount} " +
+                                "direct_v6_unreach=${health.directV6Unreach} " +
                                 "ws_ping_timeout=${health.wsPingTimeout} " +
                                 "stream_timeout=${health.streamTimeout} " +
                                 "half_open_reset=${health.halfOpenReset} " +
                                 "active_flows=${health.activeFlows} " +
                                 "dropped_flows_full=${health.droppedFlowsFull} " +
-                                "reconnect_count=${health.reconnectCount} " +
                                 "backoff_ms=${health.backoffMs} mtu=${health.mtu} " +
                                 "active_tcp=${health.activeTcp} " +
                                 "active_udp=${health.activeUdp} " +
                                 "udp_err=${health.udpErr} " +
                                 "quic_drop=${health.quicDrop} " +
-                                "dns_timeout=${health.dnsTimeout} " +
                                 "tun_write_err=${health.tunWriteErr} " +
-                                "route_rebuild_count=${health.routeRebuildCount} " +
-                                "enetunreach_count=${health.enetunreachCount} " +
-                                "direct_v6_unreach=${health.directV6Unreach} " +
                                 "dial_family=${health.dialFamily} " +
-                                "dial_stage=${health.dialStage} " +
-                                "last_err_class=${health.lastErrClass}",
+                                "dial_stage=${health.dialStage}",
                             currentSessionId,
                         )
                     }

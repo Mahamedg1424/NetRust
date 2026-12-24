@@ -14,8 +14,8 @@ android {
         applicationId = "com.netrust.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4513
-        versionName = "0.45.0-nightly.14"
+        versionCode = 4514
+        versionName = "0.45.0-nightly.15"
 
         ndk {
             // Ship a single universal APK with 64-bit and 32-bit ARM plus the

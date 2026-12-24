@@ -357,12 +357,25 @@ pub(crate) async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>
 
 /// Query the explicit public resolvers over protected UDP sockets.
 async fn explicit_lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    explicit_lookup_with(host, port, DNS_SERVERS, DNS_PORT).await
+}
+
+/// Query one resolver set. The four A/AAAA probes run in parallel, but a
+/// failed lookup counts at most one timeout: the diagnostic ratio must not
+/// multiply by the number of probes in the race.
+async fn explicit_lookup_with(
+    host: &str,
+    port: u16,
+    servers: [Ipv4Addr; 2],
+    resolver_port: u16,
+) -> io::Result<Vec<SocketAddr>> {
     let name = host.trim_end_matches('.');
+    let mut saw_timeout = false;
     let lookup = async {
         let mut requests = FuturesUnordered::new();
-        for server in DNS_SERVERS {
+        for server in servers {
             for qtype in [1, 28] {
-                requests.push(query(server, name, qtype));
+                requests.push(query_with_port(server, resolver_port, name, qtype));
             }
         }
 
@@ -379,7 +392,12 @@ async fn explicit_lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
                     return Ok(addresses);
                 }
                 Ok(_) => {}
-                Err(error) => last_error = Some(error),
+                Err(error) => {
+                    if error.kind() == io::ErrorKind::TimedOut {
+                        saw_timeout = true;
+                    }
+                    last_error = Some(error);
+                }
             }
         }
         match last_error {
@@ -387,20 +405,30 @@ async fn explicit_lookup(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
             None => Ok(Vec::new()),
         }
     };
-    match timeout(DNS_TOTAL_TIMEOUT, lookup).await {
+    let result = match timeout(DNS_TOTAL_TIMEOUT, lookup).await {
         Ok(result) => result,
-        Err(_) => {
-            note_timeout();
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "DNS resolver race timed out",
-            ))
-        }
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "DNS resolver race timed out",
+        )),
+    };
+    if result
+        .as_ref()
+        .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut)
+        || saw_timeout
+    {
+        note_timeout();
     }
+    result
 }
 
 /// Send one DNS question and decode the address records in the response.
-async fn query(server: Ipv4Addr, name: &str, qtype: u16) -> io::Result<Vec<IpAddr>> {
+async fn query_with_port(
+    server: Ipv4Addr,
+    resolver_port: u16,
+    name: &str,
+    qtype: u16,
+) -> io::Result<Vec<IpAddr>> {
     let id = next_id();
     let request = build_query(id, name, qtype)?;
 
@@ -410,13 +438,13 @@ async fn query(server: Ipv4Addr, name: &str, qtype: u16) -> io::Result<Vec<IpAdd
     socket_protect::guard_socket(&socket)?;
 
     let exchange = async {
-        socket.send_to(&request, (server, DNS_PORT)).await?;
+        socket.send_to(&request, (server, resolver_port)).await?;
         let mut response = [0u8; 2048];
         loop {
             let (length, source) = socket.recv_from(&mut response).await?;
             // Resolver source validation complements the randomized
             // transaction ID: ignore datagrams from any other endpoint.
-            if !is_expected_source(server, source) {
+            if !is_expected_source_port(server, resolver_port, source) {
                 continue;
             }
             return parse_response(&response[..length], id, qtype);
@@ -424,13 +452,10 @@ async fn query(server: Ipv4Addr, name: &str, qtype: u16) -> io::Result<Vec<IpAdd
     };
     match timeout(DNS_TIMEOUT, exchange).await {
         Ok(result) => result,
-        Err(_) => {
-            note_timeout();
-            Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "DNS query timed out",
-            ))
-        }
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "DNS query timed out",
+        )),
     }
 }
 
@@ -440,9 +465,9 @@ async fn query(server: Ipv4Addr, name: &str, qtype: u16) -> io::Result<Vec<IpAdd
 /// additional trust anchor for this unauthenticated UDP exchange. The socket
 /// is bound to IPv4, so an IPv6 source can only come from the TUN or a hostile
 /// local host.
-fn is_expected_source(expected: Ipv4Addr, source: SocketAddr) -> bool {
+fn is_expected_source_port(expected: Ipv4Addr, expected_port: u16, source: SocketAddr) -> bool {
     match source.ip() {
-        IpAddr::V4(address) => address == expected && source.port() == DNS_PORT,
+        IpAddr::V4(address) => address == expected && source.port() == expected_port,
         IpAddr::V6(_) => false,
     }
 }
@@ -636,6 +661,8 @@ fn skip_name(packet: &[u8], offset: &mut usize) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    static TIMEOUT_COUNTER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[test]
     fn address_cache_is_case_insensitive_and_expires_entries() {
         let mut cache = AddressCache::new();
@@ -816,23 +843,23 @@ mod tests {
     #[test]
     fn only_the_queried_resolver_is_trusted() {
         let server = Ipv4Addr::new(1, 1, 1, 1);
-        assert!(is_expected_source(server, SocketAddr::from((server, 53))));
-        assert!(!is_expected_source(
+        assert!(is_expected_source_port(server, DNS_PORT, SocketAddr::from((server, 53))));
+        assert!(!is_expected_source_port(server, DNS_PORT, SocketAddr::from((server, 5353))));
+        assert!(!is_expected_source_port(
             server,
-            SocketAddr::from((server, 5353))
-        ));
-        assert!(!is_expected_source(
-            server,
+            DNS_PORT,
             SocketAddr::from((Ipv4Addr::new(1, 1, 1, 2), 53))
         ));
-        assert!(!is_expected_source(
+        assert!(!is_expected_source_port(
             server,
+            DNS_PORT,
             SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 53)
         ));
     }
 
     #[test]
     fn timeout_counter_feeds_stability_snapshot() {
+        let _guard = TIMEOUT_COUNTER_LOCK.blocking_lock();
         let before = timeout_count();
         note_timeout();
         assert_eq!(timeout_count(), before + 1);
@@ -844,5 +871,47 @@ mod tests {
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c == '_')
         );
+    }
+
+    #[tokio::test]
+    async fn failed_lookup_counts_one_timeout_for_four_probes() {
+        let _guard = TIMEOUT_COUNTER_LOCK.lock().await;
+        let resolver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind silent resolver");
+        let resolver_port = resolver.local_addr().expect("resolver addr").port();
+        let received = Arc::new(AtomicU64::new(0));
+        let receiver = {
+            let received = Arc::clone(&received);
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 512];
+                for _ in 0..4 {
+                    if resolver.recv_from(&mut buffer).await.is_ok() {
+                        received.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            })
+        };
+        let before = timeout_count();
+        let error = explicit_lookup_with(
+            "example.test",
+            443,
+            [Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST],
+            resolver_port,
+        )
+        .await
+        .expect_err("silent resolver must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            received.load(Ordering::Relaxed),
+            4,
+            "the race still probes both resolvers and both record types"
+        );
+        assert_eq!(
+            timeout_count(),
+            before + 1,
+            "four parallel probe timeouts must count as one lookup timeout"
+        );
+        receiver.abort();
     }
 }

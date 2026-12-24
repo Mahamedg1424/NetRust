@@ -29,7 +29,7 @@ object LifecycleDiag {
     private const val KEY_SESSION = "session_counter"
     private const val MAX_LINES = 200
     private const val MAX_BYTES = 64 * 1024
-    private const val MAX_DETAIL_CHARS = 360
+    private const val MAX_DETAIL_CHARS = 512
     private const val MAX_PENDING_WRITES = 256
     private val URI_PATTERN = Regex("""[A-Za-z][A-Za-z0-9+.-]*://\S+""")
     private val UUID_PATTERN =
@@ -209,7 +209,7 @@ object LifecycleDiag {
         return (SystemClock.elapsedRealtime() - started).coerceAtLeast(0L)
     }
 
-    private fun sanitizeDetail(value: String): String {
+    internal fun sanitizeDetail(value: String): String {
         val bounded = value.take(MAX_DETAIL_CHARS * 4)
         val redacted = URI_PATTERN.replace(bounded, "[redacted]")
             .let { UUID_PATTERN.replace(it, "[redacted]") }

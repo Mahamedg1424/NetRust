@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::time::timeout;
 
 use crate::core::dns_cache::{CacheRefresh, DnsCache};
@@ -72,6 +72,60 @@ pub struct DnsIntercept {
     pub policy: Arc<CompiledRoutingPolicy>,
     /// Bounded TTL cache shared by every DNS connection of this session.
     pub cache: Arc<DnsCache>,
+    /// One idle upstream DNS-over-TCP stream per resolver, shared across
+    /// short-lived tun2proxy client connections so sequential queries reuse
+    /// the existing tunnel handshake instead of opening a fresh VLESS/WS/TLS
+    /// connection for every lookup.
+    pub upstream_pool: Arc<DnsUpstreamPool>,
+}
+
+/// Bounded idle pool for upstream DNS-over-TCP streams.
+pub struct DnsUpstreamPool {
+    primary: Mutex<Option<BoxedStream>>,
+    secondary: Mutex<Option<BoxedStream>>,
+}
+
+impl DnsUpstreamPool {
+    pub fn new() -> Self {
+        Self {
+            primary: Mutex::new(None),
+            secondary: Mutex::new(None),
+        }
+    }
+
+    async fn take_primary(&self) -> Option<BoxedStream> {
+        self.primary.lock().await.take()
+    }
+
+    async fn put_primary(&self, stream: BoxedStream) {
+        let mut slot = self.primary.lock().await;
+        if slot.is_none() {
+            *slot = Some(stream);
+        }
+    }
+
+    async fn take_secondary(&self) -> Option<BoxedStream> {
+        self.secondary.lock().await.take()
+    }
+
+    async fn put_secondary(&self, stream: BoxedStream) {
+        let mut slot = self.secondary.lock().await;
+        if slot.is_none() {
+            *slot = Some(stream);
+        }
+    }
+}
+
+impl Default for DnsUpstreamPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for DnsUpstreamPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DnsUpstreamPool").finish_non_exhaustive()
+    }
 }
 
 impl DnsIntercept {
@@ -205,8 +259,6 @@ pub(crate) async fn serve_stream(
     socket_config::configure_tcp_best_effort(stream);
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = [0u8; READ_CHUNK];
-    let mut primary: Option<BoxedStream> = None;
-    let mut secondary: Option<BoxedStream> = None;
 
     loop {
         let Some(message) = read_frame(stream, &mut pending, &mut chunk)
@@ -271,16 +323,13 @@ pub(crate) async fn serve_stream(
             continue;
         }
 
-        let race = race_resolvers(
-            primary.take(),
-            secondary.take(),
-            connector,
-            intercept,
-            &message,
-        )
-        .await;
-        primary = race.primary;
-        secondary = race.secondary;
+        let race = race_resolvers(connector, intercept, &message).await;
+        if let Some(stream) = race.primary {
+            intercept.upstream_pool.put_primary(stream).await;
+        }
+        if let Some(stream) = race.secondary {
+            intercept.upstream_pool.put_secondary(stream).await;
+        }
         match race.result {
             Ok(response) => {
                 // Cache only well-formed answers that match the question and
@@ -321,12 +370,11 @@ struct RaceResult {
 /// wins and the losing stream is dropped, because a cancelled DNS-over-TCP
 /// exchange leaves that stream mid-message and it cannot be reused safely.
 async fn race_resolvers(
-    primary: Option<BoxedStream>,
-    secondary: Option<BoxedStream>,
     connector: &Arc<dyn OutboundConnector>,
     intercept: &DnsIntercept,
     message: &[u8],
 ) -> RaceResult {
+    let primary = intercept.upstream_pool.take_primary().await;
     if intercept.upstream == intercept.upstream_secondary {
         let (stream, result) = forward(primary, connector, intercept.upstream, message).await;
         return RaceResult {
@@ -355,6 +403,7 @@ async fn race_resolvers(
         _ = tokio::time::sleep(DNS_RACE_STAGGER) => {}
     }
 
+    let secondary = intercept.upstream_pool.take_secondary().await;
     let mut secondary_future = Box::pin(forward(
         secondary,
         connector,
@@ -517,7 +566,13 @@ fn spawn_cache_refresh(
         return;
     };
     tokio::spawn(async move {
-        let race = race_resolvers(None, None, &connector, &intercept, &query).await;
+        let race = race_resolvers(&connector, &intercept, &query).await;
+        if let Some(stream) = race.primary {
+            intercept.upstream_pool.put_primary(stream).await;
+        }
+        if let Some(stream) = race.secondary {
+            intercept.upstream_pool.put_secondary(stream).await;
+        }
         let now = Instant::now();
         match race.result {
             Ok(response) if valid_response(&query, &response) => {

@@ -407,10 +407,14 @@ static DIAL_FAMILY: AtomicU64 = AtomicU64::new(0);
 /// 0 unknown, 1 resolve, 2 protect, 3 bind, 4 connect, 5 handshake.
 static DIAL_STAGE: AtomicU64 = AtomicU64::new(0);
 static LAST_PROTECT_OK: AtomicBool = AtomicBool::new(true);
-/// Monotonic timestamp of the most recent Cloudflare 525 handshake failure.
+/// Monotonic timestamp of the most recent origin-side HTTP failure
+/// (Cloudflare 520-526 or HTTP 500) that arms the short probe cooldown.
 static CLOUDFLARE_525_AT_MS: AtomicU64 = AtomicU64::new(0);
 
 const CLOUDFLARE_525_PROBE_COOLDOWN_MS: u64 = 30_000;
+const ENETUNREACH_STORM_THRESHOLD: u64 = 3;
+const ORIGIN_BACKOFF_BASE: Duration = Duration::from_millis(250);
+const ORIGIN_BACKOFF_MAX: Duration = Duration::from_secs(2);
 
 fn note_dial_context(address: Option<SocketAddr>, stage: u64) {
     DIAL_STAGE.store(stage, Ordering::Relaxed);
@@ -495,16 +499,86 @@ fn should_confirm_enetunreach_storm(
 ) -> bool {
     candidate_kind_present
         && probe_error.is_some_and(error_text_is_enetunreach)
-        && proxy_enetunreach_count >= 3
+        && proxy_enetunreach_count >= ENETUNREACH_STORM_THRESHOLD
 }
 
-fn note_cloudflare_525() {
+fn note_origin_http_failure() {
     CLOUDFLARE_525_AT_MS.store(activity_clock_ms(), Ordering::Relaxed);
 }
 
-fn cloudflare_525_probe_cooldown_active(now_ms: u64) -> bool {
-    let last = CLOUDFLARE_525_AT_MS.load(Ordering::Relaxed);
-    last != 0 && now_ms.saturating_sub(last) < CLOUDFLARE_525_PROBE_COOLDOWN_MS
+fn note_cloudflare_525() {
+    note_origin_http_failure();
+}
+
+/// Origin-side 525/500 failures suppress routine health probes, but a proxy
+/// ENETUNREACH storm must still be allowed to confirm a local routing failure.
+fn health_probe_allowed_at(
+    now_ms: u64,
+    last_origin_failure_ms: u64,
+    proxy_enetunreach_count: u64,
+) -> bool {
+    let cooldown = last_origin_failure_ms != 0
+        && now_ms.saturating_sub(last_origin_failure_ms) < CLOUDFLARE_525_PROBE_COOLDOWN_MS;
+    !cooldown || proxy_enetunreach_count >= ENETUNREACH_STORM_THRESHOLD
+}
+
+fn health_probe_allowed(now_ms: u64, proxy_enetunreach_count: u64) -> bool {
+    health_probe_allowed_at(
+        now_ms,
+        CLOUDFLARE_525_AT_MS.load(Ordering::Relaxed),
+        proxy_enetunreach_count,
+    )
+}
+
+/// Short, bounded exponential backoff for origin-side HTTP failures. It is
+/// per route and resets on any successful handshake or non-origin failure so
+/// a local network change is never delayed by a stale 525/500 cooldown.
+#[derive(Default)]
+struct OriginBackoff {
+    state: std::sync::Mutex<OriginBackoffState>,
+}
+
+#[derive(Default)]
+struct OriginBackoffState {
+    consecutive_failures: u32,
+    next_allowed_at: Option<Instant>,
+}
+
+impl OriginBackoff {
+    fn next_delay(&self) -> Duration {
+        let state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .next_allowed_at
+            .map(|at| at.saturating_duration_since(Instant::now()))
+            .unwrap_or_default()
+    }
+
+    async fn wait(&self) {
+        let delay = self.next_delay();
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    fn note_origin_failure(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        let exponent = state.consecutive_failures.saturating_sub(1).min(3);
+        let delay = ORIGIN_BACKOFF_BASE
+            .saturating_mul(1u32 << exponent)
+            .min(ORIGIN_BACKOFF_MAX);
+        state.next_allowed_at = Some(Instant::now() + delay);
+    }
+
+    fn note_success(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.consecutive_failures = 0;
+        state.next_allowed_at = None;
+    }
+
+    fn note_other_failure(&self) {
+        self.note_success();
+    }
 }
 
 /// Process-wide last error class for events that happen outside a route
@@ -1125,6 +1199,16 @@ impl UpstreamWatchdog {
             error
         );
         Some(ConfirmedStall { reason, detail })
+    }
+
+    /// An origin-side HTTP failure (Cloudflare 525/500) is not proof that the
+    /// local route is dead. Clear the candidate so probes do not turn an
+    /// origin outage into a rebuild loop; a later ENETUNREACH failure can arm
+    /// a fresh candidate and confirm normally.
+    fn on_origin_failure(&mut self, now: Instant, tx: u64, rx: u64, failures: u64) {
+        self.probe_in_flight = false;
+        self.observe(now, tx, rx, failures);
+        self.clear_candidate();
     }
 }
 
@@ -2877,10 +2961,14 @@ async fn run_engine(
                             let mut started = false;
                             if let Some(route) = active.as_mut() {
                                 // Real traffic just proved the origin is
-                                // failing with Cloudflare 525; probing now only
-                                // adds TLS/WS handshake storms against it.
-                                let can_start = !cloudflare_525_probe_cooldown_active(activity_clock_ms())
-                                    && route
+                                // failing with Cloudflare 525/500; probing now
+                                // only adds TLS/WS handshake storms against it.
+                                // A proxy ENETUNREACH storm still gets one
+                                // probe so a local routing failure can confirm.
+                                let can_start = health_probe_allowed(
+                                    activity_clock_ms(),
+                                    ENETUNREACH_COUNT.load(Ordering::Relaxed),
+                                ) && route
                                     .health_probe
                                     .as_ref()
                                     .is_none_or(|(_, probe)| probe.is_finished());
@@ -2950,8 +3038,10 @@ async fn run_engine(
                 let candidate_kind_present = watchdog
                     .as_ref()
                     .is_some_and(|state| state.candidate_kind.is_some());
+                let probe_error = result.as_ref().err().map(String::as_str);
+                let origin_failure = probe_error.is_some_and(error_text_is_origin_http_failure);
                 let enetunreach_storm = should_confirm_enetunreach_storm(
-                    result.as_ref().err().map(String::as_str),
+                    probe_error,
                     candidate_kind_present,
                     ENETUNREACH_COUNT.load(Ordering::Relaxed),
                 );
@@ -2959,17 +3049,22 @@ async fn run_engine(
                     (Some(state), Some(spec)) => {
                         let (tx, rx, _last_tx, _last_rx, failures) =
                             spec.traffic.activity_snapshot();
-                        let confirmed = state.on_probe_result(now, tx, rx, failures, result);
-                        if confirmed.is_none() && enetunreach_storm {
-                            Some(ConfirmedStall {
-                                reason: LifecycleReason::UpstreamError,
-                                detail: format!(
-                                    "outbound dials returned ENETUNREACH repeatedly (count={})",
-                                    ENETUNREACH_COUNT.load(Ordering::Relaxed)
-                                ),
-                            })
+                        if origin_failure {
+                            state.on_origin_failure(now, tx, rx, failures);
+                            None
                         } else {
-                            confirmed
+                            let confirmed = state.on_probe_result(now, tx, rx, failures, result);
+                            if confirmed.is_none() && enetunreach_storm {
+                                Some(ConfirmedStall {
+                                    reason: LifecycleReason::UpstreamError,
+                                    detail: format!(
+                                        "outbound dials returned ENETUNREACH repeatedly (count={})",
+                                        ENETUNREACH_COUNT.load(Ordering::Relaxed)
+                                    ),
+                                })
+                            } else {
+                                confirmed
+                            }
                         }
                     }
                     _ => None,
@@ -3659,6 +3754,7 @@ async fn prepare_route(
             upstream_secondary: network.tun_dns_secondary,
             policy: Arc::clone(&routing_plan),
             cache: Arc::clone(&dns_cache),
+            upstream_pool: Arc::new(crate::core::tun_dns::DnsUpstreamPool::new()),
         }),
         sniff_domains: tun_server.is_some() && !routing_plan.is_passthrough(),
         block_quic: tun_server.is_some() && network.block_quic,
@@ -4030,6 +4126,45 @@ fn cloudflare_status_in(message: &str) -> Option<u16> {
     None
 }
 
+/// Whether an error string is an origin-side HTTP failure (Cloudflare
+/// 520-526 or HTTP 500) rather than a local routing failure.
+fn error_text_is_origin_http_failure(message: &str) -> bool {
+    if cloudflare_status_in(message).is_some() {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("http error: 500")
+        || lower.contains("http/1.1 500")
+        || lower.contains("500 internal server error")
+}
+
+/// Actionable hint for an origin-side HTTP failure, without discarding the
+/// safe host/path/ALPN diagnostics already present in the raw error.
+fn origin_http_hint(message: &str) -> Option<String> {
+    if let Some(code) = cloudflare_status_in(message) {
+        return cloudflare_diagnostic(code);
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("http error: 500")
+        || lower.contains("http/1.1 500")
+        || lower.contains("500 internal server error")
+    {
+        return Some(String::from(
+            "Server/origin returned 500 Internal Server Error — retry later or switch node",
+        ));
+    }
+    None
+}
+
+/// Keep the raw WebSocket diagnostics and append the actionable origin hint
+/// so engine error logs show both the HTTP status and what to do about it.
+fn format_connect_error_message(message: &str) -> String {
+    match origin_http_hint(message) {
+        Some(hint) => format!("{message} | {hint}"),
+        None => message.to_owned(),
+    }
+}
+
 /// Map a probe/connect error through the Cloudflare diagnostic table when it
 /// carries a 520-526 status; otherwise return the message unchanged.
 fn map_cloudflare_error(message: &str) -> String {
@@ -4045,10 +4180,7 @@ fn map_cloudflare_error(message: &str) -> String {
             "Server/proxy returned 502 Bad Gateway — check WS Host/Path or server status",
         );
     }
-    match cloudflare_status_in(message) {
-        Some(code) => cloudflare_diagnostic(code).unwrap_or_else(|| message.to_owned()),
-        None => message.to_owned(),
-    }
+    origin_http_hint(message).unwrap_or_else(|| message.to_owned())
 }
 
 fn probe_failure_message(label: &str, message: String) -> String {
@@ -4116,6 +4248,7 @@ fn build_trojan_connector(
         adapter: Arc::new(adapter),
         label: String::from("Trojan tcp tls"),
         handshake_limiter: Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY)),
+        origin_backoff: Arc::new(OriginBackoff::default()),
     }))
 }
 
@@ -4142,6 +4275,7 @@ fn build_trojan_xhttp_connector(
         hex_password,
         dialer: dialer_for(bind_ip),
         handshake_limiter: Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY)),
+        origin_backoff: Arc::new(OriginBackoff::default()),
         label: format!(
             "Trojan {} {}",
             profile.transport.display(),
@@ -4157,6 +4291,7 @@ struct TrojanChainRoute {
     hex_password: String,
     dialer: Arc<dyn TcpDialer>,
     handshake_limiter: Arc<Semaphore>,
+    origin_backoff: Arc<OriginBackoff>,
     label: String,
 }
 
@@ -4202,23 +4337,37 @@ impl OutboundConnector for TrojanChainRoute {
             .acquire()
             .await
             .map_err(|_| ConnectError::new("protocol handshake", "handshake limiter closed"))?;
+        self.origin_backoff.wait().await;
         let raw = timeout(
             CONNECT_TIMEOUT,
             self.dialer.dial(&self.server, self.port, false),
         )
         .await
         .map_err(|_| {
+            self.origin_backoff.note_other_failure();
             ConnectError::new(
                 "protocol handshake",
                 format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
             )
         })?
-        .map_err(|error| ConnectError::new("protocol handshake", error.to_string()))?;
-        let mut stream = self
-            .chain
-            .connect(raw)
-            .await
-            .map_err(|error| ConnectError::new("protocol handshake", error.to_string()))?;
+        .map_err(|error| {
+            self.origin_backoff.note_other_failure();
+            ConnectError::new("protocol handshake", error.to_string())
+        })?;
+        let mut stream = self.chain.connect(raw).await.map_err(|error| {
+            let raw_message = error.to_string();
+            if error_text_is_origin_http_failure(&raw_message) {
+                if cloudflare_status_in(&raw_message) == Some(525) {
+                    note_cloudflare_525();
+                } else {
+                    note_origin_http_failure();
+                }
+                self.origin_backoff.note_origin_failure();
+            } else {
+                self.origin_backoff.note_other_failure();
+            }
+            ConnectError::new("protocol handshake", format_connect_error_message(&raw_message))
+        })?;
         let header = self.header(target)?;
         stream
             .write_all(&header)
@@ -4228,6 +4377,7 @@ impl OutboundConnector for TrojanChainRoute {
             .flush()
             .await
             .map_err(|error| ConnectError::new("protocol handshake", error.to_string()))?;
+        self.origin_backoff.note_success();
         Ok(Box::new(stream))
     }
 
@@ -4298,6 +4448,7 @@ fn build_shadowsocks_connector(
         adapter: Arc::new(adapter),
         label: format!("Shadowsocks tcp {method}"),
         handshake_limiter: Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY)),
+        origin_backoff: Arc::new(OriginBackoff::default()),
     })
 }
 
@@ -4398,6 +4549,7 @@ fn build_meow_connector(
             adapter: Arc::new(adapter),
             label,
             handshake_limiter: Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY)),
+            origin_backoff: Arc::new(OriginBackoff::default()),
         })
     } else {
         let mut adapter = VmessAdapter::new(
@@ -4417,6 +4569,7 @@ fn build_meow_connector(
             adapter: Arc::new(adapter),
             label,
             handshake_limiter: Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY)),
+            origin_backoff: Arc::new(OriginBackoff::default()),
         })
     }
 }
@@ -4974,6 +5127,7 @@ struct MeowRoute {
     adapter: Arc<dyn ProxyAdapter>,
     label: String,
     handshake_limiter: Arc<Semaphore>,
+    origin_backoff: Arc<OriginBackoff>,
 }
 
 /// Encode a literal destination as an address rather than a domain.
@@ -5005,19 +5159,29 @@ impl OutboundConnector for MeowRoute {
                 .acquire()
                 .await
                 .map_err(|_| ConnectError::new("protocol handshake", "handshake limiter closed"))?;
+            self.origin_backoff.wait().await;
             let dial = timeout(CONNECT_TIMEOUT, self.adapter.dial_tcp(&metadata))
                 .await
                 .map_err(|_| {
+                    self.origin_backoff.note_other_failure();
                     ConnectError::new(
                         "protocol handshake",
                         format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
                     )
                 })?
                 .map_err(|error| {
-                    let mut message = error.to_string();
-                    if cloudflare_status_in(&message) == Some(525) {
-                        note_cloudflare_525();
+                    let raw_message = error.to_string();
+                    if error_text_is_origin_http_failure(&raw_message) {
+                        if cloudflare_status_in(&raw_message) == Some(525) {
+                            note_cloudflare_525();
+                        } else {
+                            note_origin_http_failure();
+                        }
+                        self.origin_backoff.note_origin_failure();
+                    } else {
+                        self.origin_backoff.note_other_failure();
                     }
+                    let mut message = format_connect_error_message(&raw_message);
                     if error_text_is_enetunreach(&message) {
                         let family = match DIAL_FAMILY.load(Ordering::Relaxed) {
                             1 => "v4",
@@ -5049,6 +5213,7 @@ impl OutboundConnector for MeowRoute {
                     };
                     ConnectError::new("protocol handshake", message)
                 })?;
+            self.origin_backoff.note_success();
             Ok::<BoxedStream, ConnectError>(Box::new(dial))
         })
         .await
@@ -7041,9 +7206,67 @@ mod tests {
         );
         note_cloudflare_525();
         let now = activity_clock_ms();
-        assert!(cloudflare_525_probe_cooldown_active(now));
-        assert!(!cloudflare_525_probe_cooldown_active(
-            now + CLOUDFLARE_525_PROBE_COOLDOWN_MS + 1
+        let last = CLOUDFLARE_525_AT_MS.load(Ordering::Relaxed);
+        assert!(!health_probe_allowed_at(now, last, 0));
+        assert!(health_probe_allowed_at(now + CLOUDFLARE_525_PROBE_COOLDOWN_MS + 1, last, 0));
+    }
+
+    #[test]
+    fn origin_http_hint_preserves_ws_diagnostics_and_maps_500() {
+        let raw = "websocket handshake: HTTP error: 525 [host_header=ws.example.test:443 path=/ws alpn=http/1.1 server=cloudflare cf-ray=present]";
+        assert!(error_text_is_origin_http_failure(raw));
+        let formatted = format_connect_error_message(raw);
+        assert!(formatted.contains("HTTP error: 525 [host_header="), "{formatted}");
+        assert!(
+            formatted.contains("Origin SSL handshake failed (Cloudflare 525)"),
+            "{formatted}"
+        );
+        assert_eq!(
+            map_cloudflare_error("HTTP error: 500 Internal Server Error"),
+            "Server/origin returned 500 Internal Server Error — retry later or switch node"
+        );
+        assert!(error_text_is_origin_http_failure("HTTP error: 500 Internal Server Error"));
+        assert!(!error_text_is_origin_http_failure("dial port 50025 refused"));
+    }
+
+    #[test]
+    fn origin_http_failures_are_bounded_and_do_not_confirm_watchdog_stall() {
+        let backoff = OriginBackoff::default();
+        for _ in 0..10 {
+            backoff.note_origin_failure();
+        }
+        let delay = backoff.next_delay();
+        assert!(!delay.is_zero());
+        assert!(delay <= ORIGIN_BACKOFF_MAX, "delay must stay bounded: {delay:?}");
+        backoff.note_success();
+        assert!(backoff.next_delay().is_zero());
+
+        let start = Instant::now();
+        let mut watchdog = UpstreamWatchdog::new(start, 0, 0, 0);
+        assert_eq!(
+            watchdog.check(start, 0, 0, 1),
+            UpstreamWatchdogAction::ProbeRequired
+        );
+        watchdog.probe_started();
+        watchdog.on_origin_failure(start, 0, 0, 1);
+        assert!(watchdog.candidate_kind.is_none());
+        assert_eq!(
+            watchdog.check(start + Duration::from_secs(1), 0, 0, 1),
+            UpstreamWatchdogAction::None
+        );
+    }
+
+    #[test]
+    fn cloudflare_525_cooldown_allows_enetunreach_storm_probe() {
+        let now = 1_000_000;
+        let last = now - 1_000;
+        assert!(!health_probe_allowed_at(now, last, 2));
+        assert!(health_probe_allowed_at(now, last, 3));
+        assert!(health_probe_allowed_at(now + CLOUDFLARE_525_PROBE_COOLDOWN_MS, last, 0));
+        assert!(should_confirm_enetunreach_storm(
+            Some("Network is unreachable (os error 101)"),
+            true,
+            3
         ));
     }
 
