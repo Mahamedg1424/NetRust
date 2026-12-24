@@ -151,8 +151,12 @@ fun SettingsScreen() {
         loaded = true
     }
 
-    fun refreshShizukuStatus(): ShizukuHotspotStatus {
-        val availability = detectShizukuHotspotAvailability(context)
+    suspend fun refreshShizukuStatus(): ShizukuHotspotStatus {
+        // PackageManager enumeration and binder probes can block on disk/IPC;
+        // always run them off the main thread and publish state on resume.
+        val availability = withContext(Dispatchers.IO) {
+            detectShizukuHotspotAvailability(context)
+        }
         shizukuStatus = availability.status
         shizukuManagerPackage = availability.managerPackage
         return availability.status
@@ -162,11 +166,11 @@ fun SettingsScreen() {
     // honest without requiring the user to leave and re-enter Settings.
     DisposableEffect(Unit) {
         val binderReceived = Shizuku.OnBinderReceivedListener {
-            refreshShizukuStatus()
+            scope.launch { refreshShizukuStatus() }
         }
         val binderDead = Shizuku.OnBinderDeadListener {
             hotspotRequestPending = false
-            refreshShizukuStatus()
+            scope.launch { refreshShizukuStatus() }
         }
         val permissionResult =
             Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
@@ -266,32 +270,34 @@ fun SettingsScreen() {
 
     /** Toggle ON path: validate Shizuku, request permission, persist, start. */
     fun enableHotspot() {
-        when (refreshShizukuStatus()) {
-            ShizukuHotspotStatus.RequiresAndroid11 -> {
-                hotspotEnabled = false
-                hotspotNote = "Requires Android 11+"
-            }
-            ShizukuHotspotStatus.ServiceStopped -> {
-                hotspotEnabled = false
-                hotspotNote = "Start Shizuku / Nightzuku, then turn this on again."
-            }
-            ShizukuHotspotStatus.PermissionRequired -> {
-                hotspotEnabled = false
-                hotspotRequestPending = true
-                hotspotNote = "Grant Shizuku permission to bridge the hotspot."
-                runCatching {
-                    Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST)
-                }.onFailure {
-                    hotspotRequestPending = false
-                    hotspotNote = "Grant Shizuku Permission"
+        scope.launch {
+            when (refreshShizukuStatus()) {
+                ShizukuHotspotStatus.RequiresAndroid11 -> {
+                    hotspotEnabled = false
+                    hotspotNote = "Requires Android 11+"
                 }
-            }
-            ShizukuHotspotStatus.Authorized -> {
-                hotspotRequestPending = false
-                hotspotNote = null
-                HotspotStore.setEnabled(context, true)
-                hotspotEnabled = true
-                syncHotspotBridge()
+                ShizukuHotspotStatus.ServiceStopped -> {
+                    hotspotEnabled = false
+                    hotspotNote = "Start Shizuku / Nightzuku, then turn this on again."
+                }
+                ShizukuHotspotStatus.PermissionRequired -> {
+                    hotspotEnabled = false
+                    hotspotRequestPending = true
+                    hotspotNote = "Grant Shizuku permission to bridge the hotspot."
+                    runCatching {
+                        Shizuku.requestPermission(SHIZUKU_PERMISSION_REQUEST)
+                    }.onFailure {
+                        hotspotRequestPending = false
+                        hotspotNote = "Grant Shizuku Permission"
+                    }
+                }
+                ShizukuHotspotStatus.Authorized -> {
+                    hotspotRequestPending = false
+                    hotspotNote = null
+                    HotspotStore.setEnabled(context, true)
+                    hotspotEnabled = true
+                    syncHotspotBridge()
+                }
             }
         }
     }
