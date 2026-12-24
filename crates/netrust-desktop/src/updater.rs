@@ -595,15 +595,24 @@ struct DownloadPlan {
 }
 
 fn sanitize_version(version: &str) -> String {
-    let safe: String = version
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
-        .take(64)
-        .collect();
-    if safe.is_empty() {
+    // Collapse runs of dots and strip leading/trailing dots so no filename
+    // component can contain `..` or a hidden dotfile prefix.
+    let mut safe = String::new();
+    for ch in version.chars() {
+        if safe.len() >= 64 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            safe.push(ch);
+        } else if ch == '.' && !safe.ends_with('.') {
+            safe.push('.');
+        }
+    }
+    let trimmed = safe.trim_matches('.');
+    if trimmed.is_empty() {
         String::from("update")
     } else {
-        safe
+        trimmed.to_owned()
     }
 }
 
@@ -1382,7 +1391,7 @@ pub fn show_dialog(ctx: &egui::Context, update: &mut UpdateUi) {
                     && !update.install_requested
                     && primary_button(ui, "Restart & Install").clicked()
                 {
-                    update.install_requested = true;
+                    update.request_install();
                 }
                 if update.available.is_some()
                     && update.ready.is_none()
@@ -1511,9 +1520,18 @@ mod tests {
     #[test]
     fn version_is_sanitized_for_update_paths() {
         assert_eq!(sanitize_version("0.45.0-nightly.11"), "0.45.0-nightly.11");
-        assert_eq!(sanitize_version("../../etc/passwd"), "....etcpasswd");
+        assert_eq!(sanitize_version("../../etc/passwd"), "etcpasswd");
+        assert_eq!(sanitize_version("1.2..3...4"), "1.2.3.4");
+        assert_eq!(sanitize_version(".."), "update");
+        assert_eq!(sanitize_version("."), "update");
         assert_eq!(sanitize_version(""), "update");
         assert_eq!(sanitize_version("///"), "update");
+        let hostile = sanitize_version("v0.45.0.../../../etc/passwd.../../");
+        assert!(!hostile.contains(".."), "{hostile} contains consecutive dots");
+        assert!(!hostile.starts_with('.') && !hostile.ends_with('.'));
+        let long = sanitize_version(&"a.".repeat(100));
+        assert!(long.len() <= 64);
+        assert!(!long.contains(".."));
     }
 
     #[test]

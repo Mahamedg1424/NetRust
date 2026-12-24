@@ -466,12 +466,12 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
     // states. The interpolation is driven by events on visible frames only;
     // minimized/tray-hidden windows return before this page is built.
     let hover_t = ui.ctx().animate_value_with_time(
-        Id::new("home_connect_hover"),
+        Id::unique("home_connect_hover"),
         if hovered { 1.0 } else { 0.0 },
         0.14,
     );
     let active_t = ui.ctx().animate_value_with_time(
-        Id::new("home_connect_active"),
+        Id::unique("home_connect_active"),
         if status == ConnectionStatus::Connected {
             1.0
         } else {

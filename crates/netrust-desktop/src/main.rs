@@ -195,7 +195,11 @@ fn run_tun_worker(options: crate::core::tun_mode::WorkerOptions) -> eframe::Resu
             std::process::exit(1);
         }
     };
-    match runtime.block_on(crate::core::tun_mode::run_worker(options)) {
+    let result = runtime.block_on(crate::core::tun_mode::run_worker(options));
+    // A signal-driven worker exit leaves the blocking stdin reader idle in
+    // Tokio's blocking pool; bound its wait so Runtime drop cannot hang exit.
+    runtime.shutdown_timeout(std::time::Duration::from_millis(200));
+    match result {
         Ok(()) => Ok(()),
         Err(error) => {
             crash::record_fatal("TUN worker", &error);

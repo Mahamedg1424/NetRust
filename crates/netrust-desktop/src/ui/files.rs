@@ -444,7 +444,7 @@ impl ProfileFilesUi {
         }
         let mut close = false;
         let mut start = false;
-        let response = egui::Modal::new(Id::new("netrust_profile_export_modal"))
+        let response = egui::Modal::new(Id::unique("netrust_profile_export_modal"))
             .frame(
                 Frame::new()
                     .fill(CARD)
@@ -652,7 +652,7 @@ impl ProfileFilesUi {
         let mut close = false;
         let mut accept = false;
         let mut unlock = false;
-        let response = egui::Modal::new(Id::new("netrust_profile_import_modal"))
+        let response = egui::Modal::new(Id::unique("netrust_profile_import_modal"))
             .frame(
                 Frame::new()
                     .fill(CARD)

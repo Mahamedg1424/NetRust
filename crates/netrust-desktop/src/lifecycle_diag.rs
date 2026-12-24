@@ -283,8 +283,8 @@ fn health_fields(snapshot: &StabilitySnapshot, uptime_s: u64) -> String {
          ws_ping_timeout={} stream_timeout={} half_open_reset={} active_flows={} \
          dropped_flows_full={} backoff_ms={} mtu={} active_tcp={} active_udp={} \
          udp_err={} quic_drop={} dns_timeout={} tun_write_err={} \
-         route_rebuild_count={} enetunreach_count={} dial_family={} dial_stage={} \
-         last_err_class={}",
+         route_rebuild_count={} enetunreach_count={} direct_v6_unreach={} \
+         dial_family={} dial_stage={} last_err_class={}",
         snapshot.reconnect_count,
         snapshot.protect_fail,
         snapshot.bind_fail,
@@ -304,6 +304,7 @@ fn health_fields(snapshot: &StabilitySnapshot, uptime_s: u64) -> String {
         snapshot.tun_write_err,
         snapshot.route_rebuild_count,
         snapshot.enetunreach_count,
+        snapshot.direct_v6_unreach,
         snapshot.dial_family,
         snapshot.dial_stage,
         snapshot.last_err_class
@@ -385,6 +386,7 @@ mod tests {
                 tun_write_err: 16,
                 route_rebuild_count: 17,
                 enetunreach_count: 18,
+                direct_v6_unreach: 19,
                 dial_family: "v4",
                 dial_stage: "connect",
                 last_err_class: "udp_error",
@@ -412,6 +414,7 @@ mod tests {
             "tun_write_err=16",
             "route_rebuild_count=17",
             "enetunreach_count=18",
+            "direct_v6_unreach=19",
             "dial_family=v4",
             "dial_stage=connect",
             "last_err_class=udp_error",
