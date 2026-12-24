@@ -105,6 +105,7 @@ async fn grpc_gun_write_stops_at_flow_control_window_until_released() {
     let address = listener.local_addr().expect("local addr");
     let payload = vec![0xABu8; 32 * 1024];
     let expected_wire = encode_gun_frame(&payload);
+    let expected_len = expected_wire.len();
 
     let (initial_done_tx, initial_done_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -165,7 +166,7 @@ async fn grpc_gun_write_stops_at_flow_control_window_until_released() {
         for chunk in held.drain(..) {
             let _ = body.flow_control().release_capacity(chunk.len());
         }
-        while received.len() < expected_wire.len() {
+        while received.len() < expected_len {
             match tokio::time::timeout(Duration::from_secs(5), body.data())
                 .await
                 .expect("remaining body arrives")
