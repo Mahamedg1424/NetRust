@@ -1653,7 +1653,7 @@ mod tests {
             ..Default::default()
         };
         let mut content = Rect::NOTHING;
-        let mut output = ctx.run_ui(input, |ctx| {
+        let output = ctx.run_ui(input, |ctx| {
             egui::CentralPanel::default()
                 .frame(
                     Frame::new()
@@ -1852,7 +1852,7 @@ mod tests {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 616.0))),
             ..Default::default()
         };
-        let output = ctx.run_ui(input, |ctx| {
+        let mut output = ctx.run_ui(input, |ctx| {
             egui::CentralPanel::default()
                 .frame(
                     Frame::new()
