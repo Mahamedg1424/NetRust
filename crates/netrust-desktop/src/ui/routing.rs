@@ -20,9 +20,9 @@ use crate::models::{
 };
 use crate::ui::{
     ACCENT, ACCENT_BRIGHT, AMBER, ARROW_DOWN, ARROW_UP, BORDER, CARD, CARD_ALT, CYAN, FAINT, GREEN,
-    LIGHTNING, MUTED, PLUS, PURPLE, RED, SHIELD_CHECK, SIGNPOST, TEXT, TRASH, WRENCH, X, card, chip,
-    danger_button, field_label, icon_text, persist_settings, primary_button, secondary_button,
-    text_input,
+    LIGHTNING, MUTED, PLUS, PURPLE, RED, SHIELD_CHECK, SIGNPOST, TEXT, TRASH, WRENCH, X, card,
+    chip, danger_button, field_label, icon_text, persist_settings, primary_button,
+    secondary_button, text_input,
 };
 
 /// Desktop-local state for the independent secondary proxy controls.
@@ -393,8 +393,10 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
 
         if let Some(error) = this.error.as_ref().or(state.secondary_proxy_error.as_ref()) {
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(error.as_str()).size(10.5).color(RED)).truncate())
-                .on_hover_text(error.as_str());
+            ui.add(
+                egui::Label::new(RichText::new(error.as_str()).size(10.5).color(RED)).truncate(),
+            )
+            .on_hover_text(error.as_str());
         }
 
         ui.add_space(6.0);
@@ -409,7 +411,9 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
                 ui.add_enabled_ui(!this.picking_app && !this.busy, |ui| {
                     let add = tonal_button(
                         ui,
-                        RichText::new(icon_text(PLUS, "Add App...")).size(11.0).color(TEXT),
+                        RichText::new(icon_text(PLUS, "Add App..."))
+                            .size(11.0)
+                            .color(TEXT),
                         CARD_ALT,
                         BORDER,
                         28.0,
@@ -932,22 +936,18 @@ fn routing_page_header(ui: &mut Ui, state: &AppState) {
         let status_text = page_status_text(state.settings.default_route_action, enabled);
         ui.label(RichText::new(SIGNPOST).size(20.0).color(ACCENT_BRIGHT));
         let text_w = (ui.available_width() - 210.0).max(160.0);
-        ui.allocate_ui_with_layout(
-            vec2(text_w, 40.0),
-            Layout::top_down(Align::Min),
-            |ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(RichText::new("Routing").size(20.0).strong().color(TEXT));
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("First-match outbound policy · applies on the next connection")
-                            .size(11.0)
-                            .color(MUTED),
-                    )
-                    .truncate(),
-                );
-            },
-        );
+        ui.allocate_ui_with_layout(vec2(text_w, 40.0), Layout::top_down(Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(RichText::new("Routing").size(20.0).strong().color(TEXT));
+            ui.add(
+                egui::Label::new(
+                    RichText::new("First-match outbound policy · applies on the next connection")
+                        .size(11.0)
+                        .color(MUTED),
+                )
+                .truncate(),
+            );
+        });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             chip(ui, status_text.as_str(), ACCENT_BRIGHT);
         });
@@ -1012,11 +1012,15 @@ fn strategy_button(ui: &mut Ui, action: RouteAction, selected: bool) -> egui::Re
         Stroke::new(1.0, BORDER)
     };
     ui.add(
-        egui::Button::new(RichText::new(strategy_short_label(action)).size(11.0).color(color))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(7))
-            .min_size(vec2(0.0, 28.0)),
+        egui::Button::new(
+            RichText::new(strategy_short_label(action))
+                .size(11.0)
+                .color(color),
+        )
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(7))
+        .min_size(vec2(0.0, 28.0)),
     )
     .on_hover_text(format!("{} — {}", action.label(), action.detail()))
     .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1064,9 +1068,11 @@ fn preset_card(ui: &mut Ui, state: &mut AppState) -> bool {
         });
         ui.add_space(4.0);
         ui.label(
-            RichText::new("Presets merge into the list; pressing again replaces only their own rules.")
-                .size(10.0)
-                .color(FAINT),
+            RichText::new(
+                "Presets merge into the list; pressing again replaces only their own rules.",
+            )
+            .size(10.0)
+            .color(FAINT),
         );
     });
     changed
@@ -1208,7 +1214,11 @@ fn rule_row(ui: &mut Ui, index: usize, total: usize, rule: &RoutingRule) -> Opti
                         let mut checked = enabled;
                         if ui
                             .add(egui::Checkbox::without_text(&mut checked))
-                            .on_hover_text(if enabled { "Disable rule" } else { "Enable rule" })
+                            .on_hover_text(if enabled {
+                                "Disable rule"
+                            } else {
+                                "Enable rule"
+                            })
                             .changed()
                         {
                             action = Some(RowAction::Toggle(rule.id, checked));
@@ -1322,10 +1332,7 @@ fn rule_row(ui: &mut Ui, index: usize, total: usize, rule: &RoutingRule) -> Opti
                             action = Some(RowAction::Edit(index));
                         }
                         if ui
-                            .add_enabled(
-                                index + 1 < total,
-                                row_icon_button(ARROW_DOWN, MUTED),
-                            )
+                            .add_enabled(index + 1 < total, row_icon_button(ARROW_DOWN, MUTED))
                             .on_hover_text("Move down")
                             .clicked()
                         {
@@ -1646,7 +1653,7 @@ mod tests {
             ..Default::default()
         };
         let mut content = Rect::NOTHING;
-        let output = ctx.run_ui(input, |ctx| {
+        let mut output = ctx.run_ui(input, |ctx| {
             egui::CentralPanel::default()
                 .frame(
                     Frame::new()
@@ -1819,7 +1826,10 @@ mod tests {
         assert_eq!(rule_action_badge(RouteAction::Direct), "Direct");
         assert_eq!(rule_action_badge(RouteAction::Block), "Block");
         assert_eq!(match_type_chip_label(RuleMatchType::DomainExact), "Domain");
-        assert_eq!(match_type_chip_label(RuleMatchType::DomainKeyword), "Keyword");
+        assert_eq!(
+            match_type_chip_label(RuleMatchType::DomainKeyword),
+            "Keyword"
+        );
         assert_eq!(match_type_chip_label(RuleMatchType::IpCidr), "IP/CIDR");
     }
 
@@ -1855,6 +1865,7 @@ mod tests {
                 });
         });
         let texts = collect_painted_texts(&output.shapes);
+        output.textures_delta.clear();
         for order in 1..=6 {
             let badge = format!("#{order}");
             assert!(
@@ -1902,7 +1913,7 @@ mod tests {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 3200.0))),
             ..Default::default()
         };
-        let output = ctx.run_ui(input, |ctx| {
+        let mut output = ctx.run_ui(input, |ctx| {
             egui::CentralPanel::default()
                 .frame(Frame::new().fill(crate::ui::BG))
                 .show(ctx, |ui| {
@@ -1911,6 +1922,7 @@ mod tests {
                 });
         });
         let texts = collect_painted_texts(&output.shapes);
+        output.textures_delta.clear();
         for order in 1..=50 {
             let badge = format!("#{order}");
             assert!(
