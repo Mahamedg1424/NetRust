@@ -3008,6 +3008,26 @@ including any pre-release suffix:
   ARMv7 APK assets still build and publish without failing the pipeline. When
   provided, the secret keystore is decoded into the runner's temporary
   directory with mode `0600`; secrets are never written to tracked files.
+  The release signing config explicitly enables APK Signature Scheme v1
+  (`enableV1Signing = true`, JAR signing, skipped by AGP default at minSdk 26)
+  alongside `enableV2Signing = true` and `enableV3Signing = true` (`enableV4Signing = false`).
+  `minSdk` stays `26` (Android 8.0 Oreo) and `targetSdk`/`compileSdk` stay `35`;
+  `packaging.jniLibs.useLegacyPackaging` stays `false` because API 26+ supports
+  uncompressed aligned native libraries natively and re-enabling it would only
+  bloat APKs without helping API < 26 boxes that are already rejected by minSdk.
+  `AndroidManifest.xml` declares `android.hardware.touchscreen`,
+  `android.hardware.camera`, `android.hardware.camera.autofocus`,
+  `android.hardware.camera.flash`, `android.hardware.microphone`,
+  `android.hardware.bluetooth` and `android.software.leanback` all with
+  `required="false"` (the bare `CAMERA` permission otherwise implies required
+  camera/autofocus features), plus a separate `MAIN` + `LEANBACK_LAUNCHER`
+  intent-filter on `MainActivity` that does not affect phone `LAUNCHER`
+  resolution. CI verifies the built release APK on every run with `apksigner
+  verify --verbose` (asserting v1 and v2 `true`) and `aapt dump badging` /
+  `aapt dump xmltree` (asserting `sdkVersion:'26'`, `targetSdkVersion:'35'`, and
+  non-required touchscreen/camera features). Lowering `minSdk` to API 21–25 for
+  older Holo/TV boxes would require a separately built and hardware-tested
+  legacy flavor rather than a blind version change.
 
 Pre-release version handling:
 

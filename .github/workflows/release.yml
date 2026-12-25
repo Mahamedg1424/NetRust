@@ -346,6 +346,43 @@ jobs:
           ./gradlew testDebugUnitTest
           ./gradlew assembleRelease
 
+      - name: Verify release APK signatures and manifest compatibility
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          APK="$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)"
+          test -n "$APK" && test -f "$APK"
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          "$BT/apksigner" verify --verbose --print-certs "$APK" > /tmp/apksigner_verify.txt
+          cat /tmp/apksigner_verify.txt
+          "$BT/aapt" dump badging "$APK" > /tmp/aapt_badging.txt
+          "$BT/aapt" dump xmltree "$APK" AndroidManifest.xml > /tmp/manifest_xmltree.txt
+          python3 - <<'PY'
+          import re
+          sign = open("/tmp/apksigner_verify.txt", encoding="utf-8").read()
+          badging = open("/tmp/aapt_badging.txt", encoding="utf-8").read()
+          xml = open("/tmp/manifest_xmltree.txt", encoding="utf-8").read()
+
+          def verified(label):
+              m = re.search(r"Verified using " + re.escape(label) + r":\s*(true|false)", sign)
+              return m.group(1) if m else None
+
+          v1 = verified("v1 scheme (JAR signing)")
+          v2 = verified("v2 scheme (APK Signature Scheme v2)")
+          v3 = verified("v3 scheme (APK Signature Scheme v3)")
+          if v1 != "true" or v2 != "true":
+              raise SystemExit(f"APK signature schemes invalid: v1={v1} v2={v2} v3={v3}")
+          if "sdkVersion:'26'" not in badging or "targetSdkVersion:'35'" not in badging:
+              raise SystemExit("minSdk 26 or targetSdk 35 mismatch in aapt badging")
+          for forbidden in ("feature:'android.hardware.touchscreen'", "feature:'android.hardware.camera'", "feature:'android.hardware.camera.autofocus'", "feature:'android.hardware.microphone'", "feature:'android.hardware.bluetooth'"):
+              if forbidden in badging:
+                  raise SystemExit(f"unexpected required hardware feature: {forbidden}")
+          for feature in ("android.hardware.touchscreen", "android.hardware.camera", "android.software.leanback"):
+              if feature not in xml:
+                  raise SystemExit(f"missing explicit uses-feature {feature} in manifest")
+          print(f"APK_COMPAT_VERIFY_OK v1={v1} v2={v2} v3={v3} minSdk=26 targetSdk=35")
+          PY
+
       - name: Report Android unit test counts
         run: |
           set -euo pipefail

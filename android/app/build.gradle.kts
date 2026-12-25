@@ -42,6 +42,13 @@ android {
 
     signingConfigs {
         create("release") {
+            // Enable JAR (v1) signing alongside v2/v3 explicitly. minSdk 26
+            // makes AGP skip v1 by default, which older/TV installers cannot
+            // verify when they reject v2-only signature blocks.
+            enableV1Signing = true
+            enableV2Signing = true
+            enableV3Signing = true
+            enableV4Signing = false
             // Release tags use the repository secrets. Local and pull-request
             // builds fall back to the fixed CI key so the workflow always
             // produces an installable, upgrade-compatible APK.
