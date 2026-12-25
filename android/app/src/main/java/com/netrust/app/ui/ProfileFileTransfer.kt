@@ -202,6 +202,17 @@ object ProfileFileTransfer {
         return outcome.getOrThrow()
     }
 
+    /** Refuse non-object arrays before crossing UniFFI, with clean copy. */
+    private fun requireObjectArrayPayload(profilesJson: String) {
+        val array = runCatching { JSONArray(profilesJson) }.getOrNull()
+            ?: throw IOException("Selected profiles could not be prepared as a profile list. Re-select and retry.")
+        val allObjects = array.length() > 0 &&
+            (0 until array.length()).all { array.optJSONObject(it) != null }
+        if (!ProfileExportPayload.isObjectArrayShape(profilesJson) || !allObjects) {
+            throw IOException("Selected profiles could not be prepared as a profile list. Re-select and retry.")
+        }
+    }
+
     /** Persist an encrypted or unlocked `.nr` archive to the user's SAF URI. */
     suspend fun exportArchive(
         context: Context,
@@ -210,6 +221,7 @@ object ProfileFileTransfer {
         password: String?,
         note: String? = null,
     ): Int {
+        requireObjectArrayPayload(profilesJson)
         val outcome = runFfiIo(TRANSFER_TIMEOUT_MS) {
             exportProfileFileWithNote(
                 profilesJson,
@@ -248,6 +260,7 @@ object ProfileFileTransfer {
         password: String?,
         note: String? = null,
     ): FallbackArchiveSave {
+        requireObjectArrayPayload(profilesJson)
         var passwordRef: String? = password
         val outcome = try {
             runFfiIo(TRANSFER_TIMEOUT_MS) {
@@ -358,6 +371,7 @@ object ProfileFileTransfer {
         password: String?,
         note: String?,
     ): Uri {
+        requireObjectArrayPayload(profilesJson)
         var passwordRef: String? = password
         val outcome = try {
             runFfiIo(TRANSFER_TIMEOUT_MS) {

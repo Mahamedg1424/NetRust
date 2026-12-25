@@ -2545,6 +2545,85 @@ mod tests {
         assert!(netrust_core::socket_protector().is_some());
     }
 
+    fn synthetic_export_profile(id: u64, name: &str, domain: &str) -> Profile {
+        let mut profile = Profile::new(
+            id,
+            Protocol::Vless,
+            domain,
+            "00000000-0000-4000-8000-000000000001",
+            443,
+        );
+        profile.name = name.to_owned();
+        profile
+    }
+
+    #[test]
+    fn export_profile_file_json_array_round_trips_single_multi_and_group() {
+        let alpha = synthetic_export_profile(11, "Alpha", "alpha.example.com");
+        let beta = synthetic_export_profile(12, "Beta", "beta.example.com");
+        let gamma = synthetic_export_profile(13, "Gamma", "gamma.example.com");
+
+        let single_json = serde_json::to_string(&vec![alpha.clone()]).expect("single JSON");
+        let plain_single = export_profile_file(single_json, None).expect("plaintext single export");
+        let unlocked = import_profile_file(plain_single, None).expect("import single");
+        assert!(!unlocked.encrypted);
+        let back_single: Vec<Profile> = serde_json::from_str(&unlocked.profiles_json)
+            .expect("single back");
+        assert_eq!(back_single, vec![alpha.clone()]);
+
+        let alpha_json = serde_json::to_string(&vec![alpha.clone()]).expect("alpha JSON");
+        let locked_single = export_profile_file_with_note(
+            alpha_json,
+            Some(String::from("pw-alpha-19")),
+            Some(String::from("Alpha note")),
+        )
+        .expect("locked single export");
+        let unlocked_locked = import_profile_file(locked_single, Some(String::from("pw-alpha-19")))
+            .expect("unlock single");
+        assert!(unlocked_locked.encrypted);
+        assert_eq!(unlocked_locked.note.as_deref(), Some("Alpha note"));
+        let back_locked: Vec<Profile> = serde_json::from_str(&unlocked_locked.profiles_json)
+            .expect("locked back");
+        assert_eq!(back_locked, vec![alpha.clone()]);
+
+        let multi_json = serde_json::to_string(&vec![alpha.clone(), beta.clone(), gamma.clone()])
+            .expect("group array JSON");
+        let plain_group = export_profile_file_with_note(multi_json, None, None)
+            .expect("group plain");
+        let back_group = import_profile_file(plain_group, None).expect("import group plain");
+        let back_group_vec: Vec<Profile> = serde_json::from_str(&back_group.profiles_json)
+            .expect("group back vec");
+        assert_eq!(back_group_vec, vec![alpha.clone(), beta.clone(), gamma]);
+
+        let pair_json = serde_json::to_string(&vec![alpha.clone(), beta.clone()])
+            .expect("pair JSON");
+        let locked_pair = export_profile_file(pair_json, Some(String::from("pw-pair-19")))
+            .expect("locked pair export");
+        let back_pair = import_profile_file(locked_pair, Some(String::from("pw-pair-19")))
+            .expect("unlock pair");
+        let back_pair_vec: Vec<Profile> = serde_json::from_str(&back_pair.profiles_json)
+            .expect("pair back vec");
+        assert_eq!(back_pair_vec, vec![alpha, beta]);
+    }
+
+    #[test]
+    fn export_profile_file_rejects_non_array_and_string_elements_with_exact_error() {
+        let alpha = synthetic_export_profile(21, "Alpha", "alpha.example.com");
+        let object_json = serde_json::to_string(&alpha).expect("object JSON");
+        let wrapped_json = format!("{{\"profiles\":[{object_json}]}}");
+        // Array of quoted JSON strings (the nightly.18 double-encoding shape).
+        let quoted_elements = serde_json::to_string(&vec![object_json.clone()]).expect("quoted JSON");
+        for bad in ["{}".to_owned(), object_json, wrapped_json, quoted_elements] {
+            let error = export_profile_file(bad, None).expect_err("must reject non-profile-array");
+            match error {
+                FfiError::InvalidProfile { message } => {
+                    assert_eq!(message, "profile export JSON must be an array of profiles");
+                }
+                other => panic!("unexpected error variant: {other}"),
+            }
+        }
+    }
+
     #[test]
     fn parse_profile_uri_normalizes_uri_to_json() {
         let engine = engine();

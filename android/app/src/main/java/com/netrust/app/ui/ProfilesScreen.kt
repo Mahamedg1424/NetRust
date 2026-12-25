@@ -383,7 +383,7 @@ fun ProfilesScreen(
                 showImport = true
             } else {
                 importPreview = null
-                importError = describeThrowable(error)
+                importError = ProfilePickerPolicy.cleanImportError(describeThrowable(error))
                 showImport = true
             }
         } finally {
@@ -599,8 +599,14 @@ fun ProfilesScreen(
             exportError = "The note must be at most 1024 UTF-8 bytes."
             return null
         }
+        val payload = try {
+            ProfileExportPayload.arrayFromProfileJson(selected.map { it.json })
+        } catch (error: IllegalArgumentException) {
+            exportError = ProfilePickerPolicy.cleanExportError(error.message.orEmpty())
+            return null
+        }
         exportError = null
-        return JSONArray(selected.map { it.json }).toString() to selected
+        return payload to selected
     }
 
     fun launchExportFallback() {
@@ -796,7 +802,7 @@ fun ProfilesScreen(
                 importError = null
                 report("Imported $count ${if (count == 1) "profile" else "profiles"}.", false)
             } catch (error: Throwable) {
-                importError = describeThrowable(error)
+                importError = ProfilePickerPolicy.cleanImportError(describeThrowable(error))
             } finally {
                 importBusy = false
             }

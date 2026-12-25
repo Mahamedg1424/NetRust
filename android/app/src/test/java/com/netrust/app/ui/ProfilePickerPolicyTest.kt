@@ -72,4 +72,60 @@ class ProfilePickerPolicyTest {
         assertEquals("image/*", ProfilePickerPolicy.getContentFallbackMime(isImage = true))
         assertFalse(ProfilePickerPolicy.friendlyExportFallbackFailedMessage().contains("Exception"))
     }
+
+    @Test fun exportPayloadWrapsSingleMultiAndGroupProfilesAsObjectArrayNotStrings() {
+        val alpha = """{"id":1,"name":"Alpha","address":"alpha.example.com","port":443}"""
+        val beta = """{"id":2,"name":"Beta","address":"beta.example.com","port":8443}"""
+        val gamma = """{"id":3,"name":"Gamma","group":"Work","address":"gamma.example.com","port":443}"""
+
+        val single = ProfileExportPayload.arrayFromProfileJson(listOf(alpha))
+        assertTrue(single.startsWith("[{") && single.endsWith("}]"))
+        assertFalse(single.contains("\"{\\\"id\\\":"))
+
+        val multi = ProfileExportPayload.arrayFromProfileJson(listOf(alpha, beta))
+        assertEquals("[$alpha,$beta]", multi)
+
+        val group = ProfileExportPayload.arrayFromProfileJson(listOf(alpha, gamma))
+        assertEquals("[$alpha,$gamma]", group)
+
+        for (nonObject in listOf("", "just text", "\"quoted\"", "[$alpha]", "123")) {
+            try {
+                ProfileExportPayload.arrayFromProfileJson(listOf(nonObject))
+                throw AssertionError("expected IllegalArgumentException for $nonObject")
+            } catch (expected: IllegalArgumentException) {
+                // Expected: non-object payloads never cross the FFI boundary.
+            }
+        }
+        assertTrue(ProfileExportPayload.isObjectArrayShape(single))
+        assertFalse(ProfileExportPayload.isObjectArrayShape(alpha))
+        assertFalse(ProfileExportPayload.isObjectArrayShape("[]"))
+    }
+
+    @Test fun cleanExportAndImportErrorsStripUniFfiPrefixesAndInvalidProfileWrapper() {
+        val variants = listOf(
+            "uniffi.netrust_ffi.FfiException\$InvalidProfile: invalid profile: profile export JSON must be an array of profiles",
+            "FfiException\$InvalidProfile: invalid profile: profile export JSON must be an array of profiles",
+            "uniffi.netrust_ffi.FfiException\$InvalidProfile: invalid profile: profile export JSON must be an array of profiles <- invalid profile: profile export JSON must be an array of profiles",
+        )
+        for (raw in variants) {
+            for (cleaned in listOf(ProfilePickerPolicy.cleanExportError(raw), ProfilePickerPolicy.cleanImportError(raw))) {
+                assertFalse(cleaned.contains("FfiException"))
+                assertFalse(cleaned.contains("\$InvalidProfile"))
+                assertFalse(cleaned.contains("uniffi", ignoreCase = true))
+                assertFalse(cleaned.contains("invalid profile:", ignoreCase = true))
+                assertFalse(cleaned.contains("must be an array of profiles"))
+                assertTrue(cleaned.length in 10..240)
+            }
+        }
+
+        val wrongPw = ProfilePickerPolicy.cleanImportError(
+            "uniffi.netrust_ffi.FfiException\$InvalidProfile: invalid profile: wrong password, or the profile file has been modified",
+        )
+        assertEquals("Wrong password, or the profile file has been modified", wrongPw)
+
+        val longRaw = "uniffi.netrust_ffi.FfiException\$InvalidProfile: invalid profile: " + "x".repeat(600)
+        val bounded = ProfilePickerPolicy.cleanExportError(longRaw)
+        assertTrue(bounded.length <= 240)
+        assertFalse(bounded.contains("FfiException"))
+    }
 }

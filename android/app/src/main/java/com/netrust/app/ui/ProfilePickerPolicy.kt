@@ -63,7 +63,11 @@ object ProfilePickerPolicy {
         "No share app is available on this device to send the archive to."
 
     private val intentDump = Regex("""Intent\s*\{[^}]*\}""")
+    private val ffiExceptionToken =
+        Regex("""\b(?:[a-zA-Z_$][\w$]*\.)*FfiException(?:\$[A-Za-z_$][\w$]*)?""")
     private val qualifiedException = Regex("""\b(?:[a-zA-Z_$][\w$]*\.)+([A-Za-z_$][\w$]*Exception)\b""")
+    private val qualifiedClassPrefix = Regex("""\b(?:[a-zA-Z_$][\w$]*\.){2,}[A-Za-z_$][\w$]*\s*:\s*""")
+    private val nestedInvalidProfilePrefix = Regex("""(?i)^invalid profile\s*:\s*""")
     private val extraSpaces = Regex("""\s{2,}""")
 
     fun cleanExportError(raw: String): String = cleanUserMessage(
@@ -85,9 +89,58 @@ object ProfilePickerPolicy {
         ) {
             return friendlyPickerUnavailableMessage(isImage)
         }
-        var text = withoutIntent.replace(qualifiedException) { match -> match.groupValues[1] }
-        text = text.replace(extraSpaces, " ").trim(' ', ':', '-', '(', ')')
+        var text = withoutIntent.replace(ffiExceptionToken, "")
+        text = text.replace(qualifiedException) { match -> match.groupValues[1] }
+        text = text.replace(qualifiedClassPrefix, "")
+        val cleanedSegments = text.split(" <- ")
+            .map { segment ->
+                var item = segment.trim().trim(':', '-', ' ')
+                while (item.isNotEmpty()) {
+                    val stripped = item.replace(nestedInvalidProfilePrefix, "").trim()
+                    if (stripped == item) break
+                    item = stripped
+                }
+                item.trim(' ', ':', '-', '(', ')')
+            }
+            .filter { it.isNotEmpty() }
+            .distinct()
+        text = cleanedSegments.joinToString("; ").replace(extraSpaces, " ").trim()
         if (text.isEmpty() || text.contains("android.content.", ignoreCase = true)) return fallback
-        return text.take(240)
+        if (text.contains("profile export JSON must be an array of profiles", ignoreCase = true)) {
+            return "Selected profiles couldn't be prepared as a profile list. Please retry or update NetRust."
+        }
+        if (text.contains("uniffi", ignoreCase = true) || text.contains("FfiException", ignoreCase = true)) {
+            return fallback
+        }
+        val readable = text.replaceFirstChar { ch -> if (ch.isLowerCase()) ch.titlecase() else ch.toString() }
+        return readable.take(240)
+    }
+}
+
+/**
+ * Pure payload builder for the exact contract of Rust `export_profile_file*`:
+ * one JSON array of profile objects (`[{"id":...}, ...]`).
+ *
+ * Never pass `List<String>` to `org.json.JSONArray(Collection)`: that quotes each
+ * serialized profile JSON string into an array of string literals (`["{\"id\"...}"]`),
+ * which Rust rejects at `Vec<Profile>` deserialization. Inserting each verified
+ * `{...}` object string verbatim produces real JSON object elements.
+ */
+object ProfileExportPayload {
+    fun arrayFromProfileJson(profileJsonObjects: List<String>): String {
+        require(profileJsonObjects.isNotEmpty()) { "Select at least one profile to export." }
+        val objects = profileJsonObjects.map { raw ->
+            val trimmed = raw.trim()
+            require(trimmed.length >= 2 && trimmed.startsWith('{') && trimmed.endsWith('}')) {
+                "Profile export entry must be a JSON object"
+            }
+            trimmed
+        }
+        return objects.joinToString(separator = ",", prefix = "[", postfix = "]")
+    }
+
+    fun isObjectArrayShape(profilesJson: String): Boolean {
+        val trimmed = profilesJson.trim()
+        return trimmed.length > 2 && trimmed.startsWith('[') && trimmed.endsWith(']')
     }
 }

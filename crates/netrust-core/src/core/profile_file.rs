@@ -884,6 +884,25 @@ mod tests {
     }
 
     #[test]
+    fn multi_profile_array_round_trips_plaintext_and_password_protected() {
+        let mut alpha = profile();
+        alpha.id = 101;
+        alpha.name = String::from("Alpha");
+        alpha.address = String::from("alpha.example.com");
+        let mut beta = profile();
+        beta.id = 102;
+        beta.name = String::from("Beta");
+        beta.address = String::from("beta.example.com");
+        let pair = vec![alpha, beta];
+        for password in [None, Some("group-passphrase-19")] {
+            let bytes = fast_export(&pair, password).expect("multi export");
+            let imported = import_profiles(&bytes, password).expect("multi import");
+            assert_eq!(imported.profiles, pair);
+            assert_eq!(imported.encrypted, password.is_some());
+        }
+    }
+
+    #[test]
     fn group_export_filters_case_insensitively_and_rejects_empty() {
         let mut one = profile();
         one.id = 1;

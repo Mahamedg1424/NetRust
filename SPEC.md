@@ -1050,6 +1050,21 @@ immediately offers the share sheet via the existing FileProvider cache path whil
 retaining the manual `Share .nr` button. Password references in export/fallback
 coroutines are nulled in `finally`, plaintext byte arrays are zeroized in
 `finally`, and export still runs off-UI through `runFfiIo` without a VPN restart.
+Every Android export path (SAF `Save .nr`, `MediaStore.Downloads` API 29+
+fallback, API 26–28 app-Downloads + Share fallback, and `Share .nr`) passes
+`export_profile_file_with_note` one JSON **array of profile objects**
+(`[{"id":...}, ...]`) built by `ProfileExportPayload.arrayFromProfileJson`
+inserting each `SavedProfile.json` object verbatim — never
+`JSONArray(List<String>)`, which wraps each serialized object string in quotes
+(`["{\"id\":...}"]`) and causes `serde_json::from_str::<Vec<Profile>>` to fail
+with `profile export JSON must be an array of profiles`. `ProfileFileTransfer`
+also re-checks the array-of-objects shape before every FFI export call. Rust's
+strict array validation in `export_profile_file_with_note` is unchanged;
+Desktop passes `&[Profile]` structs directly and is unaffected. `Save .nr` and
+`Share .nr` failures render through `ProfilePickerPolicy.cleanExportError`,
+which strips UniFFI class tokens (`uniffi.netrust_ffi.FfiException$InvalidProfile`
+and bare `FfiException$InvalidProfile`), nested `invalid profile:` prefixes, and
+raw `Intent { ... }` dumps while bounding output to 240 characters.
 
 Profiles are always previewed (name, protocol, endpoint, count, lock state,
 exporting version) before an explicit import confirmation. Imported profiles
