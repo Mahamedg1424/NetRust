@@ -44,8 +44,11 @@ const V2NODES_PAGE_BYTES: usize = 512 * 1024;
 const V2NODES_PAGE_WORKERS: usize = 12;
 const V2NODES_DETAIL_WORKERS: usize = 48;
 const CATALOG_FETCH_BUDGET: Duration = Duration::from_millis(9_500);
-const CATALOG_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_200);
-const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_millis(2_200);
+const CATALOG_CONNECT_TIMEOUT: Duration = Duration::from_millis(1_800);
+const CATALOG_REQUEST_TIMEOUT: Duration = Duration::from_millis(3_500);
+const FEED_RETRY_BACKOFF: Duration = Duration::from_millis(250);
+const FEED_MAX_ATTEMPTS: usize = 2;
+const FEED_READ_TIMEOUT_MESSAGE: &str = "request timed out while reading feed";
 const CATALOG_FETCH_CONCURRENCY: usize = 48;
 const CATALOG_MAX_FEED_BYTES: usize = 196_608;
 const CATALOG_MAX_NODES_PER_SOURCE: usize = 120;
@@ -1398,7 +1401,10 @@ pub fn fetch_free_nodes(
         return Err(if errors.is_empty() {
             String::from("no free nodes are available")
         } else {
-            format!("no free nodes could be loaded: {}", errors.join("; "))
+            format!(
+                "no free nodes could be loaded: {}",
+                concise_feed_errors(&errors)
+            )
         });
     }
     cache_nodes(&nodes);
@@ -1456,6 +1462,131 @@ pub fn fetch_free_node_catalog_selected_with_control(
     progress: Option<Sender<FreeNodeFetchProgress>>,
     abort: Option<Arc<AtomicBool>>,
 ) -> Result<Vec<CompactFreeNode>, String> {
+    let collection = collect_free_node_catalog(country_code, selected_sources, progress, abort)?;
+    if collection.nodes.is_empty() {
+        return Err(if collection.errors.is_empty() {
+            String::from("no free nodes are available from the subscription feeds")
+        } else {
+            format!(
+                "no free nodes could be loaded: {}",
+                concise_feed_errors(&collection.errors)
+            )
+        });
+    }
+    Ok(filter_catalog_nodes(collection.nodes, collection.requested_country.as_deref()))
+}
+
+/// Outcome of one Android multi-source fetch, including non-blocking source
+/// warnings and whether last-good cached rows stood in for a failed refresh.
+pub struct FreeNodeCatalogReport {
+    pub nodes: Vec<CompactFreeNode>,
+    pub failed_sources: Vec<String>,
+    pub from_cache: bool,
+    pub refresh_failed: bool,
+}
+
+/// Fetch all enabled Free Nodes sources concurrently for Android. Unlike the
+/// legacy V2Nodes-only selector, V2Nodes or any other single source failing
+/// never aborts healthy sources. Network failure falls back to the persisted
+/// last-good catalog instead of returning an empty error screen.
+pub fn fetch_free_node_catalog_report(
+    country_code: Option<String>,
+    force_refresh: bool,
+) -> Result<FreeNodeCatalogReport, String> {
+    let requested = normalize_country_code(country_code)?;
+    let cached = load_free_node_catalog_cache().unwrap_or(None);
+    if !force_refresh {
+        if let Some(cache) = cached.as_ref() {
+            let nodes = cached_nodes_for_country(&cache.nodes, requested.as_deref());
+            if !nodes.is_empty() {
+                cache_nodes(&nodes);
+                return Ok(FreeNodeCatalogReport {
+                    nodes,
+                    failed_sources: Vec::new(),
+                    from_cache: true,
+                    refresh_failed: false,
+                });
+            }
+        }
+    }
+
+    let collection = collect_free_node_catalog(None, Vec::new(), None, None)?;
+    let had_global_nodes = !collection.nodes.is_empty();
+    let filtered = filter_catalog_nodes(collection.nodes, requested.as_deref());
+    if !filtered.is_empty() || had_global_nodes {
+        let from_cache = !collection.any_live_nodes;
+        return Ok(FreeNodeCatalogReport {
+            nodes: filtered,
+            failed_sources: collection.failed_sources,
+            from_cache,
+            refresh_failed: from_cache,
+        });
+    }
+
+    if let Some(cache) = cached.as_ref() {
+        let fallback = cached_nodes_for_country(&cache.nodes, requested.as_deref());
+        if !fallback.is_empty() {
+            cache_nodes(&fallback);
+            return Ok(FreeNodeCatalogReport {
+                nodes: fallback,
+                failed_sources: collection.failed_sources,
+                from_cache: true,
+                refresh_failed: true,
+            });
+        }
+    }
+
+    let detail = concise_feed_errors(&collection.errors);
+    Err(format!("all enabled free-node sources failed or timed out: {detail}"))
+}
+
+struct FreeNodeCatalogCollection {
+    nodes: Vec<CompactFreeNode>,
+    errors: Vec<String>,
+    failed_sources: Vec<String>,
+    requested_country: Option<String>,
+    any_live_nodes: bool,
+}
+
+fn cached_nodes_for_country(
+    nodes: &[CompactFreeNode],
+    country_code: Option<&str>,
+) -> Vec<CompactFreeNode> {
+    match country_code {
+        Some(code) => nodes
+            .iter()
+            .filter(|node| node.country_code() == code)
+            .cloned()
+            .collect(),
+        None => nodes.to_vec(),
+    }
+}
+
+fn push_unique_source(list: &mut Vec<String>, name: &str) {
+    if !name.is_empty() && !list.iter().any(|existing| existing == name) && list.len() < 64 {
+        list.push(name.to_owned());
+    }
+}
+
+fn concise_feed_errors(errors: &[String]) -> String {
+    let shown = errors.len().min(4);
+    let mut summary = errors[..shown].join("; ");
+    if errors.len() > shown {
+        summary.push_str(&format!(" (and {} more source errors)", errors.len() - shown));
+    }
+    const MAX_ERROR_CHARS: usize = 600;
+    if summary.chars().count() > MAX_ERROR_CHARS {
+        summary = summary.chars().take(MAX_ERROR_CHARS).collect();
+    }
+    summary
+}
+
+fn collect_free_node_catalog(
+    country_code: Option<String>,
+    selected_sources: Vec<String>,
+    progress: Option<Sender<FreeNodeFetchProgress>>,
+    abort: Option<Arc<AtomicBool>>,
+) -> Result<FreeNodeCatalogCollection, String> {
     let requested = normalize_country_code(country_code)?;
 
     let selected: HashSet<String> = selected_sources
@@ -1492,6 +1623,7 @@ pub fn fetch_free_node_catalog_selected_with_control(
     }
 
     let started = Instant::now();
+    let fetch_deadline = started + CATALOG_FETCH_BUDGET;
     let country = requested
         .as_deref()
         .map(|code| (code.to_owned(), free_node_country_name(code)));
@@ -1552,7 +1684,14 @@ pub fn fetch_free_node_catalog_selected_with_control(
     runtime.block_on(async {
         let network = async {
             tokio::select! {
-                _ = run_catalog_fetch(client, jobs, request_etags, Arc::clone(&shared), progress) => {}
+                _ = run_catalog_fetch(
+                    client,
+                    jobs,
+                    request_etags,
+                    Arc::clone(&shared),
+                    progress,
+                    fetch_deadline,
+                ) => {}
                 _ = wait_for_abort(abort.clone()) => {}
             }
         };
@@ -1562,12 +1701,15 @@ pub fn fetch_free_node_catalog_selected_with_control(
     let outcomes = std::mem::take(&mut *shared.lock().unwrap_or_else(|error| error.into_inner()));
     let mut nodes = Vec::new();
     let mut errors = Vec::new();
+    let mut failed_sources = Vec::new();
+    let mut any_live_nodes = false;
     for outcome in outcomes {
         let AsyncFeedOutcome {
             source_name,
             url,
             nodes: result,
             etag,
+            used_cached_fallback,
         } = outcome;
         if let Some(etag) = etag {
             etags.insert(url, etag);
@@ -1576,10 +1718,16 @@ pub fn fetch_free_node_catalog_selected_with_control(
             Ok(mut parsed) => {
                 if parsed.is_empty() {
                     errors.push(format!("{source_name} returned no usable nodes"));
+                    push_unique_source(&mut failed_sources, &source_name);
+                } else if !used_cached_fallback {
+                    any_live_nodes = true;
                 }
                 nodes.append(&mut parsed);
             }
-            Err(error) => errors.push(format!("{source_name}: {error}")),
+            Err(error) => {
+                push_unique_source(&mut failed_sources, &source_name);
+                errors.push(format!("{source_name}: {error}"));
+            }
         }
     }
 
@@ -1588,20 +1736,24 @@ pub fn fetch_free_node_catalog_selected_with_control(
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::Relaxed));
         if !aborted {
-            let remaining =
-                (started + CATALOG_FETCH_BUDGET).saturating_duration_since(Instant::now());
+            let remaining = fetch_deadline.saturating_duration_since(Instant::now());
             match rx.recv_timeout(remaining) {
                 Ok((mut parsed, mut source_errors)) => {
                     if parsed.is_empty() {
                         source_errors.push(String::from("V2Nodes returned no usable nodes"));
+                        push_unique_source(&mut failed_sources, V2NODES_NAME);
+                    } else {
+                        any_live_nodes = true;
                     }
                     nodes.append(&mut parsed);
                     errors.append(&mut source_errors);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    push_unique_source(&mut failed_sources, V2NODES_NAME);
                     errors.push(String::from("V2Nodes did not finish in time"));
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    push_unique_source(&mut failed_sources, V2NODES_NAME);
                     errors.push(String::from("V2Nodes stopped without a result"));
                 }
             }
@@ -1609,20 +1761,21 @@ pub fn fetch_free_node_catalog_selected_with_control(
     }
 
     let mut nodes = retain_top_nodes(deduplicate(nodes), MAX_RETAINED_NODES);
-    if nodes.is_empty() {
-        return Err(if errors.is_empty() {
-            String::from("no free nodes are available from the subscription feeds")
-        } else {
-            format!("no free nodes could be loaded: {}", errors.join("; "))
-        });
+    if !nodes.is_empty() {
+        nodes.sort_by_key(|node| protocol_priority(node.protocol));
+        let counts = source_counts(&nodes);
+        let mut selected_list: Vec<String> = selected.iter().cloned().collect();
+        selected_list.sort();
+        cache_nodes(&nodes);
+        let _ = save_free_node_catalog_cache(&nodes, &counts, &selected_list, &etags);
     }
-    nodes.sort_by_key(|node| protocol_priority(node.protocol));
-    let counts = source_counts(&nodes);
-    let mut selected_list: Vec<String> = selected.iter().cloned().collect();
-    selected_list.sort();
-    cache_nodes(&nodes);
-    let _ = save_free_node_catalog_cache(&nodes, &counts, &selected_list, &etags);
-    Ok(filter_catalog_nodes(nodes, requested.as_deref()))
+    Ok(FreeNodeCatalogCollection {
+        nodes,
+        errors,
+        failed_sources,
+        requested_country: requested,
+        any_live_nodes,
+    })
 }
 
 struct AsyncFeedJob {
@@ -1636,6 +1789,7 @@ struct AsyncFeedOutcome {
     url: String,
     nodes: Result<Vec<CompactFreeNode>, String>,
     etag: Option<String>,
+    used_cached_fallback: bool,
 }
 
 async fn run_catalog_fetch(
@@ -1644,6 +1798,7 @@ async fn run_catalog_fetch(
     etags: HashMap<String, String>,
     shared: Arc<Mutex<Vec<AsyncFeedOutcome>>>,
     progress: Option<Sender<FreeNodeFetchProgress>>,
+    deadline: Instant,
 ) {
     let total = jobs.len();
     if let Some(progress) = &progress {
@@ -1656,7 +1811,7 @@ async fn run_catalog_fetch(
     let mut stream = futures::stream::iter(jobs.into_iter().map(|job| {
         let client = client.clone();
         let etag = etags.get(&job.url).cloned();
-        fetch_catalog_feed(client, job, etag)
+        fetch_catalog_feed(client, job, etag, deadline)
     }))
     .buffer_unordered(CATALOG_FETCH_CONCURRENCY);
     let mut completed = 0usize;
@@ -1686,108 +1841,181 @@ async fn fetch_catalog_feed(
     client: reqwest::Client,
     job: AsyncFeedJob,
     previous_etag: Option<String>,
+    deadline: Instant,
+) -> AsyncFeedOutcome {
+    fetch_catalog_feed_with_policy(
+        client,
+        job,
+        previous_etag,
+        deadline,
+        CATALOG_REQUEST_TIMEOUT,
+        FEED_MAX_ATTEMPTS,
+    )
+    .await
+}
+
+enum FeedAttempt {
+    NotModified,
+    Body(Vec<u8>, Option<String>),
+}
+
+async fn fetch_catalog_feed_with_policy(
+    client: reqwest::Client,
+    job: AsyncFeedJob,
+    previous_etag: Option<String>,
+    deadline: Instant,
+    request_timeout: Duration,
+    max_attempts: usize,
 ) -> AsyncFeedOutcome {
     let AsyncFeedJob {
         source_name,
         url,
         cached_nodes,
     } = job;
-    let mut request = client
-        .get(&url)
-        .header(reqwest::header::ACCEPT, "text/plain,text/html,*/*");
-    if let (Some(etag), Some(_)) = (previous_etag.as_deref(), cached_nodes.as_ref()) {
-        request = request.header(reqwest::header::IF_NONE_MATCH, etag);
-    }
-    let mut response = match request.send().await {
-        Ok(response) => response,
-        Err(error) => {
-            return AsyncFeedOutcome {
-                source_name,
-                url,
-                nodes: Err(error.without_url().to_string()),
-                etag: None,
-            };
+    let attempts = max_attempts.max(1);
+    let mut last_error = String::from("returned no usable nodes");
+    let mut last_etag = previous_etag.clone();
+
+    for attempt in 0..attempts {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            last_error = FEED_READ_TIMEOUT_MESSAGE.to_owned();
+            break;
         }
-    };
-    let status = response.status();
-    if status == reqwest::StatusCode::NOT_MODIFIED {
-        let nodes = cached_nodes.unwrap_or_default();
-        let result = if nodes.is_empty() {
-            Err(String::from("server returned 304 without cached nodes"))
+        let attempt_timeout = request_timeout.min(remaining);
+        let etag_header = if cached_nodes.is_some() {
+            previous_etag.clone()
         } else {
-            Ok(nodes)
+            None
         };
-        return AsyncFeedOutcome {
-            source_name,
-            url,
-            nodes: result,
-            etag: previous_etag,
-        };
-    }
-    if !status.is_success() {
-        return AsyncFeedOutcome {
-            source_name,
-            url,
-            nodes: Err(format!("feed server returned HTTP {status}")),
-            etag: None,
-        };
-    }
-    let etag = response
-        .headers()
-        .get(reqwest::header::ETAG)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
-        .or(previous_etag);
-    let mut body = Vec::new();
-    loop {
-        match response.chunk().await {
-            Ok(Some(chunk)) => {
-                let remaining = CATALOG_MAX_FEED_BYTES.saturating_sub(body.len());
-                if chunk.len() > remaining {
-                    body.extend_from_slice(&chunk.as_ref()[..remaining]);
-                    break;
+        let request_client = client.clone();
+        let request_url = url.clone();
+        let send_and_read = async move {
+            let mut request = request_client
+                .get(&request_url)
+                .header(reqwest::header::ACCEPT, "text/plain,text/html,*/*");
+            if let Some(etag) = etag_header.as_deref() {
+                request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+            }
+            let mut response = request
+                .send()
+                .await
+                .map_err(|error| error.without_url().to_string())?;
+            let status = response.status();
+            if status == reqwest::StatusCode::NOT_MODIFIED {
+                return Ok(FeedAttempt::NotModified);
+            }
+            if !status.is_success() {
+                return Err(format!("feed server returned HTTP {status}"));
+            }
+            let etag = response
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let mut body = Vec::new();
+            loop {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => {
+                        let remaining = CATALOG_MAX_FEED_BYTES.saturating_sub(body.len());
+                        if chunk.len() > remaining {
+                            body.extend_from_slice(&chunk.as_ref()[..remaining]);
+                            break;
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(error) => return Err(error.without_url().to_string()),
                 }
-                body.extend_from_slice(&chunk);
             }
-            Ok(None) => break,
-            Err(error) => {
-                return AsyncFeedOutcome {
-                    source_name,
-                    url,
-                    nodes: Err(error.without_url().to_string()),
-                    etag,
-                };
+            Ok(FeedAttempt::Body(body, etag))
+        };
+
+        match tokio::time::timeout(attempt_timeout, send_and_read).await {
+            Ok(Ok(FeedAttempt::NotModified)) => {
+                let nodes = cached_nodes.clone().unwrap_or_default();
+                if nodes.is_empty() {
+                    last_error = String::from("server returned 304 without cached nodes");
+                } else {
+                    return AsyncFeedOutcome {
+                        source_name,
+                        url,
+                        nodes: Ok(nodes),
+                        etag: previous_etag,
+                        used_cached_fallback: true,
+                    };
+                }
             }
+            Ok(Ok(FeedAttempt::Body(body, etag))) => {
+                last_etag = etag.or(previous_etag.clone());
+                let text = feed_body_text(&body);
+                let mut nodes = Vec::new();
+                parse_payload_limited(
+                    &text,
+                    &source_name,
+                    None,
+                    &mut nodes,
+                    CATALOG_MAX_NODES_PER_SOURCE,
+                );
+                if !nodes.is_empty() {
+                    return AsyncFeedOutcome {
+                        source_name,
+                        url,
+                        nodes: Ok(nodes),
+                        etag: last_etag,
+                        used_cached_fallback: false,
+                    };
+                }
+                last_error = String::from("returned no usable nodes");
+            }
+            Ok(Err(error)) => last_error = error,
+            Err(_) => last_error = FEED_READ_TIMEOUT_MESSAGE.to_owned(),
         }
+
+        let after = deadline.saturating_duration_since(Instant::now());
+        if attempt + 1 < attempts
+            && is_transient_feed_error(&last_error)
+            && after > FEED_RETRY_BACKOFF + Duration::from_millis(300)
+        {
+            tokio::time::sleep(FEED_RETRY_BACKOFF).await;
+            continue;
+        }
+        break;
     }
-    let text = feed_body_text(&body);
-    let mut nodes = Vec::new();
-    parse_payload_limited(
-        &text,
-        &source_name,
-        None,
-        &mut nodes,
-        CATALOG_MAX_NODES_PER_SOURCE,
-    );
-    // A 200 with an unchanged ETag but an unparseable or empty body (a CDN
-    // maintenance page, a truncated transfer, or a feed that briefly emitted
-    // only comments) must not silently drop every node this URL contributed to
-    // the last catalog. Reuse the cached rows for that URL instead, so one bad
-    // response cannot evict a whole feed until the next full refresh.
-    let result = if nodes.is_empty() {
-        match cached_nodes {
-            Some(cached) if !cached.is_empty() => Ok(cached),
-            _ => Err(String::from("returned no usable nodes")),
-        }
-    } else {
-        Ok(nodes)
-    };
+
+    // One feed failing must never evict its last-good rows from the catalog.
+    if let Some(cached) = cached_nodes.filter(|cached| !cached.is_empty()) {
+        return AsyncFeedOutcome {
+            source_name,
+            url,
+            nodes: Ok(cached),
+            etag: last_etag,
+            used_cached_fallback: true,
+        };
+    }
     AsyncFeedOutcome {
         source_name,
         url,
-        nodes: result,
-        etag,
+        nodes: Err(last_error),
+        etag: None,
+        used_cached_fallback: false,
     }
+}
+
+fn is_transient_feed_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("request timed out")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("os error 11")
+        || lower.contains("try again")
+        || lower.contains("temporarily unavailable")
+        || lower.contains("connection reset")
+        || lower.contains("connection aborted")
+        || lower.contains("broken pipe")
+        || lower.contains("http 502")
+        || lower.contains("http 503")
+        || lower.contains("http 504")
 }
 
 fn feed_body_text(bytes: &[u8]) -> String {
@@ -2099,18 +2327,41 @@ fn fetch_v2nodes_pages_until(
 }
 
 fn fetch_v2nodes_html_until(url: &str, deadline: Instant) -> Result<String, String> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(String::from("the V2Nodes deadline expired"));
+    let mut last_error = None;
+    for attempt in 0..FEED_MAX_ATTEMPTS {
+        if attempt > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining <= FEED_RETRY_BACKOFF + Duration::from_millis(400) {
+                break;
+            }
+            std::thread::sleep(FEED_RETRY_BACKOFF);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(FEED_READ_TIMEOUT_MESSAGE.to_owned());
+        }
+        let timeout = remaining.min(V2NODES_REQUEST_TIMEOUT);
+        let result = http::get_text_before_deadline(
+            url,
+            BROWSER_USER_AGENT,
+            "text/html,application/xhtml+xml",
+            Some(BROWSER_LANGUAGE),
+            V2NODES_PAGE_BYTES,
+            timeout,
+            timeout,
+            deadline,
+        );
+        match result {
+            Ok(html) => return Ok(html),
+            Err(error) => {
+                if !is_transient_feed_error(&error) {
+                    return Err(error);
+                }
+                last_error = Some(error);
+            }
+        }
     }
-    http::get_text_with_timeout(
-        url,
-        BROWSER_USER_AGENT,
-        "text/html,application/xhtml+xml",
-        Some(BROWSER_LANGUAGE),
-        V2NODES_PAGE_BYTES,
-        remaining.min(V2NODES_REQUEST_TIMEOUT),
-    )
+    Err(last_error.unwrap_or_else(|| FEED_READ_TIMEOUT_MESSAGE.to_owned()))
 }
 
 fn fetch_text_pages_until(
@@ -2302,31 +2553,51 @@ fn collect_jobs_until_with(
                 let Some(job) = job else {
                     break;
                 };
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let read_timeout = options.request_timeout.min(remaining);
-                let connect_timeout = options.connect_timeout.min(remaining);
-                let payload = if options.truncate {
-                    http::get_text_prefix_with_timeout(
-                        &job.url,
-                        &user_agent,
-                        "text/plain,text/html,*/*",
-                        None,
-                        options.max_bytes,
-                        connect_timeout,
-                        read_timeout,
-                    )
-                } else {
-                    http::get_text_with_timeout(
-                        &job.url,
-                        &user_agent,
-                        "text/plain,text/html,*/*",
-                        None,
-                        options.max_bytes,
-                        read_timeout,
-                    )
+                let mut attempt = 0usize;
+                let payload = loop {
+                    attempt += 1;
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break Err(FEED_READ_TIMEOUT_MESSAGE.to_owned());
+                    }
+                    let read_timeout = options.request_timeout.min(remaining);
+                    let connect_timeout = options.connect_timeout.min(remaining);
+                    let result = if options.truncate {
+                        http::get_text_prefix_with_timeout(
+                            &job.url,
+                            &user_agent,
+                            "text/plain,text/html,*/*",
+                            None,
+                            options.max_bytes,
+                            connect_timeout,
+                            read_timeout,
+                        )
+                    } else {
+                        http::get_text_before_deadline(
+                            &job.url,
+                            &user_agent,
+                            "text/plain,text/html,*/*",
+                            None,
+                            options.max_bytes,
+                            connect_timeout,
+                            read_timeout,
+                            deadline,
+                        )
+                    };
+                    match result {
+                        Err(error)
+                            if attempt < FEED_MAX_ATTEMPTS
+                                && is_transient_feed_error(&error) =>
+                        {
+                            let after = deadline.saturating_duration_since(Instant::now());
+                            if after > FEED_RETRY_BACKOFF + Duration::from_millis(300) {
+                                std::thread::sleep(FEED_RETRY_BACKOFF);
+                                continue;
+                            }
+                            break Err(error);
+                        }
+                        other => break other,
+                    }
                 };
                 let _ = tx.send(FeedPayload {
                     source_name: job.source_name,
@@ -3680,6 +3951,201 @@ fn flag_country_code(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use std::thread;
+
+    const SYNTHETIC_VLESS_URI: &str = "vless://00000000-0000-4000-8000-000000000001@node-b.example.com:443?security=tls&type=tcp#SourceB";
+
+    fn spawn_feed_server(
+        responses: Vec<String>,
+        response_delay: Duration,
+    ) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock feed");
+        let address = listener.local_addr().expect("mock address");
+        listener.set_nonblocking(true).expect("nonblocking listener");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let thread_hits = Arc::clone(&hits);
+        thread::spawn(move || {
+            let stop_at = Instant::now() + Duration::from_secs(12);
+            let mut index = 0usize;
+            while index < responses.len() && Instant::now() < stop_at {
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        thread_hits.fetch_add(1, Ordering::SeqCst);
+                        let _ = socket.set_nonblocking(false);
+                        let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut request = Vec::new();
+                        let mut buffer = [0u8; 1024];
+                        while !request.ends_with(b"\r\n\r\n") {
+                            match socket.read(&mut buffer) {
+                                Ok(0) | Err(_) => break,
+                                Ok(read) => {
+                                    request.extend_from_slice(&buffer[..read]);
+                                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if response_delay > Duration::ZERO {
+                            thread::sleep(response_delay);
+                        }
+                        let _ = socket.write_all(responses[index].as_bytes());
+                        let _ = socket.flush();
+                        index += 1;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{address}/feed"), hits)
+    }
+
+    fn http_response(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn test_feed_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_millis(800))
+            .build()
+            .expect("test client")
+    }
+
+    #[test]
+    fn transient_feed_errors_are_classified_for_retry() {
+        assert!(is_transient_feed_error(
+            "request timed out while reading feed"
+        ));
+        assert!(is_transient_feed_error("Try again (os error 11)"));
+        assert!(is_transient_feed_error(
+            "feed server returned HTTP 503 Service Unavailable"
+        ));
+        assert!(!is_transient_feed_error("invalid feed URL"));
+    }
+
+    #[test]
+    fn multi_source_fetch_keeps_source_b_when_source_a_returns_502() {
+        let (url_a, hits_a) = spawn_feed_server(
+            vec![
+                http_response("502 Bad Gateway", ""),
+                http_response("502 Bad Gateway", ""),
+            ],
+            Duration::ZERO,
+        );
+        let (url_b, _) = spawn_feed_server(
+            vec![http_response("200 OK", SYNTHETIC_VLESS_URI)],
+            Duration::ZERO,
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let outcomes = runtime.block_on(async {
+            let shared = Arc::new(Mutex::new(Vec::new()));
+            run_catalog_fetch(
+                test_feed_client(),
+                vec![
+                    AsyncFeedJob {
+                        source_name: String::from("Source A"),
+                        url: url_a,
+                        cached_nodes: None,
+                    },
+                    AsyncFeedJob {
+                        source_name: String::from("Source B"),
+                        url: url_b,
+                        cached_nodes: None,
+                    },
+                ],
+                HashMap::new(),
+                Arc::clone(&shared),
+                None,
+                Instant::now() + Duration::from_secs(6),
+            )
+            .await;
+            let mut guard = shared.lock().unwrap_or_else(|error| error.into_inner());
+            std::mem::take(&mut *guard)
+        });
+
+        let merged: Vec<CompactFreeNode> = outcomes
+            .into_iter()
+            .flat_map(|outcome| outcome.nodes.unwrap_or_default())
+            .collect();
+        assert!(!merged.is_empty(), "Source B nodes must survive Source A failure");
+        assert!(merged.iter().any(|node| &*node.address == "node-b.example.com"));
+        assert_eq!(hits_a.load(Ordering::SeqCst), 2, "Source A retried once");
+    }
+
+    #[test]
+    fn transient_503_feed_retries_once_and_succeeds() {
+        let (url, hits) = spawn_feed_server(
+            vec![
+                http_response("503 Service Unavailable", "busy"),
+                http_response("200 OK", SYNTHETIC_VLESS_URI),
+            ],
+            Duration::ZERO,
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let outcome = runtime.block_on(fetch_catalog_feed_with_policy(
+            test_feed_client(),
+            AsyncFeedJob {
+                source_name: String::from("Retry Feed"),
+                url,
+                cached_nodes: None,
+            },
+            None,
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(1_000),
+            2,
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert!(!outcome.used_cached_fallback);
+        let nodes = outcome.nodes.expect("retry should succeed");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(&*nodes[0].address, "node-b.example.com");
+    }
+
+    #[test]
+    fn timed_out_feed_without_cache_returns_clean_timeout_error() {
+        let (url, _) = spawn_feed_server(
+            vec![http_response("200 OK", SYNTHETIC_VLESS_URI)],
+            Duration::from_millis(450),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let outcome = runtime.block_on(fetch_catalog_feed_with_policy(
+            test_feed_client(),
+            AsyncFeedJob {
+                source_name: String::from("Slow Feed"),
+                url,
+                cached_nodes: None,
+            },
+            None,
+            Instant::now() + Duration::from_secs(3),
+            Duration::from_millis(100),
+            1,
+        ));
+        let error = match outcome.nodes {
+            Ok(_) => panic!("stalled feed must fail"),
+            Err(error) => error,
+        };
+        assert!(error.contains("request timed out"), "{error}");
+        assert!(!error.contains("os error 11"), "{error}");
+    }
 
     #[test]
     fn extracts_the_dynamic_v2nodes_key_from_a_subscription_url() {

@@ -295,6 +295,39 @@ impl std::fmt::Debug for FreeNodeInfo {
     }
 }
 
+fn compact_free_node_info(
+    node: &netrust_core::free_nodes::CompactFreeNode,
+) -> Result<FreeNodeInfo, FfiError> {
+    let profile = node.to_profile().map_err(|message| FfiError::FreeNodes { message })?;
+    let profile_json =
+        serde_json::to_string(&profile).map_err(|error| FfiError::FreeNodes {
+            message: format!("could not encode a free node profile: {error}"),
+        })?;
+    Ok(FreeNodeInfo {
+        id: node.id.to_string(),
+        profile_json,
+        country_code: node.country_code().to_owned(),
+        country_name: node.country_name().to_owned(),
+        source_name: node.source_name().unwrap_or("").to_owned(),
+        latency_ms: node.latency_ms,
+        has_host: node.has_host,
+        has_sni: node.has_sni,
+    })
+}
+
+/// Multi-source Free Nodes catalog result with non-fatal source warnings.
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FreeNodeCatalogReportInfo {
+    /// Materialized node summaries (credentials stay inside `profile_json`).
+    pub nodes: Vec<FreeNodeInfo>,
+    /// Display names of enabled sources that failed or timed out.
+    pub failed_sources: Vec<String>,
+    /// True when last-good cached rows supplied the catalog instead of live feeds.
+    pub from_cache: bool,
+    /// True when a requested refresh failed and cached rows stood in for it.
+    pub refresh_failed: bool,
+}
+
 /// Live status of the independent secondary SOCKS5/HTTP listener.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct SecondaryProxyStatusInfo {
@@ -1658,28 +1691,44 @@ impl NetRustEngine {
     ) -> Result<Vec<FreeNodeInfo>, FfiError> {
         let nodes = netrust_core::free_nodes::fetch_free_nodes(country_code, &source_filter)
             .map_err(|message| FfiError::FreeNodes { message })?;
-        nodes
+        nodes.iter().map(compact_free_node_info).collect()
+    }
+
+    /// Load or refresh the multi-source Free Nodes catalog for Android.
+    ///
+    /// With `force_refresh == false`, an existing on-disk snapshot for the
+    /// requested country is returned immediately without network I/O; otherwise
+    /// every enabled source is fetched concurrently with per-source isolation.
+    /// Only a total failure with no usable cache returns an error.
+    pub fn fetch_free_node_catalog_report(
+        &self,
+        country_code: Option<String>,
+        force_refresh: bool,
+    ) -> Result<FreeNodeCatalogReportInfo, FfiError> {
+        let report =
+            netrust_core::free_nodes::fetch_free_node_catalog_report(country_code, force_refresh)
+                .map_err(|message| FfiError::FreeNodes { message })?;
+        let nodes = report
+            .nodes
+            .iter()
+            .map(compact_free_node_info)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(FreeNodeCatalogReportInfo {
+            nodes,
+            failed_sources: report.failed_sources,
+            from_cache: report.from_cache,
+            refresh_failed: report.refresh_failed,
+        })
+    }
+
+    /// Built-in default Free Nodes sources (used by Sources -> Reset defaults).
+    pub fn default_free_node_sources(&self) -> Vec<FreeNodeSourceInfo> {
+        netrust_core::free_nodes::default_free_node_sources()
             .into_iter()
-            .map(|node| {
-                // The Android contract carries profile JSON, so materialize
-                // this one node's profile at the boundary and drop it.
-                let profile = node
-                    .to_profile()
-                    .map_err(|message| FfiError::FreeNodes { message })?;
-                let profile_json =
-                    serde_json::to_string(&profile).map_err(|error| FfiError::FreeNodes {
-                        message: format!("could not encode a free node profile: {error}"),
-                    })?;
-                Ok(FreeNodeInfo {
-                    id: node.id.to_string(),
-                    profile_json,
-                    country_code: node.country_code().to_owned(),
-                    country_name: node.country_name().to_owned(),
-                    source_name: node.source_name().unwrap_or("").to_owned(),
-                    latency_ms: node.latency_ms,
-                    has_host: node.has_host,
-                    has_sni: node.has_sni,
-                })
+            .map(|source| FreeNodeSourceInfo {
+                name: source.name,
+                url: source.url,
+                enabled: source.enabled,
             })
             .collect()
     }
