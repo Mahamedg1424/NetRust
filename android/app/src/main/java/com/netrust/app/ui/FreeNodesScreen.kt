@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -32,7 +34,10 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -102,6 +107,8 @@ internal class FreeNodesController {
     var pinging by mutableStateOf(false)
         private set
     var error by mutableStateOf<String?>(null)
+        private set
+    var banner by mutableStateOf<String?>(null)
         private set
     var sourcesOpen by mutableStateOf(false)
         private set
@@ -208,6 +215,7 @@ internal class FreeNodesController {
             nodes = it
             latencies = emptyMap()
             error = null
+            banner = null
             return
         }
         refresh(scope, context)
@@ -225,24 +233,25 @@ internal class FreeNodesController {
                 nodes = it
                 latencies = emptyMap()
                 error = null
+                banner = null
                 return
             }
         }
         loading = true
         error = null
+        banner = null
         val requestedCountry = country
-        val requestedFilter = "v2nodes"
         val requestedKey = key
         scope.launch {
             val result = runFfiIo(FREE_NODES_REFRESH_TIMEOUT_MS) {
                 if (force) EngineHolder.engine().clearFreeNodeCache()
-                EngineHolder.engine().fetchFreeNodes(
+                EngineHolder.engine().fetchFreeNodeCatalogReport(
                     requestedCountry.takeIf { it != "ALL" },
-                    requestedFilter,
+                    force,
                 )
             }.orTimeout("Timed out while refreshing Free Nodes.")
-            result.onSuccess { fetched ->
-                val mapped = fetched.mapNotNull(::toUiNode)
+            result.onSuccess { report ->
+                val mapped = report.nodes.mapNotNull(::toUiNode)
                 if (cache.size >= 512 && !cache.containsKey(requestedKey)) {
                     cache.clear()
                 }
@@ -250,24 +259,31 @@ internal class FreeNodesController {
                 if (requestedKey == cacheKey()) {
                     nodes = mapped
                     latencies = emptyMap()
+                    banner = when {
+                        report.refreshFailed -> "Showing cached list — refresh failed"
+                        else -> skippedSourcesBanner(report.failedSources)
+                    }
+                    error = null
                 }
                 loadCountries()
-                loading = false
-                val queued = queuedKey
-                queuedKey = null
-                if (queued != null && queued != requestedKey) {
-                    refresh(scope, context)
-                }
             }.onFailure { failure ->
                 if (requestedKey == cacheKey()) {
-                    error = describeThrowable(failure)
+                    val retained = nodes.ifEmpty { cache[requestedKey].orEmpty() }
+                    if (retained.isNotEmpty()) {
+                        nodes = retained
+                        banner = "Showing cached list — refresh failed"
+                        error = null
+                    } else {
+                        error = describeThrowable(failure)
+                        banner = null
+                    }
                 }
-                loading = false
-                val queued = queuedKey
-                queuedKey = null
-                if (queued != null && queued != requestedKey) {
-                    refresh(scope, context)
-                }
+            }
+            loading = false
+            val queued = queuedKey
+            queuedKey = null
+            if (queued != null && queued != requestedKey) {
+                refresh(scope, context)
             }
         }
     }
@@ -319,7 +335,7 @@ internal class FreeNodesController {
                     done(null)
                 }
             }.onFailure { failure ->
-                error = describeThrowable(failure)
+                banner = "Latency check failed or timed out — try again."
                 pinging = false
             }
         }
@@ -374,12 +390,21 @@ internal class FreeNodesController {
         sources = sources.filterIndexed { position, _ -> position != index }
     }
 
-    fun resetSources() {
-        sources = defaultFreeNodeSources()
-        sourcesError = null
+    fun resetSourcesFromEngine(scope: CoroutineScope) {
+        scope.launch {
+            val result = runFfiIo(FREE_NODES_LOCAL_TIMEOUT_MS) {
+                EngineHolder.engine().defaultFreeNodeSources()
+            }.orTimeout("Timed out while resetting Free Nodes sources.")
+            result.onSuccess {
+                sources = it
+                sourcesError = null
+            }.onFailure {
+                sourcesError = describeThrowable(it)
+            }
+        }
     }
 
-    fun saveSources(scope: CoroutineScope) {
+    fun saveSources(scope: CoroutineScope, onSaved: () -> Unit = {}) {
         val snapshot = sources
         scope.launch {
             val result = runFfiIo(FREE_NODES_LOCAL_TIMEOUT_MS) {
@@ -388,18 +413,12 @@ internal class FreeNodesController {
             result.onSuccess {
                 sourcesOpen = false
                 sourcesError = null
+                cache.clear()
+                onSaved()
             }.onFailure { sourcesError = describeThrowable(it) }
         }
     }
 }
-
-private fun defaultFreeNodeSources(): List<FreeNodeSourceInfo> = listOf(
-    FreeNodeSourceInfo(
-        name = "V2Nodes",
-        url = "https://www.v2nodes.com/",
-        enabled = true,
-    ),
-)
 
 private fun protocolPriority(protocol: String): Int = when (protocol) {
     "VLESS", "Trojan" -> 0
@@ -605,7 +624,12 @@ fun FreeNodesScreen(active: Boolean, onConnect: () -> Unit) {
                     FilterChip(
                         selected = controller.protocol == filter,
                         onClick = { controller.protocol = filter },
-                        label = { Text(filter, fontSize = 11.sp, maxLines = 1) },
+                        label = { Text(protocolChipLabel(filter), fontSize = 11.sp, maxLines = 1) },
+                        colors = FilterChipDefaults.filterChipColors(
+                            labelColor = NetRustMuted,
+                            selectedContainerColor = NetRustPillBlue,
+                            selectedLabelColor = NetRustAccentLight,
+                        ),
                     )
                 }
             }
@@ -618,10 +642,6 @@ fun FreeNodesScreen(active: Boolean, onConnect: () -> Unit) {
                 textStyle = androidx.compose.ui.text.TextStyle(fontSize = 12.sp),
             )
 
-            controller.error?.let {
-                Spacer(Modifier.height(8.dp))
-                Text(it, color = NetRustOrange, fontSize = 11.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
-            }
             if (controller.loading && controller.nodes.isEmpty()) {
                 Spacer(Modifier.height(24.dp))
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -630,11 +650,59 @@ fun FreeNodesScreen(active: Boolean, onConnect: () -> Unit) {
             }
 
             Spacer(Modifier.height(8.dp))
+            val visibleNodes = controller.visibleNodes()
             LazyColumn(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(controller.visibleNodes(), key = { it.id }) { node ->
+                controller.banner?.let { bannerText ->
+                    item(key = "free_nodes_banner") {
+                        Surface(
+                            color = NetRustSurfaceHigh,
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text(
+                                bannerText,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                fontSize = 11.sp,
+                                color = NetRustMuted,
+                            )
+                        }
+                    }
+                }
+                controller.error?.let { rawError ->
+                    item(key = "free_nodes_error") {
+                        FreeNodesErrorCard(
+                            rawError = rawError,
+                            onRetry = { controller.hardRefresh(scope, context) },
+                            onManageSources = {
+                                sourcesDialog = true
+                                controller.openSources(scope)
+                            },
+                        )
+                    }
+                }
+                if (!controller.loading && controller.error == null &&
+                    visibleNodes.isEmpty()
+                ) {
+                    item(key = "free_nodes_empty") {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 32.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                if (controller.loading) "Loading free nodes…" else "No free nodes match this filter.",
+                                fontSize = 12.sp,
+                                color = NetRustMuted,
+                            )
+                        }
+                    }
+                }
+                items(visibleNodes, key = { it.id }) { node ->
                     FreeNodeCard(
                         node = node,
                         latency = controller.latency(node.id),
@@ -694,10 +762,94 @@ fun FreeNodesScreen(active: Boolean, onConnect: () -> Unit) {
                 controller.closeSources()
             },
             onSave = {
-                controller.saveSources(scope)
+                controller.saveSources(scope) {
+                    controller.hardRefresh(scope, context)
+                }
                 sourcesDialog = false
             },
         )
+    }
+}
+
+@Composable
+private fun FreeNodesErrorCard(
+    rawError: String,
+    onRetry: () -> Unit,
+    onManageSources: () -> Unit,
+) {
+    val presentation = remember(rawError) { formatFreeNodesError(rawError) }
+    var showTechnical by remember(rawError) { mutableStateOf(false) }
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = NetRustSurface,
+        border = BorderStroke(1.dp, NetRustBlue.copy(alpha = 0.4f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                presentation.title,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                presentation.message,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                color = NetRustMuted,
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Button(
+                    onClick = onRetry,
+                    modifier = Modifier.heightIn(min = 44.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = NetRustBlue),
+                ) {
+                    Text("Retry", fontSize = 12.sp)
+                }
+                OutlinedButton(
+                    onClick = onManageSources,
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
+                    Text("Manage Sources", fontSize = 12.sp, maxLines = 1)
+                }
+            }
+            TextButton(
+                onClick = { showTechnical = !showTechnical },
+                modifier = Modifier.heightIn(min = 40.dp),
+                contentPadding = PaddingValues(0.dp),
+            ) {
+                Text(
+                    if (showTechnical) "Hide technical details" else "Technical details",
+                    fontSize = 11.sp,
+                    color = NetRustBlue,
+                )
+            }
+            if (showTechnical) {
+                Surface(
+                    color = NetRustBackground,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        presentation.technical,
+                        fontSize = 11.sp,
+                        lineHeight = 15.sp,
+                        color = NetRustMuted,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -1013,34 +1165,49 @@ private fun FreeNodeSourcesDialog(
         text = {
             Column {
                 Text(
-                    "V2Nodes is the built-in source used by this screen. The HTTPS feeds are shared with the desktop catalog.",
+                    "Free Nodes loads every enabled source below. Unavailable sources are skipped instead of failing the whole page.",
                     fontSize = 11.sp,
                     color = NetRustMuted,
                 )
                 Spacer(Modifier.height(8.dp))
-                controller.sources.forEachIndexed { index, source ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(
-                            checked = source.enabled,
-                            onCheckedChange = { controller.toggleSource(index, it) },
-                        )
-                        Column(Modifier.weight(1f)) {
-                            Text(source.name, fontSize = 11.sp)
-                            Text(
-                                source.url,
-                                fontSize = 9.sp,
-                                color = NetRustMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 260.dp),
+                ) {
+                    itemsIndexed(
+                        items = controller.sources,
+                        key = { index, source -> "${index}_${source.url}" },
+                    ) { index, source ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = source.enabled,
+                                onCheckedChange = { controller.toggleSource(index, it) },
                             )
-                        }
-                        TextButton(onClick = { controller.removeSource(index) }) {
-                            Text("Remove", fontSize = 9.sp, color = NetRustOrange)
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    source.name,
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    source.url,
+                                    fontSize = 9.sp,
+                                    color = NetRustMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            TextButton(onClick = { controller.removeSource(index) }) {
+                                Text("Remove", fontSize = 9.sp, color = MaterialTheme.colorScheme.error)
+                            }
                         }
                     }
+                    item { HorizontalDivider(color = NetRustMuted.copy(alpha = 0.2f)) }
                 }
                 controller.sourcesError?.let {
-                    Text(it, color = NetRustOrange, fontSize = 10.sp)
+                    Text(it, color = MaterialTheme.colorScheme.error, fontSize = 10.sp)
                 }
                 Spacer(Modifier.height(6.dp))
                 OutlinedTextField(
@@ -1063,7 +1230,7 @@ private fun FreeNodeSourcesDialog(
                     TextButton(onClick = { controller.addSource(name, url); name = ""; url = "" }) {
                         Text("Add", fontSize = 11.sp)
                     }
-                    TextButton(onClick = { controller.resetSources() }) {
+                    TextButton(onClick = { controller.resetSourcesFromEngine(scope) }) {
                         Text("Reset defaults", fontSize = 11.sp)
                     }
                 }
