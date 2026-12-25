@@ -12,7 +12,7 @@ on:
       version:
         description: 'Version without the leading v; blank reads workspace Cargo.toml at the selected ref'
         required: false
-        default: '0.45.0-nightly.19'
+        default: '0.45.0'
         type: string
       ref:
         description: 'Git ref (branch, tag, or commit SHA) to build; blank uses the workflow ref'
@@ -757,9 +757,12 @@ jobs:
           else:
               manifest = {
                   "version": version,
+                  "channel": "stable",
+                  "prerelease": False,
+                  "tag": f"v{version}",
                   "android_version_code": android_version_code,
                   "mandatory": False,
-                  "changelog": f"NetRust {version} improves lifecycle stability: resuming the app no longer restarts an active tunnel, and long-running sessions keep bounded diagnostics with background-safe reconnects.",
+                  "changelog": f"NetRust {version} stable release: redesigned routing and Android profile management, reliable .nr export/import and free nodes, and major transport, DNS and connectivity stability improvements since 0.44.9.",
                   **artifacts,
               }
               output = Path("latest.json")
@@ -795,7 +798,11 @@ jobs:
           Path("release_notes.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
           PY
           else
-            python3 .github/scripts/generate_release_notes.py --version "$VERSION" --output release_notes.md
+            if [ -f "docs/releases/v${VERSION}.md" ]; then
+              cp "docs/releases/v${VERSION}.md" release_notes.md
+            else
+              python3 .github/scripts/generate_release_notes.py --version "$VERSION" --output release_notes.md
+            fi
           fi
 
       - name: Prune stale release assets
