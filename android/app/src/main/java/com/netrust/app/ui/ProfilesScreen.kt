@@ -12,42 +12,48 @@ import com.journeyapps.barcodescanner.ScanOptions
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -55,15 +61,19 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -87,6 +97,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -103,6 +114,7 @@ private val PROFILE_SCHEMES = listOf(
 )
 
 /** Profiles tab: batch import, select, ping, edit, and delete. */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProfilesScreen(
     pendingFile: Uri? = null,
@@ -147,6 +159,10 @@ fun ProfilesScreen(
     var importError by remember { mutableStateOf<String?>(null) }
     var importBusy by remember { mutableStateOf(false) }
     var qrProfile by remember { mutableStateOf<SavedProfile?>(null) }
+    var importSheetOpen by remember { mutableStateOf(false) }
+    var headerMenuOpen by remember { mutableStateOf(false) }
+    var searchOpen by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
 
     suspend fun refresh() {
         val loaded = withContext(Dispatchers.IO) {
@@ -647,151 +663,175 @@ fun ProfilesScreen(
         }
     }
 
-    val visibleProfiles = profiles.filter { it.group.equals(activeGroup, ignoreCase = true) }
+    val visibleProfiles = profiles
+        .filter { it.group.equals(activeGroup, ignoreCase = true) }
+        .filter { profile ->
+            val needle = searchQuery.trim().lowercase()
+            needle.isEmpty() ||
+                profile.name.lowercase().contains(needle) ||
+                profile.json.lowercase().contains(needle)
+        }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 20.dp),
+            .padding(horizontal = 16.dp),
     ) {
-        Spacer(Modifier.height(16.dp))
-        Text("Profiles", fontSize = 26.sp, fontWeight = FontWeight.Bold)
-        Text(
-            "Create, import, and organize profiles by group",
-            fontSize = 12.sp,
-            color = NetRustMuted,
-        )
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "Profiles",
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+            )
+            IconButton(
+                onClick = {
+                    searchOpen = !searchOpen
+                    if (!searchOpen) searchQuery = ""
+                },
+            ) {
+                Icon(
+                    if (searchOpen) Icons.Default.Close else Icons.Default.Search,
+                    contentDescription = if (searchOpen) "Close search" else "Search profiles",
+                    tint = NetRustMuted,
+                )
+            }
+            Box {
+                IconButton(onClick = { headerMenuOpen = true }) {
+                    Icon(Icons.Default.MoreVert, contentDescription = "Profile tools", tint = NetRustMuted)
+                }
+                DropdownMenu(
+                    expanded = headerMenuOpen,
+                    onDismissRequest = { headerMenuOpen = false },
+                ) {
+                    profileHeaderActions().forEach { action ->
+                        DropdownMenuItem(
+                            text = { Text(action.label, fontSize = 13.sp) },
+                            enabled = when (action) {
+                                ProfileHeaderAction.ImportNr -> !busy && !importBusy
+                                else -> !busy
+                            },
+                            onClick = {
+                                headerMenuOpen = false
+                                when (action) {
+                                    ProfileHeaderAction.CreateProfile -> creating = true
+                                    ProfileHeaderAction.NewGroup -> showNewGroup = true
+                                    ProfileHeaderAction.ImportNr -> openArchive.launch(
+                                        arrayOf("application/x-netrust-profile", "application/octet-stream"),
+                                    )
+                                    ProfileHeaderAction.ExportNr -> openExport(ProfileExportScope.All)
+                                    ProfileHeaderAction.ExportGroupNr ->
+                                        openExport(ProfileExportScope.Group(activeGroup))
+                                }
+                            },
+                        )
+                    }
+                }
+            }
+        }
 
-        Spacer(Modifier.height(12.dp))
-        GroupSelector(
-            groups = groups,
-            activeGroup = activeGroup,
-            busy = busy,
-            onSelect = { activeGroup = it },
-            onNewGroup = { showNewGroup = true },
-            onRename = { showRenameGroup = true },
-            onDelete = { showDeleteGroup = true },
-            onExportGroup = { group -> openExport(ProfileExportScope.Group(group)) },
-        )
+        if (searchOpen) {
+            Spacer(Modifier.height(4.dp))
+            OutlinedTextField(
+                value = searchQuery,
+                onValueChange = { searchQuery = it },
+                placeholder = { Text("Search profiles...", fontSize = 12.sp) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            )
+        }
 
-        Spacer(Modifier.height(12.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Button(
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            GroupDropdownChip(
+                groups = groups,
+                activeGroup = activeGroup,
+                busy = busy,
+                onSelect = { activeGroup = it },
+                onNewGroup = { showNewGroup = true },
+                onRename = { showRenameGroup = true },
+                onDelete = { showDeleteGroup = true },
+                onExportGroup = { group -> openExport(ProfileExportScope.Group(group)) },
+                modifier = Modifier.weight(1f),
+            )
+            OutlinedButton(
                 onClick = { creating = true },
                 enabled = !busy,
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.heightIn(min = 48.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+            ) {
+                Text("+ Create", fontSize = 12.sp, maxLines = 1, softWrap = false)
+            }
+            Button(
+                onClick = { importSheetOpen = true },
+                enabled = !busy,
+                modifier = Modifier.heightIn(min = 48.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = NetRustBlue),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
             ) {
-                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Create Profile", maxLines = 1)
-            }
-            OutlinedButton(
-                onClick = { importFromClipboard() },
-                enabled = !busy,
-                modifier = Modifier.weight(1f),
-            ) {
-                Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Paste Link", maxLines = 1)
+                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(2.dp))
+                Text("Import", fontSize = 12.sp, maxLines = 1, softWrap = false)
             }
         }
-        TextButton(onClick = { showBatch = true }, enabled = !busy) {
-            Icon(Icons.Default.Link, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(4.dp))
-            Text("Import URI / batch subscription", fontSize = 12.sp)
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OutlinedButton(
-                onClick = { openExport(ProfileExportScope.All) },
-                enabled = !busy,
-                modifier = Modifier.weight(1f),
-            ) {
-                Text("Export .nr", fontSize = 12.sp, maxLines = 1)
-            }
-            OutlinedButton(
-                onClick = { openArchive.launch(arrayOf("application/x-netrust-profile", "application/octet-stream")) },
-                enabled = !busy && !importBusy,
-                modifier = Modifier.weight(1f),
-            ) {
-                Text("Import .nr", fontSize = 12.sp, maxLines = 1)
-            }
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            TextButton(
-                onClick = { launchCameraScanner() },
-                enabled = !busy && !importBusy,
-                modifier = Modifier.weight(1f),
-            ) {
-                Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Scan QR", fontSize = 12.sp, maxLines = 1)
-            }
-            TextButton(
-                onClick = { scanQrFromImage.launch("image/*") },
-                enabled = !busy && !importBusy,
-                modifier = Modifier.weight(1f),
-            ) {
-                Text("QR image file", fontSize = 12.sp, maxLines = 1)
-            }
-        }
-        Text(
-            text = "Supported links: ${ltr(PROFILE_SCHEMES.joinToString(" "))}",
-            fontSize = 11.sp,
-            color = NetRustMuted,
-        )
 
         message?.let {
             Surface(
                 color = if (messageIsError) MaterialTheme.colorScheme.error.copy(alpha = 0.12f)
                 else NetRustBlue.copy(alpha = 0.12f),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
             ) {
                 Text(
                     text = it,
-                    fontSize = 12.sp,
-                    color = if (messageIsError) MaterialTheme.colorScheme.error else NetRustBlue,
-                    modifier = Modifier.padding(12.dp),
+                    fontSize = 11.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    color = if (messageIsError) MaterialTheme.colorScheme.error else NetRustAccentLight,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                 )
             }
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(6.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth().heightIn(min = 32.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = serverCountLabel(visibleProfiles.size),
+                fontSize = 11.sp,
+                color = NetRustMuted,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+            )
+            TextButton(
+                onClick = { openExport(ProfileExportScope.Group(activeGroup)) },
+                enabled = !busy && visibleProfiles.isNotEmpty(),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+            ) {
+                Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Export Group", fontSize = 11.sp, maxLines = 1)
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+
         if (visibleProfiles.isEmpty()) {
             EmptyProfiles(activeGroup)
         } else {
-            Surface(
-                color = NetRustSurface,
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.dp, NetRustMuted.copy(alpha = 0.22f)),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(ltr(activeGroup), fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("${visibleProfiles.size} ${if (visibleProfiles.size == 1) "server" else "servers"}", fontSize = 10.sp, color = NetRustMuted)
-                    }
-                    TextButton(onClick = { openExport(ProfileExportScope.Group(activeGroup)) }, enabled = !busy) {
-                        Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Export Group .nr", fontSize = 11.sp, maxLines = 1)
-                    }
-                }
-            }
-            Spacer(Modifier.height(8.dp))
             LazyColumn(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(visibleProfiles, key = { it.id }) { profile ->
                     ProfileCard(
@@ -823,7 +863,72 @@ fun ProfilesScreen(
                 }
             }
         }
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(8.dp))
+    }
+
+    if (importSheetOpen) {
+        ModalBottomSheet(
+            onDismissRequest = { importSheetOpen = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = NetRustSurface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 32.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("Import profiles", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(2.dp))
+                importSheetMethods().forEach { method ->
+                    val icon = when (method) {
+                        ImportSheetMethod.PasteBatch -> Icons.Default.Link
+                        ImportSheetMethod.ScanQr -> Icons.Default.QrCode2
+                        ImportSheetMethod.QrImage -> Icons.Default.FileDownload
+                        ImportSheetMethod.ImportNr -> Icons.Default.CreateNewFolder
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = NetRustSurfaceHigh,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 52.dp)
+                            .clickable(enabled = !busy && !importBusy) {
+                                importSheetOpen = false
+                                when (method) {
+                                    ImportSheetMethod.PasteBatch -> showBatch = true
+                                    ImportSheetMethod.ScanQr -> launchCameraScanner()
+                                    ImportSheetMethod.QrImage -> scanQrFromImage.launch("image/*")
+                                    ImportSheetMethod.ImportNr -> openArchive.launch(
+                                        arrayOf("application/x-netrust-profile", "application/octet-stream"),
+                                    )
+                                }
+                            },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(icon, contentDescription = null, tint = NetRustBlue, modifier = Modifier.size(20.dp))
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                method.label,
+                                fontSize = 14.sp,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(2.dp))
+                Text(PROFILE_IMPORT_CAPTION, fontSize = 11.sp, color = NetRustMuted, maxLines = 1)
+            }
+        }
     }
 
     if (showBatch) {
@@ -832,6 +937,7 @@ fun ProfilesScreen(
             busy = busy,
             onDismiss = { showBatch = false },
             onImport = { importText(it) },
+            onPasteClipboard = { importFromClipboard() },
         )
     }
     editing?.let { profile ->
@@ -2142,6 +2248,7 @@ private fun BatchImportDialog(
     busy: Boolean,
     onDismiss: () -> Unit,
     onImport: (String) -> Unit,
+    onPasteClipboard: () -> Unit = {},
 ) {
     var text by remember { mutableStateOf(initialText) }
     AlertDialog(
@@ -2162,6 +2269,11 @@ private fun BatchImportDialog(
                     textStyle = MaterialTheme.typography.bodySmall.copy(textDirection = TextDirection.Ltr),
                     placeholder = { Text(ltr("vless://…\nss://…")) },
                 )
+                TextButton(onClick = onPasteClipboard, enabled = !busy) {
+                    Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Paste from clipboard", fontSize = 11.sp)
+                }
             }
         },
         confirmButton = {
@@ -2176,7 +2288,7 @@ private fun BatchImportDialog(
 }
 
 @Composable
-private fun GroupSelector(
+private fun GroupDropdownChip(
     groups: List<String>,
     activeGroup: String,
     busy: Boolean,
@@ -2185,66 +2297,100 @@ private fun GroupSelector(
     onRename: () -> Unit,
     onDelete: () -> Unit,
     onExportGroup: (String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
+    var expanded by remember { mutableStateOf(false) }
+    Box(modifier = modifier) {
+        OutlinedButton(
+            onClick = { expanded = true },
+            enabled = !busy,
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            colors = ButtonDefaults.outlinedButtonColors(
+                containerColor = NetRustSurface,
+                contentColor = MaterialTheme.colorScheme.onSurface,
+            ),
+            border = BorderStroke(1.dp, NetRustMuted.copy(alpha = 0.35f)),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
         ) {
+            Text(
+                text = groupChipLabel(activeGroup),
+                fontSize = 12.sp,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.Start,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             groups.forEach { group ->
                 val selected = group.equals(activeGroup, ignoreCase = true)
-                Surface(
-                    color = if (selected) NetRustBlue else NetRustSurface,
-                    shape = RoundedCornerShape(50),
-                    border = if (selected) null else BorderStroke(1.dp, NetRustMuted.copy(alpha = 0.35f)),
-                    modifier = Modifier,
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = ltr(group),
-                            fontSize = 11.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            color = if (selected) MaterialTheme.colorScheme.onPrimary else NetRustMuted,
-                            maxLines = 1,
-                            modifier = Modifier
-                                .clickable(enabled = !busy) { onSelect(group) }
-                                .padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                        )
-                        IconButton(
-                            onClick = { onExportGroup(group) },
-                            enabled = !busy,
-                            modifier = Modifier.size(32.dp),
-                        ) {
-                            Icon(
-                                Icons.Default.FileDownload,
-                                contentDescription = "Export group $group as a .nr file",
-                                tint = if (selected) MaterialTheme.colorScheme.onPrimary else NetRustBlue,
-                                modifier = Modifier.size(15.dp),
-                            )
+                DropdownMenuItem(
+                    text = { Text(group, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    leadingIcon = {
+                        if (selected) {
+                            Icon(Icons.Default.Check, contentDescription = null, tint = NetRustBlue)
                         }
-                    }
-                }
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelect(group)
+                    },
+                )
             }
-            OutlinedButton(onClick = onNewGroup, enabled = !busy) {
-                Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("New Group", maxLines = 1)
-            }
-        }
-        if (!activeGroup.equals(DEFAULT_PROFILE_GROUP, ignoreCase = true)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Group actions", fontSize = 10.sp, color = NetRustMuted)
-                TextButton(onClick = onRename, enabled = !busy) {
-                    Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(2.dp))
-                    Text("Rename", fontSize = 11.sp)
-                }
-                TextButton(onClick = onDelete, enabled = !busy) {
-                    Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(14.dp))
-                    Spacer(Modifier.width(2.dp))
-                    Text("Delete", fontSize = 11.sp)
-                }
+            HorizontalDivider(color = NetRustMuted.copy(alpha = 0.2f))
+            DropdownMenuItem(
+                text = { Text("New group", fontSize = 13.sp) },
+                leadingIcon = {
+                    Icon(Icons.Default.CreateNewFolder, contentDescription = null, modifier = Modifier.size(18.dp))
+                },
+                enabled = !busy,
+                onClick = {
+                    expanded = false
+                    onNewGroup()
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("Export group .nr", fontSize = 13.sp) },
+                leadingIcon = {
+                    Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                },
+                enabled = !busy,
+                onClick = {
+                    expanded = false
+                    onExportGroup(activeGroup)
+                },
+            )
+            if (!activeGroup.equals(DEFAULT_PROFILE_GROUP, ignoreCase = true)) {
+                DropdownMenuItem(
+                    text = { Text("Rename group", fontSize = 13.sp) },
+                    leadingIcon = {
+                        Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
+                    },
+                    enabled = !busy,
+                    onClick = {
+                        expanded = false
+                        onRename()
+                    },
+                )
+                DropdownMenuItem(
+                    text = {
+                        Text("Delete group", fontSize = 13.sp, color = MaterialTheme.colorScheme.error)
+                    },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Default.Delete,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    },
+                    enabled = !busy,
+                    onClick = {
+                        expanded = false
+                        onDelete()
+                    },
+                )
             }
         }
     }
@@ -2323,91 +2469,201 @@ private fun ProfileCard(
     val context = LocalContext.current
     val displayName = sanitizeDisplayName(profile.name)
     val motion = motionDurationMs(context, 160)
+    var menuOpen by remember { mutableStateOf(false) }
+    val meta = remember(profile.json) {
+        runCatching {
+            val json = JSONObject(profile.json)
+            Pair(
+                listOfNotNull(
+                    profileProtocolPill(json.optString("protocol")),
+                    profileTransportPill(json.optString("transport")),
+                    profileSecurityPill(json.optString("security")),
+                ),
+                sanitizeProfileEndpoint(json.optString("address"), json.optInt("port", 0)),
+            )
+        }.getOrDefault(emptyList<String>() to "")
+    }
     val containerColor by animateColorAsState(
         targetValue = if (selected) NetRustBlue.copy(alpha = 0.10f) else NetRustSurface,
         animationSpec = tween(durationMillis = motion, easing = FastOutSlowInEasing),
         label = "profileCardFill",
     )
     val borderColor by animateColorAsState(
-        targetValue = if (selected) NetRustBlue.copy(alpha = 0.65f) else Color.Transparent,
+        targetValue = if (selected) NetRustBlue.copy(alpha = 0.7f) else NetRustSurfaceHigh,
         animationSpec = tween(durationMillis = motion, easing = FastOutSlowInEasing),
         label = "profileCardBorder",
     )
     Surface(
         color = containerColor,
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, borderColor),
         modifier = Modifier
             .fillMaxWidth()
-            .animateContentSize(tween(durationMillis = motion, easing = FastOutSlowInEasing))
             .clickable(onClick = onSelect),
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
         ) {
-            // Identity row: the name keeps the remaining width so the ACTIVE
-            // pill stays on one line, and the subtitle sits directly below it.
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                val flag = countryFlagEmoji(profile.countryCode)
-                Text(
-                    text = if (flag.isEmpty()) displayName else "$flag $displayName",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                if (selected) {
-                    Spacer(Modifier.width(8.dp))
-                    Surface(color = NetRustBlue, shape = RoundedCornerShape(50)) {
-                        Text(
-                            text = "ACTIVE",
-                            fontSize = 8.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onPrimary,
-                            softWrap = false,
-                            maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        )
-                    }
-                }
-            }
-            Text(
-                text = ltr(profileSubtitle(profile)),
-                fontSize = 11.sp,
-                color = NetRustMuted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            // Actions row: latency on the left, management icons on the right.
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                LatencyBadge(profile.latencyMs)
-                Spacer(Modifier.weight(1f))
-                IconButton(onClick = onPing, enabled = !busy) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Test latency", tint = NetRustMuted)
+                if (selected) {
+                    Surface(
+                        color = NetRustBlue,
+                        shape = CircleShape,
+                        modifier = Modifier.size(18.dp),
+                    ) {
+                        Icon(
+                            Icons.Default.Check,
+                            contentDescription = "Active profile",
+                            tint = Color.White,
+                            modifier = Modifier.padding(2.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
                 }
-                IconButton(onClick = onQr, enabled = !busy) {
-                    Icon(Icons.Default.QrCode2, contentDescription = "Show QR for $displayName", tint = NetRustMuted)
+                val flag = countryFlagEmoji(profile.countryCode)
+                Text(
+                    text = if (flag.isEmpty()) displayName else "$flag $displayName",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(6.dp))
+                Box(
+                    modifier = Modifier
+                        .heightIn(min = 44.dp)
+                        .widthIn(min = 52.dp)
+                        .clickable(enabled = !busy, onClick = onPing),
+                    contentAlignment = Alignment.CenterEnd,
+                ) {
+                    LatencyBadge(profile.latencyMs)
                 }
-                IconButton(onClick = onExport, enabled = !busy) {
-                    Icon(Icons.Default.FileDownload, contentDescription = "Export $displayName as a .nr file", tint = NetRustMuted)
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                meta.first.forEach { pill ->
+                    MetaPill(pill)
+                    Spacer(Modifier.width(4.dp))
                 }
-                IconButton(onClick = onEdit, enabled = !busy) {
-                    Icon(Icons.Default.Edit, contentDescription = "Edit $displayName", tint = NetRustMuted)
-                }
-                IconButton(onClick = onDelete, enabled = !busy) {
-                    Icon(
-                        Icons.Default.Delete,
-                        contentDescription = "Delete $displayName",
-                        tint = NetRustMuted,
+                if (meta.second.isNotBlank()) {
+                    Spacer(Modifier.width(2.dp))
+                    Text(
+                        text = ltr(meta.second),
+                        fontSize = 11.sp,
+                        color = NetRustMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = onPing,
+                    enabled = !busy,
+                    modifier = Modifier.heightIn(min = 44.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = null, tint = NetRustBlue, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Ping", fontSize = 11.sp, color = NetRustAccentLight, maxLines = 1)
+                }
+                Spacer(Modifier.weight(1f))
+                Box {
+                    IconButton(
+                        onClick = { menuOpen = true },
+                        enabled = !busy,
+                        modifier = Modifier.size(48.dp),
+                    ) {
+                        Icon(Icons.Default.MoreVert, contentDescription = "Actions for $displayName", tint = NetRustMuted)
+                    }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        DropdownMenuItem(
+                            text = { Text(ProfileCardAction.ShowQr.label, fontSize = 13.sp) },
+                            leadingIcon = {
+                                Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(18.dp))
+                            },
+                            onClick = {
+                                menuOpen = false
+                                onQr()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(ProfileCardAction.ExportNr.label, fontSize = 13.sp) },
+                            leadingIcon = {
+                                Icon(Icons.Default.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            },
+                            onClick = {
+                                menuOpen = false
+                                onExport()
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(ProfileCardAction.Edit.label, fontSize = 13.sp) },
+                            leadingIcon = {
+                                Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
+                            },
+                            onClick = {
+                                menuOpen = false
+                                onEdit()
+                            },
+                        )
+                        HorizontalDivider(color = NetRustMuted.copy(alpha = 0.2f))
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    ProfileCardAction.Delete.label,
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.Delete,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            },
+                            onClick = {
+                                menuOpen = false
+                                onDelete()
+                            },
+                        )
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun MetaPill(text: String) {
+    Surface(
+        color = NetRustPillBlue,
+        shape = RoundedCornerShape(5.dp),
+    ) {
+        Text(
+            text = text,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = NetRustAccentLight,
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
     }
 }
 
@@ -2517,31 +2773,11 @@ private fun LatencyBadge(latencyMs: Int?) {
     }
     Surface(color = tint.copy(alpha = 0.14f), shape = RoundedCornerShape(50)) {
         Text(
-            text = ltr(latencyMs?.let { "$it ms" } ?: "—"),
+            text = ltr(profileLatencyLabel(latencyMs)),
             fontSize = 10.sp,
-            fontWeight = FontWeight.Medium,
+            fontWeight = FontWeight.SemiBold,
             color = tint,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
         )
     }
 }
-
-/** Best-effort "protocol address:port" line; credentials are never shown. */
-private fun profileSubtitle(profile: SavedProfile): String = runCatching {
-    val json = JSONObject(profile.json)
-    val protocol = parseEditorProtocol(json.optString("protocol")).label.uppercase()
-    val transport = when (json.optString("transport")) {
-        "Tcp" -> "TCP"
-        "Ws" -> "WS"
-        "Grpc" -> "gRPC"
-        "Http2" -> "HTTP/2"
-        "Xhttp" -> "XHTTP"
-        else -> ""
-    }
-    val address = json.optString("address")
-    val port = json.optInt("port", 0)
-    val endpoint = if (port > 0) "$address:$port" else address
-    listOf(protocol, transport, endpoint)
-        .filter { it.isNotBlank() }
-        .joinToString("  ")
-}.getOrDefault("")
