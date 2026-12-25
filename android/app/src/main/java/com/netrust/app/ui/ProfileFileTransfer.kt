@@ -2,8 +2,12 @@ package com.netrust.app.ui
 
 import com.netrust.app.sanitizeDisplayName
 import com.netrust.app.splitProxyLinks
+import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -16,6 +20,12 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.File
 import java.nio.charset.StandardCharsets
+
+/** Result of saving an archive outside the SAF picker after a picker failure. */
+data class FallbackArchiveSave(
+    val message: String,
+    val shareUri: Uri?,
+)
 
 /** Safe display projection of one imported profile; never contains credentials. */
 data class ProfileFilePreviewItem(
@@ -209,15 +219,132 @@ object ProfileFileTransfer {
         } ?: throw IOException("Timed out while exporting profiles.")
         val bytes = outcome.getOrThrow()
         try {
+            if (bytes.isEmpty()) throw IOException("The exported archive was empty.")
             withContext(Dispatchers.IO) {
                 val output = context.contentResolver.openOutputStream(uri, "wt")
                     ?: throw IOException("The export destination could not be opened.")
-                output.use { stream -> stream.write(bytes) }
+                output.use { stream ->
+                    stream.write(bytes)
+                    stream.flush()
+                }
             }
             return JSONArray(profilesJson).length()
         } finally {
             bytes.fill(0)
         }
+    }
+
+    /**
+     * Fallback when `ACTION_CREATE_DOCUMENT` cannot be launched on this device
+     * (for example a disabled DocumentsUI). API 29+ writes MediaStore Downloads
+     * under `Download/NetRust/` with `IS_PENDING` cleanup; older devices (or a
+     * failed MediaStore write) write app Downloads and return a FileProvider
+     * share URI so Share is offered automatically. Never restarts the VPN.
+     */
+    suspend fun exportArchiveToFallback(
+        context: Context,
+        fileName: String,
+        profilesJson: String,
+        password: String?,
+        note: String? = null,
+    ): FallbackArchiveSave {
+        var passwordRef: String? = password
+        val outcome = try {
+            runFfiIo(TRANSFER_TIMEOUT_MS) {
+                exportProfileFileWithNote(
+                    profilesJson,
+                    passwordRef?.takeIf { it.isNotEmpty() },
+                    note?.trim()?.takeIf { it.isNotEmpty() },
+                )
+            }
+        } finally {
+            passwordRef = null
+        } ?: throw IOException("Timed out while exporting profiles.")
+        val bytes = outcome.getOrThrow()
+        try {
+            if (bytes.isEmpty()) throw IOException("The exported archive was empty.")
+            return withContext(Dispatchers.IO) {
+                val safeName = ProfilePickerPolicy.safeArchiveFileName(fileName)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val saved = runCatching { writeToMediaStoreDownloads(context, safeName, bytes) }
+                    if (saved.isSuccess) {
+                        return@withContext FallbackArchiveSave(
+                            message = ProfilePickerPolicy.formatMediaStoreSavedMessage(safeName),
+                            shareUri = null,
+                        )
+                    }
+                }
+                val appDir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                    ?: File(context.filesDir, "exports")
+                if (!appDir.isDirectory && !appDir.mkdirs()) {
+                    throw IOException(ProfilePickerPolicy.friendlyExportFallbackFailedMessage())
+                }
+                val outFile = File(appDir, safeName)
+                outFile.outputStream().use { stream ->
+                    stream.write(bytes)
+                    stream.flush()
+                }
+                if (!outFile.isFile || outFile.length() != bytes.size.toLong()) {
+                    runCatching { outFile.delete() }
+                    throw IOException(ProfilePickerPolicy.friendlyExportFallbackFailedMessage())
+                }
+                val shareUri = runCatching { writeShareableCacheCopy(context, safeName, bytes) }.getOrNull()
+                FallbackArchiveSave(
+                    message = ProfilePickerPolicy.formatAppDownloadsSavedMessage(safeName),
+                    shareUri = shareUri,
+                )
+            }
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
+    private fun writeToMediaStoreDownloads(context: Context, safeName: String, bytes: ByteArray) {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+            put(MediaStore.MediaColumns.MIME_TYPE, ProfilePickerPolicy.OCTET_STREAM_MIME)
+            put(
+                MediaStore.MediaColumns.RELATIVE_PATH,
+                "${Environment.DIRECTORY_DOWNLOADS}/NetRust",
+            )
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IOException("Could not create a Downloads entry.")
+        var completed = false
+        try {
+            val output = resolver.openOutputStream(uri, "wt")
+                ?: throw IOException("The Downloads entry could not be opened.")
+            output.use { stream ->
+                stream.write(bytes)
+                stream.flush()
+            }
+            val check = resolver.openInputStream(uri)?.use { it.read() } ?: -1
+            if (check < 0) throw IOException("The Downloads entry could not be verified.")
+            resolver.update(
+                uri,
+                ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                null,
+                null,
+            )
+            completed = true
+        } finally {
+            if (!completed) runCatching { resolver.delete(uri, null, null) }
+        }
+    }
+
+    private fun writeShareableCacheCopy(context: Context, safeName: String, bytes: ByteArray): Uri {
+        val directory = File(context.cacheDir, "profile_exports").apply { mkdirs() }
+        // Keep only the most recent transient archive.
+        directory.listFiles()?.filter { it.name.endsWith(".nr") }?.forEach { it.delete() }
+        val file = File(directory, safeName)
+        file.outputStream().use { it.write(bytes) }
+        return androidx.core.content.FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            file,
+        )
     }
 
     /**
@@ -247,18 +374,10 @@ object ProfileFileTransfer {
         } ?: throw IOException("Timed out while preparing the shared archive.")
         val bytes = outcome.getOrThrow()
         try {
+            if (bytes.isEmpty()) throw IOException("The exported archive was empty.")
             return withContext(Dispatchers.IO) {
-                val safeName = ProfileExportFiles.fileName(fileName.removeSuffix(".nr"))
-                val directory = File(context.cacheDir, "profile_exports").apply { mkdirs() }
-                // Keep only the most recent transient archive.
-                directory.listFiles()?.filter { it.name.endsWith(".nr") }?.forEach { it.delete() }
-                val file = File(directory, safeName)
-                file.outputStream().use { it.write(bytes) }
-                androidx.core.content.FileProvider.getUriForFile(
-                    context,
-                    "${context.packageName}.fileprovider",
-                    file,
-                )
+                val safeName = ProfilePickerPolicy.safeArchiveFileName(fileName)
+                writeShareableCacheCopy(context, safeName, bytes)
             }
         } finally {
             bytes.fill(0)

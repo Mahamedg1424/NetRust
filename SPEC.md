@@ -1020,7 +1020,20 @@ filters open a scoped modal before packing. Desktop and Android snapshot the
 candidate IDs when the modal opens, preselect them, allow unchecking, show the
 scope and sanitized filename, and accept an optional bounded note. Submitting a
 scoped export re-checks only the selected IDs against the snapshot, so profiles
-outside the scope never enter the archive.
+outside the scope never enter the archive. Android `.nr` save and open launches
+use `CATEGORY_OPENABLE` document contracts (`OPEN_DOCUMENT` primary with
+`ACTION_GET_CONTENT` `*/*` or `image/*` fallback for `.nr` and QR image imports).
+Launch failures (`ActivityNotFoundException` or `SecurityException`) never dump
+raw `Intent { ... }` or class names into the UI and never crash a click handler.
+When `Save .nr` cannot open `CREATE_DOCUMENT` (for example a disabled DocumentsUI),
+Android writes the `.nr` archive via `MediaStore.Downloads` under
+`Download/NetRust/<safe>.nr` on API 29+ (`IS_PENDING` cleaned up and entry deleted
+on a failed/incomplete write) or, on API 28 and below (or if MediaStore fails),
+writes `getExternalFilesDir(DIRECTORY_DOWNLOADS)` verified non-empty and
+immediately offers the share sheet via the existing FileProvider cache path while
+retaining the manual `Share .nr` button. Password references in export/fallback
+coroutines are nulled in `finally`, plaintext byte arrays are zeroized in
+`finally`, and export still runs off-UI through `runFfiIo` without a VPN restart.
 
 Profiles are always previewed (name, protocol, endpoint, count, lock state,
 exporting version) before an explicit import confirmation. Imported profiles

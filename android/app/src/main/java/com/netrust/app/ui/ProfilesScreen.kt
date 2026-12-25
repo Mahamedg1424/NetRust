@@ -1,5 +1,7 @@
 package com.netrust.app.ui
 
+import android.content.ActivityNotFoundException
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.SystemClock
@@ -112,6 +114,22 @@ import uniffi.netrust_ffi.exportProfileUri
 private val PROFILE_SCHEMES = listOf(
     "vless://", "vmess://", "trojan://", "ss://", "socks5://",
 )
+
+/** Guarantees `CATEGORY_OPENABLE` even on OEM-customized contract behavior. */
+private class OpenableCreateDocument : ActivityResultContracts.CreateDocument("application/octet-stream") {
+    override fun createIntent(context: Context, input: String): Intent =
+        super.createIntent(context, input).addCategory(Intent.CATEGORY_OPENABLE)
+}
+
+private class OpenableOpenDocument : ActivityResultContracts.OpenDocument() {
+    override fun createIntent(context: Context, input: Array<String>): Intent =
+        super.createIntent(context, input).addCategory(Intent.CATEGORY_OPENABLE)
+}
+
+private class OpenableGetContent : ActivityResultContracts.GetContent() {
+    override fun createIntent(context: Context, input: String): Intent =
+        super.createIntent(context, input).addCategory(Intent.CATEGORY_OPENABLE)
+}
 
 /** Profiles tab: batch import, select, ping, edit, and delete. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -379,11 +397,55 @@ fun ProfilesScreen(
         scope.launch { loadPreview(bytes, source) }
     }
 
-    // A system document picker keeps saved exports inside scoped storage.
-    // The cache provider path is only used for explicit transient QR and
-    // archive shares, never for persistent archive storage.
+    suspend fun handleArchiveUri(uri: Uri?) {
+        if (uri == null || importBusy) return
+        try {
+            val bytes = withContext(Dispatchers.IO) {
+                ProfileFileTransfer.readBounded(
+                    context,
+                    uri,
+                    ProfileFileTransfer.MAX_ARCHIVE_BYTES,
+                )
+            }
+            val name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null }
+                ?: "Imported profile file"
+            loadPreview(bytes, name)
+        } catch (error: Throwable) {
+            importPreview = null
+            importLockedBytes = null
+            importError = ProfilePickerPolicy.cleanImportError(describeThrowable(error))
+            showImport = true
+        }
+    }
+
+    suspend fun handleQrImageUri(uri: Uri?) {
+        if (uri == null || importBusy) return
+        try {
+            val bytes = withContext(Dispatchers.IO) {
+                ProfileFileTransfer.readBounded(
+                    context,
+                    uri,
+                    ProfileFileTransfer.MAX_QR_FILE_BYTES,
+                )
+            }
+            val name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null }
+                ?: "QR image"
+            loadPreview(bytes, name)
+        } catch (error: Throwable) {
+            importPreview = null
+            importLockedBytes = null
+            importError = ProfilePickerPolicy.cleanImportError(
+                describeThrowable(error),
+                isImage = true,
+            )
+            showImport = true
+        }
+    }
+
+    // A system document picker keeps saved exports inside scoped storage when
+    // one exists; missing DocumentsUI falls back to MediaStore / app Downloads.
     val createArchive = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/octet-stream"),
+        remember { OpenableCreateDocument() },
     ) { uri ->
         val password = pendingExportPassword
         val note = pendingExportNote
@@ -396,9 +458,16 @@ fun ProfilesScreen(
         if (busy) return@rememberLauncherForActivityResult
         busy = true
         scope.launch {
+            var passwordRef: String? = password
             try {
                 val count = withContext(Dispatchers.IO) {
-                    ProfileFileTransfer.exportArchive(context, uri, profilesJson, password, note)
+                    ProfileFileTransfer.exportArchive(
+                        context,
+                        uri,
+                        profilesJson,
+                        passwordRef,
+                        note,
+                    )
                 }
                 showExport = false
                 exportPassword = ""
@@ -406,39 +475,35 @@ fun ProfilesScreen(
                 exportError = null
                 report(
                     "Exported $count ${if (count == 1) "profile" else "profiles"} " +
-                        if (password.isNullOrEmpty()) "(unlocked .nr)." else "(password-protected .nr).",
+                        if (passwordRef.isNullOrEmpty()) {
+                            "(unlocked .nr)."
+                        } else {
+                            "(password-protected .nr)."
+                        },
                     false,
                 )
             } catch (error: Throwable) {
-                exportError = describeThrowable(error)
+                exportError = ProfilePickerPolicy.cleanExportError(describeThrowable(error))
             } finally {
+                passwordRef = null
                 busy = false
             }
         }
     }
     val openArchive = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
+        remember { OpenableOpenDocument() },
     ) { uri ->
-        if (uri == null || importBusy) return@rememberLauncherForActivityResult
-        scope.launch {
-            try {
-                val bytes = withContext(Dispatchers.IO) {
-                    ProfileFileTransfer.readBounded(
-                        context,
-                        uri,
-                        ProfileFileTransfer.MAX_ARCHIVE_BYTES,
-                    )
-                }
-                val name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null }
-                    ?: "Imported profile file"
-                loadPreview(bytes, name)
-            } catch (error: Throwable) {
-                importPreview = null
-                importLockedBytes = null
-                importError = describeThrowable(error)
-                showImport = true
-            }
-        }
+        scope.launch { handleArchiveUri(uri) }
+    }
+    val openArchiveGetContent = rememberLauncherForActivityResult(
+        remember { OpenableGetContent() },
+    ) { uri ->
+        scope.launch { handleArchiveUri(uri) }
+    }
+    val openQrImageDocument = rememberLauncherForActivityResult(
+        remember { OpenableOpenDocument() },
+    ) { uri ->
+        scope.launch { handleQrImageUri(uri) }
     }
     var lastCameraScanAt by remember { mutableStateOf(0L) }
     val scanQr = rememberLauncherForActivityResult(ScanContract()) { result ->
@@ -469,28 +534,9 @@ fun ProfilesScreen(
         }
     }
     val scanQrFromImage = rememberLauncherForActivityResult(
-        ActivityResultContracts.GetContent(),
+        remember { OpenableGetContent() },
     ) { uri ->
-        if (uri == null || importBusy) return@rememberLauncherForActivityResult
-        scope.launch {
-            try {
-                val bytes = withContext(Dispatchers.IO) {
-                    ProfileFileTransfer.readBounded(
-                        context,
-                        uri,
-                        ProfileFileTransfer.MAX_QR_FILE_BYTES,
-                    )
-                }
-                val name = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null }
-                    ?: "QR image"
-                loadPreview(bytes, name)
-            } catch (error: Throwable) {
-                importPreview = null
-                importLockedBytes = null
-                importError = describeThrowable(error)
-                showImport = true
-            }
-        }
+        scope.launch { handleQrImageUri(uri) }
     }
 
     LaunchedEffect(pendingFile) {
@@ -557,19 +603,141 @@ fun ProfilesScreen(
         return JSONArray(selected.map { it.json }).toString() to selected
     }
 
+    fun launchExportFallback() {
+        val password = pendingExportPassword
+        val note = pendingExportNote
+        val profilesJson = pendingExportJson
+        val fileName = pendingExportFileName
+        pendingExportPassword = null
+        pendingExportNote = null
+        pendingExportJson = null
+        if (profilesJson == null || busy) {
+            exportError = ProfilePickerPolicy.friendlyExportFallbackFailedMessage()
+            return
+        }
+        busy = true
+        scope.launch {
+            var passwordRef: String? = password
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    ProfileFileTransfer.exportArchiveToFallback(
+                        context.applicationContext,
+                        fileName,
+                        profilesJson,
+                        passwordRef,
+                        note,
+                    )
+                }
+                showExport = false
+                exportPassword = ""
+                exportConfirm = ""
+                exportError = null
+                val shareUri = result.shareUri
+                if (shareUri != null) {
+                    val send = Intent(Intent.ACTION_SEND).apply {
+                        type = ProfilePickerPolicy.ARCHIVE_MIME
+                        putExtra(Intent.EXTRA_STREAM, shareUri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    val opened = runCatching {
+                        context.startActivity(Intent.createChooser(send, "Share NetRust archive"))
+                    }.isSuccess
+                    report(
+                        if (opened) {
+                            result.message
+                        } else {
+                            "Saved ${ProfilePickerPolicy.safeArchiveFileName(fileName)} to app Downloads. Use Share .nr to send it."
+                        },
+                        false,
+                    )
+                } else {
+                    report(result.message, false)
+                }
+            } catch (error: Throwable) {
+                exportError = ProfilePickerPolicy.cleanExportError(describeThrowable(error))
+            } finally {
+                passwordRef = null
+                busy = false
+            }
+        }
+    }
+
     fun startExport() {
         val prepared = prepareExport() ?: return
         pendingExportPassword = exportPassword
         pendingExportNote = exportNote
         pendingExportJson = prepared.first
-        pendingExportFileName = exportFileName
+        pendingExportFileName = ProfilePickerPolicy.safeArchiveFileName(exportFileName)
         try {
-            createArchive.launch(exportFileName)
+            createArchive.launch(pendingExportFileName)
         } catch (error: Throwable) {
-            pendingExportPassword = null
-            pendingExportNote = null
-            pendingExportJson = null
-            exportError = "Could not open the file picker: ${describeThrowable(error)}"
+            if (error is ActivityNotFoundException || error is SecurityException) {
+                launchExportFallback()
+            } else {
+                pendingExportPassword = null
+                pendingExportNote = null
+                pendingExportJson = null
+                exportError = ProfilePickerPolicy.cleanExportError(describeThrowable(error))
+            }
+        }
+    }
+
+    fun launchOpenArchiveGetContentFallback() {
+        try {
+            openArchiveGetContent.launch(
+                ProfilePickerPolicy.getContentFallbackMime(isImage = false),
+            )
+        } catch (error: Throwable) {
+            importError = if (error is ActivityNotFoundException || error is SecurityException) {
+                ProfilePickerPolicy.friendlyPickerUnavailableMessage(isImage = false)
+            } else {
+                ProfilePickerPolicy.cleanImportError(describeThrowable(error))
+            }
+            showImport = true
+        }
+    }
+
+    fun launchOpenArchivePicker() {
+        if (importBusy) return
+        try {
+            openArchive.launch(arrayOf("application/x-netrust-profile", "application/octet-stream"))
+        } catch (error: Throwable) {
+            if (error is ActivityNotFoundException || error is SecurityException) {
+                launchOpenArchiveGetContentFallback()
+            } else {
+                importError = ProfilePickerPolicy.cleanImportError(describeThrowable(error))
+                showImport = true
+            }
+        }
+    }
+
+    fun launchQrImageGetContentFallback() {
+        try {
+            scanQrFromImage.launch(ProfilePickerPolicy.getContentFallbackMime(isImage = true))
+        } catch (error: Throwable) {
+            importError = if (error is ActivityNotFoundException || error is SecurityException) {
+                ProfilePickerPolicy.friendlyPickerUnavailableMessage(isImage = true)
+            } else {
+                ProfilePickerPolicy.cleanImportError(describeThrowable(error), isImage = true)
+            }
+            showImport = true
+        }
+    }
+
+    fun launchQrImagePicker() {
+        if (importBusy) return
+        try {
+            openQrImageDocument.launch(arrayOf("image/*"))
+        } catch (error: Throwable) {
+            if (error is ActivityNotFoundException || error is SecurityException) {
+                launchQrImageGetContentFallback()
+            } else {
+                importError = ProfilePickerPolicy.cleanImportError(
+                    describeThrowable(error),
+                    isImage = true,
+                )
+                showImport = true
+            }
         }
     }
 
@@ -600,7 +768,7 @@ fun ProfilesScreen(
                 context.startActivity(Intent.createChooser(send, "Share NetRust archive"))
                 showExport = false
             } catch (error: Throwable) {
-                exportError = describeThrowable(error)
+                exportError = ProfilePickerPolicy.cleanExportError(describeThrowable(error))
             } finally {
                 // Drop the coroutine closure's reference to the immutable
                 // String password as soon as archive work and chooser launch
@@ -659,7 +827,7 @@ fun ProfilesScreen(
                     .setBarcodeImageEnabled(false),
             )
         } catch (error: Throwable) {
-            report("Could not open the camera scanner: ${describeThrowable(error)}", true)
+            report("Could not open the camera scanner on this device. Try QR image or Paste link.", true)
         }
     }
 
@@ -721,9 +889,7 @@ fun ProfilesScreen(
                                 when (action) {
                                     ProfileHeaderAction.CreateProfile -> creating = true
                                     ProfileHeaderAction.NewGroup -> showNewGroup = true
-                                    ProfileHeaderAction.ImportNr -> openArchive.launch(
-                                        arrayOf("application/x-netrust-profile", "application/octet-stream"),
-                                    )
+                                    ProfileHeaderAction.ImportNr -> launchOpenArchivePicker()
                                     ProfileHeaderAction.ExportNr -> openExport(ProfileExportScope.All)
                                     ProfileHeaderAction.ExportGroupNr ->
                                         openExport(ProfileExportScope.Group(activeGroup))
@@ -899,10 +1065,8 @@ fun ProfilesScreen(
                                 when (method) {
                                     ImportSheetMethod.PasteBatch -> showBatch = true
                                     ImportSheetMethod.ScanQr -> launchCameraScanner()
-                                    ImportSheetMethod.QrImage -> scanQrFromImage.launch("image/*")
-                                    ImportSheetMethod.ImportNr -> openArchive.launch(
-                                        arrayOf("application/x-netrust-profile", "application/octet-stream"),
-                                    )
+                                    ImportSheetMethod.QrImage -> launchQrImagePicker()
+                                    ImportSheetMethod.ImportNr -> launchOpenArchivePicker()
                                 }
                             },
                     ) {
