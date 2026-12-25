@@ -2581,7 +2581,7 @@ mod tests {
         let unlocked_locked = import_profile_file(locked_single, Some(String::from("pw-alpha-19")))
             .expect("unlock single");
         assert!(unlocked_locked.encrypted);
-        assert_eq!(unlocked_locked.note.as_deref(), Some("Alpha note"));
+        assert_eq!(unlocked_locked.note, "Alpha note");
         let back_locked: Vec<Profile> =
             serde_json::from_str(&unlocked_locked.profiles_json).expect("locked back");
         assert_eq!(back_locked, vec![alpha.clone()]);
