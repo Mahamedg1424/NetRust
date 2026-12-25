@@ -373,21 +373,26 @@ jobs:
             "$APK"
           "$BT/apksigner" verify --verbose --print-certs "$APK" > /tmp/apksigner_verify.txt
           cat /tmp/apksigner_verify.txt
+          # apksig skips v1 JAR verification by default at minSdk >= 24 when v2
+          # verifies; force minSdk 21 on verify to cryptographically check v1.
+          "$BT/apksigner" verify --verbose --min-sdk-version 21 "$APK" > /tmp/apksigner_verify_v1.txt
+          cat /tmp/apksigner_verify_v1.txt
           "$BT/aapt" dump badging "$APK" > /tmp/aapt_badging.txt
           "$BT/aapt" dump xmltree "$APK" AndroidManifest.xml > /tmp/manifest_xmltree.txt
           python3 - <<'PY'
           import re
           sign = open("/tmp/apksigner_verify.txt", encoding="utf-8").read()
+          sign_v1 = open("/tmp/apksigner_verify_v1.txt", encoding="utf-8").read()
           badging = open("/tmp/aapt_badging.txt", encoding="utf-8").read()
           xml = open("/tmp/manifest_xmltree.txt", encoding="utf-8").read()
 
-          def verified(label):
-              m = re.search(r"Verified using " + re.escape(label) + r":\s*(true|false)", sign)
+          def verified(label, text):
+              m = re.search(r"Verified using " + re.escape(label) + r":\s*(true|false)", text)
               return m.group(1) if m else None
 
-          v1 = verified("v1 scheme (JAR signing)")
-          v2 = verified("v2 scheme (APK Signature Scheme v2)")
-          v3 = verified("v3 scheme (APK Signature Scheme v3)")
+          v1 = verified("v1 scheme (JAR signing)", sign_v1)
+          v2 = verified("v2 scheme (APK Signature Scheme v2)", sign)
+          v3 = verified("v3 scheme (APK Signature Scheme v3)", sign)
           if v1 != "true" or v2 != "true":
               raise SystemExit(f"APK signature schemes invalid: v1={v1} v2={v2} v3={v3}")
           if "sdkVersion:'26'" not in badging or "targetSdkVersion:'35'" not in badging:
@@ -398,6 +403,19 @@ jobs:
           for feature in ("android.hardware.touchscreen", "android.hardware.camera", "android.software.leanback"):
               if feature not in xml:
                   raise SystemExit(f"missing explicit uses-feature {feature} in manifest")
+          for line in badging.splitlines():
+              if "feature" in line:
+                  print("AAPT_BADGING_FEATURE:", line.strip())
+          blocks = xml.split("E: uses-feature")
+          for block in blocks[1:]:
+              lines = block.splitlines()[:8]
+              chunk = "\n".join(lines)
+              if any(name in chunk for name in ("touchscreen", "camera", "leanback")):
+                  for ln in lines:
+                      if "uses-feature" not in ln or "A:" not in ln:
+                          pass
+                  attrs = [ln.strip() for ln in lines[1:] if ln.strip().startswith("A:")]
+                  print("XMLTREE_USES_FEATURE", attrs[:3])
           print(f"APK_COMPAT_VERIFY_OK v1={v1} v2={v2} v3={v3} minSdk=26 targetSdk=35")
           PY
 

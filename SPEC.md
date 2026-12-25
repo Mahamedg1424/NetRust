@@ -3013,10 +3013,13 @@ including any pre-release suffix:
   and CI explicitly re-signs the built release APK in place with `apksigner sign
   --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true
   --v4-signing-enabled false --min-sdk-version 26` using the same keystore/credentials
-  before staging. Setting `enableV1Signing = true` in `build.gradle.kts` alone was
-  verified on GitHub Actions (`v0.45.0-nightly.18` first attempt) to still yield
-  `Verified using v1 scheme (JAR signing): false` from AGP 8.7 packaging at minSdk 26,
-  whereas explicit `apksigner sign` guarantees JAR v1 alongside v2/v3.
+  before staging. Note that `apksigner verify` (apksig) intentionally skips JAR
+  verification and prints `Verified using v1 scheme (JAR signing): false` whenever
+  the effective minSdk is >= 24 and v2 verifies — even when `META-INF/*.SF` and
+  `*.RSA` JAR signature entries are present (confirmed by a CI probe on build-tools
+  35.0.0). Therefore CI verifies v1 cryptographically with
+  `apksigner verify --verbose --min-sdk-version 21` (asserting v1 `true`) in
+  addition to default `apksigner verify --verbose` (asserting v2/v3 `true`).
   `minSdk` stays `26` (Android 8.0 Oreo) and `targetSdk`/`compileSdk` stay `35`;
   `packaging.jniLibs.useLegacyPackaging` stays `false` because API 26+ supports
   uncompressed aligned native libraries natively and re-enabling it would only
@@ -3028,8 +3031,7 @@ including any pre-release suffix:
   `required="false"` (the bare `CAMERA` permission otherwise implies required
   camera/autofocus features), plus a separate `MAIN` + `LEANBACK_LAUNCHER`
   intent-filter on `MainActivity` that does not affect phone `LAUNCHER`
-  resolution. CI then verifies the signed APK with `apksigner verify --verbose`
-  (asserting v1 and v2 `true`) and `aapt dump badging` / `aapt dump xmltree`
+  resolution. CI also runs `aapt dump badging` and `aapt dump xmltree`
   (asserting `sdkVersion:'26'`, `targetSdkVersion:'35'`, and non-required
   touchscreen/camera features). Lowering `minSdk` to API 21–25 for
   older Holo/TV boxes would require a separately built and hardware-tested
