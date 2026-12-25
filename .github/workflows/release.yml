@@ -346,13 +346,31 @@ jobs:
           ./gradlew testDebugUnitTest
           ./gradlew assembleRelease
 
-      - name: Verify release APK signatures and manifest compatibility
+      - name: Sign release APK with v1/v2/v3 and verify compatibility
         run: |
           set -euo pipefail
           export ANDROID_HOME=/usr/local/lib/android/sdk
           APK="$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)"
           test -n "$APK" && test -f "$APK"
           BT="$ANDROID_HOME/build-tools/35.0.0"
+          export KS_PASS="${ANDROID_KEYSTORE_PASSWORD:-netrust-ci-fallback}"
+          export KEY_PASS="${ANDROID_KEY_PASSWORD:-netrust-ci-fallback}"
+          KS="${ANDROID_KEYSTORE_PATH:-.github/release-fallback.keystore}"
+          KS_ALIAS="${ANDROID_KEY_ALIAS:-netrust}"
+          # AGP 8.7 release packaging skipped JAR (v1) signing even with
+          # enableV1Signing = true at minSdk 26 (observed v1=false in CI).
+          # Explicit apksigner re-sign guarantees v1 + v2 + v3 on staged bytes.
+          "$BT/apksigner" sign \
+            --ks "$KS" \
+            --ks-key-alias "$KS_ALIAS" \
+            --ks-pass env:KS_PASS \
+            --key-pass env:KEY_PASS \
+            --min-sdk-version 26 \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --v4-signing-enabled false \
+            "$APK"
           "$BT/apksigner" verify --verbose --print-certs "$APK" > /tmp/apksigner_verify.txt
           cat /tmp/apksigner_verify.txt
           "$BT/aapt" dump badging "$APK" > /tmp/aapt_badging.txt

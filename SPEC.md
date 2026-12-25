@@ -3008,9 +3008,15 @@ including any pre-release suffix:
   ARMv7 APK assets still build and publish without failing the pipeline. When
   provided, the secret keystore is decoded into the runner's temporary
   directory with mode `0600`; secrets are never written to tracked files.
-  The release signing config explicitly enables APK Signature Scheme v1
-  (`enableV1Signing = true`, JAR signing, skipped by AGP default at minSdk 26)
-  alongside `enableV2Signing = true` and `enableV3Signing = true` (`enableV4Signing = false`).
+  The release signing config sets `enableV1Signing = true` alongside
+  `enableV2Signing = true` and `enableV3Signing = true` (`enableV4Signing = false`),
+  and CI explicitly re-signs the built release APK in place with `apksigner sign
+  --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true
+  --v4-signing-enabled false --min-sdk-version 26` using the same keystore/credentials
+  before staging. Setting `enableV1Signing = true` in `build.gradle.kts` alone was
+  verified on GitHub Actions (`v0.45.0-nightly.18` first attempt) to still yield
+  `Verified using v1 scheme (JAR signing): false` from AGP 8.7 packaging at minSdk 26,
+  whereas explicit `apksigner sign` guarantees JAR v1 alongside v2/v3.
   `minSdk` stays `26` (Android 8.0 Oreo) and `targetSdk`/`compileSdk` stay `35`;
   `packaging.jniLibs.useLegacyPackaging` stays `false` because API 26+ supports
   uncompressed aligned native libraries natively and re-enabling it would only
@@ -3022,10 +3028,10 @@ including any pre-release suffix:
   `required="false"` (the bare `CAMERA` permission otherwise implies required
   camera/autofocus features), plus a separate `MAIN` + `LEANBACK_LAUNCHER`
   intent-filter on `MainActivity` that does not affect phone `LAUNCHER`
-  resolution. CI verifies the built release APK on every run with `apksigner
-  verify --verbose` (asserting v1 and v2 `true`) and `aapt dump badging` /
-  `aapt dump xmltree` (asserting `sdkVersion:'26'`, `targetSdkVersion:'35'`, and
-  non-required touchscreen/camera features). Lowering `minSdk` to API 21–25 for
+  resolution. CI then verifies the signed APK with `apksigner verify --verbose`
+  (asserting v1 and v2 `true`) and `aapt dump badging` / `aapt dump xmltree`
+  (asserting `sdkVersion:'26'`, `targetSdkVersion:'35'`, and non-required
+  touchscreen/camera features). Lowering `minSdk` to API 21–25 for
   older Holo/TV boxes would require a separately built and hardware-tested
   legacy flavor rather than a blind version change.
 
