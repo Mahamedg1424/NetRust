@@ -3,18 +3,22 @@ package com.netrust.app
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.netrust.app.ui.describeThrowable
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /** Last connection mode persisted for the next boot. */
@@ -35,6 +39,7 @@ object VpnStartIntentPolicy {
 
     private val BOOT_ACTIONS = setOf(
         Intent.ACTION_BOOT_COMPLETED,
+        Intent.ACTION_MY_PACKAGE_REPLACED,
         "android.intent.action.QUICKBOOT_POWERON",
         "com.htc.intent.action.QUICKBOOT_POWERON",
     )
@@ -107,6 +112,68 @@ object BootReconnectBackoff {
     }
 }
 
+/** Pure phase labels and non-secret monotonic timing for boot diagnostics. */
+object BootPhasePolicy {
+    const val PHASE_RECEIVED = "BootReceived"
+    const val PHASE_NETWORK_WAIT = "NetworkWait"
+    const val PHASE_SERVICE_START_REQUESTED = "ServiceStartRequested"
+    const val PHASE_CONNECTED = "Connected"
+
+    fun phaseDetail(phase: String, nowElapsedMs: Long, receiverAtMs: Long): String {
+        val now = nowElapsedMs.coerceAtLeast(0L)
+        val sinceReceiver = if (receiverAtMs > 0L) (now - receiverAtMs).coerceAtLeast(0L) else -1L
+        return "phase=$phase elapsed_ms=$now since_receiver_ms=$sinceReceiver"
+    }
+}
+
+/** Pure FGS failure classification without loading API-31 classes on older ROMs. */
+object BootFgsErrorPolicy {
+    fun isForegroundServiceStartNotAllowed(classSimpleName: String?): Boolean =
+        classSimpleName == "ForegroundServiceStartNotAllowedException"
+
+    fun isRecoverableStartBlock(error: Throwable): Boolean =
+        error is SecurityException || error is IllegalStateException ||
+            isForegroundServiceStartNotAllowed(error.javaClass.simpleName)
+}
+
+/** Pure bounds for prompt boot retries and network-wait safety rechecks. */
+object BootRetryPolicy {
+    const val MAX_BOOT_RETRY_WINDOW_MS = 120_000L
+    const val NETWORK_WAIT_FAST_RECHECK_MS = 4_000L
+    const val NETWORK_WAIT_LATE_RECHECK_MS = 10_000L
+
+    /** Bounded main-Handler delays that stay well inside goAsync's 10s budget. */
+    fun fgsRetryDelayMs(retryIndex: Int): Long? = when (retryIndex) {
+        0 -> 1_500L
+        1 -> 2_500L
+        else -> null
+    }
+
+    fun networkWaitRecheckDelayMs(elapsedWaitMs: Long): Long =
+        if (elapsedWaitMs < 60_000L) NETWORK_WAIT_FAST_RECHECK_MS else NETWORK_WAIT_LATE_RECHECK_MS
+
+    fun canRetryBootEngineFailure(
+        bootInitiatedStart: Boolean,
+        fatalError: Boolean,
+        stopping: Boolean,
+        elapsedSinceFirstAttemptMs: Long,
+    ): Boolean = bootInitiatedStart && !fatalError && !stopping &&
+        elapsedSinceFirstAttemptMs in 0 until MAX_BOOT_RETRY_WINDOW_MS
+}
+
+/** Pure action order for opening Android VPN settings without Android stubs in tests. */
+object VpnSettingsFallbackPlan {
+    const val VPN_SETTINGS_ACTION = "android.settings.VPN_SETTINGS"
+    const val WIRELESS_SETTINGS_ACTION = "android.settings.WIRELESS_SETTINGS"
+    const val APP_DETAILS_ACTION = "android.settings.APPLICATION_DETAILS_SETTINGS"
+
+    fun candidateActions(): List<String> = listOf(
+        VPN_SETTINGS_ACTION,
+        WIRELESS_SETTINGS_ACTION,
+        APP_DETAILS_ACTION,
+    )
+}
+
 /**
  * Boot timing markers kept in process memory only. They contain monotonic
  * timestamps and never profile data. LifecycleDiag persists each snapshot as a
@@ -134,6 +201,8 @@ object BootTiming {
         connectedAt.compareAndSet(0L, elapsedMs.coerceAtLeast(0L))
 
     fun hasReceiver(): Boolean = receiverAt.get() > 0L
+
+    fun receiverTimestampMs(): Long = receiverAt.get()
 
     fun detail(nowElapsedMs: Long): String {
         val receiver = receiverAt.get()
@@ -207,14 +276,18 @@ object BootAutoConnectPolicy {
 
 /** Safe one-tap shortcuts shown below the boot toggle. */
 object BootSystemSettings {
-    fun openAlwaysOnVpn(context: Context): Boolean = launchFirst(
-        context,
-        listOf(
-            Intent(Settings.ACTION_VPN_SETTINGS),
-            Intent(Settings.ACTION_WIRELESS_SETTINGS),
-            appDetails(context),
-        ),
-    )
+    fun openVpnSettings(context: Context): Boolean = openAlwaysOnVpn(context)
+
+    fun openAlwaysOnVpn(context: Context): Boolean {
+        val intents = VpnSettingsFallbackPlan.candidateActions().map { action ->
+            if (action == VpnSettingsFallbackPlan.APP_DETAILS_ACTION) {
+                appDetails(context)
+            } else {
+                Intent(action)
+            }
+        }
+        return launchFirst(context, intents)
+    }
 
     fun openBatteryOptimization(context: Context): Boolean = launchFirst(
         context,
@@ -236,9 +309,14 @@ object BootSystemSettings {
 
     private fun launchFirst(context: Context, intents: List<Intent>): Boolean {
         for (intent in intents) {
-            val launched = runCatching {
+            val launched = try {
                 context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            }.isSuccess
+                true
+            } catch (error: ActivityNotFoundException) {
+                false
+            } catch (error: SecurityException) {
+                false
+            }
             if (launched) return true
         }
         return false
@@ -315,23 +393,44 @@ object BootNotifications {
  * the foreground service. The service performs every gate on its IO scope.
  */
 class BootCompletedReceiver : BroadcastReceiver() {
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
     override fun onReceive(context: Context, intent: Intent) {
-        if (!VpnStartIntentPolicy.isBootAction(intent.action)) return
+        val action = intent.action ?: return
+        if (!VpnStartIntentPolicy.isBootAction(action)) return
         val app = context.applicationContext
         val elapsed = SystemClock.elapsedRealtime()
         BootTiming.onReceiver(elapsed)
         LifecycleDiag.record(
             app,
             "boot",
+            BootPhasePolicy.PHASE_RECEIVED,
+            BootPhasePolicy.phaseDetail(BootPhasePolicy.PHASE_RECEIVED, elapsed, BootTiming.receiverTimestampMs()) +
+                " action=$action",
+        )
+        LifecycleDiag.record(
+            app,
+            "boot",
             "BootReceiverArrival",
             BootTiming.detail(elapsed),
         )
-        if (!BootPreferences.enabled(app)) {
+        val enabled = runCatching { BootPreferences.enabled(app) }.getOrDefault(false)
+        if (!enabled) {
             // One boolean read avoids starting a foreground service for users
             // who never opted in. No profile/consent work happens here.
             LifecycleDiag.record(app, "boot", "AutoConnectSkipped", "disabled")
             return
         }
+        dispatchForegroundStart(app, action, retryIndex = 0)
+    }
+
+    private fun dispatchForegroundStart(
+        app: Context,
+        action: String,
+        retryIndex: Int,
+        pendingResult: PendingResult? = null,
+        finished: AtomicBoolean = AtomicBoolean(false),
+    ) {
         try {
             val component = ContextCompat.startForegroundService(
                 app,
@@ -340,22 +439,29 @@ class BootCompletedReceiver : BroadcastReceiver() {
                     VpnStartIntentPolicy.AUTO_CONNECT_ON_BOOT,
                 ),
             )
+            val now = SystemClock.elapsedRealtime()
             LifecycleDiag.record(
                 app,
                 "boot",
                 "AutoConnectStartDispatched",
-                "component=$component action=${intent.action}",
+                "component=$component action=$action retry=$retryIndex",
             )
-        } catch (error: IllegalStateException) {
-            val api = Build.VERSION.SDK_INT
             LifecycleDiag.record(
                 app,
                 "boot",
-                "AutoConnectStartBlocked",
-                "api=$api fgs_restricted=${api >= Build.VERSION_CODES.S} " +
-                    "${error.javaClass.simpleName}: ${error.message.orEmpty().take(160)}",
+                BootPhasePolicy.PHASE_SERVICE_START_REQUESTED,
+                BootPhasePolicy.phaseDetail(
+                    BootPhasePolicy.PHASE_SERVICE_START_REQUESTED,
+                    now,
+                    BootTiming.receiverTimestampMs(),
+                ),
             )
-            BootNotifications.showStartBlocked(app)
+            finishPendingOnce(pendingResult, finished)
+        } catch (error: SecurityException) {
+            onBlockedStart(app, action, retryIndex, error, pendingResult, finished)
+        } catch (error: IllegalStateException) {
+            // Includes ForegroundServiceStartNotAllowedException on API 31+.
+            onBlockedStart(app, action, retryIndex, error, pendingResult, finished)
         } catch (error: Throwable) {
             LifecycleDiag.record(
                 app,
@@ -363,6 +469,54 @@ class BootCompletedReceiver : BroadcastReceiver() {
                 "AutoConnectFailed",
                 describeThrowable(error),
             )
+            finishPendingOnce(pendingResult, finished)
         }
+    }
+
+    private fun onBlockedStart(
+        app: Context,
+        action: String,
+        retryIndex: Int,
+        error: Throwable,
+        pendingResult: PendingResult?,
+        finished: AtomicBoolean,
+    ) {
+        val api = Build.VERSION.SDK_INT
+        LifecycleDiag.record(
+            app,
+            "boot",
+            "AutoConnectStartBlocked",
+            "api=$api retry=$retryIndex " +
+                "fgs_restricted=${api >= Build.VERSION_CODES.S} " +
+                "fgs_not_allowed=${BootFgsErrorPolicy.isForegroundServiceStartNotAllowed(error.javaClass.simpleName)} " +
+                "class=${error.javaClass.simpleName}",
+        )
+        val delayMs = BootRetryPolicy.fgsRetryDelayMs(retryIndex)
+        if (delayMs == null) {
+            BootNotifications.showStartBlocked(app)
+            finishPendingOnce(pendingResult, finished)
+            return
+        }
+        // Hold goAsync once for the short retry chain (total <= 4s, well inside
+        // the 10s ANR budget). A safety finish guards against any late callback.
+        val result = pendingResult ?: runCatching { goAsync() }.getOrNull()
+        val completion = {
+            finishPendingOnce(result, finished)
+        }
+        if (result == null) {
+            BootNotifications.showStartBlocked(app)
+            return
+        }
+        mainHandler.postDelayed({ completion() }, 9_000L)
+        mainHandler.postDelayed({
+            if (!finished.get()) {
+                dispatchForegroundStart(app, action, retryIndex + 1, result, finished)
+            }
+        }, delayMs)
+    }
+
+    private fun finishPendingOnce(result: PendingResult?, finished: AtomicBoolean) {
+        if (result == null || !finished.compareAndSet(false, true)) return
+        runCatching { result.finish() }
     }
 }

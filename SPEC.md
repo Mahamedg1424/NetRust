@@ -703,16 +703,32 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `auto_connect_on_boot` (default `false`), `last_connection_mode`, and
   `auto_start_suppressed` (set only by an explicit user Stop, cleared by a user start or a new
   `BOOT_COMPLETED` cycle). Only an explicitly remembered, still-existing profile is eligible;
-  there is no first-row fallback. The exported receiver accepts `BOOT_COMPLETED` and the safe
-  `QUICKBOOT_POWERON` aliases, performs no profile/store/consent work and no `goAsync()`
-  coroutine, and immediately dispatches a minimal foreground-service intent with reason
-  `AutoConnectOnBoot`. All gating (toggle, profile, TUN consent, network availability) happens on
-  the service IO scope. If no internet-capable physical network exists yet, the service parks
-  the automatic start with zero retries spent and resumes immediately on the first
-  `onAvailable`, resetting the backoff counter. Boot retries ramp 1 s, 2 s, 4 s (normal
-  sessions keep 1.5 s..24 s, cap 30 s). A missing TUN consent posts the existing one-tap
-  notification; an API 31+ blocked foreground-service start is caught as
-  `IllegalStateException` and logged with API/FGS context before a manual-open notification.
+  there is no first-row fallback. The exported receiver (`android:directBootAware="false"`)
+  accepts `BOOT_COMPLETED`, `MY_PACKAGE_REPLACED` and the safe `QUICKBOOT_POWERON` aliases,
+  performs no profile/store/consent work before the preference boolean, and immediately
+  dispatches a minimal foreground-service intent with reason `AutoConnectOnBoot` via
+  `ContextCompat.startForegroundService`. A recoverable FGS block (`SecurityException`,
+  `IllegalStateException`, including `ForegroundServiceStartNotAllowedException`) holds one
+  `goAsync()` result and retries on the main `Handler` after 1.5 s and 2.5 s (total <= 4 s,
+  well inside the 10 s ANR budget, with an AtomicBoolean `finish()` guard and a 9 s safety
+  finish) before posting the manual-open notification. All profile, consent and network
+  gating happens on the service IO scope. If no internet-capable physical network exists yet,
+  the service parks the automatic start with zero retries spent and resumes immediately on
+  the first usable non-VPN `onAvailable`/`onCapabilitiesChanged` from a dedicated
+  `NetworkRequest(INTERNET + NOT_VPN)` callback (no `NET_CAPABILITY_VALIDATED` gate, API 28+
+  `NET_CAPABILITY_NOT_SUSPENDED` kept), plus a short safety recheck (`4 s` for the first
+  minute, then `10 s`, never a multi-minute timer) so a missed default-network callback
+  cannot strand a parked start. `hasUsablePhysicalNetwork` also scans non-default networks.
+  Boot retries ramp 1 s, 2 s, 4 s (normal sessions keep 1.5 s..24 s, cap 30 s), and a
+  non-fatal initial engine/TUN startup failure during the first 120 s after a boot start is
+  retried through the same serialized `connect` path (canonical-hash and `commandEpoch`
+  guards unchanged) rather than immediately stopping the service. Boot phases `BootReceived`,
+  `NetworkWait`, `ServiceStartRequested` and `Connected` log `phase=`, `elapsed_ms` and
+  `since_receiver_ms` to `LifecycleDiag` (still 512-char capped), distinguishing OS-side
+  broadcast/unlock lag from app network/service latency. Settings includes an always-visible
+  `Open Android VPN settings (Always-on VPN)` shortcut (`android.settings.VPN_SETTINGS` with
+  wireless/app-details fallbacks guarded against `ActivityNotFoundException` and
+  `SecurityException`).
   Android's framework Always-on VPN start (`VpnService.SERVICE_INTERFACE`, no extras) is
   recognized as `AlwaysOnVpnStart` and starts only with a remembered profile and without user
   Stop suppression; a null `START_STICKY` redelivery still never builds a tunnel. Direct Boot

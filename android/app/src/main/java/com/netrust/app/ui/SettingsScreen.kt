@@ -816,6 +816,21 @@ fun SettingsScreen() {
                         color = NetRustMuted,
                     )
                 }
+                Spacer(Modifier.height(6.dp))
+                OutlinedButton(
+                    onClick = {
+                        if (!BootSystemSettings.openVpnSettings(context)) {
+                            message = "Open Android Settings → Network & internet → VPN to enable Always-on VPN for NetRust."
+                        }
+                    },
+                    enabled = loaded,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Open Android VPN settings (Always-on VPN)") }
+                Text(
+                    "Enable Always-on VPN in Android's VPN settings for the fastest reconnect after reboot — Android starts NetRust directly when the network is up, without waiting for the boot broadcast after first unlock.",
+                    fontSize = 10.sp,
+                    color = NetRustMuted,
+                )
             }
         }
 
