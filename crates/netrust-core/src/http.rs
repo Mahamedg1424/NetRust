@@ -274,7 +274,9 @@ fn exchange<S: Read + Write>(
     } else {
         read_limited(&mut reader, content_length, max_bytes, truncate)?
     };
-    Ok(ExchangeOutcome::Complete(String::from_utf8_lossy(&body).into_owned()))
+    Ok(ExchangeOutcome::Complete(
+        String::from_utf8_lossy(&body).into_owned(),
+    ))
 }
 
 fn map_write_error(error: io::Error) -> String {
@@ -298,8 +300,10 @@ fn timeout_io_error(message: &str) -> io::Error {
 }
 
 fn is_timeout_error(error: &io::Error) -> bool {
-    matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
-        || error.raw_os_error() == Some(11)
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ) || error.raw_os_error() == Some(11)
 }
 
 fn read_feed<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
@@ -536,7 +540,10 @@ fn connect_tls(
             last_error = Some(timeout_io_error(FEED_READ_TIMEOUT_MESSAGE));
             break;
         }
-        let connect_timeout = timeouts.connect.min(remaining).max(Duration::from_millis(1));
+        let connect_timeout = timeouts
+            .connect
+            .min(remaining)
+            .max(Duration::from_millis(1));
         match TcpStream::connect_timeout(&address, connect_timeout) {
             Ok(stream) => {
                 tcp = Some(stream);
@@ -726,7 +733,9 @@ mod tests {
                 "framed body waited for socket close: {:?}",
                 started.elapsed()
             );
-            let request = requests.recv_timeout(Duration::from_secs(1)).expect("request");
+            let request = requests
+                .recv_timeout(Duration::from_secs(1))
+                .expect("request");
             assert!(request.contains("\r\nConnection: close\r\n"));
         }
     }
@@ -747,7 +756,10 @@ mod tests {
         let (address, _) = spawn_one_shot_server(response, Duration::from_millis(500));
         let error = exchange_tcp(address, Duration::from_millis(120), Duration::from_secs(2))
             .expect_err("stalled header read must time out");
-        assert!(error.contains("request timed out while reading feed"), "{error}");
+        assert!(
+            error.contains("request timed out while reading feed"),
+            "{error}"
+        );
         assert!(!error.contains("os error 11"), "{error}");
         assert!(!error.contains("Try again"), "{error}");
     }

@@ -1473,7 +1473,10 @@ pub fn fetch_free_node_catalog_selected_with_control(
             )
         });
     }
-    Ok(filter_catalog_nodes(collection.nodes, collection.requested_country.as_deref()))
+    Ok(filter_catalog_nodes(
+        collection.nodes,
+        collection.requested_country.as_deref(),
+    ))
 }
 
 /// Outcome of one Android multi-source fetch, including non-blocking source
@@ -1537,7 +1540,9 @@ pub fn fetch_free_node_catalog_report(
     }
 
     let detail = concise_feed_errors(&collection.errors);
-    Err(format!("all enabled free-node sources failed or timed out: {detail}"))
+    Err(format!(
+        "all enabled free-node sources failed or timed out: {detail}"
+    ))
 }
 
 struct FreeNodeCatalogCollection {
@@ -1572,7 +1577,10 @@ fn concise_feed_errors(errors: &[String]) -> String {
     let shown = errors.len().min(4);
     let mut summary = errors[..shown].join("; ");
     if errors.len() > shown {
-        summary.push_str(&format!(" (and {} more source errors)", errors.len() - shown));
+        summary.push_str(&format!(
+            " (and {} more source errors)",
+            errors.len() - shown
+        ));
     }
     const MAX_ERROR_CHARS: usize = 600;
     if summary.chars().count() > MAX_ERROR_CHARS {
@@ -2586,8 +2594,7 @@ fn collect_jobs_until_with(
                     };
                     match result {
                         Err(error)
-                            if attempt < FEED_MAX_ATTEMPTS
-                                && is_transient_feed_error(&error) =>
+                            if attempt < FEED_MAX_ATTEMPTS && is_transient_feed_error(&error) =>
                         {
                             let after = deadline.saturating_duration_since(Instant::now());
                             if after > FEED_RETRY_BACKOFF + Duration::from_millis(300) {
@@ -3964,7 +3971,9 @@ mod tests {
     ) -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock feed");
         let address = listener.local_addr().expect("mock address");
-        listener.set_nonblocking(true).expect("nonblocking listener");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
         let hits = Arc::new(AtomicUsize::new(0));
         let thread_hits = Arc::clone(&hits);
         thread::spawn(move || {
@@ -4080,8 +4089,15 @@ mod tests {
             .into_iter()
             .flat_map(|outcome| outcome.nodes.unwrap_or_default())
             .collect();
-        assert!(!merged.is_empty(), "Source B nodes must survive Source A failure");
-        assert!(merged.iter().any(|node| &*node.address == "node-b.example.com"));
+        assert!(
+            !merged.is_empty(),
+            "Source B nodes must survive Source A failure"
+        );
+        assert!(
+            merged
+                .iter()
+                .any(|node| &*node.address == "node-b.example.com")
+        );
         assert_eq!(hits_a.load(Ordering::SeqCst), 2, "Source A retried once");
     }
 

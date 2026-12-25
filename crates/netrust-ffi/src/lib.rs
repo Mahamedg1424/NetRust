@@ -298,11 +298,12 @@ impl std::fmt::Debug for FreeNodeInfo {
 fn compact_free_node_info(
     node: &netrust_core::free_nodes::CompactFreeNode,
 ) -> Result<FreeNodeInfo, FfiError> {
-    let profile = node.to_profile().map_err(|message| FfiError::FreeNodes { message })?;
-    let profile_json =
-        serde_json::to_string(&profile).map_err(|error| FfiError::FreeNodes {
-            message: format!("could not encode a free node profile: {error}"),
-        })?;
+    let profile = node
+        .to_profile()
+        .map_err(|message| FfiError::FreeNodes { message })?;
+    let profile_json = serde_json::to_string(&profile).map_err(|error| FfiError::FreeNodes {
+        message: format!("could not encode a free node profile: {error}"),
+    })?;
     Ok(FreeNodeInfo {
         id: node.id.to_string(),
         profile_json,
