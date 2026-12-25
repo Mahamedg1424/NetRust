@@ -20,9 +20,9 @@ use crate::models::{
 };
 use crate::ui::{
     ACCENT, ACCENT_BRIGHT, AMBER, ARROW_DOWN, ARROW_UP, BORDER, CARD, CARD_ALT, CYAN, FAINT, GREEN,
-    LIGHTNING, MUTED, PLUS, PURPLE, RED, SHIELD_CHECK, SIGNPOST, TEXT, TRASH, WRENCH, X, card,
-    chip, danger_button, empty_state, field_label, icon_text, page_heading_with_icon,
-    persist_settings, primary_button, secondary_button, text_input,
+    LIGHTNING, MUTED, PLUS, PURPLE, RED, SHIELD_CHECK, SIGNPOST, TEXT, TRASH, WRENCH, X, card, chip,
+    danger_button, field_label, icon_text, persist_settings, primary_button, secondary_button,
+    text_input,
 };
 
 /// Desktop-local state for the independent secondary proxy controls.
@@ -210,6 +210,34 @@ impl SecondaryProxyUi {
     }
 }
 
+/// Tonal button helper for non-primary actions; keeps every button compact and
+/// avoids competing with the page's single bright-blue primary CTA.
+fn tonal_button(
+    ui: &mut Ui,
+    label: RichText,
+    fill: Color32,
+    border: Color32,
+    height: f32,
+) -> egui::Response {
+    ui.add(
+        egui::Button::new(label)
+            .fill(fill)
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(CornerRadius::same(7))
+            .min_size(vec2(0.0, height)),
+    )
+}
+
+fn compact_primary_button(ui: &mut Ui, label: RichText) -> egui::Response {
+    ui.add(
+        egui::Button::new(label)
+            .fill(ACCENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(7))
+            .min_size(vec2(0.0, 30.0)),
+    )
+}
+
 fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi) -> bool {
     let mut changed = false;
     let active = this.status.active;
@@ -228,30 +256,30 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
     let mut add_app = false;
     let mut restart_for_profile = false;
     let mut restart_for_port = false;
+
     card(ui, |ui| {
         card_header(
             ui,
             SHIELD_CHECK,
-            "SECONDARY PROXY OUTBOUND (PARALLEL EXIT)",
+            "SECONDARY PROXY & PER-APP LAUNCH",
             Some((
-                if active {
-                    format!("ACTIVE · {endpoint}")
-                } else {
-                    String::from("STANDBY")
-                },
+                String::from(if active { "ACTIVE" } else { "STANDBY" }),
                 if active { GREEN } else { FAINT },
             )),
         );
         ui.label(
             RichText::new(
-                "An independent SOCKS5 / HTTP listener with its own exit. Apps pointed at this port can leave through a different country while TUN keeps the primary route.",
+                "Independent SOCKS5 / HTTP exit on its own node while TUN keeps the primary route.",
             )
             .size(10.5)
             .color(MUTED),
         );
-        ui.add_space(7.0);
+        ui.add_space(6.0);
 
-        ui.horizontal(|ui| {
+        let row_width = ui.available_width();
+        let dropdown_width = (row_width * 0.30).clamp(150.0, 230.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             let selected = this.effective_profile_id(state);
             let label = selected
                 .as_deref()
@@ -261,21 +289,19 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
                         .iter()
                         .find(|profile| profile.id.to_string() == id)
                 })
-                .map(|profile| profile.display_name())
+                .map(|profile| clean_inline(&profile.display_name()))
                 .unwrap_or_else(|| String::from("Select a profile"));
             let mut next = selected.clone();
             ComboBox::from_id_salt("secondary_profile")
-                .width(260.0)
+                .width(dropdown_width)
                 .selected_text(label)
                 .truncate()
                 .show_ui(ui, |ui| {
                     for profile in &state.profiles {
                         let id = profile.id.to_string();
+                        let name = clean_inline(&profile.display_name());
                         if ui
-                            .selectable_label(
-                                next.as_deref() == Some(id.as_str()),
-                                profile.display_name(),
-                            )
+                            .selectable_label(next.as_deref() == Some(id.as_str()), name)
                             .clicked()
                         {
                             next = Some(id);
@@ -287,8 +313,8 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
                 changed = true;
                 restart_for_profile = active;
             }
-            ui.add_space(10.0);
-            ui.label(RichText::new("PORT").size(10.0).strong().color(MUTED));
+
+            ui.label(RichText::new("Port").size(10.5).color(MUTED));
             let mut port = state.settings.secondary_proxy_port;
             if ui
                 .add(
@@ -302,68 +328,100 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
                 changed = true;
                 restart_for_port = active;
             }
-        });
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
+
             Frame::new()
                 .fill(CARD_ALT)
                 .stroke(Stroke::new(1.0, BORDER))
                 .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(10, 6))
+                .inner_margin(Margin::symmetric(8, 4))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(format!("{endpoint}  ·  SOCKS5 / HTTP"))
                             .monospace()
-                            .size(11.0)
+                            .size(10.5)
                             .color(if active { GREEN } else { MUTED }),
                     );
-                });
-            if secondary_button(ui, "Copy").clicked() {
+                })
+                .response
+                .on_hover_text("Listener address bound on loopback (127.0.0.1 only)");
+            if tonal_button(
+                ui,
+                RichText::new("Copy").size(11.0).color(MUTED),
+                CARD_ALT,
+                BORDER,
+                28.0,
+            )
+            .on_hover_text("Copy the secondary proxy endpoint")
+            .clicked()
+            {
                 ui.ctx().copy_text(endpoint.clone());
                 state.notify(ToastKind::Success, "Secondary proxy address copied");
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if active {
-                    if danger_button(ui, icon_text(X, "Stop Secondary")).clicked() {
-                        stop = true;
-                    }
-                } else if primary_button(ui, icon_text(LIGHTNING, "Start Secondary")).clicked() {
-                    start = true;
+
+            if active {
+                if tonal_button(
+                    ui,
+                    RichText::new("Stop").size(11.5).strong().color(RED),
+                    RED.gamma_multiply(0.14),
+                    RED.gamma_multiply(0.40),
+                    28.0,
+                )
+                .on_hover_text("Stop the secondary proxy listener")
+                .clicked()
+                {
+                    stop = true;
                 }
-                if this.busy {
-                    ui.spinner();
-                }
-            });
+            } else if tonal_button(
+                ui,
+                RichText::new("Start Secondary")
+                    .size(11.5)
+                    .strong()
+                    .color(ACCENT_BRIGHT),
+                ACCENT.gamma_multiply(0.12),
+                ACCENT.gamma_multiply(0.40),
+                28.0,
+            )
+            .on_hover_text("Start an independent SOCKS5 / HTTP listener on 127.0.0.1")
+            .clicked()
+            {
+                start = true;
+            }
+            if this.busy {
+                ui.spinner();
+            }
         });
+
         if let Some(error) = this.error.as_ref().or(state.secondary_proxy_error.as_ref()) {
             ui.add_space(4.0);
-            ui.label(RichText::new(error.as_str()).size(10.5).color(RED));
+            ui.add(egui::Label::new(RichText::new(error.as_str()).size(10.5).color(RED)).truncate())
+                .on_hover_text(error.as_str());
         }
 
-        ui.add_space(9.0);
-        ui.separator();
-        ui.add_space(7.0);
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             field_label(ui, "APPS VIA SECONDARY PROXY");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let mut add_clicked = false;
-                ui.add_enabled_ui(!this.picking_app && !this.busy, |ui| {
-                    let add = secondary_button(ui, icon_text(PLUS, "Add App...")).on_hover_text(
-                        "Choose an executable to launch through the secondary proxy",
-                    );
-                    if add.clicked() {
-                        add_clicked = true;
-                    }
-                });
-                if add_clicked {
-                    add_app = true;
-                }
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if this.picking_app {
                     ui.spinner();
                 }
+                ui.add_enabled_ui(!this.picking_app && !this.busy, |ui| {
+                    let add = tonal_button(
+                        ui,
+                        RichText::new(icon_text(PLUS, "Add App...")).size(11.0).color(TEXT),
+                        CARD_ALT,
+                        BORDER,
+                        28.0,
+                    )
+                    .on_hover_text("Choose an executable to launch through the secondary proxy");
+                    if add.clicked() {
+                        add_app = true;
+                    }
+                });
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(3.0);
         if state.settings.secondary_apps.is_empty() {
             ui.label(
                 RichText::new("No apps yet — add an executable above, then launch it here.")
@@ -380,12 +438,15 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
                     &mut launch_app,
                     &mut remove_app,
                 );
-                ui.add_space(6.0);
+                if index + 1 < state.settings.secondary_apps.len() {
+                    ui.add_space(4.0);
+                }
             }
         }
+        ui.add_space(4.0);
         ui.label(
             RichText::new(
-                "Launching sets ALL_PROXY, HTTP(S)_PROXY, and NO_PROXY. Chromium/Electron apps also get a SOCKS5 proxy-server flag and remote DNS host-resolver rules.",
+                "Sets ALL_PROXY, HTTP(S)_PROXY, NO_PROXY; Chromium/Electron apps also get SOCKS5 flags.",
             )
             .size(9.5)
             .color(FAINT),
@@ -431,9 +492,8 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
     changed
 }
 
-/// One secondary-app row: derived name over the full path, with Launch and
-/// Remove actions on the right. Actions are reported through the out-params
-/// so the caller can mutate the list after the immutable render pass.
+/// One compact secondary-app row: name and truncated path on one line with
+/// tonal Launch and icon Remove actions grouped on the right.
 fn app_row(
     ui: &mut Ui,
     index: usize,
@@ -443,18 +503,22 @@ fn app_row(
     remove_out: &mut Option<usize>,
 ) {
     Frame::new()
-        .fill(CARD_ALT)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 5))
+        .fill(CARD_ALT.gamma_multiply(0.6))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let text_width = (ui.available_width() - 172.0).max(140.0);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let gap = ui.spacing().item_spacing.x;
+                let right_w = 108.0;
+                let left_w = (ui.available_width() - right_w - 2.0 * gap).max(100.0);
+                let name_w = (left_w * 0.34).clamp(60.0, 170.0).min(left_w - 40.0).max(30.0);
+                let path_w = (left_w - name_w - 2.0 * gap).max(40.0);
+
                 ui.allocate_ui_with_layout(
-                    vec2(text_width, 36.0),
-                    Layout::top_down(Align::Min),
+                    vec2(name_w, 28.0),
+                    Layout::left_to_right(Align::Center),
                     |ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
                         ui.add(
                             egui::Label::new(
                                 RichText::new(entry.name.as_str())
@@ -465,10 +529,16 @@ fn app_row(
                             .truncate(),
                         )
                         .on_hover_text(entry.path.as_str());
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    vec2(path_w, 28.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(entry.path.as_str())
-                                    .size(10.0)
+                                    .size(10.5)
                                     .monospace()
                                     .color(MUTED),
                             )
@@ -477,24 +547,36 @@ fn app_row(
                         .on_hover_text(entry.path.as_str());
                     },
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if secondary_button(ui, icon_text(TRASH, "Remove")).clicked() {
-                        *remove_out = Some(index);
-                    }
-                    let mut launch_clicked = false;
-                    ui.add_enabled_ui(!busy, |ui| {
-                        let launch = primary_button(ui, icon_text(LIGHTNING, "Launch"))
+                ui.allocate_ui_with_layout(
+                    vec2(right_w, 28.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui
+                            .add(row_icon_button(TRASH, RED))
+                            .on_hover_text("Remove app from this list")
+                            .clicked()
+                        {
+                            *remove_out = Some(index);
+                        }
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if tonal_button(
+                                ui,
+                                RichText::new("Launch").size(11.0).strong().color(ACCENT_BRIGHT),
+                                ACCENT.gamma_multiply(0.10),
+                                ACCENT.gamma_multiply(0.35),
+                                28.0,
+                            )
                             .on_hover_text(
                                 "Start the secondary proxy if needed and launch this app through it",
-                            );
-                        if launch.clicked() {
-                            launch_clicked = true;
-                        }
-                    });
-                    if launch_clicked {
-                        *launch_out = Some(PathBuf::from(entry.path.as_str()));
-                    }
-                });
+                            )
+                            .clicked()
+                            {
+                                *launch_out = Some(PathBuf::from(entry.path.as_str()));
+                            }
+                        });
+                    },
+                );
             });
         });
 }
@@ -638,37 +720,244 @@ enum RowAction {
     Delete(u64),
 }
 
+/// Minimum available content width for the side-by-side top control cards.
+const TOP_GRID_TWO_COLUMN_MIN_WIDTH: f32 = 920.0;
+
+fn use_two_column_top_grid(available_width: f32) -> bool {
+    available_width >= TOP_GRID_TWO_COLUMN_MIN_WIDTH
+}
+
+fn strategy_short_label(action: RouteAction) -> &'static str {
+    match action {
+        RouteAction::ProxyAuto => "Proxy (auto)",
+        RouteAction::ProxyIpv4Only => "IPv4 only",
+        RouteAction::ProxyIpv6Only => "IPv6 only",
+        RouteAction::Direct => "Direct",
+        RouteAction::Block => "Block",
+    }
+}
+
+fn rule_action_badge(action: RouteAction) -> &'static str {
+    match action {
+        RouteAction::ProxyAuto => "Proxy",
+        RouteAction::ProxyIpv4Only => "IPv4",
+        RouteAction::ProxyIpv6Only => "IPv6",
+        RouteAction::Direct => "Direct",
+        RouteAction::Block => "Block",
+    }
+}
+
+fn match_type_chip_label(match_type: RuleMatchType) -> &'static str {
+    match match_type {
+        RuleMatchType::DomainSuffix => "Domain suffix",
+        RuleMatchType::DomainExact => "Domain",
+        RuleMatchType::DomainKeyword => "Keyword",
+        RuleMatchType::IpCidr => "IP/CIDR",
+    }
+}
+
+fn rules_count_badge(total: usize, enabled: usize) -> String {
+    if total == 0 {
+        String::from("0 rules")
+    } else if total == 1 {
+        if enabled == 0 {
+            String::from("1 rule · 0 active")
+        } else {
+            String::from("1 rule")
+        }
+    } else if enabled < total {
+        format!("{total} rules · {enabled} active")
+    } else {
+        format!("{total} rules")
+    }
+}
+
+fn page_status_text(action: RouteAction, enabled_rules: usize) -> String {
+    format!("{enabled_rules} active · {}", strategy_short_label(action))
+}
+
+/// Collapse newlines, control characters, and repeated whitespace so a pasted
+/// or imported label can never break single-line row alignment.
+fn clean_inline(value: &str) -> String {
+    let cleaned: String = value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Remove a `"<label> · <pattern>"` or `"<pattern> · <label>"` separator segment
+/// that merely repeats the rule's matcher pattern (preset names look like
+/// `"Google AI · example.com"`).
+fn strip_pattern_from_label(label: &str, pattern: &str) -> String {
+    let label = label.trim();
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return label.to_owned();
+    }
+    let segments: Vec<&str> = label
+        .split('·')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if segments.len() > 1 {
+        let kept: Vec<&str> = segments
+            .iter()
+            .copied()
+            .filter(|part| !part.eq_ignore_ascii_case(pattern))
+            .collect();
+        if kept.len() != segments.len() {
+            return if kept.is_empty() {
+                pattern.to_owned()
+            } else {
+                kept.join(" · ")
+            };
+        }
+    }
+    label.to_owned()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RuleDisplayText {
+    title: String,
+    pattern: String,
+    show_pattern: bool,
+    matcher_chip: &'static str,
+    action_badge: &'static str,
+    tooltip: String,
+}
+
+fn rule_display_label(rule: &RoutingRule) -> RuleDisplayText {
+    let pattern = clean_inline(&rule.pattern);
+    let raw_name = clean_inline(&rule.name);
+    let stripped = strip_pattern_from_label(&raw_name, &pattern);
+    let title = if stripped.is_empty() || stripped.eq_ignore_ascii_case(&pattern) {
+        if pattern.is_empty() {
+            String::from("Unnamed rule")
+        } else {
+            pattern.clone()
+        }
+    } else {
+        stripped
+    };
+    let show_pattern = !pattern.is_empty() && !title.eq_ignore_ascii_case(&pattern);
+    let matcher_chip = match_type_chip_label(rule.match_type);
+    let action_badge = rule_action_badge(rule.action);
+    let mut tooltip_lines = Vec::new();
+    if !raw_name.is_empty() && raw_name != title && !raw_name.eq_ignore_ascii_case(&title) {
+        tooltip_lines.push(format!("Label: {raw_name}"));
+    }
+    tooltip_lines.push(format!("Match: {} · {}", rule.match_type.label(), pattern));
+    tooltip_lines.push(format!("Action: {}", rule.action.label()));
+    tooltip_lines.push(String::from(if rule.enabled {
+        "Enabled — click checkbox to disable"
+    } else {
+        "Disabled — click checkbox to enable"
+    }));
+    RuleDisplayText {
+        title,
+        pattern,
+        show_pattern,
+        matcher_chip,
+        action_badge,
+        tooltip: tooltip_lines.join("\n"),
+    }
+}
+
 pub fn show(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
+    // egui 0.37 defaults to `ScrollStyle::floating()`, whose thumb is 0px wide
+    // and 0-opacity until hovered. Use a solid, always-visible bar here.
+    let mut scroll_style = egui::style::ScrollStyle::solid();
+    scroll_style.bar_width = 8.0;
+    ui.spacing_mut().scroll = scroll_style;
+
     ScrollArea::vertical()
         .id_salt("routing_scroll")
         .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            page_heading_with_icon(
-                ui,
-                SIGNPOST,
-                "Routing",
-                "Ordered domain and IP rules for the outbound path.",
-            );
-            ui.add_space(12.0);
+            routing_page_header(ui, state);
+            ui.add_space(10.0);
 
-            let mut changed = secondary_card(ui, state, secondary);
-            ui.add_space(12.0);
-            changed |= default_card(ui, state);
-            ui.add_space(12.0);
-            changed |= preset_card(ui, state);
-            ui.add_space(12.0);
+            let mut changed = false;
+            if use_two_column_top_grid(ui.available_width()) {
+                let avail = ui.available_width();
+                let col_w = ((avail - 12.0) * 0.5).max(0.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    ui.allocate_ui_with_layout(
+                        vec2(col_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_max_width(col_w);
+                            changed |= default_card(ui, state);
+                        },
+                    );
+                    ui.add_space(12.0);
+                    ui.allocate_ui_with_layout(
+                        vec2(col_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_max_width(col_w);
+                            changed |= preset_card(ui, state);
+                        },
+                    );
+                });
+            } else {
+                changed |= default_card(ui, state);
+                ui.add_space(10.0);
+                changed |= preset_card(ui, state);
+            }
+            ui.add_space(10.0);
             changed |= rules_card(ui, state);
-            ui.add_space(12.0);
+            ui.add_space(10.0);
+            changed |= secondary_card(ui, state, secondary);
+            ui.add_space(4.0);
             if changed {
                 persist_settings(state);
             }
         });
 }
 
-/// Small section header shared by the three cards.
+fn routing_page_header(ui: &mut Ui, state: &AppState) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        let enabled = state
+            .settings
+            .routing_rules
+            .iter()
+            .filter(|rule| rule.enabled)
+            .count();
+        let status_text = page_status_text(state.settings.default_route_action, enabled);
+        ui.label(RichText::new(SIGNPOST).size(20.0).color(ACCENT_BRIGHT));
+        let text_w = (ui.available_width() - 210.0).max(160.0);
+        ui.allocate_ui_with_layout(
+            vec2(text_w, 40.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(RichText::new("Routing").size(20.0).strong().color(TEXT));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("First-match outbound policy · applies on the next connection")
+                            .size(11.0)
+                            .color(MUTED),
+                    )
+                    .truncate(),
+                );
+            },
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            chip(ui, status_text.as_str(), ACCENT_BRIGHT);
+        });
+    });
+}
+
+/// Small section header shared by the control cards.
 fn card_header(ui: &mut Ui, icon: &str, title: &str, badge: Option<(String, Color32)>) {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
         ui.label(RichText::new(icon).size(11.0).color(ACCENT_BRIGHT));
         field_label(ui, title);
         if let Some((text, color)) = badge {
@@ -683,15 +972,10 @@ fn card_header(ui: &mut Ui, icon: &str, title: &str, badge: Option<(String, Colo
 /// Fallback strategy for destinations no rule matched.
 fn default_card(ui: &mut Ui, state: &mut AppState) -> bool {
     let mut changed = false;
-    let rule_count = state.settings.routing_rules.len();
     card(ui, |ui| {
-        card_header(
-            ui,
-            SIGNPOST,
-            "DEFAULT OUTBOUND STRATEGY",
-            Some((format!("{rule_count} RULES"), FAINT)),
-        );
-        ui.horizontal(|ui| {
+        card_header(ui, SIGNPOST, "DEFAULT OUTBOUND STRATEGY", None);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             for action in RouteAction::ALL {
                 let selected = state.settings.default_route_action == action;
                 let response = strategy_button(ui, action, selected);
@@ -701,12 +985,16 @@ fn default_card(ui: &mut Ui, state: &mut AppState) -> bool {
                 }
             }
         });
-        ui.add_space(6.0);
-        ui.label(
-            RichText::new(state.settings.default_route_action.detail())
-                .size(10.5)
-                .color(FAINT),
-        );
+        ui.add_space(4.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(state.settings.default_route_action.detail())
+                    .size(10.5)
+                    .color(MUTED),
+            )
+            .truncate(),
+        )
+        .on_hover_text(state.settings.default_route_action.detail());
     });
     changed
 }
@@ -724,13 +1012,13 @@ fn strategy_button(ui: &mut Ui, action: RouteAction, selected: bool) -> egui::Re
         Stroke::new(1.0, BORDER)
     };
     ui.add(
-        egui::Button::new(RichText::new(action.label()).size(11.0).color(color))
+        egui::Button::new(RichText::new(strategy_short_label(action)).size(11.0).color(color))
             .fill(fill)
             .stroke(stroke)
             .corner_radius(CornerRadius::same(7))
-            .min_size(vec2(0.0, 26.0)),
+            .min_size(vec2(0.0, 28.0)),
     )
-    .on_hover_text(action.detail())
+    .on_hover_text(format!("{} — {}", action.label(), action.detail()))
     .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -740,17 +1028,31 @@ fn preset_card(ui: &mut Ui, state: &mut AppState) -> bool {
     card(ui, |ui| {
         card_header(ui, LIGHTNING, "QUICK PRESETS", None);
         ui.horizontal_wrapped(|ui| {
-            let google = secondary_button(ui, icon_text(LIGHTNING, "Fix Gemini / Google (Force IPv4)"))
-                .on_hover_text(
-                    "Adds IPv4-only rules for gemini.google.com, aistudio.google.com, generativelanguage.googleapis.com, bard.google.com, accounts.google.com, and google.com.",
-                );
+            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+            let google = tonal_button(
+                ui,
+                RichText::new(icon_text(LIGHTNING, "Fix Gemini / Google (Force IPv4)"))
+                    .size(11.0)
+                    .color(TEXT),
+                CARD_ALT,
+                BORDER,
+                28.0,
+            )
+            .on_hover_text(
+                "Adds IPv4-only rules for gemini.google.com, aistudio.google.com, generativelanguage.googleapis.com, bard.google.com, accounts.google.com, and google.com.",
+            );
             if google.clicked() {
                 state.apply_google_gemini_preset();
                 changed = true;
             }
-            let private = secondary_button(
+            let private = tonal_button(
                 ui,
-                icon_text(SHIELD_CHECK, "Bypass Local/Private IPs (Direct)"),
+                RichText::new(icon_text(SHIELD_CHECK, "Bypass Local/Private IPs (Direct)"))
+                    .size(11.0)
+                    .color(TEXT),
+                CARD_ALT,
+                BORDER,
+                28.0,
             )
             .on_hover_text(
                 "Adds Direct rules for private, link-local, and unique-local ranges. Loopback and other local-only destinations stay blocked by the listener.",
@@ -760,28 +1062,45 @@ fn preset_card(ui: &mut Ui, state: &mut AppState) -> bool {
                 changed = true;
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         ui.label(
-            RichText::new(
-                "Presets merge into the list; pressing again replaces only their own rules.",
-            )
-            .size(10.5)
-            .color(FAINT),
+            RichText::new("Presets merge into the list; pressing again replaces only their own rules.")
+                .size(10.0)
+                .color(FAINT),
         );
     });
     changed
 }
 
-/// The ordered rule list with its row controls and the Add entry point.
+/// The ordered rule list with its row controls and the single page primary CTA.
+/// Rows render directly inside the page's single outer ScrollArea: there is no
+/// nested ScrollArea to shrink to `available_height()` or capture wheel input.
 fn rules_card(ui: &mut Ui, state: &mut AppState) -> bool {
     let mut changed = false;
     card(ui, |ui| {
+        let total = state.settings.routing_rules.len();
+        let enabled = state
+            .settings
+            .routing_rules
+            .iter()
+            .filter(|rule| rule.enabled)
+            .count();
+        let count_text = rules_count_badge(total, enabled);
+
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(RichText::new(SIGNPOST).size(11.0).color(ACCENT_BRIGHT));
             field_label(ui, "RULES · FIRST MATCH WINS");
+            chip(ui, count_text.as_str(), ACCENT_BRIGHT);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let add = primary_button(ui, icon_text(PLUS, "Add rule"))
-                    .on_hover_text("Create a routing rule");
+                let add = compact_primary_button(
+                    ui,
+                    RichText::new(icon_text(PLUS, "Add rule"))
+                        .size(11.5)
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .on_hover_text("Create a routing rule");
                 if add.clicked() {
                     if state.settings.routing_rules.len() >= MAX_ROUTING_RULES {
                         state.notify(
@@ -794,35 +1113,38 @@ fn rules_card(ui: &mut Ui, state: &mut AppState) -> bool {
                 }
             });
         });
-        ui.add_space(6.0);
+        ui.add_space(5.0);
 
         if state.settings.routing_rules.is_empty() {
-            empty_state(
-                ui,
-                "No routing rules",
-                "Every destination uses the default strategy above.",
-            );
+            Frame::new()
+                .fill(CARD_ALT.gamma_multiply(0.45))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("No routing rules configured")
+                            .size(12.0)
+                            .strong()
+                            .color(MUTED),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Every destination uses the default outbound strategy above. Use + Add rule or a quick preset to get started.",
+                        )
+                        .size(10.5)
+                        .color(FAINT),
+                    );
+                });
             return;
         }
 
         let mut actions = Vec::new();
-        let total = state.settings.routing_rules.len();
-        // The list fills whatever height the two cards above left over, so a
-        // long list scrolls inside the card instead of clipping the window.
-        let list_height = ui.available_height().max(120.0);
-        ScrollArea::vertical()
-            .id_salt("routing_rules_scroll")
-            .max_height(list_height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                for (index, rule) in state.settings.routing_rules.iter().enumerate() {
-                    if let Some(action) = rule_row(ui, index, total, rule) {
-                        actions.push(action);
-                    }
-                    ui.add_space(6.0);
-                }
-            });
+        ui.spacing_mut().item_spacing.y = 2.0;
+        for (index, rule) in state.settings.routing_rules.iter().enumerate() {
+            if let Some(action) = rule_row(ui, index, total, rule) {
+                actions.push(action);
+            }
+        }
 
         for action in actions {
             match action {
@@ -852,96 +1174,213 @@ fn rules_card(ui: &mut Ui, state: &mut AppState) -> bool {
 fn rule_row(ui: &mut Ui, index: usize, total: usize, rule: &RoutingRule) -> Option<RowAction> {
     let mut action = None;
     let enabled = rule.enabled;
-    Frame::new()
-        .fill(CARD_ALT)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 5))
+    let display = rule_display_label(rule);
+
+    let row_out = Frame::new()
+        .fill(if index % 2 == 1 {
+            CARD_ALT.gamma_multiply(0.45)
+        } else {
+            Color32::TRANSPARENT
+        })
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                // Reserve the control cluster's width first so a long pattern
-                // truncates instead of pushing the buttons out of the card.
-                let text_width = (ui.available_width() - 198.0).max(110.0);
-                let mut checked = enabled;
-                if ui
-                    .add(egui::Checkbox::without_text(&mut checked))
-                    .on_hover_text(if enabled {
-                        "Disable this rule"
-                    } else {
-                        "Enable this rule"
-                    })
-                    .changed()
-                {
-                    action = Some(RowAction::Toggle(rule.id, checked));
-                }
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.set_min_height(26.0);
+                let gap = ui.spacing().item_spacing.x;
+                let left_w = 56.0;
+                let right_w = 200.0;
+                let mid_w = (ui.available_width() - left_w - right_w - 2.0 * gap).max(40.0);
+
+                // 1. Order badge + interactive enable/disable checkbox.
                 ui.allocate_ui_with_layout(
-                    vec2(text_width, 32.0),
-                    Layout::top_down(Align::Min),
+                    vec2(left_w, 26.0),
+                    Layout::left_to_right(Align::Center),
                     |ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        let name_color = if enabled { TEXT } else { FAINT };
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(rule.name.as_str())
-                                    .size(12.0)
-                                    .strong()
-                                    .color(name_color),
-                            )
-                            .truncate(),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "{} · {}",
-                                    rule.match_type.label(),
-                                    rule.pattern
-                                ))
-                                .size(10.0)
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            RichText::new(format!("#{}", index + 1))
+                                .size(10.5)
                                 .monospace()
-                                .color(if enabled {
-                                    MUTED
-                                } else {
-                                    FAINT
-                                }),
+                                .color(if enabled { MUTED } else { FAINT }),
+                        );
+                        let mut checked = enabled;
+                        if ui
+                            .add(egui::Checkbox::without_text(&mut checked))
+                            .on_hover_text(if enabled { "Disable rule" } else { "Enable rule" })
+                            .changed()
+                        {
+                            action = Some(RowAction::Toggle(rule.id, checked));
+                        }
+                    },
+                );
+
+                // 2. Concise deduplicated title + matcher chip + pattern once.
+                ui.allocate_ui_with_layout(
+                    vec2(mid_w, 26.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let title_color = if enabled { TEXT } else { FAINT };
+                        if mid_w < 270.0 {
+                            let line = if display.show_pattern {
+                                format!("{} · {}", display.title, display.pattern)
+                            } else {
+                                display.title.clone()
+                            };
+                            ui.add(
+                                egui::Label::new(RichText::new(line).size(11.5).color(title_color))
+                                    .truncate(),
                             )
-                            .truncate(),
+                            .on_hover_text(display.tooltip.as_str());
+                            return;
+                        }
+
+                        let chip_w = (display.matcher_chip.chars().count() as f32 * 5.8 + 20.0)
+                            .clamp(54.0, 98.0);
+                        ui.allocate_ui_with_layout(
+                            vec2(chip_w, 22.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                chip(ui, display.matcher_chip, MUTED);
+                            },
+                        );
+                        let inner_gap = ui.spacing().item_spacing.x;
+                        let after_chip = (ui.available_width() - chip_w - inner_gap).max(40.0);
+                        if display.show_pattern {
+                            let title_w = (after_chip * 0.40)
+                                .clamp(48.0, 220.0)
+                                .min(after_chip - 60.0)
+                                .max(24.0);
+                            let pattern_w = (after_chip - title_w - inner_gap).max(24.0);
+                            ui.allocate_ui_with_layout(
+                                vec2(title_w, 26.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(display.title.as_str())
+                                                .size(12.0)
+                                                .strong()
+                                                .color(title_color),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(display.tooltip.as_str());
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                vec2(pattern_w, 26.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(display.pattern.as_str())
+                                                .size(10.5)
+                                                .monospace()
+                                                .color(if enabled { MUTED } else { FAINT }),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&display.tooltip);
+                                },
+                            );
+                        } else {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(display.title.as_str())
+                                        .size(12.0)
+                                        .strong()
+                                        .color(title_color),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(display.tooltip.as_str());
+                        }
+                    },
+                );
+
+                // 3. Grouped trailing badge and reorder/edit/delete controls.
+                ui.allocate_ui_with_layout(
+                    vec2(right_w, 26.0),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if ui
+                            .add(row_icon_button(TRASH, RED))
+                            .on_hover_text("Delete rule")
+                            .clicked()
+                        {
+                            action = Some(RowAction::Delete(rule.id));
+                        }
+                        if ui
+                            .add(row_icon_button(WRENCH, MUTED))
+                            .on_hover_text("Edit rule")
+                            .clicked()
+                        {
+                            action = Some(RowAction::Edit(index));
+                        }
+                        if ui
+                            .add_enabled(
+                                index + 1 < total,
+                                row_icon_button(ARROW_DOWN, MUTED),
+                            )
+                            .on_hover_text("Move down")
+                            .clicked()
+                        {
+                            action = Some(RowAction::MoveDown(index));
+                        }
+                        if ui
+                            .add_enabled(index > 0, row_icon_button(ARROW_UP, MUTED))
+                            .on_hover_text("Move up")
+                            .clicked()
+                        {
+                            action = Some(RowAction::MoveUp(index));
+                        }
+                        chip(
+                            ui,
+                            display.action_badge,
+                            if enabled {
+                                action_color(rule.action)
+                            } else {
+                                FAINT
+                            },
                         );
                     },
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(row_icon_button(TRASH))
-                        .on_hover_text("Delete this rule")
-                        .clicked()
-                    {
-                        action = Some(RowAction::Delete(rule.id));
-                    }
-                    if ui
-                        .add(row_icon_button(WRENCH))
-                        .on_hover_text("Edit this rule")
-                        .clicked()
-                    {
-                        action = Some(RowAction::Edit(index));
-                    }
-                    let down = ui.add_enabled(index + 1 < total, row_icon_button(ARROW_DOWN));
-                    if down.on_hover_text("Move down").clicked() {
-                        action = Some(RowAction::MoveDown(index));
-                    }
-                    let up = ui.add_enabled(index > 0, row_icon_button(ARROW_UP));
-                    if up.on_hover_text("Move up").clicked() {
-                        action = Some(RowAction::MoveUp(index));
-                    }
-                    chip(ui, rule.action.badge(), action_color(rule.action));
-                });
             });
         });
+
+    let rect = row_out.response.rect;
+    if row_out.response.hovered() {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(6),
+            Color32::from_rgba_unmultiplied(96, 165, 250, 12),
+        );
+    }
+    if index + 1 < total {
+        ui.painter().line_segment(
+            [
+                egui::pos2(rect.left() + 4.0, rect.bottom()),
+                egui::pos2(rect.right() - 4.0, rect.bottom()),
+            ],
+            Stroke::new(1.0, BORDER.gamma_multiply(0.55)),
+        );
+    }
+
     action
 }
 
-fn row_icon_button(icon: &'static str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(icon).size(12.0).color(MUTED))
-        .frame(false)
-        .min_size(vec2(22.0, 22.0))
+fn row_icon_button(icon: &'static str, color: Color32) -> egui::Button<'static> {
+    // Leave fill/stroke unset so egui's native hover state supplies the
+    // highlight frame; frame_when_inactive(false) keeps idle rows clean.
+    egui::Button::new(RichText::new(icon).size(11.5).color(color))
+        .frame(true)
+        .frame_when_inactive(false)
+        .corner_radius(CornerRadius::same(6))
+        .min_size(vec2(28.0, 28.0))
 }
 
 fn action_color(action: RouteAction) -> Color32 {
@@ -1283,5 +1722,201 @@ mod tests {
             assert!(!action.badge().is_empty());
         }
         assert_eq!(RouteAction::ALL.len(), 5);
+    }
+
+    fn collect_painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        let mut texts = Vec::new();
+        for clipped in shapes {
+            if let egui::Shape::Text(text_shape) = &clipped.shape {
+                texts.push(text_shape.galley.text().to_owned());
+            }
+        }
+        texts
+    }
+
+    fn synthetic_rule(id: u64, name: &str, pattern: &str) -> RoutingRule {
+        RoutingRule {
+            id,
+            enabled: id % 5 != 0,
+            name: name.to_owned(),
+            match_type: RuleMatchType::DomainSuffix,
+            pattern: pattern.to_owned(),
+            action: RouteAction::ProxyIpv4Only,
+        }
+    }
+
+    #[test]
+    fn rule_display_deduplication_never_repeats_identical_pattern() {
+        let preset = synthetic_rule(1, "Google AI · example.com", "example.com");
+        let d = rule_display_label(&preset);
+        assert_eq!(d.title, "Google AI");
+        assert!(d.show_pattern);
+        assert_eq!(d.pattern, "example.com");
+        assert!(!d.title.contains("example.com"));
+        assert_eq!(d.matcher_chip, "Domain suffix");
+        assert_eq!(d.action_badge, "IPv4");
+
+        let prefix_first = synthetic_rule(2, "example.com · Google AI", "example.com");
+        assert_eq!(rule_display_label(&prefix_first).title, "Google AI");
+
+        let case_dup = synthetic_rule(3, "Google AI · EXAMPLE.COM", "example.com");
+        assert_eq!(rule_display_label(&case_dup).title, "Google AI");
+
+        let identical = synthetic_rule(4, "example.com", "example.com");
+        let di = rule_display_label(&identical);
+        assert_eq!(di.title, "example.com");
+        assert!(!di.show_pattern);
+
+        let blank_name = synthetic_rule(5, "  ", "example.com");
+        let db = rule_display_label(&blank_name);
+        assert_eq!(db.title, "example.com");
+        assert!(!db.show_pattern);
+
+        let custom = synthetic_rule(6, "  Team   AI\nextra  ", "example.com");
+        let dc = rule_display_label(&custom);
+        assert_eq!(dc.title, "Team AI extra");
+        assert!(dc.show_pattern);
+        assert!(!dc.title.contains('\n'));
+
+        let distinct = synthetic_rule(7, "Work bypass", "10.0.0.0/8");
+        let dd = rule_display_label(&distinct);
+        assert_eq!(dd.title, "Work bypass");
+        assert!(dd.show_pattern);
+        assert_eq!(dd.matcher_chip, "Domain suffix");
+    }
+
+    #[test]
+    fn rules_count_badge_formats_total_and_enabled_counts() {
+        assert_eq!(rules_count_badge(0, 0), "0 rules");
+        assert_eq!(rules_count_badge(6, 6), "6 rules");
+        assert_eq!(rules_count_badge(6, 5), "6 rules · 5 active");
+        assert_eq!(rules_count_badge(1, 1), "1 rule");
+        assert_eq!(rules_count_badge(1, 0), "1 rule · 0 active");
+    }
+
+    #[test]
+    fn layout_breakpoint_stacks_below_threshold() {
+        assert!(!use_two_column_top_grid(320.0));
+        assert!(!use_two_column_top_grid(800.0));
+        assert!(!use_two_column_top_grid(919.9));
+        assert!(use_two_column_top_grid(920.0));
+        assert!(use_two_column_top_grid(1400.0));
+    }
+
+    #[test]
+    fn strategy_and_action_badges_match_expected_short_labels() {
+        let strategy_labels: Vec<&str> = RouteAction::ALL
+            .iter()
+            .map(|action| strategy_short_label(*action))
+            .collect();
+        assert_eq!(
+            strategy_labels,
+            vec!["Proxy (auto)", "IPv4 only", "IPv6 only", "Direct", "Block"]
+        );
+        assert_eq!(rule_action_badge(RouteAction::ProxyAuto), "Proxy");
+        assert_eq!(rule_action_badge(RouteAction::ProxyIpv4Only), "IPv4");
+        assert_eq!(rule_action_badge(RouteAction::ProxyIpv6Only), "IPv6");
+        assert_eq!(rule_action_badge(RouteAction::Direct), "Direct");
+        assert_eq!(rule_action_badge(RouteAction::Block), "Block");
+        assert_eq!(match_type_chip_label(RuleMatchType::DomainExact), "Domain");
+        assert_eq!(match_type_chip_label(RuleMatchType::DomainKeyword), "Keyword");
+        assert_eq!(match_type_chip_label(RuleMatchType::IpCidr), "IP/CIDR");
+    }
+
+    #[test]
+    fn six_rules_render_above_the_fold_without_scrolling() {
+        let mut state = AppState::new();
+        state.apply_settings(AppSettings::default());
+        state.settings.routing_rules.clear();
+        for index in 0..6 {
+            let pattern = format!("rule-{index}.example.com");
+            state.settings.routing_rules.push(synthetic_rule(
+                (index as u64) + 1,
+                &format!("Label {index} · {pattern}"),
+                &pattern,
+            ));
+        }
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 616.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(
+                    Frame::new()
+                        .fill(crate::ui::BG)
+                        .inner_margin(Margin::symmetric(16, 12)),
+                )
+                .show(ctx, |ui| {
+                    let mut secondary = SecondaryProxyUi::default();
+                    show(ui, &mut state, &mut secondary);
+                });
+        });
+        let texts = collect_painted_texts(&output.shapes);
+        for order in 1..=6 {
+            let badge = format!("#{order}");
+            assert!(
+                texts.iter().any(|t| t.trim() == badge),
+                "rule order badge {badge} must be visible above the fold without scrolling"
+            );
+        }
+        for index in 0..6 {
+            let pattern = format!("rule-{index}.example.com");
+            assert!(
+                texts.iter().any(|t| t.trim() == pattern),
+                "pattern {pattern} must render once as visible row pattern"
+            );
+            let duplicated = format!("Label {index} · {pattern}");
+            assert!(
+                !texts.iter().any(|t| t.trim() == duplicated),
+                "duplicated preset title {duplicated} must not be rendered"
+            );
+        }
+    }
+
+    #[test]
+    fn fifty_rules_map_and_render_with_no_cap() {
+        let mut state = AppState::new();
+        state.apply_settings(AppSettings::default());
+        state.settings.routing_rules.clear();
+        for index in 0..50 {
+            state.settings.routing_rules.push(synthetic_rule(
+                (index as u64) + 1,
+                &format!("Rule {index}"),
+                &format!("host-{index}.example.com"),
+            ));
+        }
+        let mapped: Vec<RuleDisplayText> = state
+            .settings
+            .routing_rules
+            .iter()
+            .map(rule_display_label)
+            .collect();
+        assert_eq!(mapped.len(), 50);
+        assert_eq!(mapped[49].title, "Rule 49");
+
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 3200.0))),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(Frame::new().fill(crate::ui::BG))
+                .show(ctx, |ui| {
+                    let mut secondary = SecondaryProxyUi::default();
+                    show(ui, &mut state, &mut secondary);
+                });
+        });
+        let texts = collect_painted_texts(&output.shapes);
+        for order in 1..=50 {
+            let badge = format!("#{order}");
+            assert!(
+                texts.iter().any(|t| t.trim() == badge),
+                "rule #{order} was not rendered"
+            );
+        }
     }
 }
