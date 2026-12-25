@@ -8,7 +8,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.45.0-nightly.17"
+version = "0.45.0-nightly.18"
 edition = "2024"
 rust-version = "1.95"
 publish = false
