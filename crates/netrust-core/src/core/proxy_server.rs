@@ -2334,10 +2334,7 @@ where
 }
 
 /// Forward one absolute-form plain-HTTP request through the active outbound.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the forwarder needs the parsed request head plus the shared listener context"
-)]
+#[allow(clippy::too_many_arguments)]
 async fn handle_http_forward(
     stream: &mut TcpStream,
     peer: SocketAddr,
@@ -3050,6 +3047,33 @@ mod tests {
     use crate::core::xray_engine::{BoxedUdp, OutboundUdp};
     use std::sync::atomic::AtomicBool;
     use tokio::sync::Mutex;
+
+    struct VecWriter(Vec<u8>);
+
+    impl AsyncWrite for VecWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.0.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
 
     #[test]
     fn repeated_outbound_errors_are_rate_limited() {
@@ -4805,7 +4829,7 @@ mod tests {
             assert!(text.contains("content-length: 700"));
             let mut received = early;
             let mut chunk = [0u8; 256];
-            while received.len() < expected_body.len() {
+            while received.len() < 700 {
                 let read = socket.read(&mut chunk).await.expect("origin body read");
                 assert!(read > 0, "origin saw EOF before the body completed");
                 received.extend_from_slice(&chunk[..read]);
@@ -5093,7 +5117,7 @@ mod tests {
             drop(writer);
         });
         let mut reader = BufReader::new(reader);
-        let mut sink = Vec::new();
+        let mut sink = VecWriter(Vec::new());
         let copied = copy_body_with_idle(
             &mut reader,
             &mut sink,
@@ -5106,7 +5130,7 @@ mod tests {
         .await
         .expect("active stream stays open past one idle window");
         assert_eq!(copied, 3);
-        assert_eq!(sink.as_slice(), b"abc".as_slice());
+        assert_eq!(sink.0.as_slice(), b"abc".as_slice());
         feeder.await.expect("feeder");
 
         let (mut writer, reader) = tokio::io::duplex(64);
@@ -5116,7 +5140,7 @@ mod tests {
             drop(writer);
         });
         let mut reader = BufReader::new(reader);
-        let mut sink = Vec::new();
+        let mut sink = VecWriter(Vec::new());
         let error = copy_body_with_idle(
             &mut reader,
             &mut sink,

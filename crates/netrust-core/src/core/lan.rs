@@ -253,7 +253,12 @@ fn platform_addresses() -> Vec<LanInterfaceInfo> {
                             });
                         } else if family == AF_INET6 {
                             let ipv6 = &*(sockaddr.cast::<SOCKADDR_IN6>());
-                            let bytes = ipv6.sin6_addr.u.Byte;
+                            let mut bytes = [0u8; 16];
+                            std::ptr::copy_nonoverlapping(
+                                std::ptr::addr_of!((*ipv6).sin6_addr).cast::<u8>(),
+                                bytes.as_mut_ptr(),
+                                bytes.len(),
+                            );
                             entries.push(LanInterfaceInfo {
                                 name: name.clone(),
                                 address: IpAddr::V6(Ipv6Addr::from(bytes)),

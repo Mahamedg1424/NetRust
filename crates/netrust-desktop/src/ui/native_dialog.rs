@@ -190,6 +190,21 @@ fn finish_attempts(kdialog: DialogAttempt, zenity: DialogAttempt) -> Result<Opti
     ))
 }
 
+fn run_dialog_with_fallback(
+    kdialog_args: &[String],
+    zenity_args: &[String],
+) -> Result<Option<PathBuf>, String> {
+    match run_dialog("kdialog", kdialog_args) {
+        DialogAttempt::Picked(path) => Ok(Some(path)),
+        DialogAttempt::Cancelled => Ok(None),
+        DialogAttempt::TimedOut => Err(String::from("the file dialog timed out")),
+        other @ (DialogAttempt::Failed(_) | DialogAttempt::Unavailable) => {
+            let zenity = run_dialog("zenity", zenity_args);
+            finish_attempts(other, zenity)
+        }
+    }
+}
+
 /// Open a native file chooser on Linux using kdialog, falling back to zenity.
 pub fn open_file_dialog(
     title: &str,
@@ -207,7 +222,6 @@ pub fn open_file_dialog(
         if let Some((name, patterns)) = filter {
             kdialog_args.push(format!("{patterns}|{name}"));
         }
-        let kdialog = run_dialog("kdialog", &kdialog_args);
         let mut zenity_args = vec![
             String::from("--file-selection"),
             format!("--title={title}"),
@@ -215,8 +229,7 @@ pub fn open_file_dialog(
         if let Some((name, patterns)) = filter {
             zenity_args.push(format!("--file-filter={name} | {patterns}"));
         }
-        let zenity = run_dialog("zenity", &zenity_args);
-        finish_attempts(kdialog, zenity)
+        run_dialog_with_fallback(&kdialog_args, &zenity_args)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -246,7 +259,6 @@ pub fn save_file_dialog(
         if let Some((name, patterns)) = filter {
             kdialog_args.push(format!("{patterns}|{name}"));
         }
-        let kdialog = run_dialog("kdialog", &kdialog_args);
         let mut zenity_args = vec![
             String::from("--file-selection"),
             String::from("--save"),
@@ -257,8 +269,7 @@ pub fn save_file_dialog(
         if let Some((name, patterns)) = filter {
             zenity_args.push(format!("--file-filter={name} | {patterns}"));
         }
-        let zenity = run_dialog("zenity", &zenity_args);
-        finish_attempts(kdialog, zenity)
+        run_dialog_with_fallback(&kdialog_args, &zenity_args)
     }
     #[cfg(not(target_os = "linux"))]
     {
