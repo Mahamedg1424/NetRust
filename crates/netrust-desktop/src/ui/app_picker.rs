@@ -548,7 +548,7 @@ pub fn app_icon_texture(
     ctx: &eframe::egui::Context,
     icon: &str,
 ) -> Option<eframe::egui::TextureHandle> {
-    let resolved_id = eframe::egui::Id::new(("netrust_app_icon_path", icon));
+    let resolved_id = eframe::egui::Id::unique(format!("netrust_app_icon_path:{icon}"));
     let path = match ctx.data(|data| data.get_temp::<Option<PathBuf>>(resolved_id)) {
         Some(cached) => cached,
         None => {
@@ -558,7 +558,7 @@ pub fn app_icon_texture(
         }
     }?;
     let cache_key = path.to_string_lossy().into_owned();
-    let id = eframe::egui::Id::new(("netrust_app_icon", cache_key.as_str()));
+    let id = eframe::egui::Id::unique(format!("netrust_app_icon:{cache_key}"));
     if let Some(texture) = ctx.data(|data| data.get_temp::<eframe::egui::TextureHandle>(id)) {
         return Some(texture);
     }

@@ -118,6 +118,7 @@ fn interpret_dialog_result(
     }
 }
 
+#[derive(Debug)]
 enum DialogFailure {
     TimedOut,
     Failed(String),

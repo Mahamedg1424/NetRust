@@ -283,7 +283,7 @@ impl SecondaryProxyUi {
         let mut open = true;
         let mut action = PickerAction::None;
         egui::Window::new("Add App")
-            .id(Id::new("secondary_app_picker"))
+            .id(Id::unique("secondary_app_picker"))
             .collapsible(false)
             .resizable(true)
             .default_width(560.0)

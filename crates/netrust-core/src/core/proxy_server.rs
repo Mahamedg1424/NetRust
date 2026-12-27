@@ -202,6 +202,7 @@ fn connect_error_log_level(error: &ConnectError) -> LogLevel {
 }
 
 /// Run the mixed listener on one socket until the engine stops it.
+#[cfg(test)]
 pub(crate) async fn serve(
     listener: TcpListener,
     connector: Arc<dyn OutboundConnector>,
@@ -2232,23 +2233,20 @@ where
     R: AsyncBufRead + Unpin + ?Sized,
     W: AsyncWrite + Unpin + ?Sized,
 {
-    let mut wrote_head = false;
     loop {
         let head = match read_origin_head(reader).await {
             Ok(head) => head,
             Err(error) => {
-                if !wrote_head {
-                    let (code, reason) = if error.contains("timed out") {
-                        (504, "Gateway Timeout")
-                    } else {
-                        (502, "Bad Gateway")
-                    };
-                    let _ = timeout(
-                        Duration::from_secs(2),
-                        write_http_status(writer, code, reason, false),
-                    )
-                    .await;
-                }
+                let (code, reason) = if error.contains("timed out") {
+                    (504, "Gateway Timeout")
+                } else {
+                    (502, "Bad Gateway")
+                };
+                let _ = timeout(
+                    Duration::from_secs(2),
+                    write_http_status(writer, code, reason, false),
+                )
+                .await;
                 return Err(error);
             }
         };
@@ -2302,7 +2300,6 @@ where
             false,
             rewritten.len() as u64,
         );
-        wrote_head = true;
         match response_body_framing(&head, status, method) {
             BodyFraming::None => {}
             BodyFraming::ContentLength(length) => {
