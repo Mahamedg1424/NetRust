@@ -386,7 +386,7 @@ netrust/                       Cargo workspace, resolver = "2"
 |   |           |-- socket_protect.rs outbound SocketProtector hook (VpnService.protect)
 |   |           |-- dns.rs           protected A/AAAA resolver with Android fallback
 |   |           |-- instance.rs      single-instance guard and wake-up channel
-|   |           |-- lan.rs           non-loopback IPv4 discovery for LAN/hotspot sharing
+|   |           |-- lan.rs           non-loopback IPv4/IPv6 discovery for LAN/hotspot sharing
 |   |           |-- proxy_server.rs  local mixed SOCKS5/HTTP ingress and relays
 |   |           |-- ssh_tunnel.rs    async SSH session and direct-tcpip channels
 |   |           |-- xray_engine.rs   OutboundConnector, VLESS/VMess/SOCKS5/HTTP engine
@@ -419,6 +419,8 @@ netrust/                       Cargo workspace, resolver = "2"
 |               |-- dashboard.rs status, active profile, traffic summary
 |               |-- profiles.rs import, edit, validation, activation
 |               |-- routing.rs ordered routing rules, default strategy, presets
+|               |-- app_picker.rs XDG desktop-entry discovery, Exec parsing, launch argv
+|               |-- native_dialog.rs kdialog/zenity picker fallback with bounded wait
 |               |-- tools.rs   host checker, bulk link tester, SSH tunnel, TUN controls
 |               |-- settings.rs network, DNS, sudo, and app-behavior settings
 |               |-- info.rs    build identity, Telegram link, and update banners
@@ -1152,7 +1154,7 @@ entries), `free_nodes_cache.json` (schema 4: last deduplicated catalog of compac
 Host/SNI flags and liveness scores, per-source counts, selected-source set, per-feed ETags, and
 Unix fetch timestamp; schema 2 files carrying full profile objects and schema 3 compact rows
 still load and are rewritten in the current form on the next save), `profiles.json` (profiles with their credentials; schema 2 adds
-persisted credentials and schema 1 still loads with empty credentials) and `settings.json` (schema 8,
+persisted credentials and schema 1 still loads with empty credentials) and `settings.json` (schema 9,
 holding `save_sudo_password`, the optional plaintext sudo password,
 `auto_set_system_proxy`, `local_socks_port`, `allow_lan`, `lan_port`, optional
 `lan_username`/`lan_password`, `primary_dns`, `secondary_dns`,
@@ -1160,9 +1162,13 @@ holding `save_sudo_password`, the optional plaintext sudo password,
 `block_ipv6_in_tun`, `block_quic_udp`, `minimize_to_tray_on_close`, `connection_mode`,
 `auto_connect_on_startup`, `default_route_action`, `routing_rules`,
 `secondary_proxy_enabled`, `secondary_profile_id`, `secondary_proxy_port`, and
-`secondary_apps` (a list of `{path, name}` launch entries); schemas 1-7 still load and every new field falls back to its default,
+`secondary_apps` (a list of `{path, name}` launch entries with optional `desktop_id`,
+`exec`, and `icon` desktop-entry metadata); schemas 1-8 still load and every new field falls back to its default,
 including `secondary_proxy_enabled = false`, `secondary_profile_id = None`,
-`secondary_proxy_port = 10809`, and an empty `secondary_apps` list. Schema 8 replaces the
+`secondary_proxy_port = 10809`, and an empty `secondary_apps` list. Schema 9 adds the optional
+desktop-entry metadata (`desktop_id`, `exec` argv list, `icon`) to secondary launch entries;
+schema 8 entries load unchanged with those fields absent and the executable path in `path`.
+Schema 8 replaces the
 schema 7 single `secondary_app_path` string: a schema 7 file with a non-blank legacy path migrates to a one-entry list (name derived from the executable stem), and saving writes only `secondary_apps`; older defaults: `minimize_to_tray_on_close = true`,
 `connection_mode = "proxy"`, `auto_connect_on_startup = false`,
 `default_route_action = "proxy_auto"`, an empty rule list, `block_quic_udp = true`,
@@ -1387,11 +1393,30 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
 - **Secondary Proxy Outbound (Parallel Exit)** starts an independent loopback SOCKS5/HTTP
   listener with its own profile and port (`10809` by default). It shows an Active/Standby badge,
   a hot-reloading profile selector, an editable port, a copyable `127.0.0.1:<port>` pill, and
-  Start/Stop. The Launch App row stores an executable path, offers a native file picker, and
-  starts the listener if needed before spawning the app with `ALL_PROXY=socks5h://...`,
-  `HTTP_PROXY`/`HTTPS_PROXY`, `NO_PROXY`, and Chromium/Electron
-  `--proxy-server`/`--host-resolver-rules` flags. Home shows a compact `2nd Proxy` pill while
-  active. It is available whether the primary is in Proxy mode, TUN mode, or disconnected.
+  Start/Stop. The Launch App row stores either a desktop-entry launch spec (`desktop_id`,
+  parsed `exec` argv, `icon`, plus the executable `path` for compatibility) or a plain
+  executable path, and starts the listener if needed before spawning the app with
+  `ALL_PROXY=socks5h://...`, `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` (and lowercase variants).
+  On Linux, **Add App…** opens an in-app searchable picker backed by a worker-thread scan of
+  XDG `.desktop` entries from `$XDG_DATA_HOME/applications`, `$XDG_DATA_DIRS/applications`, and
+  Flatpak/Snap export directories. Entries are parsed per the Desktop Entry Specification
+  (`Type=Application`, `Name`, `Exec`, `Icon`, `NoDisplay`, `Hidden`, `TryExec`, `Terminal`,
+  `Path`), hidden/non-application entries are skipped, and duplicates resolve in favour of the
+  higher-precedence user directory. The list shows the app name with a PNG icon when cheaply
+  available (monogram fallback otherwise) and supports "Browse for executable…" and manual
+  path input; picking installed apps needs no external dialog tool on KDE Wayland or the
+  AppImage. `Exec` quoting/escaping and field-code stripping follow the freedesktop rules
+  (`%%` becomes `%`; unused `%f`, `%F`, `%u`, `%U`, `%i`, `%c`, `%k` and deprecated codes are
+  removed). Chromium/Electron apps are detected by desktop ID or executable basename prefixes
+  (`google-chrome*`, `chromium*`, `brave*`, `msedge*`, `microsoft-edge*`, `code`, `cursor`,
+  `discord`, `slack`, `notion`, `vivaldi*`, `opera*`, `electron`) and receive
+  `--proxy-server`/`--host-resolver-rules` flags; for `flatpak run <app-id>` the flags are
+  placed after the app ID. `Terminal=true` entries are launched through a terminal emulator.
+  The executable-browse fallback and the import/export pickers share a native-dialog helper
+  that tries `kdialog` then `zenity` with a bounded process timeout, treats exit code `1` as
+  cancel on `zenity` and exit `5` as timeout, and surfaces stderr in a visible toast for real
+  failures. Home shows a compact `2nd Proxy` pill while active. It is available whether the
+  primary is in Proxy mode, TUN mode, or disconnected.
 - **Default outbound strategy** is a five-way segmented selector (`Proxy (auto)`,
   `Proxy (IPv4 only)`, `Proxy (IPv6 only)`, `Direct`, `Block`) with a one-line explanation of the
   active choice. It applies to every destination no rule matches.
@@ -1796,11 +1821,15 @@ on one line separated only by a space before `trojan://` and asserts both profil
 The module owns the stable mixed listener for apps that do not speak the outbound protocol.
 It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hotspot sharing.
 
-- Auto-detect SOCKS5 and HTTP CONNECT on one port, default `127.0.0.1:10808`; with LAN sharing
-  on, the same port is bound on every interface (default `0.0.0.0:10808`). Both binds are
-  ordinary unprivileged TCP sockets: no raw sockets, `iptables`, root, or Administrator.
+- Auto-detect SOCKS5 and HTTP CONNECT on one port, default loopback `127.0.0.1:10808` (plus
+  `[::1]:10808` when IPv6 loopback is available); with LAN sharing on, the same port is bound
+  on every interface through a dual-stack `[::]:10808` socket with `IPV6_V6ONLY = false`,
+  falling back to `0.0.0.0:10808` when IPv6 is unavailable. IPv4 peers accepted on a dual-stack
+  socket appear as IPv4-mapped IPv6 addresses and are canonicalized with `IpAddr::to_canonical()`
+  before loopback/auth checks or SOCKS5 `BND.ADDR` construction. Both binds are ordinary
+  unprivileged TCP sockets: no raw sockets, `iptables`, root, or Administrator.
 - The listener is created with `socket2` and `set_reuse_address(true)` runs **before**
-  `bind()`, on both the loopback and `0.0.0.0` binds. A rapid Android LAN-sharing restart can
+  `bind()`, on every loopback/LAN listener socket. A rapid Android LAN-sharing restart can
   leave the old listener in `TIME_WAIT` on the same port; without `SO_REUSEADDR` the
   replacement fails with `EADDRINUSE` and the UI never leaves `Connecting`. Bind, listen,
   and registration errors keep the exact `cannot bind <addr>:<port>: <error>` text so the
@@ -1808,16 +1837,37 @@ It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hot
 - SOCKS5: CONNECT and UDP ASSOCIATE with no-auth by default; BIND returns a clear
   unsupported-command error. When `allow_lan` and both LAN credentials are set, a
   non-loopback client must complete RFC 1929 username/password auth; loopback clients keep
-  no-auth so the host browser and tun2proxy never need the secret. UDP replies bind an
-  ephemeral `127.0.0.1` relay port, lock the association to the first loopback client source,
-  and stay alive until the controlling TCP stream closes.
+  no-auth so the host browser and tun2proxy never need the secret. Loopback is judged after
+  `IpAddr::to_canonical()`, so `::ffff:127.0.0.1` is never treated as a LAN client. For UDP
+  ASSOCIATE the relay binds an ephemeral socket on a client-reachable address matching the
+  canonicalized `stream.local_addr()` (loopback stays `127.0.0.1` or `::1`, LAN clients get the
+  local address they connected to, and IPv6 local addresses get an IPv6 relay). The SOCKS5
+  reply carries the matching `ATYP` (`0x01` IPv4 or `0x04` IPv6) and the relay port. The
+  association is pinned to the canonical source IP of the established TCP control connection:
+  the first valid datagram from that IP learns the client's ephemeral UDP port (a request hint
+  is honoured only when it names the same canonical IP and a non-zero port), datagrams from
+  any other IP or port are rejected, and the association tears down when the controlling TCP
+  stream closes. On Unix the relay socket passes through `guard_socket` so an Android
+  `VpnService` never routes it back into the TUN. The existing 64-target, 8-datagram,
+  16 KiB, and 45-second bounds remain unchanged.
 - HTTP: CONNECT plus absolute-form plain-HTTP proxying (`GET http://host:port/path HTTP/1.1`).
   For an absolute-form request the listener connects to the request target through the active
-  outbound, rewrites the request line to origin-form, keeps the remaining headers and any early
-  body bytes, and relays the response until the upstream closes, so a browser configured with the
-  mixed listener as its HTTP proxy works without a CONNECT tunnel. A non-absolute, non-CONNECT
-  method still receives `405`; malformed requests receive `400` and failed or timed-out targets
-  receive `502/504`. On LAN connections with credentials configured, the listener checks
+  outbound, rewrites the request line to origin-form, and runs a duplex HTTP/1.1 streaming
+  forwarder: request-body bytes flow client-to-origin concurrently with the origin's response,
+  with backpressure, so a request body is never held until response headers arrive. It handles
+  `Content-Length`, `Transfer-Encoding: chunked` (including trailer sections), proper half-close
+  propagation, `Expect: 100-continue` with interim `1xx` responses forwarded before the final
+  response, and `101 Switching Protocols`, which switches to a raw bidirectional tunnel for
+  `ws://` upgrades. Every hop-by-hop header (including those nominated by `Connection`) is
+  stripped except `Transfer-Encoding`/`Content-Length`, which must stay intact while raw body
+  framing is relayed, and `Connection: Upgrade` plus `Upgrade`, which are preserved for upgrade
+  handshakes. Timeouts are split into a request-head timeout, an origin-response-header timeout
+  (30 s), and a per-read/write body-idle timeout (120 s); there is no total exchange deadline,
+  so slow origins and long active downloads or streams stay open. Oversized request heads
+  answer `431`, a declared request body above the documented cap answers `413`, malformed
+  requests receive `400`, failed targets or origin header failures answer `502`, and timed-out
+  connects or origin headers answer `504`. A non-absolute, non-CONNECT method still receives
+  `405`. On LAN connections with credentials configured, the listener checks
   `Proxy-Authorization: Basic ...` before opening any outbound socket and answers `407` with
   `Proxy-Authenticate: Basic realm="NetRust LAN"` otherwise. The header is stripped from
   forwarded plain-HTTP requests.
@@ -1835,15 +1885,23 @@ It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hot
   answers `0x02` (not allowed by ruleset), HTTP answers `403`, and UDP associations drop the
   datagram; each rejection is logged at debug level so an mDNS burst cannot flood the Logs page.
 - Relay bytes with two 64 KiB `copy_bidirectional_with_sizes` buffers per connection and
-  half-close propagation. 64 KiB matches a full TCP window on high-BDP broadband, so a
-  multi-hundred-Mbit relay is not split into 16 KiB userspace round trips; the 256-connection
-  cap bounds worst-case buffering at 32 MiB. Set `TCP_NODELAY` on every accepted client and
+  half-close propagation (the HTTP forwarder uses 64 KiB per-direction pump buffers with
+  per-operation idle timeouts and byte counting). 64 KiB matches a full TCP window on high-BDP
+  broadband, so a multi-hundred-Mbit relay is not split into 16 KiB userspace round trips; the
+  256-connection cap bounds worst-case buffering at 32 MiB. Set `TCP_NODELAY` on every accepted client and
   every outbound TCP socket, including happy-eyeballs dial attempts. Apply a bounded TCP
   keep-alive (30 s idle, 10 s interval, 4 probes where supported) to accepted clients and
   outbound proxy sockets; Windows applies the idle/interval pair through `SIO_KEEPALIVE_VALS`
   and falls back to the platform retry count if `TCP_KEEPCNT` is refused, while
   `TCP_NODELAY` remains required. Enforce a 10 s
-  client header timeout, a 25 s connect deadline, and a 256-connection cap. Request and
+  client header timeout, a 25 s connect deadline, and a 256-connection cap split into fair
+  per-class budgets (loopback clients are capped at 192 and non-loopback LAN clients at 128,
+  so neither class can starve the other). When either the total cap or a class cap is reached,
+  the listener answers explicitly instead of dropping the client: HTTP receives
+  `503 Service Unavailable` and SOCKS5 receives a method-selection error reply. Handshake
+  concurrency is a separate semaphore from active relay slots; a connection's wait for a
+  handshake permit is bounded by the same connect deadline as the dial itself, so queued
+  handshakes cannot outlive the listener's connect wait. Request and
   reply heads are read in buffered chunks with a 16 KiB cap, never one byte per syscall. Only the
   request line must be UTF-8; header values are forwarded as opaque bytes (RFC 9110 obs-text), so
   a Latin-1 header never turns a valid request into `400`. Every accepted client holds an RAII
@@ -1851,7 +1909,7 @@ It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hot
   and the FFI status snapshot exposes the gauge without waiting on relay state.
 - UDP ASSOCIATE parses RFC 1928 IPv4, domain, and IPv6 headers (rejecting `FRAG != 0`), keeps at
   most 64 target sessions with bounded 8-datagram queues, drops payloads larger than 16 KiB
-  before queueing them, and expires idle sessions after 60 s. Each association owns a dedicated
+  before queueing them, and expires idle sessions after 45 s. Each association owns a dedicated
   `upstream.recv` worker that is never cancelled by the idle timer or client sends, so a
   stream-framed datagram (VLESS/VMess/Trojan/SOCKS5 framing) cannot lose bytes mid-frame. Per-association
   "opened"/"closed" lifecycle lines are debug-level; only rejections and failures reach
@@ -1875,9 +1933,12 @@ It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hot
   excluded ranges, os error 10013), try up to 32 nearby high ports and then an OS-assigned
   ephemeral port instead of failing the connection. The actual bound port is passed to the TUN
   bridge, system-proxy setter, Android host, and status/log output; the configured port remains
-  the persisted setting. Unrelated bind errors still fail startup. Android keeps its VpnService
-  listener on the loopback free-port probe unless LAN sharing is enabled, in which case it
-  binds the requested `lan_port` and falls back by the same rule.
+  the persisted setting. Unrelated bind errors still fail startup. A dual-stack LAN bind that
+  cannot create or bind `[::]` falls back to IPv4 `0.0.0.0` on the same candidate port before
+  the fallback-port loop treats the candidate as unavailable; loopback binds `127.0.0.1` and
+  adds `[::1]` on the same port when available. Android keeps its VpnService listener on the
+  loopback free-port probe unless LAN sharing is enabled, in which case it binds the requested
+  `lan_port` and falls back by the same rule.
 - Non-loopback binding is opt-in and authenticated only when both LAN credential fields are
   non-empty. A partial pair is rejected at the FFI/UI boundary instead of silently disabling
   auth. The listener logs the detected primary `<ip>:<port>` hint but never logs credentials.
@@ -2740,7 +2801,11 @@ the package installer.
   shutdown watch, traffic counters, TUN bypass lease, and join handle. A start
   hot-switches only after the old listener thread and route are released; the
   status poll reaps a finished thread and publishes one error instead of
-  resurrecting it.
+  resurrecting it. Its listener binds `127.0.0.1` and adds `[::1]` on the same
+  port when available. Its event channel is sized above the droppable-event
+  headroom and a dedicated drain task records bounded log lines and the latest
+  traffic sample, so traffic monitoring commits and proxy errors are retained
+  instead of being silently rejected by a dropped receiver.
 - **Fixed memory caps.** Logs are a 1,000-entry `VecDeque` on desktop, a 500-entry native
   ring behind Android's UniFFI bridge, and a 200-line rendered ring in the Compose UI; traffic
   history is 60 samples; DNS is capped at

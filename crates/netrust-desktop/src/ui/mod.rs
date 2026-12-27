@@ -34,6 +34,7 @@ use crate::core::system_proxy::{SystemProxyAction, SystemProxyController, System
 use crate::core::xray_engine::{EngineEvent, EngineHandle};
 use crate::models::{AppState, ConnectionStatus, LogLevel, Page, Protocol, ToastKind};
 
+pub mod app_picker;
 pub mod dashboard;
 pub mod files;
 pub mod flags;
@@ -41,6 +42,7 @@ pub mod free_nodes;
 pub mod icon;
 pub mod info;
 pub mod logs;
+pub mod native_dialog;
 pub mod profiles;
 pub mod routing;
 pub mod settings;
@@ -920,7 +922,7 @@ pub(crate) fn detected_lan_addresses(ui: &Ui) -> Vec<crate::models::LanInterface
     {
         return addresses;
     }
-    let addresses = crate::core::lan::detect_lan_ipv4_addresses();
+    let addresses = crate::core::lan::detect_lan_addresses();
     ui.data_mut(|data| data.insert_temp(id, (Some(now), addresses.clone())));
     addresses
 }

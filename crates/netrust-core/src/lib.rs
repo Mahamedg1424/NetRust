@@ -19,7 +19,9 @@ pub mod storage;
 pub mod updater;
 
 pub use core::bulk_tester;
-pub use core::lan::{detect_lan_ipv4_addresses, primary_lan_ipv4_address};
+pub use core::lan::{
+    detect_lan_addresses, detect_lan_ipv4_addresses, primary_lan_address, primary_lan_ipv4_address,
+};
 pub use core::socket_protect::{
     NoopSocketProtector, SocketProtector, install_socket_protector, socket_protector,
 };

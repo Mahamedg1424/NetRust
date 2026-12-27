@@ -76,7 +76,11 @@ const DIAL_STAGGER: Duration = Duration::from_millis(150);
 /// Maximum number of simultaneous outbound protocol handshakes. Startup can
 /// queue hundreds of browser connections; pacing the TCP+TLS+WebSocket
 /// handshakes avoids the upstream TLS EOF / WSAECONNRESET storm.
-const HANDSHAKE_CONCURRENCY: usize = 16;
+/// Concurrent protocol handshakes allowed per route. This is deliberately
+/// separate from the listener's relay slots: active relays hold no permit,
+/// and a queued handshake's wait is bounded by the same `CONNECT_TIMEOUT` as
+/// the dial itself.
+const HANDSHAKE_CONCURRENCY: usize = 64;
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(12);
 /// Steady-state latency probe target: the smallest reliable "the tunnel works"
 /// reply. Only the response head is read, so no body is downloaded.
@@ -593,6 +597,13 @@ impl OriginBackoff {
     fn note_other_failure(&self) {
         self.note_success();
     }
+}
+
+/// Outcome of one bounded handshake attempt: either the permit queue closed
+/// or the transport dial itself returned an error string.
+enum HandshakeAttemptError {
+    LimiterClosed,
+    Dial(String),
 }
 
 /// Process-wide last error class for events that happen outside a route
@@ -1682,7 +1693,7 @@ struct PreparedRoute {
     relay: proxy_server::RelayPolicy,
     dns_cache: Arc<DnsCache>,
     traffic: Arc<TrafficCounters>,
-    listener: tokio::net::TcpListener,
+    listeners: Vec<tokio::net::TcpListener>,
     local_port: u16,
     shutdown: tokio::sync::watch::Sender<bool>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
@@ -3163,7 +3174,7 @@ async fn run_engine(
                             relay,
                             dns_cache,
                             traffic,
-                            listener,
+                            listeners,
                             local_port,
                             shutdown,
                             shutdown_rx,
@@ -3173,8 +3184,8 @@ async fn run_engine(
                         tun_failure = failure;
                         let task_events = events.clone();
                         let task = tokio::spawn(async move {
-                            proxy_server::serve(
-                                listener,
+                            proxy_server::serve_listeners(
+                                listeners,
                                 connector,
                                 task_events,
                                 shutdown_rx,
@@ -3701,15 +3712,15 @@ async fn prepare_route(
     }
 
     let requested_port = network.local_port;
-    let bind_address = if network.allow_lan {
-        Ipv4Addr::UNSPECIFIED
+    let scope = if network.allow_lan {
+        ListenerScope::Lan
     } else {
-        Ipv4Addr::LOCALHOST
+        ListenerScope::Loopback
     };
     let bound = if allow_listener_fallback {
-        bind_mixed_listener(bind_address, requested_port)?
+        bind_mixed_listener(scope, requested_port)?
     } else {
-        bind_mixed_listener_exact(bind_address, requested_port)?
+        bind_mixed_listener_exact(scope, requested_port)?
     };
     let local_port = bound.port;
     if let Some(requested) = bound.fallback_from {
@@ -3718,11 +3729,13 @@ async fn prepare_route(
             LogLevel::Warn,
             "PROXY",
             format!(
-                "Configured listener {bind_address}:{requested} was unavailable ({}); using {bind_address}:{local_port} instead.",
+                "Configured listener {}:{requested} was unavailable ({}); using {}:{local_port} instead.",
+                bound.bind_label,
                 bound
                     .fallback_error
                     .as_deref()
-                    .unwrap_or("the address could not be bound")
+                    .unwrap_or("the address could not be bound"),
+                bound.bind_label
             ),
         );
     }
@@ -3738,9 +3751,10 @@ async fn prepare_route(
             startup_started.elapsed().as_millis()
         ),
     );
-    let listener = bound.listener;
+    let bind_label = bound.bind_label;
+    let listeners = bound.listeners;
     if network.allow_lan {
-        let addresses = crate::core::lan::detect_lan_ipv4_addresses();
+        let addresses = crate::core::lan::detect_lan_addresses();
         let hint = addresses
             .first()
             .map(|entry| entry.endpoint(local_port))
@@ -3750,7 +3764,7 @@ async fn prepare_route(
             LogLevel::Info,
             "PROXY",
             format!(
-                "Mixed SOCKS5/HTTP listener bound on 0.0.0.0:{local_port} for LAN/hotspot sharing ({hint})."
+                "Mixed SOCKS5/HTTP listener bound on {bind_label}:{local_port} for LAN/hotspot sharing ({hint})."
             ),
         );
         if network.lan_auth.is_some() {
@@ -3766,7 +3780,7 @@ async fn prepare_route(
             events,
             LogLevel::Info,
             "PROXY",
-            format!("Mixed SOCKS5/HTTP listener bound on 127.0.0.1:{local_port}."),
+            format!("Mixed SOCKS5/HTTP listener bound on {bind_label}:{local_port}."),
         );
     }
 
@@ -3870,7 +3884,7 @@ async fn prepare_route(
         relay,
         dns_cache,
         traffic,
-        listener,
+        listeners,
         local_port,
         shutdown,
         shutdown_rx,
@@ -3883,8 +3897,24 @@ async fn prepare_route(
 /// port. The fallback is intentionally bounded, not an unbounded port scan.
 const LISTENER_FALLBACK_ATTEMPTS: u16 = 32;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListenerScope {
+    Loopback,
+    Lan,
+}
+
+impl ListenerScope {
+    fn bind_label(self) -> &'static str {
+        match self {
+            ListenerScope::Loopback => "127.0.0.1",
+            ListenerScope::Lan => "0.0.0.0",
+        }
+    }
+}
+
 struct BoundMixedListener {
-    listener: tokio::net::TcpListener,
+    listeners: Vec<tokio::net::TcpListener>,
+    bind_label: &'static str,
     port: u16,
     fallback_from: Option<u16>,
     fallback_error: Option<String>,
@@ -3904,28 +3934,37 @@ struct BoundMixedListener {
 /// ephemeral port. Every other bind failure still aborts startup, and the
 /// listener remains loopback-only unless LAN sharing was explicitly enabled.
 fn bind_mixed_listener(
-    bind_address: Ipv4Addr,
+    scope: ListenerScope,
     local_port: u16,
 ) -> Result<BoundMixedListener, String> {
     if local_port == 0 {
-        let listener = bind_mixed_listener_once(bind_address, 0)
-            .map_err(|error| format!("cannot bind {bind_address}:0: {error}"))?;
-        let port = listener
+        let (listeners, bind_label) = bind_mixed_listener_once(scope, 0)
+            .map_err(|error| format!("cannot bind {}:0: {error}", scope.bind_label()))?;
+        let port = listeners
+            .first()
+            .ok_or_else(|| String::from("listener set was empty"))?
             .local_addr()
-            .map_err(|error| format!("cannot read the bound {bind_address}:0 address: {error}"))?
+            .map_err(|error| {
+                format!(
+                    "cannot read the bound {}:0 address: {error}",
+                    scope.bind_label()
+                )
+            })?
             .port();
         return Ok(BoundMixedListener {
-            listener,
+            listeners,
+            bind_label,
             port,
             fallback_from: None,
             fallback_error: None,
         });
     }
 
-    let first_error = match bind_mixed_listener_once(bind_address, local_port) {
-        Ok(listener) => {
+    let first_error = match bind_mixed_listener_once(scope, local_port) {
+        Ok((listeners, bind_label)) => {
             return Ok(BoundMixedListener {
-                listener,
+                listeners,
+                bind_label,
                 port: local_port,
                 fallback_from: None,
                 fallback_error: None,
@@ -3933,7 +3972,10 @@ fn bind_mixed_listener(
         }
         Err(error) if fallback_eligible(&error) => error,
         Err(error) => {
-            return Err(format!("cannot bind {bind_address}:{local_port}: {error}"));
+            return Err(format!(
+                "cannot bind {}:{local_port}: {error}",
+                scope.bind_label()
+            ));
         }
     };
 
@@ -3945,10 +3987,11 @@ fn bind_mixed_listener(
         if candidate == 0 {
             continue;
         }
-        match bind_mixed_listener_once(bind_address, candidate) {
-            Ok(listener) => {
+        match bind_mixed_listener_once(scope, candidate) {
+            Ok((listeners, bind_label)) => {
                 return Ok(BoundMixedListener {
-                    listener,
+                    listeners,
+                    bind_label,
                     port: candidate,
                     fallback_from: Some(local_port),
                     fallback_error: Some(first_error.to_string()),
@@ -3964,23 +4007,30 @@ fn bind_mixed_listener(
         }
     }
 
-    match bind_mixed_listener_once(bind_address, 0) {
-        Ok(listener) => {
-            let port = listener
+    match bind_mixed_listener_once(scope, 0) {
+        Ok((listeners, bind_label)) => {
+            let port = listeners
+                .first()
+                .ok_or_else(|| String::from("listener set was empty"))?
                 .local_addr()
                 .map_err(|error| {
-                    format!("cannot read the ephemeral {bind_address} listener address: {error}")
+                    format!(
+                        "cannot read the ephemeral {} listener address: {error}",
+                        scope.bind_label()
+                    )
                 })?
                 .port();
             Ok(BoundMixedListener {
-                listener,
+                listeners,
+                bind_label,
                 port,
                 fallback_from: Some(local_port),
                 fallback_error: Some(first_error.to_string()),
             })
         }
         Err(error) => Err(format!(
-            "cannot bind {bind_address}:{local_port}: {first_error}; no fallback port was available ({last_error}; ephemeral: {error})"
+            "cannot bind {}:{local_port}: {first_error}; no fallback port was available ({last_error}; ephemeral: {error})",
+            scope.bind_label()
         )),
     }
 }
@@ -3989,7 +4039,7 @@ fn bind_mixed_listener(
 /// Route rebuilds must not move the proxy port: tun2proxy, the LAN URL, and the
 /// Android host keep targeting the port negotiated when the session started.
 fn bind_mixed_listener_exact(
-    bind_address: Ipv4Addr,
+    scope: ListenerScope,
     local_port: u16,
 ) -> Result<BoundMixedListener, String> {
     if local_port == 0 {
@@ -3997,15 +4047,17 @@ fn bind_mixed_listener_exact(
             "cannot rebuild the route while the engine listener uses an ephemeral port",
         ));
     }
-    match bind_mixed_listener_once(bind_address, local_port) {
-        Ok(listener) => Ok(BoundMixedListener {
-            listener,
+    match bind_mixed_listener_once(scope, local_port) {
+        Ok((listeners, bind_label)) => Ok(BoundMixedListener {
+            listeners,
+            bind_label,
             port: local_port,
             fallback_from: None,
             fallback_error: None,
         }),
         Err(error) => Err(format!(
-            "cannot rebind the engine listener on {bind_address}:{local_port}: {error}"
+            "cannot rebind the engine listener on {}:{local_port}: {error}",
+            scope.bind_label()
         )),
     }
 }
@@ -4018,15 +4070,83 @@ fn fallback_eligible(error: &io::Error) -> bool {
 }
 
 fn bind_mixed_listener_once(
-    bind_address: Ipv4Addr,
+    scope: ListenerScope,
     local_port: u16,
-) -> io::Result<tokio::net::TcpListener> {
-    let address = std::net::SocketAddr::from((bind_address, local_port));
+) -> io::Result<(Vec<tokio::net::TcpListener>, &'static str)> {
+    match scope {
+        ListenerScope::Lan => {
+            // A single dual-stack IPv6 wildcard accepts both IPv4-mapped and
+            // native IPv6 LAN clients. Hosts without usable IPv6 fall back to
+            // the IPv4 wildcard on the same candidate port.
+            match bind_lan_dual_stack(local_port) {
+                Ok(listener) => Ok((vec![listener], "[::]")),
+                Err(ipv6_error) if ipv6_error.kind() == io::ErrorKind::AddrInUse => {
+                    Err(ipv6_error)
+                }
+                Err(_) => {
+                    let listener = bind_tcp_listener(
+                        socket2::Domain::IPV4,
+                        SocketAddr::from((Ipv4Addr::UNSPECIFIED, local_port)),
+                    )?;
+                    Ok((vec![listener], "0.0.0.0"))
+                }
+            }
+        }
+        ListenerScope::Loopback => {
+            let ipv4 = bind_tcp_listener(
+                socket2::Domain::IPV4,
+                SocketAddr::from((Ipv4Addr::LOCALHOST, local_port)),
+            )?;
+            let port = ipv4.local_addr()?.port();
+            let mut listeners = vec![ipv4];
+            if let Ok(ipv6) = bind_ipv6_loopback_listener(port) {
+                listeners.push(ipv6);
+            }
+            Ok((listeners, "127.0.0.1"))
+        }
+    }
+}
+
+/// Bind `[::1]` with `IPV6_V6ONLY` so it never conflicts with the IPv4
+/// loopback listener on hosts where dual-stack IPv6 sockets default to
+/// accepting IPv4-mapped connections.
+fn bind_ipv6_loopback_listener(port: u16) -> io::Result<tokio::net::TcpListener> {
+    let address = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
     let socket = socket2::Socket::new(
-        socket2::Domain::IPV4,
+        socket2::Domain::IPV6,
         socket2::Type::STREAM,
         Some(socket2::Protocol::TCP),
     )?;
+    socket.set_only_v6(true)?;
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(1024)?;
+    let listener: std::net::TcpListener = socket.into();
+    tokio::net::TcpListener::from_std(listener)
+}
+
+fn bind_lan_dual_stack(local_port: u16) -> io::Result<tokio::net::TcpListener> {
+    let address = SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, local_port));
+    let socket = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    socket.set_only_v6(false)?;
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(1024)?;
+    let listener: std::net::TcpListener = socket.into();
+    tokio::net::TcpListener::from_std(listener)
+}
+
+fn bind_tcp_listener(
+    domain: socket2::Domain,
+    address: SocketAddr,
+) -> io::Result<tokio::net::TcpListener> {
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
@@ -4578,29 +4698,36 @@ impl TrojanChainRoute {
 #[async_trait]
 impl OutboundConnector for TrojanChainRoute {
     async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
-        let _permit = self
-            .handshake_limiter
-            .acquire()
-            .await
-            .map_err(|_| ConnectError::new("protocol handshake", "handshake limiter closed"))?;
-        self.origin_backoff.wait().await;
-        let raw = timeout(
-            CONNECT_TIMEOUT,
-            self.dialer.dial(&self.server, self.port, false),
-        )
-        .await
-        .map_err(|_| {
-            self.origin_backoff.note_other_failure();
-            ConnectError::new(
-                "protocol handshake",
-                format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
-            )
-        })?
-        .map_err(|error| {
-            self.origin_backoff.note_other_failure();
-            ConnectError::new("protocol handshake", error.to_string())
-        })?;
-        let stream = self.chain.connect(raw).await.map_err(|error| {
+        let dial = timeout(CONNECT_TIMEOUT, async {
+            let permit = self
+                .handshake_limiter
+                .acquire()
+                .await
+                .map_err(|_| String::from("handshake limiter closed"))?;
+            self.origin_backoff.wait().await;
+            let raw = self
+                .dialer
+                .dial(&self.server, self.port, false)
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok::<_, String>((permit, raw))
+        })
+        .await;
+        let (_permit, raw) = match dial {
+            Ok(Ok((permit, raw))) => (permit, raw),
+            Ok(Err(message)) => {
+                self.origin_backoff.note_other_failure();
+                return Err(ConnectError::new("protocol handshake", message));
+            }
+            Err(_) => {
+                self.origin_backoff.note_other_failure();
+                return Err(ConnectError::new(
+                    "protocol handshake",
+                    format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
+                ));
+            }
+        };
+        let mut stream = self.chain.connect(raw).await.map_err(|error| {
             let raw_message = error.to_string();
             let origin_http = error_text_is_origin_http_failure(&raw_message);
             if origin_http || error_text_is_h2_stream_closed(&raw_message) {
@@ -5524,23 +5651,29 @@ impl OutboundConnector for MeowRoute {
     async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
         socket_protect::with_dial_bind_outcome(async {
             let metadata = meow_metadata(target, Network::Tcp);
-            let _permit = self
-                .handshake_limiter
-                .acquire()
-                .await
-                .map_err(|_| ConnectError::new("protocol handshake", "handshake limiter closed"))?;
-            self.origin_backoff.wait().await;
-            let dial = timeout(CONNECT_TIMEOUT, self.adapter.dial_tcp(&metadata))
-                .await
-                .map_err(|_| {
+            let dial = timeout(CONNECT_TIMEOUT, async {
+                let _permit = self
+                    .handshake_limiter
+                    .acquire()
+                    .await
+                    .map_err(|_| HandshakeAttemptError::LimiterClosed)?;
+                self.origin_backoff.wait().await;
+                self.adapter
+                    .dial_tcp(&metadata)
+                    .await
+                    .map_err(|error| HandshakeAttemptError::Dial(error.to_string()))
+            })
+            .await;
+            let dial = match dial {
+                Ok(Ok(dial)) => dial,
+                Ok(Err(HandshakeAttemptError::LimiterClosed)) => {
                     self.origin_backoff.note_other_failure();
-                    ConnectError::new(
+                    return Err(ConnectError::new(
                         "protocol handshake",
-                        format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
-                    )
-                })?
-                .map_err(|error| {
-                    let raw_message = error.to_string();
+                        "handshake limiter closed",
+                    ));
+                }
+                Ok(Err(HandshakeAttemptError::Dial(raw_message))) => {
                     let origin_http = error_text_is_origin_http_failure(&raw_message);
                     if origin_http || error_text_is_h2_stream_closed(&raw_message) {
                         if origin_http && cloudflare_status_in(&raw_message) == Some(525) {
@@ -5582,8 +5715,16 @@ impl OutboundConnector for MeowRoute {
                     } else {
                         message
                     };
-                    ConnectError::new("protocol handshake", message)
-                })?;
+                    return Err(ConnectError::new("protocol handshake", message));
+                }
+                Err(_) => {
+                    self.origin_backoff.note_other_failure();
+                    return Err(ConnectError::new(
+                        "protocol handshake",
+                        format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
+                    ));
+                }
+            };
             if !self.lazy_response {
                 self.origin_backoff.note_success();
             }
@@ -7943,13 +8084,29 @@ mod tests {
         let occupied =
             std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("occupy a loopback port");
         let requested = occupied.local_addr().expect("occupied address").port();
-        let bound = bind_mixed_listener(Ipv4Addr::LOCALHOST, requested)
+        let bound = bind_mixed_listener(ListenerScope::Loopback, requested)
             .expect("a nearby port must be available");
         assert_eq!(bound.fallback_from, Some(requested));
         assert_ne!(bound.port, requested);
         assert_eq!(
-            bound.listener.local_addr().expect("bound address").port(),
+            bound.listeners[0]
+                .local_addr()
+                .expect("bound address")
+                .port(),
             bound.port
+        );
+    }
+
+    #[tokio::test]
+    async fn lan_listener_prefers_dual_stack_with_ipv4_fallback() {
+        let bound = bind_mixed_listener(ListenerScope::Lan, 0)
+            .expect("a LAN listener must bind an ephemeral port");
+        assert!(bound.port != 0);
+        assert!(!bound.listeners.is_empty());
+        assert!(
+            bound.bind_label == "[::]" || bound.bind_label == "0.0.0.0",
+            "unexpected bind label {}",
+            bound.bind_label
         );
     }
 

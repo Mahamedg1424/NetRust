@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -35,6 +35,11 @@ use crate::core::xray_engine::{
 use crate::models::LogLevel;
 
 const MAX_CONNECTIONS: usize = 256;
+/// Per-class admission budgets reserve capacity in both directions: a burst of
+/// loopback clients (the phone's own VPN flows) can never consume the slots a
+/// LAN PC needs, and a LAN burst can never starve loopback.
+const MAX_LOOPBACK_CONNECTIONS: usize = 192;
+const MAX_LAN_CONNECTIONS: usize = 128;
 /// Per-direction copy buffer. 64 KiB matches a full TCP window on high-BDP
 /// broadband, so a multi-hundred-Mbit relay is not split into 16 KiB
 /// userspace round trips. The 256-connection cap bounds the worst-case
@@ -46,10 +51,19 @@ const MAX_HTTP_HEAD: usize = 16 * 1024;
 /// Buffered head reader capacity. A head is normally a few hundred bytes, so
 /// one read fills it while the per-connection buffer stays small.
 const HEAD_BUFFER: usize = 4 * 1024;
-/// Whole-exchange bound for one forwarded plain-HTTP request. The request is
-/// sent with `Connection: close`, so a compliant origin closes after the body
-/// and this only trips on a stuck peer.
-const HTTP_FORWARD_TIMEOUT: Duration = Duration::from_secs(120);
+/// Origin response-header deadline for a forwarded plain-HTTP request. Long
+/// enough for slow origins; interim `1xx` heads each get their own window.
+const ORIGIN_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-read/write idle timeout for a streaming request or response body. It is
+/// reset by every chunk, so active long downloads stay open indefinitely while
+/// a wedged peer is still released.
+const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Declared `Content-Length` ceiling for forwarded request bodies. Bodies are
+/// streamed, never buffered, so this is only an explicit guard that answers
+/// `413` instead of attempting an unbounded upload.
+const MAX_HTTP_BODY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Per-direction pump buffer for the streaming HTTP forwarder.
+const BODY_COPY_BUFFER: usize = 16 * 1024;
 const MAX_UDP_TARGETS: usize = 64;
 /// Bounded per-target queue. Every queued datagram is a `Vec<u8>` of up to
 /// [`UDP_MAX_DATAGRAM`] bytes, so the queue depth directly multiplies the
@@ -185,9 +199,21 @@ fn connect_error_log_level(error: &ConnectError) -> LogLevel {
     }
 }
 
-/// Run the mixed listener until the engine stops it.
+/// Run the mixed listener on one socket until the engine stops it.
 pub(crate) async fn serve(
     listener: TcpListener,
+    connector: Arc<dyn OutboundConnector>,
+    events: EventSender,
+    shutdown: watch::Receiver<bool>,
+    traffic: Arc<TrafficCounters>,
+    relay: RelayPolicy,
+) {
+    serve_listeners(vec![listener], connector, events, shutdown, traffic, relay).await;
+}
+
+/// Run the mixed listener on one or more sockets (dual-stack loopback/LAN).
+pub(crate) async fn serve_listeners(
+    listeners: Vec<TcpListener>,
     connector: Arc<dyn OutboundConnector>,
     events: EventSender,
     mut shutdown: watch::Receiver<bool>,
@@ -200,6 +226,41 @@ pub(crate) async fn serve(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
 
+    // Accept tasks feed one bounded channel so shutdown and admission
+    // accounting stay in a single loop regardless of how many sockets the
+    // dual-stack listener owns. The bounded channel also backpressures accept
+    // tasks instead of dropping clients in the kernel backlog.
+    let (accepted_tx, mut accepted_rx) =
+        mpsc::channel::<std::io::Result<(TcpStream, SocketAddr)>>(MAX_CONNECTIONS);
+    let mut accept_tasks = JoinSet::new();
+    for listener in listeners {
+        let accepted_tx = accepted_tx.clone();
+        let mut listener_shutdown = shutdown.clone();
+        accept_tasks.spawn(async move {
+            loop {
+                if *listener_shutdown.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    changed = listener_shutdown.changed() => {
+                        if changed.is_err() || *listener_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        if accepted_tx.send(accepted).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    drop(accepted_tx);
+
+    let loopback_active = Arc::new(AtomicUsize::new(0));
+    let lan_active = Arc::new(AtomicUsize::new(0));
     let mut tasks = JoinSet::new();
     let mut limit_logged = false;
     loop {
@@ -228,12 +289,18 @@ pub(crate) async fn serve(
                 }
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
-            accepted = listener.accept() => {
+            accepted = accepted_rx.recv() => {
+                let Some(accepted) = accepted else {
+                    break;
+                };
                 match accepted {
                     Ok((stream, peer)) => {
-                        if tasks.len() >= MAX_CONNECTIONS {
+                        let is_loopback = canonical_ip(peer.ip()).is_loopback();
+                        let loopback_count = loopback_active.load(Ordering::Relaxed);
+                        let lan_count = lan_active.load(Ordering::Relaxed);
+                        if !class_has_capacity(is_loopback, tasks.len(), loopback_count, lan_count) {
                             // One warning per saturation episode: a held-open
-                            // browser would otherwise flood the 1,000-entry ring.
+                            // browser would otherwise flood the log ring.
                             if !limit_logged {
                                 limit_logged = true;
                                 log(
@@ -241,21 +308,47 @@ pub(crate) async fn serve(
                                     LogLevel::Warn,
                                     "PROXY",
                                     format!(
-                                        "Connection limit ({MAX_CONNECTIONS}) reached; new clients are dropped until a slot frees."
+                                        "Connection limit reached ({}/{} total, loopback {}/{}, LAN {}/{}); new clients receive an explicit capacity error.",
+                                        tasks.len(),
+                                        MAX_CONNECTIONS,
+                                        loopback_count,
+                                        MAX_LOOPBACK_CONNECTIONS,
+                                        lan_count,
+                                        MAX_LAN_CONNECTIONS
                                     ),
                                 );
                             }
-                            drop(stream);
+                            tokio::spawn(async move {
+                                let _ = timeout(
+                                    Duration::from_millis(500),
+                                    reject_at_capacity(stream),
+                                )
+                                .await;
+                            });
                             continue;
                         }
-                        if limit_logged && tasks.len() + 1 < MAX_CONNECTIONS {
+                        if limit_logged
+                            && class_has_capacity(
+                                is_loopback,
+                                tasks.len() + 1,
+                                loopback_count,
+                                lan_count,
+                            )
+                        {
                             limit_logged = false;
                         }
                         let connector = Arc::clone(&connector);
                         let events = events.clone();
                         let traffic = Arc::clone(&traffic);
                         let relay = Arc::clone(&relay);
+                        let class_counter = if is_loopback {
+                            Arc::clone(&loopback_active)
+                        } else {
+                            Arc::clone(&lan_active)
+                        };
+                        class_counter.fetch_add(1, Ordering::Relaxed);
                         tasks.spawn(async move {
+                            let _slot = ClassSlotGuard(class_counter);
                             handle_client(stream, peer, connector, events, traffic, relay).await;
                         });
                     }
@@ -287,7 +380,80 @@ pub(crate) async fn serve(
     }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    accept_tasks.abort_all();
+    while accept_tasks.join_next().await.is_some() {}
     connector.shutdown().await;
+}
+
+/// Decrements the per-class active slot counter when a connection task exits
+/// (including aborts and panics).
+struct ClassSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for ClassSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Normalize IPv4-mapped IPv6 addresses so loopback and LAN-auth decisions
+/// treat `::ffff:127.0.0.1` as IPv4 loopback on a dual-stack listener.
+fn canonical_ip(address: IpAddr) -> IpAddr {
+    address.to_canonical()
+}
+
+/// Admission rule for the fair loopback/LAN connection budgets.
+fn class_has_capacity(
+    is_loopback: bool,
+    total: usize,
+    loopback_active: usize,
+    lan_active: usize,
+) -> bool {
+    if total >= MAX_CONNECTIONS {
+        return false;
+    }
+    if is_loopback {
+        loopback_active < MAX_LOOPBACK_CONNECTIONS
+    } else {
+        lan_active < MAX_LAN_CONNECTIONS
+    }
+}
+
+/// Answer an over-capacity client explicitly instead of dropping the socket.
+async fn reject_at_capacity(mut stream: TcpStream) {
+    let mut first = [0u8; 1];
+    match timeout(Duration::from_millis(200), stream.peek(&mut first)).await {
+        Ok(Ok(1)) if first[0] == 0x05 => {
+            // SOCKS5 method-selection reply: no acceptable methods.
+            let _ = timeout(Duration::from_millis(200), stream.write_all(&[0x05, 0xFF])).await;
+        }
+        Ok(Ok(1)) if first[0].is_ascii_uppercase() => {
+            let _ = timeout(
+                Duration::from_millis(200),
+                stream.write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ),
+            )
+            .await;
+        }
+        _ => {}
+    }
+    let _ = stream.shutdown().await;
+}
+
+/// After an early HTTP error reply, briefly drain already-buffered client
+/// bytes before closing so the kernel does not turn the close into an RST
+/// that discards the error response.
+async fn drain_after_error_reply(stream: &mut TcpStream) {
+    let mut sink = [0u8; 1024];
+    let _ = timeout(Duration::from_millis(150), async {
+        loop {
+            match stream.read(&mut sink).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await;
 }
 
 async fn handle_client(
@@ -383,7 +549,7 @@ async fn handle_socks5(
     let required_auth = relay
         .auth
         .as_ref()
-        .filter(|auth| auth.is_enabled() && !peer.ip().is_loopback());
+        .filter(|auth| auth.is_enabled() && !canonical_ip(peer.ip()).is_loopback());
     if let Some(auth) = required_auth {
         if !methods.contains(&0x02) {
             socks_reply(stream, 0xFF).await;
@@ -629,30 +795,41 @@ async fn handle_socks5_udp_associate(
         return Ok(());
     }
 
-    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+    let control_peer_ip = canonical_ip(peer.ip());
+    let relay_bind = stream
+        .local_addr()
+        .ok()
+        .map(|address| SocketAddr::new(canonical_ip(address.ip()), 0))
+        .filter(|address| !address.ip().is_unspecified())
+        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+    let socket = UdpSocket::bind(relay_bind)
         .await
         .map_err(|error| {
             crate::core::xray_engine::note_bind_failure();
-            format!("cannot bind the local SOCKS5 UDP relay: {error}")
+            format!("cannot bind the local SOCKS5 UDP relay on {relay_bind}: {error}")
         })?;
+    // Android's VpnService excludes NetRust's package from the tunnel, and the
+    // protector hook keeps the relay off the VPN even when a host does not.
+    #[cfg(unix)]
+    {
+        let _ = crate::core::socket_protect::guard_socket(&socket);
+    }
     let bound = socket
         .local_addr()
         .map_err(|error| format!("cannot read the local SOCKS5 UDP relay address: {error}"))?;
-    let port = bound.port();
-    let mut reply = [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0];
-    reply[8..10].copy_from_slice(&port.to_be_bytes());
+    let reply = encode_socks_udp_reply(bound);
     stream
         .write_all(&reply)
         .await
         .map_err(|error| format!("SOCKS5 UDP associate reply failed: {error}"))?;
 
-    let requested_client = udp_client_hint(&client_host, client_port);
+    let requested_client = udp_client_hint(&client_host, client_port, control_peer_ip);
     log(
         events,
         LogLevel::Debug,
         "PROXY",
         format!(
-            "SOCKS5 UDP ASSOCIATE from {peer} on 127.0.0.1:{port} via {}.",
+            "SOCKS5 UDP ASSOCIATE from {peer} on {bound} via {}.",
             connector.describe()
         ),
     );
@@ -694,7 +871,10 @@ async fn handle_socks5_udp_associate(
             received = socket.recv_from(&mut buffer) => {
                 let (length, source) = received
                     .map_err(|error| format!("SOCKS5 UDP relay receive failed: {error}"))?;
-                if !source.ip().is_loopback() {
+                let source = SocketAddr::new(canonical_ip(source.ip()), source.port());
+                // Pin the association to the source IP of the established TCP
+                // control connection; a spoofed LAN host can never inject UDP.
+                if source.ip() != control_peer_ip {
                     continue;
                 }
                 match client {
@@ -1051,15 +1231,33 @@ async fn run_udp_session(
     UdpSessionEnd { id, target, failed }
 }
 
-fn udp_client_hint(host: &str, port: u16) -> Option<SocketAddr> {
+fn udp_client_hint(host: &str, port: u16, control_ip: IpAddr) -> Option<SocketAddr> {
     if port == 0 {
         return None;
     }
-    let address = host.parse::<IpAddr>().ok()?;
-    if address.is_unspecified() || !address.is_loopback() {
+    let address = canonical_ip(host.parse::<IpAddr>().ok()?);
+    if address.is_unspecified() || address != control_ip {
         return None;
     }
     Some(SocketAddr::new(address, port))
+}
+
+/// Encode the SOCKS5 UDP ASSOCIATE reply with the relay address family.
+fn encode_socks_udp_reply(bound: SocketAddr) -> Vec<u8> {
+    let mut reply = Vec::with_capacity(22);
+    reply.extend_from_slice(&[0x05, 0x00, 0x00]);
+    match canonical_ip(bound.ip()) {
+        IpAddr::V4(address) => {
+            reply.push(0x01);
+            reply.extend_from_slice(&address.octets());
+        }
+        IpAddr::V6(address) => {
+            reply.push(0x04);
+            reply.extend_from_slice(&address.octets());
+        }
+    }
+    reply.extend_from_slice(&bound.port().to_be_bytes());
+    reply
 }
 
 pub(crate) fn parse_udp_packet(packet: &[u8]) -> Result<(Target, &[u8]), String> {
@@ -1170,14 +1368,36 @@ async fn handle_http(
     traffic: &Arc<TrafficCounters>,
     relay: &RelayPolicy,
 ) -> Result<(), String> {
-    let (head, extra) = timeout(CLIENT_HEAD_TIMEOUT, read_http_head(stream))
-        .await
-        .map_err(|_| String::from("HTTP request headers timed out"))??;
+    let (head, extra) = match timeout(CLIENT_HEAD_TIMEOUT, read_http_head(stream)).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => {
+            if error.contains("exceed 16 KiB") || error.contains("too large") {
+                let _ = write_http_status(
+                    stream,
+                    431,
+                    "Request Header Fields Too Large",
+                    false,
+                )
+                .await;
+            } else {
+                let _ = write_http_status(stream, 400, "Bad Request", false).await;
+            }
+            let _ = stream.shutdown().await;
+            drain_after_error_reply(stream).await;
+            return Err(error);
+        }
+        Err(_) => {
+            let _ = write_http_status(stream, 408, "Request Timeout", false).await;
+            let _ = stream.shutdown().await;
+            drain_after_error_reply(stream).await;
+            return Err(String::from("HTTP request headers timed out"));
+        }
+    };
 
     if let Some(auth) = relay
         .auth
         .as_ref()
-        .filter(|auth| auth.is_enabled() && !peer.ip().is_loopback())
+        .filter(|auth| auth.is_enabled() && !canonical_ip(peer.ip()).is_loopback())
         && !http_basic_authorized(&head, auth)
     {
         write_http_auth_required(stream).await?;
@@ -1485,26 +1705,89 @@ fn http_basic_authorized(head: &[u8], auth: &ProxyAuth) -> bool {
     false
 }
 
-/// Rebuild the client request for the origin: origin-form request line,
-/// hop-by-hop proxy headers removed, and `Connection: close` so the origin
-/// tells us where the response ends.
+/// Lowercase field name of one header line, or `None` for a malformed line.
+fn header_line_name(line: &[u8]) -> Option<String> {
+    let colon = line.iter().position(|byte| *byte == b':')?;
+    let name = std::str::from_utf8(&line[..colon]).ok()?;
+    Some(name.trim().to_ascii_lowercase())
+}
+
+/// All values for one header name, in order.
+fn header_values<'a>(head: &'a [u8], name: &[u8]) -> Vec<&'a [u8]> {
+    let mut values = Vec::new();
+    for line in header_lines(head) {
+        if header_name_is(line, name)
+            && let Some(colon) = line.iter().position(|byte| *byte == b':')
+        {
+            values.push(line[colon + 1..].trim_ascii());
+        }
+    }
+    values
+}
+
+/// Tokens nominated by all `Connection` headers, lowercased.
+fn connection_tokens(head: &[u8]) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for value in header_values(head, b"connection") {
+        let text = String::from_utf8_lossy(value);
+        for token in text.split(',') {
+            let token = token.trim();
+            if !token.is_empty() {
+                tokens.push(token.to_ascii_lowercase());
+            }
+        }
+    }
+    tokens
+}
+
+fn header_is_hop_by_hop(name: &str, connection_tokens: &[String]) -> bool {
+    if matches!(
+        name,
+        "proxy-connection"
+            | "proxy-authorization"
+            | "proxy-authenticate"
+            | "keep-alive"
+            | "te"
+            | "trailer"
+    ) {
+        return true;
+    }
+    connection_tokens.iter().any(|token| token == name)
+}
+
+/// Rebuild the client request for the origin: origin-form request line, all
+/// hop-by-hop proxy headers removed, and `Connection: close` unless the
+/// client is asking for a protocol upgrade (for example `ws://`).
 fn rewrite_forward_request_head(
     head: &[u8],
     method: &str,
     version: &str,
     request: &ForwardRequest,
-) -> Vec<u8> {
+) -> (Vec<u8>, bool) {
+    let tokens = connection_tokens(head);
+    let keep_upgrade =
+        tokens.iter().any(|token| token == "upgrade") && !header_values(head, b"upgrade").is_empty();
     let mut out = Vec::with_capacity(head.len() + 48);
     out.extend_from_slice(format!("{method} {} {version}\r\n", request.origin_form).as_bytes());
     let mut has_host = false;
     for line in header_lines(head) {
-        if header_name_is(line, b"proxy-connection")
-            || header_name_is(line, b"proxy-authorization")
-            || header_name_is(line, b"connection")
-        {
+        let Some(name) = header_line_name(line) else {
+            continue;
+        };
+        if name == "connection" {
             continue;
         }
-        if header_name_is(line, b"host") {
+        if name == "upgrade" {
+            if keep_upgrade {
+                out.extend_from_slice(line);
+                out.extend_from_slice(b"\r\n");
+            }
+            continue;
+        }
+        if header_is_hop_by_hop(&name, &tokens) {
+            continue;
+        }
+        if name == "host" {
             has_host = true;
         }
         out.extend_from_slice(line);
@@ -1513,13 +1796,21 @@ fn rewrite_forward_request_head(
     if !has_host {
         out.extend_from_slice(format!("Host: {}\r\n", request.host_header).as_bytes());
     }
-    out.extend_from_slice(b"Connection: close\r\n\r\n");
-    out
+    if keep_upgrade {
+        out.extend_from_slice(b"Connection: Upgrade\r\n");
+    } else {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+    (out, keep_upgrade)
 }
 
-/// Rebuild the origin response head for the client and mark the connection as
-/// closing, because this listener relays exactly one request per connection.
-fn rewrite_response_head(head: &[u8]) -> Vec<u8> {
+/// Rebuild an origin response head for the client. Hop-by-hop headers are
+/// removed; `Transfer-Encoding` and `Content-Length` stay because raw body
+/// framing is relayed unchanged. Final responses force `Connection: close`;
+/// an upgrade response preserves `Connection: Upgrade` and `Upgrade`.
+fn rewrite_response_head(head: &[u8], keep_upgrade: bool) -> Vec<u8> {
+    let tokens = connection_tokens(head);
     let mut out = Vec::with_capacity(head.len() + 24);
     let mut lines = head.split(|byte| *byte == b'\n');
     if let Some(status) = lines.next() {
@@ -1530,16 +1821,31 @@ fn rewrite_response_head(head: &[u8]) -> Vec<u8> {
         .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
         .take_while(|line| !line.is_empty())
     {
-        if header_name_is(line, b"connection")
-            || header_name_is(line, b"proxy-connection")
-            || header_name_is(line, b"keep-alive")
-        {
+        let Some(name) = header_line_name(line) else {
+            continue;
+        };
+        if name == "connection" {
+            continue;
+        }
+        if name == "upgrade" {
+            if keep_upgrade {
+                out.extend_from_slice(line);
+                out.extend_from_slice(b"\r\n");
+            }
+            continue;
+        }
+        if header_is_hop_by_hop(&name, &tokens) {
             continue;
         }
         out.extend_from_slice(line);
         out.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    if keep_upgrade {
+        out.extend_from_slice(b"Connection: Upgrade\r\n");
+    } else {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
     out
 }
 
@@ -1552,34 +1858,476 @@ fn header_lines(head: &[u8]) -> impl Iterator<Item = &[u8]> {
         .take_while(|line| !line.is_empty())
 }
 
-/// Read an origin response head line by line through a buffered reader, which
-/// keeps early body bytes buffered instead of dropping them.
-async fn read_reply_head<R>(reader: &mut R) -> Result<Vec<u8>, String>
+fn response_status_code(head: &[u8]) -> Option<u16> {
+    let line = head.split(|byte| *byte == b'\n').next()?;
+    let line = std::str::from_utf8(line).ok()?.trim();
+    let mut parts = line.split_whitespace();
+    let version = parts.next()?;
+    if !version.starts_with("HTTP/") {
+        return None;
+    }
+    parts.next()?.parse::<u16>().ok()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BodyFraming {
+    None,
+    ContentLength(u64),
+    Chunked,
+    UntilClose,
+}
+
+fn parse_content_length(head: &[u8]) -> Result<Option<u64>, ()> {
+    let values = header_values(head, b"content-length");
+    if values.is_empty() {
+        return Ok(None);
+    }
+    let mut parsed: Option<u64> = None;
+    for value in values {
+        for part in value.split(|byte| *byte == b',') {
+            let text = std::str::from_utf8(part).map_err(|_| ())?.trim();
+            if text.is_empty() {
+                return Err(());
+            }
+            let number = text.parse::<u64>().map_err(|_| ())?;
+            match parsed {
+                Some(existing) if existing != number => return Err(()),
+                _ => parsed = Some(number),
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+fn has_chunked_encoding(head: &[u8]) -> bool {
+    header_values(head, b"transfer-encoding")
+        .iter()
+        .any(|value| {
+            std::str::from_utf8(value).is_ok_and(|text| {
+                text.split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+            })
+        })
+}
+
+fn request_body_framing(head: &[u8]) -> Result<BodyFraming, (u16, &'static str)> {
+    if !header_values(head, b"transfer-encoding").is_empty() {
+        if has_chunked_encoding(head) {
+            return Ok(BodyFraming::Chunked);
+        }
+        return Err((400, "Bad Request"));
+    }
+    match parse_content_length(head) {
+        Ok(Some(length)) if length > MAX_HTTP_BODY_BYTES => Err((413, "Payload Too Large")),
+        Ok(Some(0)) | Ok(None) => Ok(BodyFraming::None),
+        Ok(Some(length)) => Ok(BodyFraming::ContentLength(length)),
+        Err(()) => Err((400, "Bad Request")),
+    }
+}
+
+fn response_body_framing(head: &[u8], status: u16, request_method: &str) -> BodyFraming {
+    if request_method.eq_ignore_ascii_case("HEAD")
+        || (100..200).contains(&status)
+        || status == 204
+        || status == 304
+    {
+        return BodyFraming::None;
+    }
+    if has_chunked_encoding(head) {
+        return BodyFraming::Chunked;
+    }
+    match parse_content_length(head) {
+        Ok(Some(0)) => BodyFraming::None,
+        Ok(Some(length)) => BodyFraming::ContentLength(length),
+        _ => BodyFraming::UntilClose,
+    }
+}
+
+#[derive(Default)]
+struct ForwardCounters {
+    up: AtomicU64,
+    down: AtomicU64,
+}
+
+fn record_forward(
+    counters: &ForwardCounters,
+    traffic: &TrafficCounters,
+    count_shared: bool,
+    uploaded: bool,
+    bytes: u64,
+) {
+    if bytes == 0 {
+        return;
+    }
+    if uploaded {
+        counters.up.fetch_add(bytes, Ordering::Relaxed);
+        if count_shared {
+            traffic.note_tx(bytes);
+        }
+    } else {
+        counters.down.fetch_add(bytes, Ordering::Relaxed);
+        if count_shared {
+            traffic.note_rx(bytes);
+        }
+    }
+}
+
+async fn write_body_chunk<W>(writer: &mut W, bytes: &[u8]) -> Result<(), String>
 where
-    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    timeout(BODY_IDLE_TIMEOUT, writer.write_all(bytes))
+        .await
+        .map_err(|_| String::from("HTTP write idle timeout"))?
+        .map_err(|error| format!("HTTP write failed: {error}"))
+}
+
+async fn read_body_line<R>(reader: &mut R, line: &mut Vec<u8>, limit: usize) -> Result<usize, String>
+where
+    R: AsyncBufRead + Unpin + ?Sized,
+{
+    line.clear();
+    loop {
+        let available = timeout(BODY_IDLE_TIMEOUT, reader.fill_buf())
+            .await
+            .map_err(|_| String::from("HTTP line idle timeout"))?
+            .map_err(|error| format!("HTTP line read failed: {error}"))?;
+        if available.is_empty() {
+            return Ok(line.len());
+        }
+        let (consumed, found) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(index) => (index + 1, true),
+            None => (available.len(), false),
+        };
+        if line.len() + consumed > limit {
+            return Err(String::from("HTTP line exceeds its bound"));
+        }
+        line.extend_from_slice(&available[..consumed]);
+        reader.consume(consumed);
+        if found {
+            return Ok(line.len());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn copy_body_with_idle<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    mut remaining: Option<u64>,
+    counters: &ForwardCounters,
+    traffic: &TrafficCounters,
+    count_shared: bool,
+    uploaded: bool,
+) -> Result<u64, String>
+where
+    R: AsyncRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    let mut buffer = vec![0u8; BODY_COPY_BUFFER];
+    let mut copied = 0u64;
+    loop {
+        if remaining == Some(0) {
+            break;
+        }
+        let want = match remaining {
+            Some(left) => left.min(BODY_COPY_BUFFER as u64) as usize,
+            None => BODY_COPY_BUFFER,
+        };
+        let read = timeout(BODY_IDLE_TIMEOUT, reader.read(&mut buffer[..want]))
+            .await
+            .map_err(|_| String::from("HTTP body idle timeout"))?
+            .map_err(|error| format!("HTTP body read failed: {error}"))?;
+        if read == 0 {
+            if remaining.is_some() {
+                return Err(String::from("HTTP body ended before its declared length"));
+            }
+            break;
+        }
+        write_body_chunk(writer, &buffer[..read]).await?;
+        copied += read as u64;
+        if let Some(left) = remaining.as_mut() {
+            *left -= read as u64;
+        }
+        record_forward(counters, traffic, count_shared, uploaded, read as u64);
+    }
+    Ok(copied)
+}
+
+async fn copy_chunked_body<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    counters: &ForwardCounters,
+    traffic: &TrafficCounters,
+    count_shared: bool,
+    uploaded: bool,
+) -> Result<u64, String>
+where
+    R: AsyncBufRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    let mut total = 0u64;
+    let mut line = Vec::with_capacity(64);
+    loop {
+        let read = read_body_line(reader, &mut line, MAX_HTTP_HEAD).await?;
+        if read == 0 {
+            return Err(String::from(
+                "HTTP chunked body ended before the terminating chunk",
+            ));
+        }
+        write_body_chunk(writer, &line).await?;
+        total += read as u64;
+        record_forward(counters, traffic, count_shared, uploaded, read as u64);
+        let size_line = line.strip_suffix(b"\n").unwrap_or(&line);
+        let size_line = size_line.strip_suffix(b"\r").unwrap_or(size_line);
+        let size_text = size_line
+            .split(|byte| *byte == b';')
+            .next()
+            .unwrap_or_default();
+        let size_text = std::str::from_utf8(size_text)
+            .map_err(|_| String::from("HTTP chunk size is not ASCII"))?
+            .trim();
+        let size = u64::from_str_radix(size_text, 16)
+            .map_err(|_| String::from("HTTP chunk size is not hexadecimal"))?;
+        if size == 0 {
+            let mut trailer_bytes = 0usize;
+            loop {
+                let read = read_body_line(reader, &mut line, MAX_HTTP_HEAD).await?;
+                if read == 0 {
+                    return Err(String::from("HTTP chunked body ended inside trailers"));
+                }
+                write_body_chunk(writer, &line).await?;
+                total += read as u64;
+                record_forward(counters, traffic, count_shared, uploaded, read as u64);
+                trailer_bytes += read;
+                if trailer_bytes > MAX_HTTP_HEAD {
+                    return Err(String::from("HTTP chunked trailers exceed 16 KiB"));
+                }
+                if line == b"\r\n" || line == b"\n" {
+                    break;
+                }
+            }
+            break;
+        }
+        copy_body_with_idle(
+            reader,
+            writer,
+            Some(size),
+            counters,
+            traffic,
+            count_shared,
+            uploaded,
+        )
+        .await?;
+        total += size;
+        let mut crlf = [0u8; 2];
+        timeout(BODY_IDLE_TIMEOUT, reader.read_exact(&mut crlf))
+            .await
+            .map_err(|_| String::from("HTTP chunk terminator idle timeout"))?
+            .map_err(|error| format!("HTTP chunk terminator read failed: {error}"))?;
+        write_body_chunk(writer, &crlf).await?;
+        total += 2;
+        record_forward(counters, traffic, count_shared, uploaded, 2);
+    }
+    Ok(total)
+}
+
+async fn read_origin_head<R>(reader: &mut R) -> Result<Vec<u8>, String>
+where
+    R: AsyncBufRead + Unpin + ?Sized,
 {
     let mut head = Vec::with_capacity(512);
     let mut line = Vec::with_capacity(128);
     loop {
-        let remaining = MAX_HTTP_HEAD.saturating_sub(head.len());
-        if remaining == 0 {
-            return Err(String::from("HTTP response headers exceed 16 KiB"));
-        }
-        line.clear();
-        let read = (&mut *reader)
-            .take(remaining as u64)
-            .read_until(b'\n', &mut line)
-            .await
-            .map_err(|error| format!("HTTP response read failed: {error}"))?;
+        let read = timeout(
+            ORIGIN_HEAD_TIMEOUT,
+            read_body_line(reader, &mut line, MAX_HTTP_HEAD),
+        )
+        .await
+        .map_err(|_| String::from("HTTP response headers timed out"))??;
         if read == 0 {
             return Err(String::from(
                 "HTTP origin closed before sending response headers",
             ));
         }
         head.extend_from_slice(&line);
-        if head.ends_with(b"\r\n\r\n") {
+        if head.len() > MAX_HTTP_HEAD {
+            return Err(String::from("HTTP response headers exceed 16 KiB"));
+        }
+        if head.ends_with(b"\r\n\r\n") || head.ends_with(b"\n\n") {
             return Ok(head);
         }
+    }
+}
+
+enum ResponseOutcome {
+    Complete,
+    Upgraded,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn forward_request_body<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    framing: BodyFraming,
+    upgrade: bool,
+    counters: &ForwardCounters,
+    traffic: &TrafficCounters,
+    count_shared: bool,
+) -> Result<(), String>
+where
+    R: AsyncBufRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    if upgrade {
+        // An Upgrade handshake has no framed body; stream raw bytes (client
+        // frames after 101) until either side closes.
+        copy_body_with_idle(reader, writer, None, counters, traffic, count_shared, true).await?;
+        let _ = timeout(BODY_IDLE_TIMEOUT, writer.shutdown()).await;
+        return Ok(());
+    }
+    let shutdown_after = framing == BodyFraming::UntilClose;
+    match framing {
+        BodyFraming::None => {}
+        BodyFraming::ContentLength(length) => {
+            copy_body_with_idle(
+                reader,
+                writer,
+                Some(length),
+                counters,
+                traffic,
+                count_shared,
+                true,
+            )
+            .await?;
+        }
+        BodyFraming::Chunked => {
+            copy_chunked_body(reader, writer, counters, traffic, count_shared, true).await?;
+        }
+        BodyFraming::UntilClose => {
+            copy_body_with_idle(reader, writer, None, counters, traffic, count_shared, true)
+                .await?;
+        }
+    }
+    if shutdown_after {
+        timeout(BODY_IDLE_TIMEOUT, writer.shutdown())
+            .await
+            .map_err(|_| String::from("HTTP request half-close timed out"))?
+            .map_err(|error| format!("HTTP request half-close failed: {error}"))?;
+    }
+    Ok(())
+}
+
+async fn forward_response<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    method: &str,
+    counters: &ForwardCounters,
+    traffic: &TrafficCounters,
+    count_shared: bool,
+) -> Result<ResponseOutcome, String>
+where
+    R: AsyncBufRead + Unpin + ?Sized,
+    W: AsyncWrite + Unpin + ?Sized,
+{
+    let mut wrote_head = false;
+    loop {
+        let head = match read_origin_head(reader).await {
+            Ok(head) => head,
+            Err(error) => {
+                if !wrote_head {
+                    let (code, reason) = if error.contains("timed out") {
+                        (504, "Gateway Timeout")
+                    } else {
+                        (502, "Bad Gateway")
+                    };
+                    let _ = timeout(
+                        Duration::from_secs(2),
+                        write_http_status(writer, code, reason, false),
+                    )
+                    .await;
+                }
+                return Err(error);
+            }
+        };
+        let Some(status) = response_status_code(&head) else {
+            let _ = timeout(
+                Duration::from_secs(2),
+                write_http_status(writer, 502, "Bad Gateway", false),
+            )
+            .await;
+            return Err(String::from("malformed HTTP response status line"));
+        };
+        if (100..200).contains(&status) && status != 101 {
+            // Interim response (for example 100 Continue): forward it verbatim
+            // so the client can start sending its body, then read the final head.
+            write_body_chunk(writer, &head).await?;
+            timeout(BODY_IDLE_TIMEOUT, writer.flush())
+                .await
+                .map_err(|_| String::from("HTTP interim response flush timed out"))?
+                .map_err(|error| format!("HTTP interim response flush failed: {error}"))?;
+            record_forward(counters, traffic, count_shared, false, head.len() as u64);
+            continue;
+        }
+        if status == 101 {
+            let rewritten = rewrite_response_head(&head, true);
+            write_body_chunk(writer, &rewritten).await?;
+            timeout(BODY_IDLE_TIMEOUT, writer.flush())
+                .await
+                .map_err(|_| String::from("HTTP upgrade response flush timed out"))?
+                .map_err(|error| format!("HTTP upgrade response flush failed: {error}"))?;
+            record_forward(
+                counters,
+                traffic,
+                count_shared,
+                false,
+                rewritten.len() as u64,
+            );
+            copy_body_with_idle(reader, writer, None, counters, traffic, count_shared, false)
+                .await?;
+            return Ok(ResponseOutcome::Upgraded);
+        }
+        let rewritten = rewrite_response_head(&head, false);
+        write_body_chunk(writer, &rewritten).await?;
+        timeout(BODY_IDLE_TIMEOUT, writer.flush())
+            .await
+            .map_err(|_| String::from("HTTP response flush timed out"))?
+            .map_err(|error| format!("HTTP response flush failed: {error}"))?;
+        record_forward(
+            counters,
+            traffic,
+            count_shared,
+            false,
+            rewritten.len() as u64,
+        );
+        wrote_head = true;
+        match response_body_framing(&head, status, method) {
+            BodyFraming::None => {}
+            BodyFraming::ContentLength(length) => {
+                copy_body_with_idle(
+                    reader,
+                    writer,
+                    Some(length),
+                    counters,
+                    traffic,
+                    count_shared,
+                    false,
+                )
+                .await?;
+            }
+            BodyFraming::Chunked => {
+                copy_chunked_body(reader, writer, counters, traffic, count_shared, false).await?;
+            }
+            BodyFraming::UntilClose => {
+                copy_body_with_idle(reader, writer, None, counters, traffic, count_shared, false)
+                    .await?;
+            }
+        }
+        timeout(BODY_IDLE_TIMEOUT, writer.shutdown())
+            .await
+            .map_err(|_| String::from("HTTP response half-close timed out"))?
+            .map_err(|error| format!("HTTP response half-close failed: {error}"))?;
+        return Ok(ResponseOutcome::Complete);
     }
 }
 
@@ -1604,6 +2352,15 @@ async fn handle_http_forward(
         write_http_status(stream, 403, "Forbidden", false).await?;
         return Ok(());
     }
+    let framing = match request_body_framing(head) {
+        Ok(framing) => framing,
+        Err((code, reason)) => {
+            write_http_status(stream, code, reason, false).await?;
+            let _ = stream.shutdown().await;
+            drain_after_error_reply(stream).await;
+            return Ok(());
+        }
+    };
     log(
         events,
         LogLevel::Debug,
@@ -1641,25 +2398,25 @@ async fn handle_http_forward(
         }
     };
 
-    let request_bytes = rewrite_forward_request_head(head, method, version, &request);
-    let mut remote = BufReader::with_capacity(HEAD_BUFFER, remote);
+    let (request_head, keep_upgrade) = rewrite_forward_request_head(head, method, version, &request);
+    let (client_read, mut client_write) = stream.split();
+    let (origin_read, mut origin_write) = tokio::io::split(remote);
     let write_result = timeout(CONNECT_WAIT, async {
-        remote.write_all(&request_bytes).await?;
-        remote.write_all(&early).await?;
-        remote.flush().await
+        origin_write.write_all(&request_head).await?;
+        origin_write.flush().await
     })
     .await;
     match write_result {
         Ok(Ok(())) => {}
         Ok(Err(error)) => {
-            write_http_status(stream, 502, "Bad Gateway", false).await?;
+            write_http_status(&mut client_write, 502, "Bad Gateway", false).await?;
             return Err(format!(
                 "HTTP forward to {} failed: {error}",
                 request.target.authority()
             ));
         }
         Err(_) => {
-            write_http_status(stream, 504, "Gateway Timeout", false).await?;
+            write_http_status(&mut client_write, 504, "Gateway Timeout", false).await?;
             return Err(format!(
                 "HTTP forward to {} timed out after {}s",
                 request.target.authority(),
@@ -1668,81 +2425,84 @@ async fn handle_http_forward(
         }
     }
 
-    let reply_head = match timeout(CLIENT_HEAD_TIMEOUT, read_reply_head(&mut remote)).await {
-        Ok(Ok(head)) => head,
-        Ok(Err(error)) => {
-            write_http_status(stream, 502, "Bad Gateway", false).await?;
+    let count_shared = !connector.counts_traffic();
+    let counters = ForwardCounters::default();
+    record_forward(
+        &counters,
+        traffic,
+        count_shared,
+        true,
+        request_head.len() as u64,
+    );
+    let _tcp_flow = traffic.tcp_flow_guard();
+    // Early body bytes already read with the head are replayed before the
+    // client stream so chunked/Content-Length framing sees one continuous body.
+    let chained = (&early[..]).chain(client_read);
+    let mut request_reader = BufReader::with_capacity(HEAD_BUFFER, chained);
+    let mut origin_reader = BufReader::with_capacity(HEAD_BUFFER, origin_read);
+    let mut request_future = Box::pin(forward_request_body(
+        &mut request_reader,
+        &mut origin_write,
+        framing,
+        keep_upgrade,
+        &counters,
+        traffic,
+        count_shared,
+    ));
+    let mut response_future = Box::pin(forward_response(
+        &mut origin_reader,
+        &mut client_write,
+        method,
+        &counters,
+        traffic,
+        count_shared,
+    ));
+    let mut request_done = false;
+    let outcome = loop {
+        tokio::select! {
+            result = request_future.as_mut(), if !request_done => {
+                request_done = true;
+                if let Err(error) = result {
+                    break Err(error);
+                }
+            }
+            result = response_future.as_mut() => {
+                break result;
+            }
+        }
+    };
+    match outcome {
+        Ok(_) => {
+            let up = counters.up.load(Ordering::Relaxed);
+            let down = counters.down.load(Ordering::Relaxed);
             log(
                 events,
-                LogLevel::Error,
-                "CORE",
+                LogLevel::Debug,
+                "PROXY",
                 format!(
-                    "{} for {}: {error}",
-                    connector.describe(),
+                    "HTTP forward closed for {} (up {}, down {}).",
+                    request.target.authority(),
+                    format_bytes(up),
+                    format_bytes(down)
+                ),
+            );
+        }
+        Err(error) => {
+            if error.contains("idle timeout") || error.contains("timed out") {
+                traffic.note_stream_timeout();
+            } else if error.contains("reset") || error.contains("Broken pipe") {
+                traffic.note_half_open_reset();
+            }
+            log(
+                events,
+                LogLevel::Debug,
+                "PROXY",
+                format!(
+                    "HTTP forward for {} ended: {error}",
                     request.target.authority()
                 ),
             );
-            return Ok(());
         }
-        Err(_) => {
-            write_http_status(stream, 504, "Gateway Timeout", false).await?;
-            log(
-                events,
-                LogLevel::Error,
-                "CORE",
-                format!(
-                    "{} for {} sent no response headers within {}s.",
-                    connector.describe(),
-                    request.target.authority(),
-                    CLIENT_HEAD_TIMEOUT.as_secs()
-                ),
-            );
-            return Ok(());
-        }
-    };
-    let client_head = rewrite_response_head(&reply_head);
-    stream
-        .write_all(&client_head)
-        .await
-        .map_err(|error| format!("HTTP forward reply failed: {error}"))?;
-
-    let initial_up = (request_bytes.len() + early.len()) as u64;
-    let initial_down = reply_head.len() as u64;
-    let relay = bridge(
-        stream,
-        Box::new(remote),
-        (initial_up, initial_down),
-        BridgeContext {
-            events,
-            peer,
-            target: &request.target,
-            traffic,
-            count_shared: !connector.counts_traffic(),
-        },
-    );
-    match timeout(HTTP_FORWARD_TIMEOUT, relay).await {
-        Ok(Ok((uploaded, downloaded))) => log(
-            events,
-            LogLevel::Debug,
-            "PROXY",
-            format!(
-                "HTTP forward closed for {} (up {}, down {}).",
-                request.target.authority(),
-                format_bytes(uploaded),
-                format_bytes(downloaded)
-            ),
-        ),
-        Ok(Err(error)) => return Err(error),
-        Err(_) => log(
-            events,
-            LogLevel::Warn,
-            "PROXY",
-            format!(
-                "HTTP forward for {} exceeded {}s; closing the connection.",
-                request.target.authority(),
-                HTTP_FORWARD_TIMEOUT.as_secs()
-            ),
-        ),
     }
     Ok(())
 }
@@ -1859,12 +2619,15 @@ async fn write_http_auth_required(stream: &mut TcpStream) -> Result<(), String> 
         .map_err(|error| format!("HTTP authentication reply failed: {error}"))
 }
 
-async fn write_http_status(
-    stream: &mut TcpStream,
+async fn write_http_status<W>(
+    stream: &mut W,
     code: u16,
     reason: &str,
     allow_connect: bool,
-) -> Result<(), String> {
+) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin + ?Sized,
+{
     let allow = if allow_connect {
         "Allow: CONNECT\r\n"
     } else {
@@ -2514,10 +3277,11 @@ mod tests {
         assert_eq!(request.origin_form, "/path?q=1");
 
         let head = b"GET http://example.com:8080/path?q=1 HTTP/1.1\r\nHost: example.com:8080\r\nProxy-Connection: keep-alive\r\nX-Test: 1\r\n\r\n";
-        let rewritten = String::from_utf8(rewrite_forward_request_head(
+        let (rewritten, keep_upgrade) = rewrite_forward_request_head(
             head, "GET", "HTTP/1.1", &request,
-        ))
-        .expect("rewritten request is UTF-8");
+        );
+        assert!(!keep_upgrade);
+        let rewritten = String::from_utf8(rewritten).expect("rewritten request is UTF-8");
         assert!(rewritten.starts_with("GET /path?q=1 HTTP/1.1\r\n"));
         assert!(rewritten.contains("X-Test: 1\r\n"));
         assert!(rewritten.contains("Connection: close\r\n"));
@@ -2540,7 +3304,8 @@ mod tests {
     #[test]
     fn response_heads_keep_the_status_line_and_force_close() {
         let head = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n";
-        let rewritten = String::from_utf8(rewrite_response_head(head)).expect("UTF-8 head");
+        let rewritten =
+            String::from_utf8(rewrite_response_head(head, false)).expect("UTF-8 head");
         assert!(rewritten.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(rewritten.contains("Content-Length: 5\r\n"));
         assert!(rewritten.ends_with("Connection: close\r\n\r\n"));
@@ -3834,5 +4599,607 @@ mod tests {
             oldest_udp_target(&sessions),
             Some(Target::new("127.0.0.1", 9002).expect("target"))
         );
+    }
+
+    async fn start_http_forward_proxy(
+        origin: SocketAddr,
+    ) -> (
+        SocketAddr,
+        watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("proxy bind");
+        let proxy_addr = listener.local_addr().expect("proxy addr");
+        let (events, _events_rx) = tokio::sync::mpsc::channel(64);
+        let events = EventSender::new(events);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let traffic = Arc::new(TrafficCounters::default());
+        let proxy = tokio::spawn(serve(
+            listener,
+            Arc::new(EchoConnector(origin)),
+            events,
+            shutdown_rx,
+            traffic,
+            RelayPolicy::default(),
+        ));
+        (proxy_addr, shutdown_tx, proxy)
+    }
+
+    async fn read_request_head(socket: &mut TcpStream) -> (Vec<u8>, Vec<u8>) {
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let read = socket.read(&mut chunk).await.expect("origin head read");
+            assert!(read > 0, "origin saw EOF before request head completed");
+            head.extend_from_slice(&chunk[..read]);
+            if let Some(position) = head
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+            {
+                let extra = head.split_off(position + 4);
+                return (head, extra);
+            }
+        }
+    }
+
+    #[test]
+    fn class_budgets_reserve_capacity_for_both_listener_classes() {
+        assert!(class_has_capacity(true, 0, 0, 0));
+        assert!(class_has_capacity(false, 0, 0, 0));
+        // A saturated loopback class must not consume the LAN reservation.
+        assert!(!class_has_capacity(true, 192, 192, 0));
+        assert!(class_has_capacity(false, 192, 192, 0));
+        // A saturated LAN class must not starve loopback clients.
+        assert!(!class_has_capacity(false, 128, 0, 128));
+        assert!(class_has_capacity(true, 128, 0, 128));
+        // The total cap applies to both classes.
+        assert!(!class_has_capacity(true, MAX_CONNECTIONS, 0, 0));
+        assert!(!class_has_capacity(false, MAX_CONNECTIONS, 0, 0));
+    }
+
+    #[test]
+    fn canonical_ip_and_udp_reply_handle_ipv4_mapped_peers() {
+        let mapped = canonical_ip(IpAddr::V6("::ffff:127.0.0.1".parse().unwrap()));
+        assert_eq!(mapped, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert!(mapped.is_loopback());
+        let reply = encode_socks_udp_reply(SocketAddr::new(
+            IpAddr::V6("::ffff:192.168.1.20".parse().unwrap()),
+            5353,
+        ));
+        assert_eq!(&reply[..8], &[0x05, 0x00, 0x00, 0x01, 192, 168, 1, 20]);
+        assert_eq!(&reply[8..], &5353u16.to_be_bytes());
+        let reply = encode_socks_udp_reply(SocketAddr::new(
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            4444,
+        ));
+        assert_eq!(reply[3], 0x04);
+        assert_eq!(reply.len(), 22);
+        assert_eq!(&reply[20..], &4444u16.to_be_bytes());
+    }
+
+    #[test]
+    fn udp_client_hint_accepts_only_matching_canonical_control_ip() {
+        let control = canonical_ip(IpAddr::V6("::ffff:192.168.1.5".parse().unwrap()));
+        assert_eq!(
+            udp_client_hint("192.168.1.5", 5000, control),
+            Some(SocketAddr::new(control, 5000))
+        );
+        assert_eq!(
+            udp_client_hint("::ffff:192.168.1.5", 5000, control),
+            Some(SocketAddr::new(control, 5000))
+        );
+        assert_eq!(udp_client_hint("192.168.1.5", 0, control), None);
+        assert_eq!(udp_client_hint("192.168.1.6", 5000, control), None);
+        assert_eq!(udp_client_hint("0.0.0.0", 5000, control), None);
+    }
+
+    #[test]
+    fn request_rewrite_strips_hop_by_hop_but_preserves_upgrade() {
+        let request =
+            parse_absolute_http_uri("http://example.com/ws").expect("absolute uri");
+        let head = b"GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive, X-Hop, Upgrade\r\nX-Hop: secret\r\nUpgrade: websocket\r\nKeep-Alive: timeout=5\r\nProxy-Authorization: Basic abc\r\nTE: trailers\r\n\r\n";
+        let (rewritten, keep_upgrade) =
+            rewrite_forward_request_head(head, "GET", "HTTP/1.1", &request);
+        assert!(keep_upgrade);
+        let text = String::from_utf8(rewritten).expect("utf8");
+        assert!(text.starts_with("GET /ws HTTP/1.1\r\n"));
+        assert!(text.contains("Connection: Upgrade\r\n"));
+        assert!(text.contains("Upgrade: websocket\r\n"));
+        let lower = text.to_ascii_lowercase();
+        assert!(!lower.contains("x-hop"));
+        assert!(!lower.contains("keep-alive"));
+        assert!(!lower.contains("proxy-authorization"));
+        assert!(!lower.contains("te:"));
+
+        let plain = b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
+        let (rewritten, keep_upgrade) =
+            rewrite_forward_request_head(plain, "GET", "HTTP/1.1", &request);
+        assert!(!keep_upgrade);
+        let text = String::from_utf8(rewritten).expect("utf8");
+        assert!(text.contains("Connection: close\r\n"));
+    }
+
+    #[test]
+    fn response_rewrite_strips_hop_by_hop_and_keeps_framing() {
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive, X-Hop\r\nX-Hop: 1\r\nKeep-Alive: timeout=5\r\n\r\n";
+        let text = String::from_utf8(rewrite_response_head(head, false)).expect("utf8");
+        assert!(text.contains("Content-Length: 5\r\n"));
+        assert!(text.contains("Connection: close\r\n"));
+        assert!(!text.to_ascii_lowercase().contains("x-hop"));
+        assert!(!text.to_ascii_lowercase().contains("keep-alive"));
+
+        let upgrade = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nX-Hop: 1\r\n\r\n";
+        let text = String::from_utf8(rewrite_response_head(upgrade, true)).expect("utf8");
+        assert!(text.contains("Connection: Upgrade\r\n"));
+        assert!(text.contains("Upgrade: websocket\r\n"));
+        assert!(!text.to_ascii_lowercase().contains("x-hop"));
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let text = String::from_utf8(rewrite_response_head(chunked, false)).expect("utf8");
+        assert!(text.contains("Transfer-Encoding: chunked\r\n"));
+    }
+
+    #[test]
+    fn framing_parsers_cover_content_length_chunked_and_limits() {
+        assert_eq!(
+            request_body_framing(b"POST / HTTP/1.1\r\nContent-Length: 12\r\n\r\n"),
+            Ok(BodyFraming::ContentLength(12))
+        );
+        assert_eq!(
+            request_body_framing(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"),
+            Ok(BodyFraming::Chunked)
+        );
+        assert_eq!(
+            request_body_framing(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"),
+            Ok(BodyFraming::None)
+        );
+        assert_eq!(
+            request_body_framing(b"POST / HTTP/1.1\r\nContent-Length: nope\r\n\r\n"),
+            Err((400, "Bad Request"))
+        );
+        assert_eq!(
+            request_body_framing(
+                b"POST / HTTP/1.1\r\nContent-Length: 18446744073709551615\r\n\r\n"
+            ),
+            Err((413, "Payload Too Large"))
+        );
+        assert_eq!(
+            request_body_framing(b"POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"),
+            Err((400, "Bad Request"))
+        );
+        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n";
+        assert_eq!(response_body_framing(head, 200, "GET"), BodyFraming::Chunked);
+        assert_eq!(
+            response_body_framing(head, 200, "HEAD"),
+            BodyFraming::None
+        );
+        assert_eq!(
+            response_body_framing(b"HTTP/1.1 204 No Content\r\n\r\n", 204, "GET"),
+            BodyFraming::None
+        );
+        assert_eq!(
+            response_body_framing(b"HTTP/1.1 200 OK\r\n\r\n", 200, "GET"),
+            BodyFraming::UntilClose
+        );
+    }
+
+    #[test]
+    fn streaming_timeouts_have_no_total_exchange_cap() {
+        assert!(ORIGIN_HEAD_TIMEOUT >= Duration::from_secs(30));
+        assert!(BODY_IDLE_TIMEOUT >= Duration::from_secs(60));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn split_post_body_over_512_bytes_is_streamed_before_response_headers() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin bind");
+        let origin_addr = origin.local_addr().expect("origin addr");
+        let body = vec![b'x'; 700];
+        let expected_body = body.clone();
+        let origin_task = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.expect("origin accept");
+            let (head, early) = read_request_head(&mut socket).await;
+            let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            assert!(text.contains("connection: close"));
+            assert!(text.contains("content-length: 700"));
+            let mut received = early;
+            let mut chunk = [0u8; 256];
+            while received.len() < expected_body.len() {
+                let read = socket.read(&mut chunk).await.expect("origin body read");
+                assert!(read > 0, "origin saw EOF before the body completed");
+                received.extend_from_slice(&chunk[..read]);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .expect("origin response");
+            let _ = socket.shutdown().await;
+            received
+        });
+        let (proxy_addr, shutdown_tx, proxy) = start_http_forward_proxy(origin_addr).await;
+        let mut client = TcpStream::connect(proxy_addr).await.expect("client connect");
+        client
+            .write_all(
+                b"POST http://example.com/upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 700\r\n\r\n",
+            )
+            .await
+            .expect("request head");
+        for chunk in body.chunks(100) {
+            client.write_all(chunk).await.expect("request body chunk");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let reply_head = timeout(Duration::from_secs(5), read_http_reply(&mut client))
+            .await
+            .expect("reply head timeout");
+        let reply_head = String::from_utf8_lossy(&reply_head);
+        assert!(
+            reply_head.starts_with("HTTP/1.1 200 OK"),
+            "head was {reply_head}"
+        );
+        let mut reply_body = [0u8; 2];
+        timeout(Duration::from_secs(5), client.read_exact(&mut reply_body))
+            .await
+            .expect("body timeout")
+            .expect("body read");
+        assert_eq!(&reply_body, b"ok");
+        let received = timeout(Duration::from_secs(5), origin_task)
+            .await
+            .expect("origin timeout")
+            .expect("origin task");
+        assert_eq!(received, expected_body);
+        let _ = shutdown_tx.send(true);
+        let _ = timeout(Duration::from_secs(2), proxy).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chunked_upload_streams_to_origin() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin bind");
+        let origin_addr = origin.local_addr().expect("origin addr");
+        let origin_task = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.expect("origin accept");
+            let (head, early) = read_request_head(&mut socket).await;
+            let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            assert!(text.contains("transfer-encoding: chunked"));
+            let mut received = early;
+            let mut chunk = [0u8; 256];
+            while !received.ends_with(b"0\r\n\r\n") {
+                let read = socket.read(&mut chunk).await.expect("origin body read");
+                assert!(read > 0, "origin saw EOF before chunk terminator");
+                received.extend_from_slice(&chunk[..read]);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .expect("origin response");
+            let _ = socket.shutdown().await;
+            received
+        });
+        let (proxy_addr, shutdown_tx, proxy) = start_http_forward_proxy(origin_addr).await;
+        let mut client = TcpStream::connect(proxy_addr).await.expect("client connect");
+        client
+            .write_all(
+                b"POST http://example.com/chunked HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n",
+            )
+            .await
+            .expect("request head");
+        for piece in [
+            &b"5\r\n"[..],
+            &b"hello"[..],
+            &b"\r\n"[..],
+            &b"6\r\n"[..],
+            &b" world"[..],
+            &b"\r\n"[..],
+            &b"0\r\n\r\n"[..],
+        ] {
+            client.write_all(piece).await.expect("chunk piece");
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        let reply_head = timeout(Duration::from_secs(5), read_http_reply(&mut client))
+            .await
+            .expect("reply timeout");
+        assert!(String::from_utf8_lossy(&reply_head).starts_with("HTTP/1.1 200 OK"));
+        let mut reply_body = [0u8; 2];
+        timeout(Duration::from_secs(5), client.read_exact(&mut reply_body))
+            .await
+            .expect("body timeout")
+            .expect("body read");
+        assert_eq!(&reply_body, b"ok");
+        let received = timeout(Duration::from_secs(5), origin_task)
+            .await
+            .expect("origin timeout")
+            .expect("origin task");
+        assert_eq!(
+            received.as_slice(),
+            b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".as_slice()
+        );
+        let _ = shutdown_tx.send(true);
+        let _ = timeout(Duration::from_secs(2), proxy).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn expect_100_continue_is_forwarded_before_final_response() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin bind");
+        let origin_addr = origin.local_addr().expect("origin addr");
+        let origin_task = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.expect("origin accept");
+            let (head, mut received) = read_request_head(&mut socket).await;
+            let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            assert!(text.contains("expect: 100-continue"));
+            socket
+                .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
+                .await
+                .expect("interim response");
+            let mut chunk = [0u8; 16];
+            while received.len() < 4 {
+                let read = socket.read(&mut chunk).await.expect("origin body read");
+                assert!(read > 0, "origin saw EOF before the body arrived");
+                received.extend_from_slice(&chunk[..read]);
+            }
+            assert_eq!(&received[..4], b"data");
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .expect("final response");
+            let _ = socket.shutdown().await;
+        });
+        let (proxy_addr, shutdown_tx, proxy) = start_http_forward_proxy(origin_addr).await;
+        let mut client = TcpStream::connect(proxy_addr).await.expect("client connect");
+        client
+            .write_all(
+                b"POST http://example.com/continue HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n",
+            )
+            .await
+            .expect("request head");
+        let interim = timeout(Duration::from_secs(5), read_http_reply(&mut client))
+            .await
+            .expect("interim timeout");
+        assert!(
+            String::from_utf8_lossy(&interim).starts_with("HTTP/1.1 100 Continue"),
+            "interim was {}",
+            String::from_utf8_lossy(&interim)
+        );
+        client.write_all(b"data").await.expect("request body");
+        let final_head = timeout(Duration::from_secs(5), read_http_reply(&mut client))
+            .await
+            .expect("final head timeout");
+        assert!(String::from_utf8_lossy(&final_head).starts_with("HTTP/1.1 200 OK"));
+        let mut body = [0u8; 2];
+        timeout(Duration::from_secs(5), client.read_exact(&mut body))
+            .await
+            .expect("body timeout")
+            .expect("body read");
+        assert_eq!(&body, b"ok");
+        let _ = timeout(Duration::from_secs(5), origin_task)
+            .await
+            .expect("origin timeout")
+            .expect("origin task");
+        let _ = shutdown_tx.send(true);
+        let _ = timeout(Duration::from_secs(2), proxy).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn websocket_upgrade_switches_to_raw_tunnel() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin bind");
+        let origin_addr = origin.local_addr().expect("origin addr");
+        let origin_task = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.expect("origin accept");
+            let (head, early) = read_request_head(&mut socket).await;
+            let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            assert!(text.contains("connection: upgrade"));
+            assert!(text.contains("upgrade: websocket"));
+            socket
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+                )
+                .await
+                .expect("upgrade response");
+            let mut frame = early;
+            let mut chunk = [0u8; 16];
+            while frame.len() < 4 {
+                let read = socket.read(&mut chunk).await.expect("origin frame read");
+                assert!(read > 0, "origin saw EOF before frame");
+                frame.extend_from_slice(&chunk[..read]);
+            }
+            socket
+                .write_all(&frame[..4])
+                .await
+                .expect("origin frame echo");
+            let _ = socket.shutdown().await;
+        });
+        let (proxy_addr, shutdown_tx, proxy) = start_http_forward_proxy(origin_addr).await;
+        let mut client = TcpStream::connect(proxy_addr).await.expect("client connect");
+        client
+            .write_all(
+                b"GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .expect("upgrade request");
+        let head = timeout(Duration::from_secs(5), read_http_reply(&mut client))
+            .await
+            .expect("upgrade head timeout");
+        let text = String::from_utf8_lossy(&head);
+        assert!(text.starts_with("HTTP/1.1 101 Switching Protocols"));
+        assert!(text.contains("Connection: Upgrade\r\n"));
+        assert!(text.contains("Upgrade: websocket\r\n"));
+        client.write_all(b"ping").await.expect("frame write");
+        let mut echoed = [0u8; 4];
+        timeout(Duration::from_secs(5), client.read_exact(&mut echoed))
+            .await
+            .expect("frame timeout")
+            .expect("frame read");
+        assert_eq!(&echoed, b"ping");
+        let _ = timeout(Duration::from_secs(5), origin_task)
+            .await
+            .expect("origin timeout")
+            .expect("origin task");
+        let _ = shutdown_tx.send(true);
+        let _ = timeout(Duration::from_secs(2), proxy).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_origin_headers_and_long_streaming_download_are_forwarded() {
+        let origin = TcpListener::bind("127.0.0.1:0").await.expect("origin bind");
+        let origin_addr = origin.local_addr().expect("origin addr");
+        let origin_task = tokio::spawn(async move {
+            let (mut socket, _) = origin.accept().await.expect("origin accept");
+            let _ = read_request_head(&mut socket).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+                .await
+                .expect("origin head");
+            for byte in b"abcde" {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                socket.write_all(&[*byte]).await.expect("origin chunk");
+            }
+            let _ = socket.shutdown().await;
+        });
+        let (proxy_addr, shutdown_tx, proxy) = start_http_forward_proxy(origin_addr).await;
+        let mut client = TcpStream::connect(proxy_addr).await.expect("client connect");
+        client
+            .write_all(b"GET http://example.com/slow HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .expect("request");
+        let head = timeout(Duration::from_secs(5), read_http_reply(&mut client))
+            .await
+            .expect("head timeout");
+        assert!(String::from_utf8_lossy(&head).starts_with("HTTP/1.1 200 OK"));
+        let mut body = [0u8; 5];
+        timeout(Duration::from_secs(5), client.read_exact(&mut body))
+            .await
+            .expect("body timeout")
+            .expect("body read");
+        assert_eq!(&body, b"abcde");
+        let _ = timeout(Duration::from_secs(5), origin_task)
+            .await
+            .expect("origin timeout")
+            .expect("origin task");
+        let _ = shutdown_tx.send(true);
+        let _ = timeout(Duration::from_secs(2), proxy).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn body_idle_timeout_resets_on_activity_and_expires_on_silence() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let counters = ForwardCounters::default();
+        let traffic = TrafficCounters::default();
+        let feeder = tokio::spawn(async move {
+            writer.write_all(b"a").await.expect("write a");
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            writer.write_all(b"b").await.expect("write b");
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            writer.write_all(b"c").await.expect("write c");
+            drop(writer);
+        });
+        let mut reader = BufReader::new(reader);
+        let mut sink = Vec::new();
+        let copied = copy_body_with_idle(
+            &mut reader,
+            &mut sink,
+            None,
+            &counters,
+            &traffic,
+            false,
+            true,
+        )
+        .await
+        .expect("active stream stays open past one idle window");
+        assert_eq!(copied, 3);
+        assert_eq!(sink.as_slice(), b"abc".as_slice());
+        feeder.await.expect("feeder");
+
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let silent = tokio::spawn(async move {
+            writer.write_all(b"x").await.expect("write x");
+            tokio::time::sleep(Duration::from_secs(1_000)).await;
+            drop(writer);
+        });
+        let mut reader = BufReader::new(reader);
+        let mut sink = Vec::new();
+        let error = copy_body_with_idle(
+            &mut reader,
+            &mut sink,
+            None,
+            &counters,
+            &traffic,
+            false,
+            true,
+        )
+        .await
+        .expect_err("silent body must hit the idle timeout");
+        assert!(error.contains("idle timeout"), "error was {error}");
+        silent.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn oversized_headers_get_431_and_oversized_declared_body_gets_413() {
+        let (proxy_addr, shutdown_tx, proxy) =
+            start_http_forward_proxy(SocketAddr::from(([127, 0, 0, 1], 9))).await;
+        let mut client = TcpStream::connect(proxy_addr).await.expect("client connect");
+        let mut big =
+            Vec::from(&b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Big: "[..]);
+        big.extend(std::iter::repeat_n(b'a', 20_000));
+        big.extend_from_slice(b"\r\n\r\n");
+        let _ = client.write_all(&big).await;
+        let reply = timeout(Duration::from_secs(5), read_http_reply(&mut client))
+            .await
+            .expect("431 timeout");
+        assert!(
+            String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 431"),
+            "reply was {}",
+            String::from_utf8_lossy(&reply)
+        );
+        let mut client = TcpStream::connect(proxy_addr).await.expect("client connect 2");
+        client
+            .write_all(
+                b"POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 18446744073709551615\r\n\r\n",
+            )
+            .await
+            .expect("huge request");
+        let reply = timeout(Duration::from_secs(5), read_http_reply(&mut client))
+            .await
+            .expect("413 timeout");
+        assert!(
+            String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 413"),
+            "reply was {}",
+            String::from_utf8_lossy(&reply)
+        );
+        let _ = shutdown_tx.send(true);
+        let _ = timeout(Duration::from_secs(2), proxy).await;
+    }
+
+    #[tokio::test]
+    async fn over_capacity_clients_receive_explicit_http_and_socks5_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            reject_at_capacity(stream).await;
+        });
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        client
+            .write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .expect("write");
+        let reply = timeout(Duration::from_secs(2), read_http_reply(&mut client))
+            .await
+            .expect("timeout");
+        assert!(String::from_utf8_lossy(&reply).starts_with("HTTP/1.1 503 Service Unavailable"));
+        server.await.expect("server");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind2");
+        let addr = listener.local_addr().expect("addr2");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept2");
+            reject_at_capacity(stream).await;
+        });
+        let mut client = TcpStream::connect(addr).await.expect("connect2");
+        client.write_all(&[0x05, 0x01, 0x00]).await.expect("greeting");
+        let mut reply = [0u8; 2];
+        timeout(Duration::from_secs(2), client.read_exact(&mut reply))
+            .await
+            .expect("timeout2")
+            .expect("read2");
+        assert_eq!(reply, [0x05, 0xFF]);
+        server.await.expect("server2");
     }
 }

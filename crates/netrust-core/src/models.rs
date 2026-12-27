@@ -271,6 +271,17 @@ pub(crate) fn clean_display_name(name: &str) -> String {
 pub struct SecondaryAppEntry {
     pub path: String,
     pub name: String,
+    /// Desktop Entry ID (`org.mozilla.firefox.desktop`) when added from the
+    /// XDG application picker; plain executable entries leave it unset.
+    #[serde(default)]
+    pub desktop_id: Option<String>,
+    /// Parsed `Exec=` argv for desktop-entry launches. `None` launches `path`
+    /// directly (the schema 8 and earlier behaviour).
+    #[serde(default)]
+    pub exec: Option<Vec<String>>,
+    /// Icon name or absolute PNG path from the desktop entry.
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 impl SecondaryAppEntry {
@@ -291,7 +302,13 @@ impl SecondaryAppEntry {
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| path.clone());
-        Self { path, name }
+        Self {
+            path,
+            name,
+            desktop_id: None,
+            exec: None,
+            icon: None,
+        }
     }
 }
 
@@ -462,15 +479,39 @@ impl AppSettings {
             if path.is_empty() {
                 return false;
             }
-            #[cfg(windows)]
-            let key = path.to_ascii_lowercase();
-            #[cfg(not(windows))]
-            let key = path.to_owned();
+            let key = match entry.desktop_id.as_deref().map(str::trim) {
+                Some(id) if !id.is_empty() => format!("desktop:{}", id.to_ascii_lowercase()),
+                _ => {
+                    #[cfg(windows)]
+                    {
+                        path.to_ascii_lowercase()
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        path.to_owned()
+                    }
+                }
+            };
             seen.insert(key)
         });
         for entry in &mut self.secondary_apps {
             entry.path = entry.path.trim().to_owned();
             entry.name = entry.name.trim().to_owned();
+            entry.desktop_id = entry
+                .desktop_id
+                .take()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+            entry.icon = entry
+                .icon
+                .take()
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty());
+            entry.exec = entry.exec.take().filter(|argv| {
+                let mut argv = argv.iter();
+                argv.next()
+                    .is_some_and(|program| !program.trim().is_empty())
+            });
             if entry.name.is_empty() {
                 entry.name = SecondaryAppEntry::new(entry.path.clone()).name;
             }
@@ -624,19 +665,22 @@ impl std::fmt::Debug for LanCredentials {
     }
 }
 
-/// One active non-loopback IPv4 address discovered by
-/// [`crate::core::lan::detect_lan_ipv4_addresses`].
+/// One active non-loopback IPv4 or IPv6 address discovered by
+/// [`crate::core::lan::detect_lan_addresses`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LanInterfaceInfo {
     /// OS interface name (`wlan0`, `ap0`, `Wi-Fi`, ...).
     pub name: String,
-    pub address: Ipv4Addr,
+    pub address: IpAddr,
 }
 
 impl LanInterfaceInfo {
-    /// `<address>:<port>` for a manual proxy on another device.
+    /// `<address>:<port>` or `[<address>]:<port>` for a manual proxy on another device.
     pub fn endpoint(&self, port: u16) -> String {
-        format!("{}:{port}", self.address)
+        match self.address {
+            IpAddr::V4(address) => format!("{address}:{port}"),
+            IpAddr::V6(address) => format!("[{address}]:{port}"),
+        }
     }
 }
 

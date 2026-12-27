@@ -22,7 +22,7 @@ use crate::models::{
 const SCHEMA_VERSION: u32 = 2;
 const PROFILES_FILE: &str = "profiles.json";
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
-const SETTINGS_SCHEMA_VERSION: u32 = 8;
+const SETTINGS_SCHEMA_VERSION: u32 = 9;
 const SETTINGS_FILE: &str = "settings.json";
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 
@@ -320,8 +320,9 @@ fn load_settings_from(path: &Path) -> Result<Option<AppSettings>, String> {
         secondary_proxy_enabled: loaded.secondary_proxy_enabled,
         secondary_profile_id: loaded.secondary_profile_id,
         secondary_proxy_port: loaded.secondary_proxy_port,
-        // Schema 8 stores the app list. A schema 7 file with one legacy path
-        // migrates to a single entry; only a non-blank path migrates.
+        // Schema 8 stores the app list and schema 9 adds optional desktop
+        // metadata. A schema 7 file with one legacy path migrates to a single
+        // entry; only a non-blank path migrates.
         secondary_apps: if !loaded.secondary_apps.is_empty() {
             loaded.secondary_apps
         } else if loaded.secondary_app_path.trim().is_empty() {
@@ -955,13 +956,18 @@ mod tests {
             secondary_profile_id: Some(String::from("7")),
             secondary_proxy_port: 18089,
             secondary_apps: vec![
+                SecondaryAppEntry::new("/usr/bin/capy"),
+                SecondaryAppEntry::new("/usr/bin/firefox"),
                 SecondaryAppEntry {
-                    path: String::from("/usr/bin/capy"),
-                    name: String::from("capy"),
-                },
-                SecondaryAppEntry {
-                    path: String::from("/usr/bin/firefox"),
-                    name: String::from("firefox"),
+                    path: String::from("/usr/bin/flatpak"),
+                    name: String::from("Firefox"),
+                    desktop_id: Some(String::from("org.mozilla.firefox.desktop")),
+                    exec: Some(vec![
+                        String::from("/usr/bin/flatpak"),
+                        String::from("run"),
+                        String::from("org.mozilla.firefox"),
+                    ]),
+                    icon: Some(String::from("firefox")),
                 },
             ],
             ..AppSettings::default()
@@ -969,7 +975,7 @@ mod tests {
         save_settings_to(&path, &settings).expect("settings save should work");
 
         let raw = fs::read_to_string(&path).expect("settings file should exist");
-        assert!(raw.contains("\"schema_version\": 8"));
+        assert!(raw.contains("\"schema_version\": 9"));
         assert!(raw.contains("\"local_socks_port\": 18080"));
         assert!(raw.contains("\"allow_lan\": true"));
         assert!(raw.contains("\"lan_port\": 18082"));
@@ -987,6 +993,9 @@ mod tests {
         assert!(raw.contains("\"secondary_apps\": ["));
         assert!(raw.contains("\"path\": \"/usr/bin/capy\""));
         assert!(raw.contains("\"name\": \"firefox\""));
+        assert!(raw.contains("\"desktop_id\": \"org.mozilla.firefox.desktop\""));
+        assert!(raw.contains("\"exec\": ["));
+        assert!(raw.contains("\"icon\": \"firefox\""));
         assert!(!raw.contains("\"secondary_app_path\""));
         assert!(raw.contains("test-password"));
         let loaded = load_settings_from(&path)
@@ -1032,10 +1041,7 @@ mod tests {
             .expect("settings file should exist");
         assert_eq!(
             loaded.secondary_apps,
-            vec![SecondaryAppEntry {
-                path: String::from("/usr/bin/capy"),
-                name: String::from("capy"),
-            }]
+            vec![SecondaryAppEntry::new("/usr/bin/capy")]
         );
 
         fs::write(&path, r#"{"schema_version":7,"secondary_app_path":"  "}"#)
@@ -1044,6 +1050,40 @@ mod tests {
             .expect("legacy settings should load")
             .expect("settings file should exist");
         assert!(loaded.secondary_apps.is_empty());
+
+        if let Some(parent) = path.parent() {
+            let _ = fs::remove_dir_all(parent);
+        }
+    }
+
+    #[test]
+    fn schema8_secondary_apps_load_without_desktop_metadata_and_resave_as_schema9() {
+        let path = temp_path().with_file_name(SETTINGS_FILE);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("test directory should exist");
+        }
+        fs::write(
+            &path,
+            r#"{"schema_version":8,"secondary_apps":[{"path":"/usr/bin/capy","name":"capy"}]}"#,
+        )
+        .expect("schema 8 settings should write");
+        let loaded = load_settings_from(&path)
+            .expect("schema 8 settings should load")
+            .expect("settings file should exist");
+        assert_eq!(
+            loaded.secondary_apps,
+            vec![SecondaryAppEntry::new("/usr/bin/capy")]
+        );
+        assert!(loaded.secondary_apps[0].desktop_id.is_none());
+        assert!(loaded.secondary_apps[0].exec.is_none());
+        assert!(loaded.secondary_apps[0].icon.is_none());
+        save_settings_to(&path, &loaded).expect("resave should work");
+        let raw = fs::read_to_string(&path).expect("resaved settings should exist");
+        assert!(raw.contains("\"schema_version\": 9"));
+        let reloaded = load_settings_from(&path)
+            .expect("schema 9 settings should load")
+            .expect("settings file should exist");
+        assert_eq!(reloaded.secondary_apps, loaded.secondary_apps);
 
         if let Some(parent) = path.parent() {
             let _ = fs::remove_dir_all(parent);
