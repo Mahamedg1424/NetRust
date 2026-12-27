@@ -11,6 +11,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -56,6 +57,10 @@ use crate::models::{
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// Bound on a session's pinned server address before it is re-resolved.
+const SERVER_ADDRESS_PIN_TTL: Duration = Duration::from_secs(600);
+/// Repeated dial failures to a pinned server address force a fresh lookup.
+const SERVER_ADDRESS_PIN_REFRESH_FAILURES: u32 = 2;
 /// Per-address budget for one TCP attempt. A blocked or throttled CDN edge
 /// falls over to the next A record instead of consuming the caller's 20-25 s
 /// timeout.
@@ -745,7 +750,19 @@ impl TrafficCounters {
         self.quic_drops.store(0, Ordering::Relaxed);
         self.route_rebuilds.store(0, Ordering::Relaxed);
         ENETUNREACH_COUNT.store(0, Ordering::Relaxed);
+        DIRECT_V6_UNREACH_COUNT.store(0, Ordering::Relaxed);
+        DIRECT_IPV6_UNAVAILABLE_UNTIL_MS.store(0, Ordering::Relaxed);
+        BIND_FAILURES.store(0, Ordering::Relaxed);
+        CLOUDFLARE_525_AT_MS.store(0, Ordering::Relaxed);
+        DIAL_FAMILY.store(0, Ordering::Relaxed);
+        DIAL_STAGE.store(0, Ordering::Relaxed);
+        LAST_PROTECT_OK.store(true, Ordering::Relaxed);
+        LAST_GLOBAL_ERR_CLASS.store(ERR_NONE, Ordering::Relaxed);
         self.last_error_class.store(ERR_NONE, Ordering::Relaxed);
+        crate::core::dns::reset_session_counters();
+        crate::core::tun_mode::reset_session_counters();
+        crate::core::socket_protect::reset_session_counters();
+        meow_transport::ws::reset_ping_timeout_count();
     }
 
     /// Account one host-supplied traffic sample on the shared lock-free
@@ -3531,12 +3548,17 @@ async fn prepare_route(
                 .await
             {
                 Ok(Ok(address)) => {
+                    let tun_interface = if cfg!(target_os = "windows") {
+                        "Wintun"
+                    } else {
+                        "the TUN interface"
+                    };
                     log(
                         events,
                         LogLevel::Info,
                         "TUN",
                         format!(
-                            "Binding outbound sockets to physical IPv4 {address} so tunnel traffic cannot loop through Wintun."
+                            "Binding outbound sockets to physical IPv4 {address} so tunnel traffic cannot loop through {tun_interface}."
                         ),
                     );
                     Some(address)
@@ -4135,22 +4157,94 @@ fn cloudflare_status_in(message: &str) -> Option<u16> {
     None
 }
 
+/// Extract an HTTP status code (4xx/5xx) from a transport error string.
+///
+/// `h2` formats an unknown HTTP/2 response status as
+/// `h2: unexpected response status 521 <unknown status code>`, while
+/// WebSocket/HTTP layers use `HTTP/1.1 521` or `HTTP error: 521`. Requiring
+/// an HTTP context and exactly three digits avoids matching ports, byte
+/// counts, or elapsed milliseconds.
+fn http_status_code_in(message: &str) -> Option<u16> {
+    const CONTEXTS: [&str; 5] = ["HTTP/", "HTTP error:", "HTTP ", "status ", "Status "];
+    let bytes = message.as_bytes();
+    let mut index = 0;
+    while index + 2 < bytes.len() {
+        if !bytes[index].is_ascii_digit()
+            || (index > 0 && bytes[index - 1].is_ascii_digit())
+        {
+            index += 1;
+            continue;
+        }
+        let mut end = index;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end - index == 3
+            && (end == bytes.len() || !bytes[end].is_ascii_digit())
+            && let Ok(code) = message[index..end].parse::<u16>()
+            && (400..=599).contains(&code)
+        {
+            let window: String = message[..index]
+                .chars()
+                .rev()
+                .take(24)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if CONTEXTS.iter().any(|context| window.contains(context)) {
+                return Some(code);
+            }
+        }
+        index = end;
+    }
+    None
+}
+
+/// Origin-side HTTP statuses that should be treated as an origin/tunnel
+/// failure rather than a local routing failure.
+fn origin_http_status_in(message: &str) -> Option<u16> {
+    http_status_code_in(message).filter(|code| matches!(code, 404 | 500..=526))
+}
+
 /// Whether an error string is an origin-side HTTP failure (Cloudflare
-/// 520-526 or HTTP 500) rather than a local routing failure.
+/// 520-526, HTTP 500, or HTTP 404) rather than a local routing failure.
 fn error_text_is_origin_http_failure(message: &str) -> bool {
-    if cloudflare_status_in(message).is_some() {
+    if cloudflare_status_in(message).is_some() || origin_http_status_in(message).is_some() {
         return true;
     }
     let lower = message.to_ascii_lowercase();
     lower.contains("http error: 500")
         || lower.contains("http/1.1 500")
         || lower.contains("500 internal server error")
+        || lower.contains("http/1.1 404")
+        || lower.contains("404 not found")
 }
 
 /// Actionable hint for an origin-side HTTP failure, without discarding the
 /// safe host/path/ALPN diagnostics already present in the raw error.
 fn origin_http_hint(message: &str) -> Option<String> {
-    if let Some(code) = cloudflare_status_in(message) {
+    if let Some(code) = cloudflare_status_in(message).or(origin_http_status_in(message)) {
+        if code == 404 {
+            return Some(String::from(
+                "Server/origin returned 404 Not Found — check the profile path/Host or switch node",
+            ));
+        }
+        if code == 500 {
+            return Some(String::from(
+                "Server/origin returned 500 Internal Server Error — retry later or switch node",
+            ));
+        }
+        if code == 502 {
+            return Some(String::from(
+                "Server/proxy returned 502 Bad Gateway — check WS Host/Path or server status",
+            ));
+        }
+        if code == 503 || code == 504 {
+            return Some(format!(
+                "Server/origin returned {code} — retry later or switch node"
+            ));
+        }
         return cloudflare_diagnostic(code);
     }
     let lower = message.to_ascii_lowercase();
@@ -4165,11 +4259,152 @@ fn origin_http_hint(message: &str) -> Option<String> {
     None
 }
 
+/// Whether a tunneled-DNS exchange failed because the upstream proxy tunnel
+/// itself is broken (origin HTTP error, handshake failure, closed h2 stream,
+/// or reset connection), rather than because the DNS resolver answered with
+/// NXDOMAIN/SERVFAIL or a timeout.
+pub(crate) fn error_text_is_upstream_transport_failure(message: &str) -> bool {
+    if http_status_code_in(message).is_some_and(|code| (400..=599).contains(&code)) {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    error_text_is_h2_stream_closed(message)
+        || lower.contains("unexpected response status")
+        || lower.contains("connection reset")
+        || lower.contains("reset by peer")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("handshake")
+        || lower.contains("bad gateway")
+        || lower.contains("service unavailable")
+        || lower.contains("cloudflare ")
+}
+
+fn error_text_is_h2_stream_closed(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("h2 send stream closed")
+}
+
+/// Record an error observed after a connector returned a stream (gRPC/h2
+/// resolves its response headers lazily on the first read/write, so connect()
+/// alone cannot see an origin 521). Returns true when the error is an origin
+/// HTTP failure and the backoff was armed.
+fn record_origin_stream_error(backoff: &OriginBackoff, message: &str) -> bool {
+    if error_text_is_origin_http_failure(message) {
+        if origin_http_status_in(message) == Some(525)
+            || cloudflare_status_in(message) == Some(525)
+        {
+            note_cloudflare_525();
+        } else {
+            note_origin_http_failure();
+        }
+        backoff.note_origin_failure();
+        true
+    } else if error_text_is_h2_stream_closed(message) {
+        note_origin_http_failure();
+        backoff.note_origin_failure();
+        true
+    } else {
+        backoff.note_other_failure();
+        false
+    }
+}
+
+fn annotate_stream_error(backoff: &OriginBackoff, error: io::Error) -> io::Error {
+    let raw = error.to_string();
+    let origin_failure = error_text_is_origin_http_failure(&raw);
+    record_origin_stream_error(backoff, &raw);
+    let message = if origin_failure {
+        format_connect_error_message(&raw)
+    } else if error_text_is_h2_stream_closed(&raw) {
+        format!(
+            "{raw} | gRPC/HTTP2 stream closed by the server; pooled session evicted and retry throttled"
+        )
+    } else {
+        raw
+    };
+    io::Error::new(error.kind(), message)
+}
+
+/// Wraps a returned outbound stream so lazy gRPC/h2 response failures arm the
+/// same origin cooldown and actionable hint as connect-time failures.
+struct OriginAwareStream {
+    inner: BoxedStream,
+    backoff: Arc<OriginBackoff>,
+}
+
+impl AsyncRead for OriginAwareStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        match Pin::new(&mut this.inner).poll_read(cx, buf) {
+            std::task::Poll::Ready(Ok(())) => {
+                if buf.filled().len() > before {
+                    this.backoff.note_success();
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+            std::task::Poll::Ready(Err(error)) => {
+                std::task::Poll::Ready(Err(annotate_stream_error(&this.backoff, error)))
+            }
+            other => other,
+        }
+    }
+}
+
+impl AsyncWrite for OriginAwareStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_write(cx, buf) {
+            std::task::Poll::Ready(Err(error)) => {
+                std::task::Poll::Ready(Err(annotate_stream_error(&this.backoff, error)))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_flush(cx) {
+            std::task::Poll::Ready(Err(error)) => {
+                std::task::Poll::Ready(Err(annotate_stream_error(&this.backoff, error)))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.inner).poll_shutdown(cx) {
+            std::task::Poll::Ready(Err(error)) => {
+                std::task::Poll::Ready(Err(annotate_stream_error(&this.backoff, error)))
+            }
+            other => other,
+        }
+    }
+}
+
 /// Keep the raw WebSocket diagnostics and append the actionable origin hint
 /// so engine error logs show both the HTTP status and what to do about it.
 fn format_connect_error_message(message: &str) -> String {
     match origin_http_hint(message) {
         Some(hint) => format!("{message} | {hint}"),
+        None if error_text_is_h2_stream_closed(message) => format!(
+            "{message} | gRPC/HTTP2 stream closed by the server; pooled session evicted and retry throttled"
+        ),
         None => message.to_owned(),
     }
 }
@@ -4258,6 +4493,7 @@ fn build_trojan_connector(
         label: String::from("Trojan tcp tls"),
         handshake_limiter: Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY)),
         origin_backoff: Arc::new(OriginBackoff::default()),
+        lazy_response: false,
     }))
 }
 
@@ -4285,6 +4521,7 @@ fn build_trojan_xhttp_connector(
         dialer: dialer_for(bind_ip),
         handshake_limiter: Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY)),
         origin_backoff: Arc::new(OriginBackoff::default()),
+        lazy_response: matches!(profile.transport, Transport::Grpc | Transport::Http2),
         label: format!(
             "Trojan {} {}",
             profile.transport.display(),
@@ -4301,6 +4538,7 @@ struct TrojanChainRoute {
     dialer: Arc<dyn TcpDialer>,
     handshake_limiter: Arc<Semaphore>,
     origin_backoff: Arc<OriginBackoff>,
+    lazy_response: bool,
     label: String,
 }
 
@@ -4363,10 +4601,11 @@ impl OutboundConnector for TrojanChainRoute {
             self.origin_backoff.note_other_failure();
             ConnectError::new("protocol handshake", error.to_string())
         })?;
-        let mut stream = self.chain.connect(raw).await.map_err(|error| {
+        let stream = self.chain.connect(raw).await.map_err(|error| {
             let raw_message = error.to_string();
-            if error_text_is_origin_http_failure(&raw_message) {
-                if cloudflare_status_in(&raw_message) == Some(525) {
+            let origin_http = error_text_is_origin_http_failure(&raw_message);
+            if origin_http || error_text_is_h2_stream_closed(&raw_message) {
+                if origin_http && cloudflare_status_in(&raw_message) == Some(525) {
                     note_cloudflare_525();
                 } else {
                     note_origin_http_failure();
@@ -4380,6 +4619,10 @@ impl OutboundConnector for TrojanChainRoute {
                 format_connect_error_message(&raw_message),
             )
         })?;
+        let mut stream: BoxedStream = Box::new(OriginAwareStream {
+            inner: Box::new(stream),
+            backoff: Arc::clone(&self.origin_backoff),
+        });
         let header = self.header(target)?;
         stream
             .write_all(&header)
@@ -4389,8 +4632,10 @@ impl OutboundConnector for TrojanChainRoute {
             .flush()
             .await
             .map_err(|error| ConnectError::new("protocol handshake", error.to_string()))?;
-        self.origin_backoff.note_success();
-        Ok(Box::new(stream))
+        if !self.lazy_response {
+            self.origin_backoff.note_success();
+        }
+        Ok(stream)
     }
 
     fn describe(&self) -> String {
@@ -4461,6 +4706,7 @@ fn build_shadowsocks_connector(
         label: format!("Shadowsocks tcp {method}"),
         handshake_limiter: Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY)),
         origin_backoff: Arc::new(OriginBackoff::default()),
+        lazy_response: false,
     })
 }
 
@@ -4562,6 +4808,7 @@ fn build_meow_connector(
             label,
             handshake_limiter: Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY)),
             origin_backoff: Arc::new(OriginBackoff::default()),
+            lazy_response: matches!(profile.transport, Transport::Grpc | Transport::Http2),
         })
     } else {
         let mut adapter = VmessAdapter::new(
@@ -4582,6 +4829,7 @@ fn build_meow_connector(
             label,
             handshake_limiter: Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY)),
             origin_backoff: Arc::new(OriginBackoff::default()),
+            lazy_response: matches!(profile.transport, Transport::Grpc | Transport::Http2),
         })
     }
 }
@@ -4956,6 +5204,110 @@ fn xhttp_uses_http1(profile: &Profile) -> bool {
     }
 }
 
+/// Per-session cache of the resolved proxy-server addresses.
+///
+/// Android has no desktop-style pre-route server pin, so without this cache
+/// every VLESS/VMess flow resolves the server hostname again. A failed lookup
+/// is not cached, which made each flow wait on the fallback DNS race again.
+#[derive(Default)]
+struct ServerAddressPin {
+    state: std::sync::Mutex<ServerAddressPinState>,
+}
+
+#[derive(Default)]
+struct ServerAddressPinState {
+    host: String,
+    addresses: Vec<IpAddr>,
+    expires_at: Option<Instant>,
+    consecutive_failures: u32,
+}
+
+impl ServerAddressPin {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn cached(&self, host: &str, now: Instant) -> Option<Vec<IpAddr>> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.host.eq_ignore_ascii_case(host)
+            && !state.addresses.is_empty()
+            && state.consecutive_failures < SERVER_ADDRESS_PIN_REFRESH_FAILURES
+            && state.expires_at.is_some_and(|expires| now < expires)
+        {
+            Some(state.addresses.clone())
+        } else {
+            None
+        }
+    }
+
+    fn store(&self, host: &str, addresses: Vec<IpAddr>, now: Instant) {
+        if addresses.is_empty() {
+            return;
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.host = host.to_owned();
+        state.addresses = addresses;
+        state.expires_at = Some(now + SERVER_ADDRESS_PIN_TTL);
+        state.consecutive_failures = 0;
+    }
+
+    fn note_success(&self, host: &str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.host.eq_ignore_ascii_case(host) {
+            state.consecutive_failures = 0;
+        }
+    }
+
+    fn note_failure(&self, host: &str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !state.host.eq_ignore_ascii_case(host) {
+            return;
+        }
+        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        if state.consecutive_failures >= SERVER_ADDRESS_PIN_REFRESH_FAILURES {
+            state.addresses.clear();
+            state.expires_at = None;
+            state.consecutive_failures = 0;
+        }
+    }
+
+    fn invalidate(&self, host: &str) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.host.eq_ignore_ascii_case(host) {
+            state.addresses.clear();
+            state.expires_at = None;
+            state.consecutive_failures = 0;
+        }
+    }
+
+    #[cfg(test)]
+    fn clear(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.host.clear();
+        state.addresses.clear();
+        state.expires_at = None;
+        state.consecutive_failures = 0;
+    }
+}
+
 /// Direct dialer that pins every outbound TCP/UDP socket to the physical
 /// interface address. Without the bind, Windows may source a tunnel socket
 /// from Wintun even though the server bypass route itself is correct.
@@ -4966,17 +5318,22 @@ fn xhttp_uses_http1(profile: &Profile) -> bool {
 /// the TUN.
 struct PhysicalDialer {
     local_ip: Option<Ipv4Addr>,
+    server_pin: ServerAddressPin,
 }
 
 impl PhysicalDialer {
     fn new(local_ip: Ipv4Addr) -> Self {
         Self {
             local_ip: Some(local_ip),
+            server_pin: ServerAddressPin::new(),
         }
     }
 
     fn unbound() -> Self {
-        Self { local_ip: None }
+        Self {
+            local_ip: None,
+            server_pin: ServerAddressPin::new(),
+        }
     }
 
     fn binds_ipv4(&self) -> bool {
@@ -4994,7 +5351,8 @@ impl PhysicalDialer {
 impl TcpDialer for PhysicalDialer {
     async fn dial(&self, host: &str, port: u16, _internal: bool) -> io::Result<Box<dyn Stream>> {
         let bind_ip = self.local_ip.or_else(outbound_iface::local_ipv4);
-        let stream = dial_host(host, port, bind_ip, DialKind::Proxy).await?;
+        let stream =
+            dial_host_pinned(host, port, bind_ip, DialKind::Proxy, &self.server_pin).await?;
         Ok(Box::new(stream))
     }
 
@@ -5140,6 +5498,7 @@ struct MeowRoute {
     label: String,
     handshake_limiter: Arc<Semaphore>,
     origin_backoff: Arc<OriginBackoff>,
+    lazy_response: bool,
 }
 
 /// Encode a literal destination as an address rather than a domain.
@@ -5183,8 +5542,9 @@ impl OutboundConnector for MeowRoute {
                 })?
                 .map_err(|error| {
                     let raw_message = error.to_string();
-                    if error_text_is_origin_http_failure(&raw_message) {
-                        if cloudflare_status_in(&raw_message) == Some(525) {
+                    let origin_http = error_text_is_origin_http_failure(&raw_message);
+                    if origin_http || error_text_is_h2_stream_closed(&raw_message) {
+                        if origin_http && cloudflare_status_in(&raw_message) == Some(525) {
                             note_cloudflare_525();
                         } else {
                             note_origin_http_failure();
@@ -5225,8 +5585,13 @@ impl OutboundConnector for MeowRoute {
                     };
                     ConnectError::new("protocol handshake", message)
                 })?;
-            self.origin_backoff.note_success();
-            Ok::<BoxedStream, ConnectError>(Box::new(dial))
+            if !self.lazy_response {
+                self.origin_backoff.note_success();
+            }
+            Ok::<BoxedStream, ConnectError>(Box::new(OriginAwareStream {
+                inner: Box::new(dial),
+                backoff: Arc::clone(&self.origin_backoff),
+            }))
         })
         .await
     }
@@ -5558,6 +5923,87 @@ async fn dial_host(
         if !fresh_candidates.is_empty() {
             return race_addresses(fresh_candidates, bind_ip, Some(host), kind).await;
         }
+    }
+    first
+}
+
+/// Resolve the proxy server once per session, reuse the pinned addresses for
+/// every flow, and refresh only on TTL expiry, an unreachable-family failure,
+/// or repeated connect failures. A network-handle change rebuilds the route
+/// (and therefore this dialer/pin), so handoffs resolve cleanly.
+async fn dial_host_pinned(
+    host: &str,
+    port: u16,
+    bind_ip: Option<Ipv4Addr>,
+    kind: DialKind,
+    pin: &ServerAddressPin,
+) -> io::Result<TcpStream> {
+    if kind == DialKind::Proxy {
+        note_dial_stage(1);
+    }
+    let now = Instant::now();
+    let (resolved, from_pin) = match pin.cached(host, now) {
+        Some(addresses) => (
+            addresses
+                .into_iter()
+                .map(|address| SocketAddr::new(address, port))
+                .collect::<Vec<_>>(),
+            true,
+        ),
+        None => (dns::resolve(host, port).await?, false),
+    };
+    if !from_pin {
+        pin.store(
+            host,
+            resolved.iter().map(SocketAddr::ip).collect(),
+            now,
+        );
+    }
+    let mut candidates = direct_dial_candidates(dial_candidates(resolved, bind_ip), kind);
+    if candidates.is_empty() {
+        if kind == DialKind::Direct && !direct_ipv6_usable() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "IPv6 is unavailable on the physical network",
+            ));
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no usable address available for {host}:{port}"),
+        ));
+    }
+    prioritize_demoted_families(&mut candidates, &dns::demoted_addresses(host));
+    let first = race_addresses(candidates, bind_ip, Some(host), kind).await;
+    if let Err(error) = &first
+        && is_unreachable_error(error)
+    {
+        if kind == DialKind::Direct && direct_ipv6_unavailable(activity_clock_ms()) {
+            return first;
+        }
+        pin.invalidate(host);
+        dns::invalidate_host(host);
+        if kind == DialKind::Proxy {
+            note_dial_stage(1);
+        }
+        let fresh = dns::resolve(host, port).await?;
+        pin.store(
+            host,
+            fresh.iter().map(SocketAddr::ip).collect(),
+            Instant::now(),
+        );
+        let fresh_candidates = direct_dial_candidates(dial_candidates(fresh, bind_ip), kind);
+        if !fresh_candidates.is_empty() {
+            let result = race_addresses(fresh_candidates, bind_ip, Some(host), kind).await;
+            match &result {
+                Ok(_) => pin.note_success(host),
+                Err(_) => pin.note_failure(host),
+            }
+            return result;
+        }
+    }
+    match &first {
+        Ok(_) => pin.note_success(host),
+        Err(_) => pin.note_failure(host),
     }
     first
 }
@@ -7283,6 +7729,63 @@ mod tests {
     }
 
     #[test]
+    fn grpc_origin_statuses_are_classified_and_arm_origin_backoff() {
+        let grpc_521 = "h2: unexpected response status 521 <unknown status code>";
+        assert_eq!(http_status_code_in(grpc_521), Some(521));
+        assert!(error_text_is_origin_http_failure(grpc_521));
+        let formatted = format_connect_error_message(grpc_521);
+        assert!(formatted.contains("Cloudflare 521"), "{formatted}");
+        assert!(formatted.contains("Web Server Is Down"), "{formatted}");
+        assert!(error_text_is_upstream_transport_failure(grpc_521));
+
+        for raw in [
+            "h2: unexpected response status 525 <unknown status code>",
+            "h2: unexpected response status 500 <unknown status code>",
+            "h2: unexpected response status 404 <unknown status code>",
+            "HTTP/1.1 521",
+        ] {
+            assert!(
+                error_text_is_origin_http_failure(raw),
+                "origin status must classify: {raw}"
+            );
+            assert!(origin_http_hint(raw).is_some(), "hint missing for: {raw}");
+        }
+        let not_found = origin_http_hint("HTTP/1.1 404 Not Found").expect("404 hint");
+        assert!(not_found.contains("404"), "{not_found}");
+
+        let backoff = OriginBackoff::default();
+        assert!(record_origin_stream_error(&backoff, grpc_521));
+        assert!(!backoff.next_delay().is_zero());
+        assert!(record_origin_stream_error(
+            &backoff,
+            "grpc: h2 send stream closed"
+        ));
+        assert!(
+            format_connect_error_message("grpc: h2 send stream closed")
+                .contains("pooled session evicted")
+        );
+        backoff.note_success();
+        assert!(backoff.next_delay().is_zero());
+
+        assert!(!error_text_is_origin_http_failure("dns resolver NXDOMAIN"));
+        assert!(!error_text_is_origin_http_failure(
+            "dial port 52100 refused"
+        ));
+        assert!(!error_text_is_upstream_transport_failure(
+            "upstream resolver returned an unusable response"
+        ));
+        assert!(!error_text_is_upstream_transport_failure(
+            "upstream resolver timed out"
+        ));
+        assert!(error_text_is_upstream_transport_failure(
+            "protocol handshake: TLS handshake failed"
+        ));
+        assert!(error_text_is_upstream_transport_failure(
+            "upstream resolver exchange failed: connection reset by peer"
+        ));
+    }
+
+    #[test]
     fn cloudflare_525_cooldown_allows_enetunreach_storm_probe() {
         let now = 1_000_000;
         let last = now - 1_000;
@@ -7727,6 +8230,53 @@ mod tests {
             },
             rx,
         )
+    }
+
+    #[test]
+    fn server_address_pin_reuses_resolution_until_ttl_or_repeated_failure() {
+        let pin = ServerAddressPin::new();
+        let now = Instant::now();
+        let resolved = vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))];
+        assert!(pin.cached("edge.example.com", now).is_none());
+        pin.store("edge.example.com", resolved.clone(), now);
+        assert_eq!(
+            pin.cached("EDGE.example.com", now + Duration::from_secs(1)),
+            Some(resolved.clone())
+        );
+        assert!(
+            pin.cached(
+                "edge.example.com",
+                now + SERVER_ADDRESS_PIN_TTL + Duration::from_millis(1)
+            )
+            .is_none(),
+            "expired pin must be re-resolved"
+        );
+
+        pin.note_failure("edge.example.com");
+        assert!(
+            pin.cached("edge.example.com", now + Duration::from_secs(2))
+                .is_some(),
+            "one failure keeps the pinned address"
+        );
+        pin.note_failure("edge.example.com");
+        assert!(
+            pin.cached("edge.example.com", now + Duration::from_secs(2))
+                .is_none(),
+            "repeated failures force a fresh lookup"
+        );
+
+        pin.store("edge.example.com", resolved.clone(), now);
+        pin.note_success("edge.example.com");
+        pin.note_failure("edge.example.com");
+        assert!(
+            pin.cached("edge.example.com", now + Duration::from_secs(2))
+                .is_some()
+        );
+        pin.invalidate("edge.example.com");
+        assert!(pin.cached("edge.example.com", now + Duration::from_secs(2)).is_none());
+        pin.store("edge.example.com", resolved, now);
+        pin.clear();
+        assert!(pin.cached("edge.example.com", now + Duration::from_secs(2)).is_none());
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -9906,6 +10456,54 @@ mod tests {
         assert_eq!(snapshot.quic_drop, 0);
         assert_eq!(snapshot.udp_err, 0);
         assert_eq!(snapshot.route_rebuild_count, 0);
+    }
+
+    #[test]
+    fn session_reset_clears_process_wide_diagnostics_between_sessions() {
+        let traffic = TrafficCounters::default();
+        traffic.note_stream_timeout();
+        traffic.note_half_open_reset();
+        traffic.note_udp_error();
+        traffic.note_reconnect(1_000);
+        note_enetunreach(Some(SocketAddr::from(([127, 0, 0, 1], 443))));
+        note_direct_enetunreach(SocketAddr::new(
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            443,
+        ));
+        note_bind_failure();
+        crate::core::dns::seed_session_counters_for_test();
+        crate::core::tun_mode::seed_session_counters_for_test();
+        crate::core::socket_protect::seed_session_counters_for_test();
+        meow_transport::ws::record_ping_timeout_for_diagnostics();
+
+        let stale = traffic.stability_snapshot();
+        assert!(stale.dns_err > 0);
+        assert!(stale.dns_timeout > 0);
+        assert!(stale.ws_ping_timeout > 0);
+        assert!(stale.tun_write_err > 0);
+        assert!(stale.protect_fail > 0);
+        assert!(stale.bind_fail > 0);
+        assert!(stale.enetunreach_count > 0);
+        assert!(stale.direct_v6_unreach > 0);
+
+        traffic.reset();
+        let fresh = traffic.stability_snapshot();
+        assert_eq!(fresh.dns_err, 0);
+        assert_eq!(fresh.dns_timeout, 0);
+        assert_eq!(fresh.ws_ping_timeout, 0);
+        assert_eq!(fresh.tun_write_err, 0);
+        assert_eq!(fresh.protect_fail, 0);
+        assert_eq!(fresh.bind_fail, 0);
+        assert_eq!(fresh.enetunreach_count, 0);
+        assert_eq!(fresh.direct_v6_unreach, 0);
+        assert_eq!(fresh.stream_timeout, 0);
+        assert_eq!(fresh.half_open_reset, 0);
+        assert_eq!(fresh.udp_err, 0);
+        assert_eq!(fresh.reconnect_count, 0);
+        assert_eq!(fresh.backoff_ms, 0);
+        assert_eq!(fresh.dial_family, "unknown");
+        assert_eq!(fresh.dial_stage, "unknown");
+        assert_eq!(fresh.last_err_class, "none");
     }
 
     #[test]

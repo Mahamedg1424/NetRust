@@ -7,6 +7,8 @@ import android.os.Process
 import android.os.SystemClock
 import org.json.JSONObject
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.concurrent.Executors
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.LinkedBlockingQueue
@@ -163,21 +165,22 @@ object LifecycleDiag {
         synchronized(writeLock) {
             runCatching {
                 val existing = if (file.exists()) {
-                    file.readLines().filter { it.isNotBlank() }
+                    file.readLines(Charsets.UTF_8).filter { it.isNotBlank() }
                 } else {
                     emptyList()
                 }
-                val bounded = (existing + line)
-                    .takeLast(MAX_LINES)
-                    .toMutableList()
-                while (bounded.size > 1 && byteSize(bounded) > MAX_BYTES) {
-                    bounded.removeAt(0)
-                }
-                val content = bounded.joinToString("\n") + "\n"
+                val content = boundedDiagContent(existing, line)
                 val tmp = File(context.filesDir, "$FILE_NAME.tmp")
                 tmp.writeText(content, Charsets.UTF_8)
-                if (!tmp.renameTo(file)) {
-                    file.writeText(content, Charsets.UTF_8)
+                val moved = runCatching {
+                    Files.move(
+                        tmp.toPath(),
+                        file.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                    )
+                }.isSuccess
+                if (!moved) {
+                    runCatching { file.writeText(content, Charsets.UTF_8) }
                     tmp.delete()
                 }
             }
@@ -203,6 +206,28 @@ object LifecycleDiag {
     private fun byteSize(lines: List<String>): Int =
         lines.sumOf { it.toByteArray(Charsets.UTF_8).size + 1 }
 
+    /**
+     * Render the bounded JSON-lines ring with an explicit newline after every
+     * record. Keeping this pure makes the newline/truncation contract
+     * testable without touching disk or Android framework classes.
+     */
+    internal fun boundedDiagContent(
+        existingLines: List<String>,
+        line: String,
+        maxLines: Int = MAX_LINES,
+        maxBytes: Int = MAX_BYTES,
+    ): String {
+        val cleaned = existingLines.filter { it.isNotBlank() } +
+            line.replace('\n', ' ').replace('\r', ' ')
+        val bounded = cleaned
+            .takeLast(maxLines.coerceAtLeast(1))
+            .toMutableList()
+        while (bounded.size > 1 && byteSize(bounded) > maxBytes) {
+            bounded.removeAt(0)
+        }
+        return bounded.joinToString("\n") + "\n"
+    }
+
     private fun sessionUptimeMs(sessionId: Long): Long {
         if (sessionId <= 0L) return 0L
         val started = sessionStarts[sessionId] ?: return 0L
@@ -215,7 +240,11 @@ object LifecycleDiag {
             .let { UUID_PATTERN.replace(it, "[redacted]") }
             .let { SECRET_ASSIGNMENT_PATTERN.replace(it, "[redacted]") }
             .let { BEARER_PATTERN.replace(it, "[redacted]") }
-        return redacted.replace('\n', ' ').replace('\r', ' ').take(MAX_DETAIL_CHARS)
+        val singleLine = redacted.replace('\n', ' ').replace('\r', ' ')
+        if (singleLine.length <= MAX_DETAIL_CHARS) return singleLine
+        val cut = singleLine.take(MAX_DETAIL_CHARS)
+        val boundary = cut.lastIndexOf(' ')
+        return if (boundary > 0) cut.substring(0, boundary) else cut
     }
 }
 

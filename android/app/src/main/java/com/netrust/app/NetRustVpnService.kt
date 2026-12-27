@@ -570,7 +570,11 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             }
         }
         try {
-            manager.requestNetwork(request, callback)
+            // `requestNetwork` requires CHANGE_NETWORK_STATE, which the app
+            // intentionally does not hold. A regular network callback only
+            // needs ACCESS_NETWORK_STATE and still delivers every matching
+            // physical network for the boot auto-connect wake-up.
+            manager.registerNetworkCallback(request, callback)
             bootPhysicalNetworkCallback = callback
         } catch (error: RuntimeException) {
             LifecycleDiag.record(

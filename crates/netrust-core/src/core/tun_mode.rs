@@ -233,6 +233,16 @@ pub(crate) fn tun_write_error_count() -> u64 {
     TUN_WRITE_ERRORS.load(Ordering::Relaxed)
 }
 
+/// Reset the per-session TUN write diagnostic counter on route start.
+pub(crate) fn reset_session_counters() {
+    TUN_WRITE_ERRORS.store(0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn seed_session_counters_for_test() {
+    TUN_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
+}
+
 fn note_tun_write_error() {
     TUN_WRITE_ERRORS.fetch_add(1, Ordering::Relaxed);
     crate::core::xray_engine::note_global_error_class(crate::core::xray_engine::ERR_TUN_WRITE);

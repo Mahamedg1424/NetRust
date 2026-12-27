@@ -47,10 +47,39 @@ const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
 const DNS_RACE_STAGGER: Duration = Duration::from_millis(25);
 /// Bound on concurrent background stale refreshes across all sessions.
 const DNS_REFRESH_CONCURRENCY: usize = 8;
+/// Minimum spacing between duplicate short-circuit warning log lines.
+const UPSTREAM_FAILURE_WARNING_INTERVAL: Duration = Duration::from_secs(30);
 /// Reads sound one framed message per syscall in the common case.
 const READ_CHUNK: usize = 4 * 1024;
 
 static DNS_REFRESH_LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static UPSTREAM_FAILURE_WARNING: OnceLock<std::sync::Mutex<WarningLimiter>> = OnceLock::new();
+
+#[derive(Default)]
+struct WarningLimiter {
+    last: Option<Instant>,
+}
+
+impl WarningLimiter {
+    fn allow(&mut self, now: Instant, interval: Duration) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < interval)
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
+fn allow_upstream_failure_warning(now: Instant) -> bool {
+    UPSTREAM_FAILURE_WARNING
+        .get_or_init(|| std::sync::Mutex::new(WarningLimiter::default()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .allow(now, UPSTREAM_FAILURE_WARNING_INTERVAL)
+}
 
 fn refresh_limiter() -> Arc<Semaphore> {
     Arc::clone(
@@ -324,6 +353,7 @@ pub(crate) async fn serve_stream(
         }
 
         let race = race_resolvers(connector, intercept, &message).await;
+        let short_circuited = race.short_circuited;
         if let Some(stream) = race.primary {
             intercept.upstream_pool.put_primary(stream).await;
         }
@@ -341,14 +371,16 @@ pub(crate) async fn serve_stream(
                 write_frame(stream, &response).await?
             }
             Err(error) => {
-                note(
-                    events,
-                    LogLevel::Warn,
-                    format!(
-                        "DNS lookup for {} failed ({}); answering SERVFAIL.",
-                        question.name, error
-                    ),
-                );
+                if !short_circuited || allow_upstream_failure_warning(Instant::now()) {
+                    note(
+                        events,
+                        LogLevel::Warn,
+                        format!(
+                            "DNS lookup for {} failed ({}); answering SERVFAIL.",
+                            question.name, error
+                        ),
+                    );
+                }
                 let response = servfail(&message)
                     .ok_or_else(|| String::from("DNS query was too short to answer"))?;
                 write_frame(stream, &response).await?;
@@ -363,6 +395,7 @@ struct RaceResult {
     primary: Option<BoxedStream>,
     secondary: Option<BoxedStream>,
     result: Result<Vec<u8>, String>,
+    short_circuited: bool,
 }
 
 /// Race the primary and secondary resolvers. The primary starts immediately;
@@ -381,6 +414,7 @@ async fn race_resolvers(
             primary: stream,
             secondary: None,
             result,
+            short_circuited: false,
         };
     }
 
@@ -396,6 +430,23 @@ async fn race_resolvers(
                     primary: stream,
                     secondary: None,
                     result: Ok(response.clone()),
+                    short_circuited: false,
+                };
+            }
+            if result
+                .as_ref()
+                .is_err_and(|error| {
+                    crate::core::xray_engine::error_text_is_upstream_transport_failure(error)
+                })
+            {
+                let error = result.err().unwrap_or_default();
+                return RaceResult {
+                    primary: None,
+                    secondary: None,
+                    result: Err(format!(
+                        "primary upstream transport failure; skipped secondary resolver: {error}"
+                    )),
+                    short_circuited: true,
                 };
             }
             primary_done = Some((stream, result));
@@ -422,6 +473,33 @@ async fn race_resolvers(
                         primary: stream,
                         secondary: None,
                         result: Ok(response.clone()),
+                        short_circuited: false,
+                    };
+                }
+                if result
+                    .as_ref()
+                    .is_err_and(|error| {
+                        crate::core::xray_engine::error_text_is_upstream_transport_failure(error)
+                    })
+                {
+                    if let Some((secondary_stream, Ok(response))) = secondary_done.take()
+                        && valid_response(message, &response)
+                    {
+                        return RaceResult {
+                            primary: None,
+                            secondary: secondary_stream,
+                            result: Ok(response),
+                            short_circuited: false,
+                        };
+                    }
+                    let error = result.err().unwrap_or_default();
+                    return RaceResult {
+                        primary: None,
+                        secondary: None,
+                        result: Err(format!(
+                            "primary upstream transport failure; skipped secondary resolver: {error}"
+                        )),
+                        short_circuited: true,
                     };
                 }
                 primary_done = Some((stream, result));
@@ -435,6 +513,7 @@ async fn race_resolvers(
                         primary: None,
                         secondary: stream,
                         result: Ok(response.clone()),
+                        short_circuited: false,
                     };
                 }
                 secondary_done = Some((stream, result));
@@ -472,6 +551,9 @@ async fn race_resolvers(
             ))
         }
     });
+    let short_circuited = primary_result.as_ref().is_err_and(|error| {
+        crate::core::xray_engine::error_text_is_upstream_transport_failure(error)
+    });
     let result = match (primary_result, secondary_result) {
         (Ok(response), _) => Ok(response),
         (Err(_primary_error), Ok(response)) => Ok(response),
@@ -479,6 +561,7 @@ async fn race_resolvers(
             "primary: {primary_error}; secondary: {secondary_error}"
         )),
     };
+    let short_circuited = short_circuited && result.is_err();
     // Both sides were polled to completion; keep neither partial stream unless
     // it produced the response above. A retry reconnects cleanly.
     let _ = (primary_stream, secondary_stream);
@@ -486,6 +569,7 @@ async fn race_resolvers(
         primary: None,
         secondary: None,
         result,
+        short_circuited,
     }
 }
 
@@ -888,5 +972,172 @@ mod tests {
                 .expect("end"),
             None
         );
+    }
+
+    fn test_intercept() -> DnsIntercept {
+        DnsIntercept {
+            address: Ipv4Addr::new(198, 18, 0, 1),
+            upstream: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            upstream_secondary: IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)),
+            policy: Arc::new(crate::models::CompiledRoutingPolicy::compile(&policy(
+                RouteAction::ProxyAuto,
+            ))),
+            cache: Arc::new(DnsCache::new(8)),
+            upstream_pool: Arc::new(DnsUpstreamPool::new()),
+        }
+    }
+
+    fn response_with_rcode(request: &[u8], rcode: u8) -> Vec<u8> {
+        let mut response = request.to_vec();
+        response[2] = 0x81;
+        response[3] = 0x80 | (rcode & 0x0F);
+        response[6..12].fill(0);
+        response
+    }
+
+    struct FailingTransport {
+        dialed: std::sync::Mutex<Vec<Target>>,
+        error: String,
+    }
+
+    #[async_trait]
+    impl OutboundConnector for FailingTransport {
+        async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+            self.dialed.lock().expect("dial lock").push(target.clone());
+            Err(ConnectError::new(
+                "protocol handshake",
+                self.error.clone(),
+            ))
+        }
+
+        fn describe(&self) -> String {
+            String::from("failing transport")
+        }
+    }
+
+    struct ServfailThenAnswer {
+        dialed: std::sync::Mutex<Vec<Target>>,
+        primary: std::sync::Mutex<Option<tokio::io::DuplexStream>>,
+        secondary: std::sync::Mutex<Option<tokio::io::DuplexStream>>,
+    }
+
+    #[async_trait]
+    impl OutboundConnector for ServfailThenAnswer {
+        async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+            self.dialed.lock().expect("dial lock").push(target.clone());
+            let stream = if target.host == "1.1.1.1" {
+                self.primary.lock().expect("primary lock").take()
+            } else if target.host == "1.0.0.1" {
+                self.secondary.lock().expect("secondary lock").take()
+            } else {
+                None
+            };
+            match stream {
+                Some(stream) => Ok(Box::new(stream) as BoxedStream),
+                None => Err(ConnectError::new("test", "no scripted stream")),
+            }
+        }
+
+        fn describe(&self) -> String {
+            String::from("scripted resolver")
+        }
+    }
+
+    #[test]
+    fn upstream_transport_failure_classification_ignores_resolver_errors() {
+        assert!(crate::core::xray_engine::error_text_is_upstream_transport_failure(
+            "upstream resolver exchange failed: h2: unexpected response status 521 <unknown status code>"
+        ));
+        assert!(crate::core::xray_engine::error_text_is_upstream_transport_failure(
+            "upstream resolver exchange failed: grpc: h2 send stream closed"
+        ));
+        assert!(crate::core::xray_engine::error_text_is_upstream_transport_failure(
+            "protocol handshake: TLS handshake failed"
+        ));
+        assert!(crate::core::xray_engine::error_text_is_upstream_transport_failure(
+            "upstream resolver exchange failed: connection reset by peer"
+        ));
+        assert!(crate::core::xray_engine::error_text_is_upstream_transport_failure(
+            "HTTP/1.1 404 Not Found"
+        ));
+        assert!(!crate::core::xray_engine::error_text_is_upstream_transport_failure(
+            "upstream resolver returned an unusable response"
+        ));
+        assert!(!crate::core::xray_engine::error_text_is_upstream_transport_failure(
+            "upstream resolver timed out"
+        ));
+    }
+
+    #[tokio::test]
+    async fn primary_transport_failure_short_circuits_secondary_resolver() {
+        let connector = Arc::new(FailingTransport {
+            dialed: std::sync::Mutex::new(Vec::new()),
+            error: String::from(
+                "h2: unexpected response status 521 <unknown status code>",
+            ),
+        });
+        let upstream: Arc<dyn OutboundConnector> = connector.clone();
+        let intercept = test_intercept();
+        let race = race_resolvers(
+            &upstream,
+            &intercept,
+            &query("example.com", TYPE_A),
+        )
+        .await;
+        assert!(race.short_circuited);
+        assert!(
+            race.result
+                .expect_err("transport failure must produce SERVFAIL")
+                .contains("skipped secondary resolver")
+        );
+        let dialed = connector.dialed.lock().expect("dial lock");
+        assert_eq!(dialed.len(), 1, "secondary must not be queried");
+        assert_eq!(dialed[0].host, "1.1.1.1");
+    }
+
+    #[tokio::test]
+    async fn resolver_level_servfail_still_falls_back_to_secondary() {
+        let request = query("example.com", TYPE_A);
+        let (mut primary_peer, primary_stream) = tokio::io::duplex(4096);
+        let (mut secondary_peer, secondary_stream) = tokio::io::duplex(4096);
+        primary_peer
+            .write_all(&frame(&response_with_rcode(&request, 2)).expect("primary frame"))
+            .await
+            .expect("preload primary");
+        secondary_peer
+            .write_all(&frame(&response_with_rcode(&request, 3)).expect("secondary frame"))
+            .await
+            .expect("preload secondary");
+        let connector = Arc::new(ServfailThenAnswer {
+            dialed: std::sync::Mutex::new(Vec::new()),
+            primary: std::sync::Mutex::new(Some(primary_stream)),
+            secondary: std::sync::Mutex::new(Some(secondary_stream)),
+        });
+        let upstream: Arc<dyn OutboundConnector> = connector.clone();
+        let intercept = test_intercept();
+        let race = race_resolvers(&upstream, &intercept, &request).await;
+        assert!(!race.short_circuited);
+        let response = race.result.expect("secondary NXDOMAIN response");
+        assert_eq!(response[3] & 0x0F, 3);
+        let dialed = connector.dialed.lock().expect("dial lock");
+        assert_eq!(dialed.len(), 2, "resolver-level SERVFAIL must fall back");
+        assert_eq!(dialed[0].host, "1.1.1.1");
+        assert_eq!(dialed[1].host, "1.0.0.1");
+        drop((primary_peer, secondary_peer));
+    }
+
+    #[test]
+    fn short_circuit_warning_limiter_deduplicates_within_interval() {
+        let mut limiter = WarningLimiter::default();
+        let now = Instant::now();
+        assert!(limiter.allow(now, UPSTREAM_FAILURE_WARNING_INTERVAL));
+        assert!(!limiter.allow(
+            now + Duration::from_secs(1),
+            UPSTREAM_FAILURE_WARNING_INTERVAL
+        ));
+        assert!(limiter.allow(
+            now + UPSTREAM_FAILURE_WARNING_INTERVAL + Duration::from_millis(1),
+            UPSTREAM_FAILURE_WARNING_INTERVAL
+        ));
     }
 }

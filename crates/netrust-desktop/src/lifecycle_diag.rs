@@ -366,6 +366,13 @@ mod tests {
     }
 
     #[test]
+    fn diag_reload_of_unterminated_file_keeps_records_separate() {
+        let mut ring = BoundedLog::from_text("event=one\nevent=two", 10, 1024);
+        ring.push(String::from("event=three"));
+        assert_eq!(ring.render(), "event=one\nevent=two\nevent=three\n");
+    }
+
+    #[test]
     fn health_fields_include_all_stability_counters() {
         let fields = health_fields(
             &StabilitySnapshot {
