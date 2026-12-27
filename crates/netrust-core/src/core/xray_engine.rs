@@ -4169,9 +4169,7 @@ fn http_status_code_in(message: &str) -> Option<u16> {
     let bytes = message.as_bytes();
     let mut index = 0;
     while index + 2 < bytes.len() {
-        if !bytes[index].is_ascii_digit()
-            || (index > 0 && bytes[index - 1].is_ascii_digit())
-        {
+        if !bytes[index].is_ascii_digit() || (index > 0 && bytes[index - 1].is_ascii_digit()) {
             index += 1;
             continue;
         }
@@ -4281,7 +4279,9 @@ pub(crate) fn error_text_is_upstream_transport_failure(message: &str) -> bool {
 }
 
 fn error_text_is_h2_stream_closed(message: &str) -> bool {
-    message.to_ascii_lowercase().contains("h2 send stream closed")
+    message
+        .to_ascii_lowercase()
+        .contains("h2 send stream closed")
 }
 
 /// Record an error observed after a connector returned a stream (gRPC/h2
@@ -4290,8 +4290,7 @@ fn error_text_is_h2_stream_closed(message: &str) -> bool {
 /// HTTP failure and the backoff was armed.
 fn record_origin_stream_error(backoff: &OriginBackoff, message: &str) -> bool {
     if error_text_is_origin_http_failure(message) {
-        if origin_http_status_in(message) == Some(525)
-            || cloudflare_status_in(message) == Some(525)
+        if origin_http_status_in(message) == Some(525) || cloudflare_status_in(message) == Some(525)
         {
             note_cloudflare_525();
         } else {
@@ -5953,11 +5952,7 @@ async fn dial_host_pinned(
         None => (dns::resolve(host, port).await?, false),
     };
     if !from_pin {
-        pin.store(
-            host,
-            resolved.iter().map(SocketAddr::ip).collect(),
-            now,
-        );
+        pin.store(host, resolved.iter().map(SocketAddr::ip).collect(), now);
     }
     let mut candidates = direct_dial_candidates(dial_candidates(resolved, bind_ip), kind);
     if candidates.is_empty() {
@@ -8273,10 +8268,16 @@ mod tests {
                 .is_some()
         );
         pin.invalidate("edge.example.com");
-        assert!(pin.cached("edge.example.com", now + Duration::from_secs(2)).is_none());
+        assert!(
+            pin.cached("edge.example.com", now + Duration::from_secs(2))
+                .is_none()
+        );
         pin.store("edge.example.com", resolved, now);
         pin.clear();
-        assert!(pin.cached("edge.example.com", now + Duration::from_secs(2)).is_none());
+        assert!(
+            pin.cached("edge.example.com", now + Duration::from_secs(2))
+                .is_none()
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

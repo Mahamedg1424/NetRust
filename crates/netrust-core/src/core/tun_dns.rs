@@ -1004,10 +1004,7 @@ mod tests {
     impl OutboundConnector for FailingTransport {
         async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
             self.dialed.lock().expect("dial lock").push(target.clone());
-            Err(ConnectError::new(
-                "protocol handshake",
-                self.error.clone(),
-            ))
+            Err(ConnectError::new("protocol handshake", self.error.clone()))
         }
 
         fn describe(&self) -> String {
@@ -1045,45 +1042,52 @@ mod tests {
 
     #[test]
     fn upstream_transport_failure_classification_ignores_resolver_errors() {
-        assert!(crate::core::xray_engine::error_text_is_upstream_transport_failure(
-            "upstream resolver exchange failed: h2: unexpected response status 521 <unknown status code>"
-        ));
-        assert!(crate::core::xray_engine::error_text_is_upstream_transport_failure(
-            "upstream resolver exchange failed: grpc: h2 send stream closed"
-        ));
-        assert!(crate::core::xray_engine::error_text_is_upstream_transport_failure(
-            "protocol handshake: TLS handshake failed"
-        ));
-        assert!(crate::core::xray_engine::error_text_is_upstream_transport_failure(
-            "upstream resolver exchange failed: connection reset by peer"
-        ));
-        assert!(crate::core::xray_engine::error_text_is_upstream_transport_failure(
-            "HTTP/1.1 404 Not Found"
-        ));
-        assert!(!crate::core::xray_engine::error_text_is_upstream_transport_failure(
-            "upstream resolver returned an unusable response"
-        ));
-        assert!(!crate::core::xray_engine::error_text_is_upstream_transport_failure(
-            "upstream resolver timed out"
-        ));
+        assert!(
+            crate::core::xray_engine::error_text_is_upstream_transport_failure(
+                "upstream resolver exchange failed: h2: unexpected response status 521 <unknown status code>"
+            )
+        );
+        assert!(
+            crate::core::xray_engine::error_text_is_upstream_transport_failure(
+                "upstream resolver exchange failed: grpc: h2 send stream closed"
+            )
+        );
+        assert!(
+            crate::core::xray_engine::error_text_is_upstream_transport_failure(
+                "protocol handshake: TLS handshake failed"
+            )
+        );
+        assert!(
+            crate::core::xray_engine::error_text_is_upstream_transport_failure(
+                "upstream resolver exchange failed: connection reset by peer"
+            )
+        );
+        assert!(
+            crate::core::xray_engine::error_text_is_upstream_transport_failure(
+                "HTTP/1.1 404 Not Found"
+            )
+        );
+        assert!(
+            !crate::core::xray_engine::error_text_is_upstream_transport_failure(
+                "upstream resolver returned an unusable response"
+            )
+        );
+        assert!(
+            !crate::core::xray_engine::error_text_is_upstream_transport_failure(
+                "upstream resolver timed out"
+            )
+        );
     }
 
     #[tokio::test]
     async fn primary_transport_failure_short_circuits_secondary_resolver() {
         let connector = Arc::new(FailingTransport {
             dialed: std::sync::Mutex::new(Vec::new()),
-            error: String::from(
-                "h2: unexpected response status 521 <unknown status code>",
-            ),
+            error: String::from("h2: unexpected response status 521 <unknown status code>"),
         });
         let upstream: Arc<dyn OutboundConnector> = connector.clone();
         let intercept = test_intercept();
-        let race = race_resolvers(
-            &upstream,
-            &intercept,
-            &query("example.com", TYPE_A),
-        )
-        .await;
+        let race = race_resolvers(&upstream, &intercept, &query("example.com", TYPE_A)).await;
         assert!(race.short_circuited);
         assert!(
             race.result

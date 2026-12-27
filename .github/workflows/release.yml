@@ -12,7 +12,7 @@ on:
       version:
         description: 'Version without the leading v; blank reads workspace Cargo.toml at the selected ref'
         required: false
-        default: '0.45.0'
+        default: '0.45.1'
         type: string
       ref:
         description: 'Git ref (branch, tag, or commit SHA) to build; blank uses the workflow ref'
@@ -762,7 +762,7 @@ jobs:
                   "tag": f"v{version}",
                   "android_version_code": android_version_code,
                   "mandatory": False,
-                  "changelog": f"NetRust {version} stable release: redesigned routing and Android profile management, reliable .nr export/import and free nodes, and major transport, DNS and connectivity stability improvements since 0.44.9.",
+                  "changelog": f"NetRust {version} stable release: gRPC/HTTP2 origin failure diagnostics and backoff, per-session diagnostics reset and server address pinning, and Android boot callback and lifecycle log fixes.",
                   **artifacts,
               }
               output = Path("latest.json")
