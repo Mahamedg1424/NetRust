@@ -4751,7 +4751,7 @@ mod tests {
         assert!(!text.to_ascii_lowercase().contains("x-hop"));
         assert!(!text.to_ascii_lowercase().contains("keep-alive"));
 
-        let upgrade = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nX-Hop: 1\r\n\r\n";
+        let upgrade = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade, X-Hop\r\nUpgrade: websocket\r\nX-Hop: 1\r\n\r\n";
         let text = String::from_utf8(rewrite_response_head(upgrade, true)).expect("utf8");
         assert!(text.contains("Connection: Upgrade\r\n"));
         assert!(text.contains("Upgrade: websocket\r\n"));

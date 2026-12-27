@@ -619,7 +619,7 @@ mod tests {
     #[test]
     fn exec_parser_handles_quoting_escapes_and_field_codes() {
         assert_eq!(
-            parse_exec_line(r#"/opt/My App/app --name="Hello World" %F"#),
+            parse_exec_line(r#""/opt/My App/app" --name="Hello World" %F"#),
             strings(&["/opt/My App/app", "--name=Hello World"])
         );
         assert_eq!(
