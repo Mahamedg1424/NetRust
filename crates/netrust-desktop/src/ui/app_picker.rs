@@ -563,9 +563,7 @@ pub fn app_icon_texture(
         return Some(texture);
     }
     let bytes = fs::read(&path).ok()?;
-    let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-        .ok()?
-        .to_rgba8();
+    let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
     let size = [image.width() as usize, image.height() as usize];
     let color_image = eframe::egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
     let texture = ctx.load_texture(

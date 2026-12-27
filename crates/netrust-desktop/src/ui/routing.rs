@@ -949,10 +949,9 @@ fn paint_app_icon(ui: &mut Ui, ctx: &egui::Context, app: &DesktopApp) {
     if let Some(icon) = app.icon.as_deref()
         && let Some(texture) = app_picker::app_icon_texture(ctx, icon)
     {
-        let _ = ui.add(egui::Image::new(egui::load::SizedTexture::new(
-            texture.id(),
-            vec2(22.0, 22.0),
-        )));
+        let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
         return;
     }
     let (rect, _response) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());

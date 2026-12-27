@@ -62,8 +62,10 @@ const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// streamed, never buffered, so this is only an explicit guard that answers
 /// `413` instead of attempting an unbounded upload.
 const MAX_HTTP_BODY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-/// Per-direction pump buffer for the streaming HTTP forwarder.
-const BODY_COPY_BUFFER: usize = 16 * 1024;
+/// Per-direction pump buffer for the streaming HTTP forwarder. Matches
+/// [`RELAY_BUFFER`] so high-BDP streams are not split into smaller userspace
+/// round trips while the 256-connection cap still bounds total buffering.
+const BODY_COPY_BUFFER: usize = 64 * 1024;
 const MAX_UDP_TARGETS: usize = 64;
 /// Bounded per-target queue. Every queued datagram is a `Vec<u8>` of up to
 /// [`UDP_MAX_DATAGRAM`] bytes, so the queue depth directly multiplies the
