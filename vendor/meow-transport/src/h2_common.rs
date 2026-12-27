@@ -289,6 +289,10 @@ pub(crate) struct ConnDriver {
     /// be a corpse whose queued writes reported success, so the next
     /// `alive` check must PING instead of trusting recent submissions.
     suspect: std::sync::atomic::AtomicBool,
+    /// A stream observed an explicit send-side failure (`h2 send stream
+    /// closed`/reset): the pooled connection must be evicted instead of
+    /// handing new tunnels to a dead h2 session.
+    dead: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(any(feature = "grpc", feature = "xhttp"))]
@@ -367,6 +371,13 @@ impl StreamLease {
         self.received
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.driver.note_recv();
+    }
+
+    /// Mark the shared connection dead so the next reuse check evicts it.
+    pub(crate) fn mark_dead(&self) {
+        self.driver
+            .dead
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -448,6 +459,7 @@ impl SharedH2 {
             // proved the connection live.
             last_recv: std::sync::Mutex::new(Instant::now()),
             suspect: std::sync::atomic::AtomicBool::new(false),
+            dead: std::sync::atomic::AtomicBool::new(false),
         });
         let open: Arc<std::sync::atomic::AtomicUsize> = Arc::default();
         let ping = Arc::new(tokio::sync::Mutex::new(ping));
@@ -512,7 +524,10 @@ impl SharedH2 {
     /// — silent on the receive side for a while — does not answer a PING
     /// in time.
     async fn alive(&self) -> bool {
-        if self.driver.is_finished() || self.born.elapsed() > REUSE_MAX_AGE {
+        if self.driver.dead.load(std::sync::atomic::Ordering::Relaxed)
+            || self.driver.is_finished()
+            || self.born.elapsed() > REUSE_MAX_AGE
+        {
             return false;
         }
         // Liveness must be proven by the peer, not by submissions: a

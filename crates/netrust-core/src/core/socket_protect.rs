@@ -127,6 +127,20 @@ pub fn bind_failure_count() -> u64 {
     BIND_FAILURES.load(Ordering::Relaxed)
 }
 
+/// Reset per-session socket-protection diagnostics on route start.
+pub(crate) fn reset_session_counters() {
+    PROTECT_FAILURES.store(0, Ordering::Relaxed);
+    BIND_FAILURES.store(0, Ordering::Relaxed);
+    LAST_BIND.store(0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn seed_session_counters_for_test() {
+    PROTECT_FAILURES.fetch_add(1, Ordering::Relaxed);
+    BIND_FAILURES.fetch_add(1, Ordering::Relaxed);
+    LAST_BIND.store(1, Ordering::Relaxed);
+}
+
 /// Outcome of the most recent best-effort physical-network bind attempt.
 pub fn last_bind_outcome() -> &'static str {
     let value = DIAL_BIND_OUTCOME

@@ -101,6 +101,16 @@ pub fn ping_timeout_count() -> u64 {
     WS_PING_TIMEOUTS.load(Ordering::Relaxed)
 }
 
+/// Reset the per-session WebSocket pong-timeout diagnostic counter.
+pub fn reset_ping_timeout_count() {
+    WS_PING_TIMEOUTS.store(0, Ordering::Relaxed);
+}
+
+#[doc(hidden)]
+pub fn record_ping_timeout_for_diagnostics() {
+    WS_PING_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Configuration for the WebSocket transport layer.
 #[derive(Debug, Clone)]
 pub struct WsConfig {
@@ -648,7 +658,7 @@ impl ConnectedState {
         }
         let deadline = self.pong_deadline.as_mut()?;
         if deadline.as_mut().poll(cx).is_ready() {
-            WS_PING_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            record_ping_timeout_for_diagnostics();
             return Some(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "ws: pong timeout (dead transport)",

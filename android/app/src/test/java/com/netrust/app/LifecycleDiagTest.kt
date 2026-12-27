@@ -54,4 +54,52 @@ class LifecycleDiagTest {
             executor.shutdownNow()
         }
     }
+
+    @Test
+    fun boundedDiagContentKeepsEveryJsonRecordOnItsOwnLine() {
+        val existing = listOf("""{"wall_ms":1,"detail":"first"}""")
+        val next = """{"wall_ms":2,"detail":"second"}"""
+        val content = LifecycleDiag.boundedDiagContent(
+            existingLines = existing,
+            line = next,
+            maxLines = 200,
+            maxBytes = 64 * 1024,
+        )
+        assertTrue("content is newline-terminated: $content", content.endsWith("\n"))
+        val lines = content.lines().filter { it.isNotBlank() }
+        assertEquals(2, lines.size)
+        assertEquals(existing[0], lines[0])
+        assertEquals(next, lines[1])
+        assertTrue("records stay separated by a newline", content.contains("}\n{"))
+
+        val bounded = LifecycleDiag.boundedDiagContent(
+            existingLines = existing + next,
+            line = """{"wall_ms":3,"detail":"third"}""",
+            maxLines = 2,
+            maxBytes = 64 * 1024,
+        )
+        val boundedLines = bounded.lines().filter { it.isNotBlank() }
+        assertEquals(2, boundedLines.size)
+        assertEquals(next, boundedLines[0])
+        assertTrue("truncation keeps a trailing newline", bounded.endsWith("\n"))
+
+        val sanitizedLine = LifecycleDiag.boundedDiagContent(
+            existingLines = emptyList(),
+            line = "{\"detail\":\"embedded\nnewline\"}",
+            maxLines = 200,
+            maxBytes = 64 * 1024,
+        )
+        assertEquals(1, sanitizedLine.lines().filter { it.isNotBlank() }.size)
+    }
+
+    @Test
+    fun detailTruncationStopsAtAWholeFieldBoundary() {
+        val detail = (1..200).joinToString(" ") { "counter$it=$it" }
+        val sanitized = LifecycleDiag.sanitizeDetail(detail)
+        assertTrue("detail stays bounded: ${sanitized.length}", sanitized.length <= 512)
+        assertTrue(
+            "truncation keeps complete key=value fields: $sanitized",
+            sanitized.split(" ").all { it.substringAfter("=", "").isNotEmpty() },
+        )
+    }
 }

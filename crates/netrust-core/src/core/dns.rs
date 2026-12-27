@@ -54,6 +54,18 @@ pub(crate) fn timeout_count() -> u64 {
     DNS_TIMEOUTS.load(Ordering::Relaxed)
 }
 
+/// Reset per-session DNS diagnostics when a new route/session starts.
+pub(crate) fn reset_session_counters() {
+    DNS_ERRORS.store(0, Ordering::Relaxed);
+    DNS_TIMEOUTS.store(0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn seed_session_counters_for_test() {
+    DNS_ERRORS.fetch_add(1, Ordering::Relaxed);
+    DNS_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Record a resolver timeout without retaining hostnames or addresses.
 pub(crate) fn note_timeout() {
     DNS_TIMEOUTS.fetch_add(1, Ordering::Relaxed);

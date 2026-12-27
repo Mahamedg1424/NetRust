@@ -614,6 +614,7 @@ impl AsyncWrite for GunStream {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(None) => {
                     this.clear_pending_write();
+                    this.conn_driver.mark_dead();
                     return Poll::Ready(Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "grpc: h2 send stream closed",
@@ -621,12 +622,14 @@ impl AsyncWrite for GunStream {
                 }
                 Poll::Ready(Some(Err(e))) => {
                     this.clear_pending_write();
+                    this.conn_driver.mark_dead();
                     return Poll::Ready(Err(crate::h2_common::h2_to_io(e)));
                 }
                 Poll::Ready(Some(Ok(capacity))) => {
                     let accepted = this.pending_payload_len;
                     let Some(encoded) = this.pending_write.as_ref() else {
                         this.clear_pending_write();
+                        this.conn_driver.mark_dead();
                         return Poll::Ready(Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
                             "grpc: h2 send stream closed",
@@ -644,6 +647,7 @@ impl AsyncWrite for GunStream {
                     let chunk = encoded.slice(this.pending_offset..next_offset);
                     if let Err(error) = this.send.send_data(chunk, false) {
                         this.clear_pending_write();
+                        this.conn_driver.mark_dead();
                         return Poll::Ready(Err(crate::h2_common::h2_to_io(error)));
                     }
                     this.pending_offset = next_offset;
