@@ -1019,19 +1019,10 @@ fn pick_open_file(title: &str, filter: &str) -> Result<Option<PathBuf>, String> 
     #[cfg(target_os = "linux")]
     {
         let _ = filter;
-        let output = std::process::Command::new("zenity")
-            .args([
-                "--file-selection",
-                &format!("--title={title}"),
-                "--file-filter=NetRust profile files | *.nr *.png",
-            ])
-            .output()
-            .map_err(|error| format!("could not start the file picker: {error}"))?;
-        if !output.status.success() {
-            return Ok(None);
-        }
-        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        Ok((!chosen.is_empty()).then(|| PathBuf::from(chosen)))
+        crate::ui::native_dialog::open_file_dialog(
+            title,
+            Some(("NetRust profile files", "*.nr *.png")),
+        )
     }
     #[cfg(target_os = "macos")]
     {
@@ -1089,22 +1080,12 @@ fn pick_save_file(title: &str, filename: &str) -> Result<Option<PathBuf>, String
     }
     #[cfg(target_os = "linux")]
     {
-        let output = std::process::Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--save",
-                "--confirm-overwrite",
-                &format!("--title={title}"),
-                &format!("--filename={filename}"),
-                "--file-filter=NetRust profile archive (*.nr) | *.nr",
-            ])
-            .output()
-            .map_err(|error| format!("could not start the save dialog: {error}"))?;
-        if !output.status.success() {
-            return Ok(None);
-        }
-        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        Ok((!chosen.is_empty()).then(|| ensure_nr_extension(PathBuf::from(chosen))))
+        crate::ui::native_dialog::save_file_dialog(
+            &title,
+            &filename,
+            Some(("NetRust profile archive (*.nr)", "*.nr")),
+        )
+        .map(|path| path.map(ensure_nr_extension))
     }
     #[cfg(target_os = "macos")]
     {

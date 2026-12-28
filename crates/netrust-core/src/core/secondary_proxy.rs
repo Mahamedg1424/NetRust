@@ -13,8 +13,9 @@
 //! starts while the secondary is already running, the engine adds the
 //! registered secondary address to the TUN bypass list.
 
-use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::collections::VecDeque;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -27,9 +28,48 @@ use crate::storage;
 
 const SECONDARY_START_TIMEOUT: Duration = Duration::from_secs(5);
 const SECONDARY_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Above `EVENT_DROPPABLE_HEADROOM` so log and traffic events are accepted
+/// while the drain task is briefly behind.
+const SECONDARY_EVENT_CHANNEL_CAPACITY: usize = 1024;
+const SECONDARY_LOG_LIMIT: usize = 100;
 
 static ACTIVE_SERVER: AtomicU32 = AtomicU32::new(0);
 static STATE: OnceLock<Mutex<SecondaryState>> = OnceLock::new();
+static RECENT_LOGS: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+static LAST_UPLOADED: AtomicU64 = AtomicU64::new(0);
+static LAST_DOWNLOADED: AtomicU64 = AtomicU64::new(0);
+
+fn recent_logs() -> &'static Mutex<VecDeque<String>> {
+    RECENT_LOGS.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+/// Most recent bounded secondary-proxy log lines (diagnostics).
+pub fn recent_log_lines() -> Vec<String> {
+    recent_logs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .cloned()
+        .collect()
+}
+
+/// Latest cumulative traffic sample reported by the secondary listener.
+pub fn traffic_snapshot() -> (u64, u64) {
+    (
+        LAST_UPLOADED.load(Ordering::Relaxed),
+        LAST_DOWNLOADED.load(Ordering::Relaxed),
+    )
+}
+
+fn record_secondary_log(line: String) {
+    let mut logs = recent_logs()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if logs.len() >= SECONDARY_LOG_LIMIT {
+        logs.pop_front();
+    }
+    logs.push_back(line);
+}
 
 /// Public status of the independent secondary listener.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,25 +195,21 @@ pub fn start_secondary_proxy(profile_id: &str, port: u16) -> Result<(), String> 
         }
     };
 
-    let listener = match std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
-        Ok(listener) => listener,
+    let listeners = match bind_secondary_listeners(port) {
+        Ok(listeners) => listeners,
         Err(error) => {
             if let Some(mut route) = bypass {
                 route.remove();
             }
-            return Err(format!("could not bind 127.0.0.1:{port}: {error}"));
+            return Err(error);
         }
     };
-    if let Err(error) = listener.set_nonblocking(true) {
-        if let Some(mut route) = bypass {
-            route.remove();
-        }
-        return Err(format!("could not configure 127.0.0.1:{port}: {error}"));
-    }
 
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let traffic = std::sync::Arc::new(TrafficCounters::default());
+    LAST_UPLOADED.store(0, Ordering::Relaxed);
+    LAST_DOWNLOADED.store(0, Ordering::Relaxed);
     let thread = std::thread::Builder::new()
         .name(String::from("netrust-secondary-proxy"))
         .spawn(move || {
@@ -190,19 +226,44 @@ pub fn start_secondary_proxy(profile_id: &str, port: u16) -> Result<(), String> 
                 }
             };
             runtime.block_on(async move {
-                let listener = match tokio::net::TcpListener::from_std(listener) {
-                    Ok(listener) => listener,
-                    Err(error) => {
-                        let _ = ready_tx
-                            .send(Err(format!("could not register 127.0.0.1:{port}: {error}")));
-                        return;
+                let mut tokio_listeners = Vec::with_capacity(listeners.len());
+                for listener in listeners {
+                    match tokio::net::TcpListener::from_std(listener) {
+                        Ok(listener) => tokio_listeners.push(listener),
+                        Err(error) => {
+                            let _ = ready_tx.send(Err(format!(
+                                "could not register 127.0.0.1:{port}: {error}"
+                            )));
+                            return;
+                        }
                     }
-                };
-                let (events, _events_rx) = mpsc::channel::<EngineEvent>(8);
+                }
+                let (events, mut events_rx) =
+                    mpsc::channel::<EngineEvent>(SECONDARY_EVENT_CHANNEL_CAPACITY);
                 let events = EventSender::new(events);
+                let drain = tokio::spawn(async move {
+                    while let Some(event) = events_rx.recv().await {
+                        match event {
+                            EngineEvent::Log {
+                                target, message, ..
+                            } => {
+                                record_secondary_log(format!("{target}: {message}"));
+                            }
+                            EngineEvent::Traffic {
+                                uploaded,
+                                downloaded,
+                                ..
+                            } => {
+                                LAST_UPLOADED.store(uploaded, Ordering::Relaxed);
+                                LAST_DOWNLOADED.store(downloaded, Ordering::Relaxed);
+                            }
+                            _ => {}
+                        }
+                    }
+                });
                 let _ = ready_tx.send(Ok(()));
-                proxy_server::serve(
-                    listener,
+                proxy_server::serve_listeners(
+                    tokio_listeners,
                     connector,
                     events,
                     shutdown_rx,
@@ -210,6 +271,7 @@ pub fn start_secondary_proxy(profile_id: &str, port: u16) -> Result<(), String> 
                     proxy_server::RelayPolicy::default(),
                 )
                 .await;
+                let _ = drain.await;
             });
         });
     let thread = match thread {
@@ -345,4 +407,42 @@ fn resolve_profile(input: &str) -> Result<Profile, String> {
         .into_iter()
         .find(|profile| profile.id.to_string() == input)
         .ok_or_else(|| format!("secondary profile {input} was not found"))
+}
+
+/// Bind the loopback listener on `127.0.0.1` and, when available, `[::1]` on
+/// the same port so clients that resolve `localhost` to either family work.
+fn bind_secondary_listeners(port: u16) -> Result<Vec<std::net::TcpListener>, String> {
+    let ipv4 = bind_loopback_socket(
+        socket2::Domain::IPV4,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+    )
+    .map_err(|error| format!("could not bind 127.0.0.1:{port}: {error}"))?;
+    let actual_port = ipv4.local_addr().map(|addr| addr.port()).unwrap_or(port);
+    let mut listeners = vec![ipv4];
+    if let Ok(ipv6) = bind_loopback_socket(
+        socket2::Domain::IPV6,
+        SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, actual_port)),
+    ) {
+        listeners.push(ipv6);
+    }
+    Ok(listeners)
+}
+
+fn bind_loopback_socket(
+    domain: socket2::Domain,
+    address: SocketAddr,
+) -> std::io::Result<std::net::TcpListener> {
+    let socket = socket2::Socket::new(
+        domain,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )?;
+    if address.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
+    socket.set_reuse_address(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    socket.listen(1024)?;
+    Ok(socket.into())
 }

@@ -4,7 +4,7 @@
 //! This page only edits the saved policy. A running route keeps the policy it
 //! started with, so every change here applies on the next connection.
 
-use std::path::{Path as FsPath, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -16,14 +16,32 @@ use eframe::egui::{
 use crate::core::secondary_proxy::{self, SecondaryProxyStatus};
 use crate::models::{
     AppState, LogLevel, MAX_ROUTING_RULES, RouteAction, RoutingRule, RoutingRuleEditor,
-    RuleMatchType, ToastKind,
+    RuleMatchType, SecondaryAppEntry, ToastKind,
 };
+use crate::ui::app_picker::{self, DesktopApp};
 use crate::ui::{
     ACCENT, ACCENT_BRIGHT, AMBER, ARROW_DOWN, ARROW_UP, BORDER, CARD, CARD_ALT, CYAN, FAINT, GREEN,
     LIGHTNING, MUTED, PLUS, PURPLE, RED, SHIELD_CHECK, SIGNPOST, TEXT, TRASH, WRENCH, X, card,
     chip, danger_button, field_label, icon_text, persist_settings, primary_button,
     secondary_button, text_input,
 };
+
+/// In-app installed-application picker state for Linux/XDG desktops.
+struct AppPickerState {
+    apps: Vec<DesktopApp>,
+    loading: bool,
+    discovery_rx: Option<Receiver<Vec<DesktopApp>>>,
+    search: String,
+    manual_path: String,
+    error: Option<String>,
+}
+
+enum PickerAction {
+    None,
+    AddDesktop(usize),
+    BrowseExecutable,
+    AddManual(String),
+}
 
 /// Desktop-local state for the independent secondary proxy controls.
 pub struct SecondaryProxyUi {
@@ -35,6 +53,7 @@ pub struct SecondaryProxyUi {
     /// the dialog blocks until the user answers.
     app_pick_rx: Option<Receiver<Result<Option<PathBuf>, String>>>,
     picking_app: bool,
+    app_picker: Option<AppPickerState>,
     next_poll: Instant,
     persisted_enabled: Option<bool>,
 }
@@ -48,6 +67,7 @@ impl Default for SecondaryProxyUi {
             result_rx: None,
             app_pick_rx: None,
             picking_app: false,
+            app_picker: None,
             next_poll: Instant::now(),
             persisted_enabled: None,
         }
@@ -57,23 +77,41 @@ impl Default for SecondaryProxyUi {
 impl SecondaryProxyUi {
     /// Poll the listener and mirror its compact status into `AppState`.
     pub fn poll(&mut self, state: &mut AppState, ctx: &egui::Context) {
+        if let Some(picker) = self.app_picker.as_mut()
+            && let Some(rx) = picker.discovery_rx.take()
+        {
+            match rx.try_recv() {
+                Ok(apps) => {
+                    picker.apps = apps;
+                    picker.loading = false;
+                }
+                Err(TryRecvError::Empty) => picker.discovery_rx = Some(rx),
+                Err(TryRecvError::Disconnected) => {
+                    picker.loading = false;
+                    picker.error = Some(String::from(
+                        "The application list could not be loaded",
+                    ));
+                }
+            }
+        }
         if let Some(rx) = self.app_pick_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(Some(path))) => {
                     self.picking_app = false;
+                    self.app_picker = None;
                     let path_string = path.to_string_lossy().into_owned();
+                    let entry = SecondaryAppEntry::new(path_string);
                     if state
                         .settings
                         .secondary_apps
                         .iter()
-                        .any(|entry| same_app_path(&entry.path, &path_string))
+                        .any(|existing| same_app_entry(existing, &entry))
                     {
                         state.notify(
                             ToastKind::Warning,
                             "That application is already in the list",
                         );
                     } else {
-                        let entry = crate::models::SecondaryAppEntry::new(path_string);
                         let name = entry.name.clone();
                         state.settings.secondary_apps.push(entry);
                         state.settings.normalize();
@@ -137,7 +175,14 @@ impl SecondaryProxyUi {
                 self.persisted_enabled = Some(self.status.active);
             }
         }
-        if self.busy || self.status.active || self.picking_app {
+        if self.picking_app
+            || self
+                .app_picker
+                .as_ref()
+                .is_some_and(|picker| picker.loading)
+        {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        } else if self.busy || self.status.active {
             ctx.request_repaint_after(Duration::from_millis(750));
         }
     }
@@ -166,6 +211,282 @@ impl SecondaryProxyUi {
         self.app_pick_rx = Some(rx);
     }
 
+    /// Open the in-app XDG application picker and scan desktop entries on a
+    /// worker thread so the UI never blocks on filesystem I/O.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn open_app_picker(&mut self) {
+        if self.app_picker.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let apps = app_picker::discover_desktop_apps();
+            let _ = tx.send(apps);
+        });
+        self.app_picker = Some(AppPickerState {
+            apps: Vec::new(),
+            loading: true,
+            discovery_rx: Some(rx),
+            search: String::new(),
+            manual_path: String::new(),
+            error: None,
+        });
+    }
+
+    fn finish_add_app(&mut self, state: &mut AppState, entry: SecondaryAppEntry) -> bool {
+        self.app_picker = None;
+        if state
+            .settings
+            .secondary_apps
+            .iter()
+            .any(|existing| same_app_entry(existing, &entry))
+        {
+            state.notify(
+                ToastKind::Warning,
+                "That application is already in the list",
+            );
+            return false;
+        }
+        let name = entry.name.clone();
+        state.settings.secondary_apps.push(entry);
+        state.settings.normalize();
+        state.notify(ToastKind::Success, format!("Added {name}"));
+        true
+    }
+
+    fn add_desktop_app(&mut self, state: &mut AppState, app: DesktopApp) -> bool {
+        let entry = SecondaryAppEntry {
+            path: app.executable.clone(),
+            name: app.name.clone(),
+            desktop_id: Some(app.desktop_id.clone()),
+            exec: Some(app.exec.clone()),
+            icon: app.icon.clone(),
+        };
+        self.finish_add_app(state, entry)
+    }
+
+    fn add_manual_app(&mut self, state: &mut AppState, path: &str) -> bool {
+        let path = path.trim();
+        if path.is_empty() {
+            return false;
+        }
+        let entry = SecondaryAppEntry::new(path);
+        self.finish_add_app(state, entry)
+    }
+
+    /// Render the in-app picker modal when open. Returns true when settings
+    /// changed (an app was added).
+    fn show_app_picker(&mut self, ctx: &egui::Context, state: &mut AppState) -> bool {
+        let Some(picker) = self.app_picker.as_mut() else {
+            return false;
+        };
+        let mut open = true;
+        let mut action = PickerAction::None;
+        egui::Window::new("Add App")
+            .id(Id::unique("secondary_app_picker"))
+            .collapsible(false)
+            .resizable(true)
+            .default_width(560.0)
+            .max_height(520.0)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Choose an installed application or add an executable path.")
+                        .size(11.0)
+                        .color(MUTED),
+                );
+                ui.add_space(6.0);
+                if picker.loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Scanning installed applications…")
+                                .size(11.0)
+                                .color(MUTED),
+                        );
+                    });
+                } else {
+                    let _ = ui.add(
+                        egui::TextEdit::singleline(&mut picker.search)
+                            .hint_text("Search installed applications…")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(6.0);
+                    let query = picker.search.trim().to_lowercase();
+                    let filtered: Vec<usize> = picker
+                        .apps
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, app)| {
+                            query.is_empty()
+                                || app.name.to_lowercase().contains(&query)
+                                || app.desktop_id.to_lowercase().contains(&query)
+                                || app.executable.to_lowercase().contains(&query)
+                        })
+                        .map(|(index, _)| index)
+                        .collect();
+                    if picker.apps.is_empty() {
+                        ui.label(
+                            RichText::new(
+                                "No installed applications found in the XDG application directories.",
+                            )
+                            .size(11.0)
+                            .color(FAINT),
+                        );
+                    } else if filtered.is_empty() {
+                        ui.label(
+                            RichText::new("No applications match your search.")
+                                .size(11.0)
+                                .color(FAINT),
+                        );
+                    } else {
+                        ScrollArea::vertical()
+                            .id_salt("secondary_app_picker_list")
+                            .max_height(300.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for index in filtered {
+                                    let app = &picker.apps[index];
+                                    Frame::new()
+                                        .fill(CARD_ALT.gamma_multiply(0.45))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::symmetric(8, 4))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                paint_app_icon(ui, ctx, app);
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new(app.name.as_str())
+                                                                    .size(12.0)
+                                                                    .strong()
+                                                                    .color(TEXT),
+                                                            )
+                                                            .frame(false),
+                                                        )
+                                                        .on_hover_text(app.executable.as_str())
+                                                        .clicked()
+                                                    {
+                                                        action =
+                                                            PickerAction::AddDesktop(index);
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(app.desktop_id.as_str())
+                                                            .size(9.5)
+                                                            .color(FAINT),
+                                                    );
+                                                });
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if tonal_button(
+                                                            ui,
+                                                            RichText::new("Add")
+                                                                .size(11.0)
+                                                                .color(ACCENT_BRIGHT),
+                                                            ACCENT.gamma_multiply(0.10),
+                                                            ACCENT.gamma_multiply(0.35),
+                                                            24.0,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            action = PickerAction::AddDesktop(
+                                                                index,
+                                                            );
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                            });
+                    }
+                }
+                if let Some(error) = picker.error.as_deref() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(error).size(10.5).color(RED));
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(
+                    RichText::new("Or add an executable directly").size(11.0).color(MUTED),
+                );
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if tonal_button(
+                        ui,
+                        RichText::new("Browse for executable…").size(11.0).color(TEXT),
+                        CARD_ALT,
+                        BORDER,
+                        28.0,
+                    )
+                    .clicked()
+                    {
+                        action = PickerAction::BrowseExecutable;
+                    }
+                    let _ = ui.add(
+                        egui::TextEdit::singleline(&mut picker.manual_path)
+                            .hint_text("/usr/bin/firefox or full path")
+                            .desired_width(220.0),
+                    );
+                    let can_add = !picker.manual_path.trim().is_empty();
+                    if ui
+                        .add_enabled(
+                            can_add,
+                            egui::Button::new(
+                                RichText::new("Add path").size(11.0).color(ACCENT_BRIGHT),
+                            )
+                            .fill(ACCENT.gamma_multiply(0.12)),
+                        )
+                        .clicked()
+                    {
+                        action = PickerAction::AddManual(picker.manual_path.trim().to_owned());
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Scans ~/.local/share/applications, $XDG_DATA_DIRS/applications, Flatpak and Snap exports.",
+                    )
+                    .size(9.5)
+                    .color(FAINT),
+                );
+            });
+
+        let mut changed = false;
+        match action {
+            PickerAction::None => {}
+            PickerAction::AddDesktop(index) => {
+                if let Some(app) = self
+                    .app_picker
+                    .as_ref()
+                    .and_then(|picker| picker.apps.get(index).cloned())
+                {
+                    changed |= self.add_desktop_app(state, app);
+                }
+            }
+            PickerAction::BrowseExecutable => self.spawn_app_pick(),
+            PickerAction::AddManual(path) => {
+                if path.trim().is_empty() {
+                    if let Some(picker) = self.app_picker.as_mut() {
+                        picker.error = Some(String::from("Enter an application path first"));
+                    }
+                } else {
+                    changed |= self.add_manual_app(state, &path);
+                }
+            }
+        }
+        if !open {
+            self.app_picker = None;
+        }
+        changed
+    }
+
     pub(crate) fn spawn_start(&mut self, profile_id: String, port: u16) {
         self.start_action(move || {
             secondary_proxy::start_secondary_proxy(&profile_id, port)?;
@@ -180,8 +501,8 @@ impl SecondaryProxyUi {
         });
     }
 
-    fn spawn_launch(&mut self, path: PathBuf, profile_id: String, port: u16) {
-        self.start_action(move || launch_through_secondary(path, profile_id, port));
+    fn spawn_launch(&mut self, entry: SecondaryAppEntry, profile_id: String, port: u16) {
+        self.start_action(move || launch_through_secondary(entry, profile_id, port));
     }
 
     fn start_action<F>(&mut self, action: F)
@@ -251,7 +572,7 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
     );
     let mut start = false;
     let mut stop = false;
-    let mut launch_app: Option<PathBuf> = None;
+    let mut launch_app: Option<SecondaryAppEntry> = None;
     let mut remove_app: Option<usize> = None;
     let mut add_app = false;
     let mut restart_for_profile = false;
@@ -418,7 +739,9 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
                         BORDER,
                         28.0,
                     )
-                    .on_hover_text("Choose an executable to launch through the secondary proxy");
+                    .on_hover_text(
+                        "Choose an installed application or executable to launch through the secondary proxy",
+                    );
                     if add.clicked() {
                         add_app = true;
                     }
@@ -428,9 +751,11 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
         ui.add_space(3.0);
         if state.settings.secondary_apps.is_empty() {
             ui.label(
-                RichText::new("No apps yet — add an executable above, then launch it here.")
-                    .size(10.5)
-                    .color(FAINT),
+                RichText::new(
+                    "No apps yet — click Add App to choose an installed application or executable.",
+                )
+                .size(10.5)
+                .color(FAINT),
             );
         } else {
             for (index, entry) in state.settings.secondary_apps.iter().enumerate() {
@@ -459,8 +784,13 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
 
     let profile_id = this.effective_profile_id(state);
     if add_app {
+        #[cfg(target_os = "linux")]
+        this.open_app_picker();
+        #[cfg(not(target_os = "linux"))]
         this.spawn_app_pick();
     }
+    let ctx = ui.ctx().clone();
+    changed |= this.show_app_picker(&ctx, state);
     if let Some(index) = remove_app
         && index < state.settings.secondary_apps.len()
     {
@@ -484,11 +814,11 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
         }
     } else if stop {
         this.spawn_stop();
-    } else if let Some(path) = launch_app {
+    } else if let Some(entry) = launch_app {
         if let Some(profile_id) = profile_id {
             let port = state.settings.secondary_proxy_port;
             state.settings.secondary_profile_id = Some(profile_id.clone());
-            this.spawn_launch(path, profile_id, port);
+            this.spawn_launch(entry, profile_id, port);
         } else {
             this.error = Some(String::from("Create or import a profile first"));
         }
@@ -501,9 +831,9 @@ fn secondary_card(ui: &mut Ui, state: &mut AppState, this: &mut SecondaryProxyUi
 fn app_row(
     ui: &mut Ui,
     index: usize,
-    entry: &crate::models::SecondaryAppEntry,
+    entry: &SecondaryAppEntry,
     busy: bool,
-    launch_out: &mut Option<PathBuf>,
+    launch_out: &mut Option<SecondaryAppEntry>,
     remove_out: &mut Option<usize>,
 ) {
     Frame::new()
@@ -539,9 +869,14 @@ fn app_row(
                     vec2(path_w, 28.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
+                        let subtitle = entry
+                            .desktop_id
+                            .as_deref()
+                            .filter(|value| !value.trim().is_empty())
+                            .unwrap_or(entry.path.as_str());
                         ui.add(
                             egui::Label::new(
-                                RichText::new(entry.path.as_str())
+                                RichText::new(subtitle)
                                     .size(10.5)
                                     .monospace()
                                     .color(MUTED),
@@ -576,7 +911,7 @@ fn app_row(
                             )
                             .clicked()
                             {
-                                *launch_out = Some(PathBuf::from(entry.path.as_str()));
+                                *launch_out = Some(entry.clone());
                             }
                         });
                     },
@@ -597,9 +932,58 @@ fn same_app_path(left: &str, right: &str) -> bool {
     }
 }
 
+/// Dedupe key: desktop IDs when both entries came from the XDG picker,
+/// otherwise the executable path.
+fn same_app_entry(left: &SecondaryAppEntry, right: &SecondaryAppEntry) -> bool {
+    match (left.desktop_id.as_deref(), right.desktop_id.as_deref()) {
+        (Some(left_id), Some(right_id))
+            if !left_id.trim().is_empty() && !right_id.trim().is_empty() =>
+        {
+            left_id.trim().eq_ignore_ascii_case(right_id.trim())
+        }
+        _ => same_app_path(&left.path, &right.path),
+    }
+}
+
+fn paint_app_icon(ui: &mut Ui, ctx: &egui::Context, app: &DesktopApp) {
+    if let Some(icon) = app.icon.as_deref()
+        && let Some(texture) = app_picker::app_icon_texture(ctx, icon)
+    {
+        let (rect, _) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
+        let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+        return;
+    }
+    let (rect, _response) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
+    let color = monogram_color(&app.desktop_id);
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(6), color);
+    let letter = app
+        .name
+        .chars()
+        .find(|character| character.is_alphanumeric())
+        .map(|character| character.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| String::from("?"));
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        letter,
+        egui::FontId::proportional(11.0),
+        Color32::WHITE,
+    );
+}
+
+fn monogram_color(seed: &str) -> Color32 {
+    let hash = seed.bytes().fold(2_166_136_261u32, |accumulator, byte| {
+        (accumulator ^ u32::from(byte)).wrapping_mul(16_777_619)
+    });
+    let palette = [ACCENT, PURPLE, CYAN, GREEN, AMBER, RED];
+    palette[(hash as usize) % palette.len()]
+}
+
 /// Ask the OS for one executable path. Uses only platform tools already on
-/// the machine — PowerShell's WinForms dialog on Windows, `zenity` on
-/// Linux, `osascript` on macOS — so no picker crate is needed. Runs on a
+/// the machine — PowerShell's WinForms dialog on Windows, `kdialog`/`zenity`
+/// on Linux, `osascript` on macOS — so no picker crate is needed. Runs on a
 /// worker thread; `Ok(None)` means the user cancelled.
 fn pick_app_path() -> Result<Option<PathBuf>, String> {
     #[cfg(windows)]
@@ -627,21 +1011,7 @@ fn pick_app_path() -> Result<Option<PathBuf>, String> {
     }
     #[cfg(target_os = "linux")]
     {
-        let output = std::process::Command::new("zenity")
-            .args(["--file-selection", "--title=Select an application"])
-            .output()
-            .map_err(|error| {
-                if error.kind() == std::io::ErrorKind::NotFound {
-                    String::from("zenity is not installed; install it to pick an application")
-                } else {
-                    format!("could not start the file picker: {error}")
-                }
-            })?;
-        if !output.status.success() {
-            return Ok(None);
-        }
-        let chosen = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        Ok((!chosen.is_empty()).then(|| PathBuf::from(chosen)))
+        crate::ui::native_dialog::open_file_dialog("Select an application", None)
     }
     #[cfg(target_os = "macos")]
     {
@@ -667,11 +1037,21 @@ fn pick_app_path() -> Result<Option<PathBuf>, String> {
 }
 
 fn launch_through_secondary(
-    path: PathBuf,
+    entry: SecondaryAppEntry,
     profile_id: String,
     port: u16,
 ) -> Result<String, String> {
-    if !path.is_file() {
+    let program = entry
+        .exec
+        .as_ref()
+        .and_then(|argv| argv.first())
+        .cloned()
+        .unwrap_or_else(|| entry.path.clone());
+    if program.trim().is_empty() {
+        return Err(String::from("the selected app path is empty"));
+    }
+    let looks_like_path = program.contains('/') || program.contains('\\');
+    if looks_like_path && !PathBuf::from(&program).is_file() {
         return Err(String::from("the selected app path does not exist"));
     }
     let status = secondary_proxy::get_secondary_proxy_status();
@@ -681,38 +1061,30 @@ fn launch_through_secondary(
     let status = secondary_proxy::get_secondary_proxy_status();
     let port = if status.active { status.port } else { port };
     let proxy = format!("127.0.0.1:{port}");
-    let mut command = std::process::Command::new(&path);
+    let mut argv = app_picker::launch_argv_for_entry(&entry, &proxy);
+    let program = argv.remove(0);
+    let socks = format!("socks5h://{proxy}");
+    let http = format!("http://{proxy}");
+    let mut command = std::process::Command::new(&program);
+    command.args(&argv);
     command
-        .env("ALL_PROXY", format!("socks5h://{proxy}"))
-        .env("HTTP_PROXY", format!("http://{proxy}"))
-        .env("HTTPS_PROXY", format!("http://{proxy}"))
-        .env("NO_PROXY", "127.0.0.1,localhost");
-    if is_chromium_like(&path) {
-        command
-            .arg(format!("--proxy-server=socks5://{proxy}"))
-            .arg("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1");
-    }
+        .env("ALL_PROXY", &socks)
+        .env("all_proxy", &socks)
+        .env("HTTP_PROXY", &http)
+        .env("http_proxy", &http)
+        .env("HTTPS_PROXY", &http)
+        .env("https_proxy", &http)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost");
     command
         .spawn()
-        .map_err(|error| format!("could not launch {}: {error}", path.display()))?;
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string());
+        .map_err(|error| format!("could not launch {program}: {error}"))?;
+    let name = if entry.name.trim().is_empty() {
+        program
+    } else {
+        entry.name.clone()
+    };
     Ok(format!("Launched {name} through the secondary proxy"))
-}
-
-fn is_chromium_like(path: &FsPath) -> bool {
-    let name = path
-        .file_stem()
-        .map(|name| name.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    [
-        "capy", "chrome", "chromium", "msedge", "brave", "electron", "code", "cursor", "discord",
-        "slack", "notion",
-    ]
-    .iter()
-    .any(|candidate| name == *candidate)
 }
 
 /// One interaction collected while the rule list is borrowed immutably.

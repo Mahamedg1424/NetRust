@@ -352,7 +352,7 @@ fn lan_card(ui: &mut Ui, state: &mut AppState) {
         if addresses.is_empty() {
             ui.label(
                 RichText::new(
-                    "No active non-loopback IPv4 address found. Connect to Wi-Fi or start the hotspot first.",
+                    "No active non-loopback IPv4/IPv6 address found. Connect to Wi-Fi or start the hotspot first.",
                 )
                 .size(11.0)
                 .color(FAINT),
