@@ -518,23 +518,23 @@ impl ConnectionPhaseGuard {
     }
 
     fn increment(&self) {
-        match self.phase {
+        let counter = match self.phase {
             ConnectionPhase::Handshaking => &self.activity.handshaking,
             ConnectionPhase::Tcp => &self.activity.tcp,
             ConnectionPhase::Http => &self.activity.http,
             ConnectionPhase::Udp => &self.activity.udp,
-        }
-        .fetch_add(1, Ordering::Relaxed);
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     fn decrement(&self) {
-        match self.phase {
+        let counter = match self.phase {
             ConnectionPhase::Handshaking => &self.activity.handshaking,
             ConnectionPhase::Tcp => &self.activity.tcp,
             ConnectionPhase::Http => &self.activity.http,
             ConnectionPhase::Udp => &self.activity.udp,
-        }
-        .fetch_sub(1, Ordering::Relaxed);
+        };
+        counter.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1069,9 +1069,12 @@ async fn handle_socks5_udp_associate(
                     .map(|entry| entry.last_active.load(Ordering::Relaxed))
                     .max()
                     .unwrap_or(0);
-                if now.saturating_sub(last_association_activity) >= association_idle_ms
-                    && now.saturating_sub(newest_session) >= association_idle_ms
-                {
+                if association_idle_expired(
+                    now,
+                    last_association_activity,
+                    newest_session,
+                    association_idle_ms,
+                ) {
                     log(
                         events,
                         LogLevel::Debug,
@@ -1286,6 +1289,18 @@ struct UdpSessionEntry {
 
 fn udp_activity_now() -> u64 {
     activity_now_ms()
+}
+
+/// True only when both the outer control association and every inner UDP
+/// target session have been idle for the full association window.
+fn association_idle_expired(
+    now: u64,
+    last_association_activity: u64,
+    newest_session: u64,
+    idle_ms: u64,
+) -> bool {
+    now.saturating_sub(last_association_activity) >= idle_ms
+        && now.saturating_sub(newest_session) >= idle_ms
 }
 
 /// Monotonic millisecond clock shared by UDP and relay idle tracking.
@@ -5121,6 +5136,15 @@ mod tests {
             limiter.should_log(start + CAPACITY_LOG_INTERVAL * 2),
             (true, 1)
         );
+    }
+
+    #[test]
+    fn udp_association_idle_requires_control_and_sessions_to_be_idle() {
+        let idle = 120_000;
+        assert!(!association_idle_expired(200_000, 100_000, 150_000, idle));
+        assert!(!association_idle_expired(200_000, 190_000, 10_000, idle));
+        assert!(association_idle_expired(300_000, 100_000, 150_000, idle));
+        assert!(association_idle_expired(300_000, 100_000, 0, idle));
     }
 
     #[tokio::test]
