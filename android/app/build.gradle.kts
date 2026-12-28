@@ -109,7 +109,9 @@ androidComponents {
             // Android 7.0/7.1 package parsers and several TV-box installers
             // need an extracted native-lib layout; keep standard unchanged.
             variant.packaging.jniLibs.useLegacyPackaging.set(true)
-            variant.proguardFiles.add(file("proguard-legacy-rules.pro"))
+            variant.proguardFiles.add(
+                project.layout.projectDirectory.file("proguard-legacy-rules.pro"),
+            )
         }
     }
 }
