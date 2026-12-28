@@ -168,7 +168,10 @@ fn home_dir_string() -> String {
         .unwrap_or_else(|| String::from("."))
 }
 
-fn finish_attempts(kdialog: DialogAttempt, zenity: DialogAttempt) -> Result<Option<PathBuf>, String> {
+fn finish_attempts(
+    kdialog: DialogAttempt,
+    zenity: DialogAttempt,
+) -> Result<Option<PathBuf>, String> {
     let mut first_failure: Option<String> = None;
     for attempt in [kdialog, zenity] {
         match attempt {
@@ -223,10 +226,7 @@ pub fn open_file_dialog(
         if let Some((name, patterns)) = filter {
             kdialog_args.push(format!("{patterns}|{name}"));
         }
-        let mut zenity_args = vec![
-            String::from("--file-selection"),
-            format!("--title={title}"),
-        ];
+        let mut zenity_args = vec![String::from("--file-selection"), format!("--title={title}")];
         if let Some((name, patterns)) = filter {
             zenity_args.push(format!("--file-filter={name} | {patterns}"));
         }

@@ -4080,9 +4080,7 @@ fn bind_mixed_listener_once(
             // the IPv4 wildcard on the same candidate port.
             match bind_lan_dual_stack(local_port) {
                 Ok(listener) => Ok((vec![listener], "[::]")),
-                Err(ipv6_error) if ipv6_error.kind() == io::ErrorKind::AddrInUse => {
-                    Err(ipv6_error)
-                }
+                Err(ipv6_error) if ipv6_error.kind() == io::ErrorKind::AddrInUse => Err(ipv6_error),
                 Err(_) => {
                     let listener = bind_tcp_listener(
                         socket2::Domain::IPV4,

@@ -223,7 +223,14 @@ fn terminal_emulator() -> Option<String> {
             return Some(terminal);
         }
     }
-    for candidate in ["konsole", "xterm", "gnome-terminal", "kgx", "alacritty", "kitty"] {
+    for candidate in [
+        "konsole",
+        "xterm",
+        "gnome-terminal",
+        "kgx",
+        "alacritty",
+        "kitty",
+    ] {
         if executable_in_path(candidate) {
             return Some(candidate.to_owned());
         }
@@ -363,10 +370,7 @@ fn stem_matches(name: &str) -> bool {
 /// basename prefixes, including Flatpak app IDs.
 pub fn is_chromium_like(desktop_id: Option<&str>, argv: &[String]) -> bool {
     if let Some(id) = desktop_id {
-        let id = id
-            .trim()
-            .trim_end_matches(".desktop")
-            .to_ascii_lowercase();
+        let id = id.trim().trim_end_matches(".desktop").to_ascii_lowercase();
         let last = id.rsplit('.').next().unwrap_or(&id);
         if stem_matches(&id)
             || stem_matches(last)
@@ -468,11 +472,7 @@ pub fn inject_browser_flags(argv: &mut Vec<String>, flags: &[String]) {
                 }
                 break;
             }
-            let insert_at = if index < argv.len() {
-                index + 1
-            } else {
-                index
-            };
+            let insert_at = if index < argv.len() { index + 1 } else { index };
             for (offset, flag) in flags.iter().enumerate() {
                 argv.insert(insert_at + offset, flag.clone());
             }
@@ -528,8 +528,7 @@ fn resolve_png_icon(icon: &str) -> Option<PathBuf> {
     }
     if let Some(home) = env::var_os("HOME") {
         dirs.push(
-            PathBuf::from(home)
-                .join(".local/share/flatpak/exports/share/icons/hicolor/48x48/apps"),
+            PathBuf::from(home).join(".local/share/flatpak/exports/share/icons/hicolor/48x48/apps"),
         );
     }
     dirs.push(PathBuf::from("/usr/share/icons/hicolor/48x48/apps"));
@@ -537,7 +536,9 @@ fn resolve_png_icon(icon: &str) -> Option<PathBuf> {
     dirs.push(PathBuf::from(
         "/var/lib/flatpak/exports/share/icons/hicolor/48x48/apps",
     ));
-    dirs.push(PathBuf::from("/var/lib/snapd/desktop/icons/hicolor/48x48/apps"));
+    dirs.push(PathBuf::from(
+        "/var/lib/snapd/desktop/icons/hicolor/48x48/apps",
+    ));
     dirs.into_iter()
         .map(|dir| dir.join(&file_name))
         .find(|candidate| candidate.is_file())
@@ -598,12 +599,31 @@ mod tests {
 
     #[test]
     fn desktop_entry_parser_skips_hidden_non_app_and_no_display_entries() {
-        assert!(parse_desktop_entry("x.desktop", "[Desktop Entry]\nType=Link\nName=X\nExec=x\n").is_none());
-        assert!(parse_desktop_entry("x.desktop", "[Desktop Entry]\nType=Application\nName=X\nExec=x\nHidden=true\n").is_none());
-        assert!(parse_desktop_entry("x.desktop", "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNoDisplay=true\n").is_none());
-        assert!(parse_desktop_entry("x.desktop", "[Desktop Entry]\nType=Application\nName=X\n").is_none());
+        assert!(
+            parse_desktop_entry("x.desktop", "[Desktop Entry]\nType=Link\nName=X\nExec=x\n")
+                .is_none()
+        );
+        assert!(
+            parse_desktop_entry(
+                "x.desktop",
+                "[Desktop Entry]\nType=Application\nName=X\nExec=x\nHidden=true\n"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_desktop_entry(
+                "x.desktop",
+                "[Desktop Entry]\nType=Application\nName=X\nExec=x\nNoDisplay=true\n"
+            )
+            .is_none()
+        );
+        assert!(
+            parse_desktop_entry("x.desktop", "[Desktop Entry]\nType=Application\nName=X\n")
+                .is_none()
+        );
         let actions_only = "[Desktop Entry]\nType=Application\nName=X\nExec=x\n\n[Desktop Action new]\nName=New\nExec=x --new\n";
-        let app = parse_desktop_entry("x.desktop", actions_only).expect("desktop entry section only");
+        let app =
+            parse_desktop_entry("x.desktop", actions_only).expect("desktop entry section only");
         assert_eq!(app.exec, vec![String::from("x")]);
     }
 
@@ -652,11 +672,19 @@ mod tests {
         ));
         assert!(is_chromium_like(
             Some("com.google.Chrome.desktop"),
-            &[String::from("/usr/bin/flatpak"), String::from("run"), String::from("com.google.Chrome")]
+            &[
+                String::from("/usr/bin/flatpak"),
+                String::from("run"),
+                String::from("com.google.Chrome")
+            ]
         ));
         assert!(is_chromium_like(
             None,
-            &[String::from("env"), String::from("FOO=1"), String::from("/usr/bin/google-chrome-stable")]
+            &[
+                String::from("env"),
+                String::from("FOO=1"),
+                String::from("/usr/bin/google-chrome-stable")
+            ]
         ));
         assert!(!is_chromium_like(
             Some("firefox.desktop"),
@@ -736,7 +764,10 @@ mod tests {
         };
         let argv = launch_argv_for_entry(&entry, "127.0.0.1:10809");
         assert_eq!(argv[0], "/usr/bin/google-chrome-stable");
-        assert!(argv.iter().any(|arg| arg == "--proxy-server=socks5://127.0.0.1:10809"));
+        assert!(
+            argv.iter()
+                .any(|arg| arg == "--proxy-server=socks5://127.0.0.1:10809")
+        );
 
         let plain = SecondaryAppEntry::new("/usr/bin/firefox");
         assert_eq!(
@@ -768,10 +799,8 @@ mod tests {
 
     #[test]
     fn png_icon_resolution_accepts_absolute_png_files_only() {
-        let base = std::env::temp_dir().join(format!(
-            "netrust-app-icon-test-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("netrust-app-icon-test-{}", std::process::id()));
         fs::create_dir_all(&base).expect("icon fixture dir");
         let png = base.join("icon.png");
         fs::write(&png, b"not decoded here").expect("png fixture");
@@ -779,10 +808,7 @@ mod tests {
         assert_eq!(resolve_png_icon(&text), Some(png.clone()));
         let svg = base.join("icon.svg");
         fs::write(&svg, b"<svg/>").expect("svg fixture");
-        assert_eq!(
-            resolve_png_icon(svg.to_string_lossy().as_ref()),
-            None
-        );
+        assert_eq!(resolve_png_icon(svg.to_string_lossy().as_ref()), None);
         let missing = format!("netrust-missing-icon-{}", std::process::id());
         assert_eq!(resolve_png_icon(&missing), None);
         let _ = fs::remove_dir_all(&base);
@@ -790,10 +816,8 @@ mod tests {
 
     #[test]
     fn discovery_gives_user_directory_precedence_and_hidden_masks_lower_entries() {
-        let base = std::env::temp_dir().join(format!(
-            "netrust-app-picker-test-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("netrust-app-picker-test-{}", std::process::id()));
         let user = base.join("user");
         let system = base.join("system");
         fs::create_dir_all(&user).expect("user fixture dir");
@@ -832,7 +856,10 @@ mod tests {
         assert_eq!(firefox.name, "User Firefox");
         assert_eq!(firefox.exec, vec![String::from("/opt/firefox/firefox")]);
         assert!(apps.iter().all(|app| app.desktop_id != "hidden.desktop"));
-        assert!(apps.iter().any(|app| app.desktop_id == "only-system.desktop"));
+        assert!(
+            apps.iter()
+                .any(|app| app.desktop_id == "only-system.desktop")
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

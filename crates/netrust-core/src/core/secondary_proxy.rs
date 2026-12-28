@@ -231,9 +231,8 @@ pub fn start_secondary_proxy(profile_id: &str, port: u16) -> Result<(), String> 
                     match tokio::net::TcpListener::from_std(listener) {
                         Ok(listener) => tokio_listeners.push(listener),
                         Err(error) => {
-                            let _ = ready_tx.send(Err(format!(
-                                "could not register 127.0.0.1:{port}: {error}"
-                            )));
+                            let _ = ready_tx
+                                .send(Err(format!("could not register 127.0.0.1:{port}: {error}")));
                             return;
                         }
                     }
@@ -432,11 +431,7 @@ fn bind_loopback_socket(
     domain: socket2::Domain,
     address: SocketAddr,
 ) -> std::io::Result<std::net::TcpListener> {
-    let socket = socket2::Socket::new(
-        domain,
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    )?;
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     if address.is_ipv6() {
         socket.set_only_v6(true)?;
     }

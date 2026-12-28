@@ -88,9 +88,7 @@ impl SecondaryProxyUi {
                 Err(TryRecvError::Empty) => picker.discovery_rx = Some(rx),
                 Err(TryRecvError::Disconnected) => {
                     picker.loading = false;
-                    picker.error = Some(String::from(
-                        "The application list could not be loaded",
-                    ));
+                    picker.error = Some(String::from("The application list could not be loaded"));
                 }
             }
         }
@@ -956,8 +954,7 @@ fn paint_app_icon(ui: &mut Ui, ctx: &egui::Context, app: &DesktopApp) {
     }
     let (rect, _response) = ui.allocate_exact_size(vec2(22.0, 22.0), egui::Sense::hover());
     let color = monogram_color(&app.desktop_id);
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(6), color);
+    ui.painter().rect_filled(rect, CornerRadius::same(6), color);
     let letter = app
         .name
         .chars()

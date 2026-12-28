@@ -245,8 +245,7 @@ fn platform_addresses() -> Vec<LanInterfaceInfo> {
                         if family == AF_INET {
                             let ipv4 = &*(sockaddr.cast::<SOCKADDR_IN>());
                             // `S_addr` is stored in network byte order.
-                            let address =
-                                Ipv4Addr::from(ipv4.sin_addr.S_un.S_addr.to_ne_bytes());
+                            let address = Ipv4Addr::from(ipv4.sin_addr.S_un.S_addr.to_ne_bytes());
                             entries.push(LanInterfaceInfo {
                                 name: name.clone(),
                                 address: IpAddr::V4(address),

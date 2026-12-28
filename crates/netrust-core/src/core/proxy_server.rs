@@ -682,7 +682,13 @@ async fn handle_client(
 
     let result = if first[0] == 0x05 {
         handle_socks5(
-            &mut stream, peer, &connector, &events, &traffic, &relay, phase,
+            &mut stream,
+            peer,
+            &connector,
+            &events,
+            &traffic,
+            &relay,
+            phase,
         )
         .await
     } else if first[0].is_ascii_uppercase() {
@@ -1000,12 +1006,10 @@ async fn handle_socks5_udp_associate(
         .map(|address| SocketAddr::new(canonical_ip(address.ip()), 0))
         .filter(|address| !address.ip().is_unspecified())
         .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
-    let socket = UdpSocket::bind(relay_bind)
-        .await
-        .map_err(|error| {
-            crate::core::xray_engine::note_bind_failure();
-            format!("cannot bind the local SOCKS5 UDP relay on {relay_bind}: {error}")
-        })?;
+    let socket = UdpSocket::bind(relay_bind).await.map_err(|error| {
+        crate::core::xray_engine::note_bind_failure();
+        format!("cannot bind the local SOCKS5 UDP relay on {relay_bind}: {error}")
+    })?;
     // Android's VpnService excludes NetRust's package from the tunnel, and the
     // protector hook keeps the relay off the VPN even when a host does not.
     #[cfg(unix)]
@@ -1623,13 +1627,8 @@ async fn handle_http(
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
             if error.contains("exceed 16 KiB") || error.contains("too large") {
-                let _ = write_http_status(
-                    stream,
-                    431,
-                    "Request Header Fields Too Large",
-                    false,
-                )
-                .await;
+                let _ =
+                    write_http_status(stream, 431, "Request Header Fields Too Large", false).await;
             } else {
                 let _ = write_http_status(stream, 400, "Bad Request", false).await;
             }
@@ -2017,8 +2016,8 @@ fn rewrite_forward_request_head(
     request: &ForwardRequest,
 ) -> (Vec<u8>, bool) {
     let tokens = connection_tokens(head);
-    let keep_upgrade =
-        tokens.iter().any(|token| token == "upgrade") && !header_values(head, b"upgrade").is_empty();
+    let keep_upgrade = tokens.iter().any(|token| token == "upgrade")
+        && !header_values(head, b"upgrade").is_empty();
     let mut out = Vec::with_capacity(head.len() + 48);
     out.extend_from_slice(format!("{method} {} {version}\r\n", request.origin_form).as_bytes());
     let mut has_host = false;
@@ -2234,7 +2233,11 @@ where
         .map_err(|error| format!("HTTP write failed: {error}"))
 }
 
-async fn read_body_line<R>(reader: &mut R, line: &mut Vec<u8>, limit: usize) -> Result<usize, String>
+async fn read_body_line<R>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    limit: usize,
+) -> Result<usize, String>
 where
     R: AsyncBufRead + Unpin + ?Sized,
 {
@@ -2645,7 +2648,8 @@ async fn handle_http_forward(
     };
     phase.set(ConnectionPhase::Http);
 
-    let (request_head, keep_upgrade) = rewrite_forward_request_head(head, method, version, &request);
+    let (request_head, keep_upgrade) =
+        rewrite_forward_request_head(head, method, version, &request);
     let (client_read, mut client_write) = stream.split();
     let (origin_read, mut origin_write) = tokio::io::split(remote);
     let write_result = timeout(CONNECT_WAIT, async {
@@ -3244,12 +3248,8 @@ where
         inner: remote,
         last_activity: Arc::clone(&last_activity),
     };
-    let copy = tokio::io::copy_bidirectional_with_sizes(
-        local,
-        &mut tracked,
-        buffer_size,
-        buffer_size,
-    );
+    let copy =
+        tokio::io::copy_bidirectional_with_sizes(local, &mut tracked, buffer_size, buffer_size);
     tokio::pin!(copy);
     let idle_ms = u64::try_from(idle_timeout.as_millis())
         .unwrap_or(u64::MAX)
@@ -3662,9 +3662,8 @@ mod tests {
         assert_eq!(request.origin_form, "/path?q=1");
 
         let head = b"GET http://example.com:8080/path?q=1 HTTP/1.1\r\nHost: example.com:8080\r\nProxy-Connection: keep-alive\r\nX-Test: 1\r\n\r\n";
-        let (rewritten, keep_upgrade) = rewrite_forward_request_head(
-            head, "GET", "HTTP/1.1", &request,
-        );
+        let (rewritten, keep_upgrade) =
+            rewrite_forward_request_head(head, "GET", "HTTP/1.1", &request);
         assert!(!keep_upgrade);
         let rewritten = String::from_utf8(rewritten).expect("rewritten request is UTF-8");
         assert!(rewritten.starts_with("GET /path?q=1 HTTP/1.1\r\n"));
@@ -3689,8 +3688,7 @@ mod tests {
     #[test]
     fn response_heads_keep_the_status_line_and_force_close() {
         let head = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n";
-        let rewritten =
-            String::from_utf8(rewrite_response_head(head, false)).expect("UTF-8 head");
+        let rewritten = String::from_utf8(rewrite_response_head(head, false)).expect("UTF-8 head");
         assert!(rewritten.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(rewritten.contains("Content-Length: 5\r\n"));
         assert!(rewritten.ends_with("Connection: close\r\n\r\n"));
@@ -5040,11 +5038,7 @@ mod tests {
 
     async fn start_http_forward_proxy(
         origin: SocketAddr,
-    ) -> (
-        SocketAddr,
-        watch::Sender<bool>,
-        tokio::task::JoinHandle<()>,
-    ) {
+    ) -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("proxy bind");
         let proxy_addr = listener.local_addr().expect("proxy addr");
         let (events, _events_rx) = tokio::sync::mpsc::channel(64);
@@ -5069,10 +5063,7 @@ mod tests {
             let read = socket.read(&mut chunk).await.expect("origin head read");
             assert!(read > 0, "origin saw EOF before request head completed");
             head.extend_from_slice(&chunk[..read]);
-            if let Some(position) = head
-                .windows(4)
-                .position(|window| window == b"\r\n\r\n")
-            {
+            if let Some(position) = head.windows(4).position(|window| window == b"\r\n\r\n") {
                 let extra = head.split_off(position + 4);
                 return (head, extra);
             }
@@ -5124,10 +5115,7 @@ mod tests {
             limiter.should_log(start + Duration::from_millis(4_999)),
             (false, 0)
         );
-        assert_eq!(
-            limiter.should_log(start + CAPACITY_LOG_INTERVAL),
-            (true, 2)
-        );
+        assert_eq!(limiter.should_log(start + CAPACITY_LOG_INTERVAL), (true, 2));
         assert_eq!(
             limiter.should_log(start + Duration::from_secs(6)),
             (false, 0)
@@ -5212,14 +5200,10 @@ mod tests {
     async fn relay_idle_timeout_reaps_stalled_tunnel_but_keeps_active_streams() {
         let (client, mut local) = tokio::io::duplex(64);
         let (remote, origin) = tokio::io::duplex(64);
-        let error = copy_bidirectional_with_idle(
-            &mut local,
-            remote,
-            1024,
-            Duration::from_millis(40),
-        )
-        .await
-        .expect_err("a stalled relay must hit the idle timeout");
+        let error =
+            copy_bidirectional_with_idle(&mut local, remote, 1024, Duration::from_millis(40))
+                .await
+                .expect_err("a stalled relay must hit the idle timeout");
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
         assert!(error.to_string().contains("relay idle timeout"));
         drop(client);
@@ -5227,12 +5211,8 @@ mod tests {
 
         let (mut client, mut local) = tokio::io::duplex(1024);
         let (remote, mut origin) = tokio::io::duplex(1024);
-        let relay = copy_bidirectional_with_idle(
-            &mut local,
-            remote,
-            1024,
-            Duration::from_millis(200),
-        );
+        let relay =
+            copy_bidirectional_with_idle(&mut local, remote, 1024, Duration::from_millis(200));
         let driver = async {
             for value in 0..4u8 {
                 client.write_all(&[value]).await.expect("client write");
@@ -5252,12 +5232,8 @@ mod tests {
 
         let (mut client, mut local) = tokio::io::duplex(1024);
         let (remote, mut origin) = tokio::io::duplex(1024);
-        let relay = copy_bidirectional_with_idle(
-            &mut local,
-            remote,
-            1024,
-            Duration::from_millis(250),
-        );
+        let relay =
+            copy_bidirectional_with_idle(&mut local, remote, 1024, Duration::from_millis(250));
         let driver = async {
             client.write_all(b"ping").await.expect("client write");
             client.shutdown().await.expect("client half-close");
@@ -5296,10 +5272,7 @@ mod tests {
         ));
         assert_eq!(&reply[..8], &[0x05, 0x00, 0x00, 0x01, 192, 168, 1, 20]);
         assert_eq!(&reply[8..], &5353u16.to_be_bytes());
-        let reply = encode_socks_udp_reply(SocketAddr::new(
-            IpAddr::V6(Ipv6Addr::LOCALHOST),
-            4444,
-        ));
+        let reply = encode_socks_udp_reply(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 4444));
         assert_eq!(reply[3], 0x04);
         assert_eq!(reply.len(), 22);
         assert_eq!(&reply[20..], &4444u16.to_be_bytes());
@@ -5323,8 +5296,7 @@ mod tests {
 
     #[test]
     fn request_rewrite_strips_hop_by_hop_but_preserves_upgrade() {
-        let request =
-            parse_absolute_http_uri("http://example.com/ws").expect("absolute uri");
+        let request = parse_absolute_http_uri("http://example.com/ws").expect("absolute uri");
         let head = b"GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive, X-Hop, Upgrade\r\nX-Hop: secret\r\nUpgrade: websocket\r\nKeep-Alive: timeout=5\r\nProxy-Authorization: Basic abc\r\nTE: trailers\r\n\r\n";
         let (rewritten, keep_upgrade) =
             rewrite_forward_request_head(head, "GET", "HTTP/1.1", &request);
@@ -5339,7 +5311,8 @@ mod tests {
         assert!(!lower.contains("proxy-authorization"));
         assert!(!lower.contains("te:"));
 
-        let plain = b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
+        let plain =
+            b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
         let (rewritten, keep_upgrade) =
             rewrite_forward_request_head(plain, "GET", "HTTP/1.1", &request);
         assert!(!keep_upgrade);
@@ -5392,15 +5365,17 @@ mod tests {
             Err((413, "Payload Too Large"))
         );
         assert_eq!(
-            request_body_framing(b"POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"),
+            request_body_framing(
+                b"POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"
+            ),
             Err((400, "Bad Request"))
         );
         let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n";
-        assert_eq!(response_body_framing(head, 200, "GET"), BodyFraming::Chunked);
         assert_eq!(
-            response_body_framing(head, 200, "HEAD"),
-            BodyFraming::None
+            response_body_framing(head, 200, "GET"),
+            BodyFraming::Chunked
         );
+        assert_eq!(response_body_framing(head, 200, "HEAD"), BodyFraming::None);
         assert_eq!(
             response_body_framing(b"HTTP/1.1 204 No Content\r\n\r\n", 204, "GET"),
             BodyFraming::None
@@ -5444,7 +5419,9 @@ mod tests {
             received
         });
         let (proxy_addr, shutdown_tx, proxy) = start_http_forward_proxy(origin_addr).await;
-        let mut client = TcpStream::connect(proxy_addr).await.expect("client connect");
+        let mut client = TcpStream::connect(proxy_addr)
+            .await
+            .expect("client connect");
         client
             .write_all(
                 b"POST http://example.com/upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: 700\r\n\r\n",
@@ -5502,7 +5479,9 @@ mod tests {
             received
         });
         let (proxy_addr, shutdown_tx, proxy) = start_http_forward_proxy(origin_addr).await;
-        let mut client = TcpStream::connect(proxy_addr).await.expect("client connect");
+        let mut client = TcpStream::connect(proxy_addr)
+            .await
+            .expect("client connect");
         client
             .write_all(
                 b"POST http://example.com/chunked HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -5570,7 +5549,9 @@ mod tests {
             let _ = socket.shutdown().await;
         });
         let (proxy_addr, shutdown_tx, proxy) = start_http_forward_proxy(origin_addr).await;
-        let mut client = TcpStream::connect(proxy_addr).await.expect("client connect");
+        let mut client = TcpStream::connect(proxy_addr)
+            .await
+            .expect("client connect");
         client
             .write_all(
                 b"POST http://example.com/continue HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n",
@@ -5634,7 +5615,9 @@ mod tests {
             let _ = socket.shutdown().await;
         });
         let (proxy_addr, shutdown_tx, proxy) = start_http_forward_proxy(origin_addr).await;
-        let mut client = TcpStream::connect(proxy_addr).await.expect("client connect");
+        let mut client = TcpStream::connect(proxy_addr)
+            .await
+            .expect("client connect");
         client
             .write_all(
                 b"GET http://example.com/ws HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
@@ -5682,7 +5665,9 @@ mod tests {
             let _ = socket.shutdown().await;
         });
         let (proxy_addr, shutdown_tx, proxy) = start_http_forward_proxy(origin_addr).await;
-        let mut client = TcpStream::connect(proxy_addr).await.expect("client connect");
+        let mut client = TcpStream::connect(proxy_addr)
+            .await
+            .expect("client connect");
         client
             .write_all(b"GET http://example.com/slow HTTP/1.1\r\nHost: example.com\r\n\r\n")
             .await
@@ -5762,7 +5747,9 @@ mod tests {
     async fn oversized_headers_get_431_and_oversized_declared_body_gets_413() {
         let (proxy_addr, shutdown_tx, proxy) =
             start_http_forward_proxy(SocketAddr::from(([127, 0, 0, 1], 9))).await;
-        let mut client = TcpStream::connect(proxy_addr).await.expect("client connect");
+        let mut client = TcpStream::connect(proxy_addr)
+            .await
+            .expect("client connect");
         let mut big =
             Vec::from(&b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Big: "[..]);
         big.extend(std::iter::repeat_n(b'a', 20_000));
@@ -5776,7 +5763,9 @@ mod tests {
             "reply was {}",
             String::from_utf8_lossy(&reply)
         );
-        let mut client = TcpStream::connect(proxy_addr).await.expect("client connect 2");
+        let mut client = TcpStream::connect(proxy_addr)
+            .await
+            .expect("client connect 2");
         client
             .write_all(
                 b"POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: 18446744073709551615\r\n\r\n",
@@ -5821,7 +5810,10 @@ mod tests {
             reject_at_capacity(stream).await;
         });
         let mut client = TcpStream::connect(addr).await.expect("connect2");
-        client.write_all(&[0x05, 0x01, 0x00]).await.expect("greeting");
+        client
+            .write_all(&[0x05, 0x01, 0x00])
+            .await
+            .expect("greeting");
         let mut reply = [0u8; 2];
         timeout(Duration::from_secs(2), client.read_exact(&mut reply))
             .await
