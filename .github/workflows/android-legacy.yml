@@ -465,6 +465,9 @@ jobs:
               ):
                   if forbidden in badging:
                       raise SystemExit(f"unexpected required hardware feature in {abi}: {forbidden}")
+              for line in badging.splitlines():
+                  if "feature" in line:
+                      print(f"AAPT_BADGING_FEATURE[{abi}]: {line.strip()}")
               for feature in (
                   "android.hardware.touchscreen",
                   "android.hardware.camera",
@@ -472,11 +475,11 @@ jobs:
               ):
                   if feature not in xml:
                       raise SystemExit(f"missing explicit uses-feature {feature} in {abi}")
-                  if f"uses-feature-not-required:'{feature}'" not in badging:
+                  if not re.search(
+                      r"uses-feature-not-required:\s*'" + re.escape(feature) + r"'",
+                      badging,
+                  ):
                       raise SystemExit(f"missing uses-feature-not-required {feature} in {abi} badging")
-              for line in badging.splitlines():
-                  if "feature" in line:
-                      print(f"AAPT_BADGING_FEATURE[{abi}]: {line.strip()}")
               if not re.search(r"extractNativeLibs[^\n]*(true|0xffffffff)", xml):
                   raise SystemExit(f"extractNativeLibs=true missing from {abi} manifest")
               print(
