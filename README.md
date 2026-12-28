@@ -127,7 +127,8 @@ The workspace is Rust 2024, pinned to Rust 1.95 or newer, with three members. Ve
 |---|---|---|
 | **Windows** | Windows 10 or 11, x86-64. The installer and executable request Administrator for TUN route changes. | `netrust-<version>-desktop-windows-x86_64-setup.exe` (recommended) or `netrust-<version>-desktop-windows-x86_64.zip` from GitHub Releases. |
 | **Linux** | x86-64, Ubuntu 22.04 / GLIBC 2.35 baseline or newer, X11 or Wayland desktop libraries. TUN mode uses a sudo worker unless the process already runs as root. | `netrust-<version>-desktop-linux-x86_64.AppImage` or `netrust-<version>-desktop-linux-x86_64.zip` from GitHub Releases. |
-| **Android** | Android 8.0+ (API 26), arm64-v8a, armeabi-v7a (32-bit ARM), or x86_64. Android 11+ for the Shizuku hotspot bridge. | `netrust-<version>-android-arm64.apk` or `netrust-<version>-android-armv7.apk` from GitHub Releases (both are the universal APK containing all three ABIs). |
+| **Android (standard)** | Android 8.0+ (API 26), arm64-v8a, armeabi-v7a (32-bit ARM), or x86_64. Android 11+ for the Shizuku hotspot bridge. | `netrust-<version>-android-arm64.apk` or `netrust-<version>-android-armv7.apk` from GitHub Releases (both are the universal APK containing all three ABIs). |
+| **Android (legacy)** | Android 7.0+ (API 24), armeabi-v7a or arm64-v8a split APK. Separate `com.netrust.app.legacy` package with manual updates only. | Built as workflow artifacts by `.github/workflows/android-legacy.yml` (`netrust-legacy-armeabi-v7a.apk` and `netrust-legacy-arm64-v8a.apk`); not published to `latest.json` or `nightly.json`. |
 
 Current build version: **NetRust 0.45.3** (stable release), Android `versionCode = 4522`, spec version **0.30**.
 
@@ -263,10 +264,22 @@ export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
 
 cd android
 ./build-rust.sh
-./gradlew assembleRelease
+./gradlew assembleStandardRelease
 ```
 
-`build-rust.sh` builds `libnetrust_ffi.so` for arm64-v8a, armeabi-v7a, and x86_64, copies `libc++_shared.so` for each ABI, and generates the Kotlin UniFFI bindings. The release APK is `android/app/build/outputs/apk/release/app-release.apk`; use `./gradlew assembleDebug` for a debug build.
+`build-rust.sh` builds `libnetrust_ffi.so` for arm64-v8a, armeabi-v7a, and x86_64 against API 26 by default, copies `libc++_shared.so` for each ABI, and generates the Kotlin UniFFI bindings. The standard release APK is `android/app/build/outputs/apk/standard/release/app-standard-release.apk`; use `./gradlew assembleStandardDebug` for a debug build. `--api-level <N>` / `--jni-dir <dir>` (or `NETRUST_ANDROID_API_LEVEL` / `NETRUST_ANDROID_JNI_DIR`) override the defaults.
+
+The dedicated Android 7.0+ legacy flavor builds against API 24 into its own native-library directory and never checks for in-app updates:
+
+```bash
+cd android
+./build-rust.sh --api-level 24 --jni-dir app/src/legacy/jniLibs
+./gradlew testLegacyDebugUnitTest
+./gradlew assembleLegacyRelease -PlegacyAbi=armeabi-v7a
+./gradlew assembleLegacyRelease -PlegacyAbi=arm64-v8a
+```
+
+Legacy APKs use package `com.netrust.app.legacy`, label `NetRust Legacy`, version suffix `-legacy`, and legacy native-library packaging (`extractNativeLibs=true`). The `Build Android Legacy APK` workflow runs these builds and verifies API 24 ELF notes, signatures, manifest metadata, and both split APKs.
 
 Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD`. The release workflow maps those from repository secrets and falls back to the checked-in CI key when they are absent.
 

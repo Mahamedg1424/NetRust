@@ -19,6 +19,13 @@ enum class UpdateInstallGate {
  */
 object UpdatePolicy {
     const val AUTO_CHECK_INTERVAL_MS: Long = 6L * 60L * 60L * 1000L
+    const val LEGACY_MANUAL_UPDATE_NOTE =
+        "Legacy build (Android 7.0+) - manual updates only"
+
+    fun supportsInAppUpdates(legacyEdition: Boolean): Boolean = !legacyEdition
+
+    fun updateNote(legacyEdition: Boolean): String? =
+        if (legacyEdition) LEGACY_MANUAL_UPDATE_NOTE else null
 
     fun isNightlyBuild(version: String): Boolean =
         version.trim().trimStart('v').substringAfter('-', "")

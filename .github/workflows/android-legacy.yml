@@ -1,0 +1,537 @@
+name: Build Android Legacy APK (Android 7.0+)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ feat/android-legacy-api24 ]
+    tags:
+      - 'v*-legacy.*'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  ANDROID_HOME: /usr/local/lib/android/sdk
+  ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/27.2.12479018
+  ANDROID_NDK_VERSION: 27.2.12479018
+  NETRUST_ANDROID_PROFILE: release
+  NETRUST_ANDROID_API_LEVEL: '24'
+  NETRUST_ANDROID_JNI_DIR: android/app/src/legacy/jniLibs
+
+jobs:
+  build-rust:
+    name: Build Legacy Rust FFI (${{ matrix.abi }}) - API 24
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: armeabi-v7a
+            target: armv7-linux-androideabi
+            machine: 40
+          - abi: arm64-v8a
+            target: aarch64-linux-android
+            machine: 183
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Remove local host Cargo config
+        run: rm -f .cargo/config.toml
+
+      - name: Install Android NDK
+        run: |
+          set -euo pipefail
+          export PATH="$PATH:$ANDROID_HOME/cmdline-tools/latest/bin"
+          if [ -d "$ANDROID_NDK_HOME" ]; then
+            echo "Using preinstalled NDK at $ANDROID_NDK_HOME"
+          else
+            yes | sdkmanager --licenses > /dev/null || true
+            sdkmanager "ndk;$ANDROID_NDK_VERSION"
+          fi
+
+      - name: Set up Rust and Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Read Rust toolchain version
+        id: rust-version
+        run: echo "version=$(rustc --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo dependencies and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-legacy-rust-${{ matrix.abi }}-api24-release
+          cache-on-failure: true
+
+      - name: Cache cargo-ndk binary
+        id: cargo-ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: ${{ runner.os }}-cargo-ndk-v1
+
+      - name: Install cargo-ndk
+        if: steps.cargo-ndk-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-ndk --locked
+
+      - name: Cache compiled native library
+        id: native-cache
+        uses: actions/cache@v4
+        with:
+          path: android/app/src/legacy/jniLibs/${{ matrix.abi }}
+          key: ${{ runner.os }}-android-legacy-rust-${{ matrix.abi }}-ndk-${{ env.ANDROID_NDK_VERSION }}-api24-rust-${{ steps.rust-version.outputs.version }}-profile-release-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/netrust-core/**', 'crates/netrust-ffi/**', 'vendor/**', 'android/build-rust.sh') }}
+
+      - name: Build native library
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        working-directory: android
+        env:
+          NETRUST_ANDROID_ABI: ${{ matrix.abi }}
+          NETRUST_ANDROID_SKIP_BINDGEN: '1'
+        run: |
+          chmod +x build-rust.sh
+          ./build-rust.sh
+
+      - name: Verify native library ELF and API 24 symbols
+        run: |
+          set -euo pipefail
+          abi="${{ matrix.abi }}"
+          so="android/app/src/legacy/jniLibs/$abi/libnetrust_ffi.so"
+          cxx="android/app/src/legacy/jniLibs/$abi/libc++_shared.so"
+          test -s "$so"
+          test -s "$cxx"
+          readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          if [ ! -x "$readelf" ]; then
+            readelf="$(command -v llvm-readelf || command -v readelf)"
+          fi
+          echo "READELF=$readelf"
+          "$readelf" -h "$so" | tee "/tmp/legacy_${abi}_elf_header.txt"
+          "$readelf" -d "$so" | tee "/tmp/legacy_${abi}_elf_dynamic.txt"
+          "$readelf" --dyn-syms --wide "$so" > "/tmp/legacy_${abi}_dynsyms.txt"
+          python3 - "$so" "$readelf" "${{ matrix.machine }}" "$abi" <<'PY'
+          import re
+          import struct
+          import subprocess
+          import sys
+
+          so, readelf, expected_machine, abi = (
+              sys.argv[1],
+              sys.argv[2],
+              int(sys.argv[3]),
+              sys.argv[4],
+          )
+          data = open(so, "rb").read()
+          if data[:4] != b"\x7fELF":
+              raise SystemExit(f"not an ELF file: {so}")
+          ei_class, ei_data = data[4], data[5]
+          endian = "<" if ei_data == 1 else ">"
+          e_type, e_machine = struct.unpack_from(endian + "HH", data, 16)
+          if e_type != 3:
+              raise SystemExit(f"expected ET_DYN shared object, got e_type={e_type}")
+          if e_machine != expected_machine:
+              raise SystemExit(
+                  f"unexpected ELF machine {e_machine}, expected {expected_machine}"
+              )
+          if ei_class == 1:
+              e_shoff = struct.unpack_from(endian + "I", data, 0x20)[0]
+              e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(endian + "HHH", data, 0x2E)
+              sh_fmt = endian + "IIIIIIIIII"
+          else:
+              e_shoff = struct.unpack_from(endian + "Q", data, 0x28)[0]
+              e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(endian + "HHH", data, 0x3A)
+              sh_fmt = endian + "IIQQQQIIQQ"
+          sections = []
+          for index in range(e_shnum):
+              values = struct.unpack_from(sh_fmt, data, e_shoff + index * e_shentsize)
+              sections.append((values[0], values[4], values[5]))
+          shstr_name, shstr_offset, shstr_size = sections[e_shstrndx]
+          shstr = data[shstr_offset:shstr_offset + shstr_size]
+
+          def section_name(name_offset):
+              end = shstr.find(b"\0", name_offset)
+              return shstr[name_offset:end].decode("ascii")
+
+          note = None
+          for name_offset, offset, size in sections:
+              if section_name(name_offset) == ".note.android.ident":
+                  note = data[offset:offset + size]
+                  break
+          if note is None:
+              raise SystemExit("missing .note.android.ident section")
+          position = 0
+          api_level = None
+          while position + 12 <= len(note):
+              namesz, descsz, ntype = struct.unpack_from(endian + "III", note, position)
+              position += 12
+              name = note[position:position + namesz]
+              position += (namesz + 3) & ~3
+              desc = note[position:position + descsz]
+              position += (descsz + 3) & ~3
+              if name.rstrip(b"\0") == b"Android" and descsz >= 4:
+                  api_level = struct.unpack_from(endian + "I", desc, 0)[0]
+                  break
+          if api_level != 24:
+              raise SystemExit(f"expected Android API level 24 note, got {api_level}")
+          dynamic = subprocess.check_output([readelf, "-d", so], text=True)
+          if "libc++_shared.so" not in dynamic:
+              raise SystemExit("libnetrust_ffi.so is not linked against libc++_shared.so")
+          symbols = subprocess.check_output(
+              [readelf, "--dyn-syms", "--wide", so], text=True
+          )
+          leaks = [
+              line.strip()
+              for line in symbols.splitlines()
+              if re.search(r"@LIBC_[O-Z]\b", line)
+          ]
+          if leaks:
+              raise SystemExit("API 26+ versioned symbol leak(s):\n" + "\n".join(leaks))
+          undefined = [line for line in symbols.splitlines() if " UND " in line]
+          print(
+              f"ELF_VERIFY_OK abi={abi} machine={e_machine} class={ei_class} "
+              f"api_level={api_level} needed_libcxx_shared=true "
+              f"undefined_symbols={len(undefined)} api26_symbol_leaks=0"
+          )
+          PY
+          echo "Ready $so ($(stat -c%s "$so") bytes) and $cxx ($(stat -c%s "$cxx") bytes)"
+
+      - name: Upload native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-legacy-jni-${{ matrix.abi }}
+          path: |
+            android/app/src/legacy/jniLibs/${{ matrix.abi }}/libnetrust_ffi.so
+            android/app/src/legacy/jniLibs/${{ matrix.abi }}/libc++_shared.so
+          if-no-files-found: error
+
+  build-bindings:
+    name: Generate legacy Kotlin bindings
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Remove local host Cargo config
+        run: rm -f .cargo/config.toml
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Read Rust toolchain version
+        id: rust-version
+        run: echo "version=$(rustc --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo dependencies and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-legacy-bindings
+          cache-on-failure: true
+
+      - name: Cache generated Kotlin bindings
+        id: bindings-cache
+        uses: actions/cache@v4
+        with:
+          path: android/app/src/main/java/uniffi
+          key: ${{ runner.os }}-android-legacy-bindings-rust-${{ steps.rust-version.outputs.version }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/netrust-core/**', 'crates/netrust-ffi/**', 'vendor/**', 'android/build-rust.sh') }}
+
+      - name: Generate Kotlin bindings
+        if: steps.bindings-cache.outputs.cache-hit != 'true'
+        working-directory: android
+        env:
+          NETRUST_ANDROID_SKIP_ABIS: '1'
+        run: |
+          chmod +x build-rust.sh
+          ./build-rust.sh
+
+      - name: Verify generated Kotlin bindings
+        run: |
+          set -euo pipefail
+          test -d android/app/src/main/java/uniffi
+          test -n "$(find android/app/src/main/java/uniffi -name '*.kt' -print -quit)"
+          echo "Generated Kotlin bindings are present."
+
+      - name: Upload Kotlin bindings
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-legacy-bindings
+          path: android/app/src/main/java/uniffi
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android Legacy APK
+    needs: [build-rust, build-bindings]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install Android SDK and NDK
+        run: |
+          set -euo pipefail
+          export PATH="$PATH:$ANDROID_HOME/cmdline-tools/latest/bin"
+          missing=()
+          [ -d "$ANDROID_NDK_HOME" ] || missing+=("ndk;$ANDROID_NDK_VERSION")
+          [ -d "$ANDROID_HOME/platforms/android-35" ] || missing+=("platforms;android-35")
+          [ -d "$ANDROID_HOME/build-tools/35.0.0" ] || missing+=("build-tools;35.0.0")
+          if [ "${#missing[@]}" -eq 0 ]; then
+            echo "Using preinstalled Android SDK/NDK components."
+          else
+            yes | sdkmanager --licenses > /dev/null || true
+            sdkmanager "${missing[@]}"
+          fi
+
+      - name: Set up Gradle with caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || \
+             [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::warning::Android release signing secrets are not fully configured; using the repository fallback keystore."
+            exit 0
+          fi
+          keystore="$RUNNER_TEMP/legacy-release.keystore"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          chmod 600 "$keystore"
+          test -s "$keystore"
+          echo "ANDROID_KEYSTORE_PATH=$keystore" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Download armeabi-v7a legacy native library
+        uses: actions/download-artifact@v4
+        with:
+          name: android-legacy-jni-armeabi-v7a
+          path: android/app/src/legacy/jniLibs/armeabi-v7a
+
+      - name: Download arm64-v8a legacy native library
+        uses: actions/download-artifact@v4
+        with:
+          name: android-legacy-jni-arm64-v8a
+          path: android/app/src/legacy/jniLibs/arm64-v8a
+
+      - name: Download Kotlin bindings
+        uses: actions/download-artifact@v4
+        with:
+          name: android-legacy-bindings
+          path: android/app/src/main/java/uniffi
+
+      - name: Run legacy unit tests
+        working-directory: android
+        run: |
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018
+          chmod +x gradlew
+          ./gradlew testLegacyDebugUnitTest
+
+      - name: Report legacy Android unit test counts
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob
+          import os
+          import xml.etree.ElementTree as ET
+
+          files = sorted(glob.glob("android/app/build/test-results/testLegacyDebugUnitTest/*.xml"))
+          if not files:
+              raise SystemExit("no Android legacy JUnit XML results found")
+          tests = failures = errors = skipped = 0
+          for path in files:
+              root = ET.parse(path).getroot()
+              tests += int(root.attrib.get("tests", 0))
+              failures += int(root.attrib.get("failures", 0))
+              errors += int(root.attrib.get("errors", 0))
+              skipped += int(root.attrib.get("skipped", 0))
+          print(
+              f"ANDROID_LEGACY_TEST_COUNTS files={len(files)} tests={tests} "
+              f"failures={failures} errors={errors} skipped={skipped}"
+          )
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as summary:
+                  summary.write("### Android legacy unit test counts\n\n")
+                  summary.write(
+                      f"- JUnit files: {len(files)}\n"
+                      f"- Tests: {tests}\n"
+                      f"- Failures: {failures}\n"
+                      f"- Errors: {errors}\n"
+                      f"- Skipped: {skipped}\n"
+                  )
+          if failures or errors:
+              raise SystemExit("Android legacy unit tests reported failures or errors")
+          PY
+
+      - name: Build signed split legacy release APKs
+        working-directory: android
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018
+          chmod +x gradlew
+          for abi in armeabi-v7a arm64-v8a; do
+            ./gradlew assembleLegacyRelease -PlegacyAbi="$abi"
+            apk="app/build/outputs/apk/legacy/release/app-legacy-release.apk"
+            test -f "$apk"
+            cp "$apk" "../netrust-legacy-${abi}.apk"
+          done
+          ls -l ../netrust-legacy-*.apk
+
+      - name: Sign and verify legacy split APKs
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          export KS_PASS="${ANDROID_KEYSTORE_PASSWORD:-netrust-ci-fallback}"
+          export KEY_PASS="${ANDROID_KEY_PASSWORD:-netrust-ci-fallback}"
+          KS="${ANDROID_KEYSTORE_PATH:-.github/release-fallback.keystore}"
+          KS_ALIAS="${ANDROID_KEY_ALIAS:-netrust}"
+          for abi in armeabi-v7a arm64-v8a; do
+            apk="netrust-legacy-${abi}.apk"
+            "$BT/apksigner" sign \
+              --ks "$KS" \
+              --ks-key-alias "$KS_ALIAS" \
+              --ks-pass env:KS_PASS \
+              --key-pass env:KEY_PASS \
+              --min-sdk-version 24 \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --v4-signing-enabled false \
+              "$apk"
+            "$BT/apksigner" verify --verbose --print-certs --min-sdk-version 24 "$apk" > "/tmp/legacy_verify_${abi}.txt"
+            cat "/tmp/legacy_verify_${abi}.txt"
+            "$BT/apksigner" verify --verbose --min-sdk-version 21 "$apk" > "/tmp/legacy_verify_v1_${abi}.txt"
+            cat "/tmp/legacy_verify_v1_${abi}.txt"
+            "$BT/aapt" dump badging "$apk" > "/tmp/legacy_badging_${abi}.txt"
+            "$BT/aapt" dump xmltree "$apk" AndroidManifest.xml > "/tmp/legacy_xmltree_${abi}.txt"
+          done
+          python3 - <<'PY'
+          import re
+
+          for abi in ("armeabi-v7a", "arm64-v8a"):
+              sign = open(f"/tmp/legacy_verify_{abi}.txt", encoding="utf-8").read()
+              sign_v1 = open(f"/tmp/legacy_verify_v1_{abi}.txt", encoding="utf-8").read()
+              badging = open(f"/tmp/legacy_badging_{abi}.txt", encoding="utf-8").read()
+              xml = open(f"/tmp/legacy_xmltree_{abi}.txt", encoding="utf-8").read()
+
+              def verified(label, text):
+                  match = re.search(r"Verified using " + re.escape(label) + r":\s*(true|false)", text)
+                  return match.group(1) if match else None
+
+              v1 = verified("v1 scheme (JAR signing)", sign_v1)
+              v2 = verified("v2 scheme (APK Signature Scheme v2)", sign)
+              v3 = verified("v3 scheme (APK Signature Scheme v3)", sign)
+              if v1 != "true" or v2 != "true":
+                  raise SystemExit(f"legacy APK signature invalid for {abi}: v1={v1} v2={v2} v3={v3}")
+              cert = re.search(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-f]{64})", sign)
+              if not cert:
+                  raise SystemExit(f"missing signer certificate SHA-256 for {abi}")
+              if "package: name='com.netrust.app.legacy'" not in badging:
+                  raise SystemExit(f"legacy package id mismatch for {abi}")
+              if "versionName='0.45.3-legacy'" not in badging:
+                  raise SystemExit(f"legacy versionName mismatch for {abi}")
+              if "sdkVersion:'24'" not in badging or "targetSdkVersion:'35'" not in badging:
+                  raise SystemExit(f"legacy minSdk 24 or targetSdk 35 mismatch for {abi}")
+              native_line = next(
+                  (line for line in badging.splitlines() if line.startswith("native-code:")),
+                  "",
+              )
+              if f"'{abi}'" not in native_line:
+                  raise SystemExit(f"split {abi} is missing its ABI in badging: {native_line}")
+              other_abis = [other for other in ("armeabi-v7a", "arm64-v8a", "x86_64") if other != abi]
+              for other in other_abis:
+                  if f"'{other}'" in native_line:
+                      raise SystemExit(f"split {abi} unexpectedly contains {other}: {native_line}")
+              for forbidden in (
+                  "feature:'android.hardware.touchscreen'",
+                  "feature:'android.hardware.camera'",
+                  "feature:'android.hardware.camera.autofocus'",
+                  "feature:'android.hardware.microphone'",
+                  "feature:'android.hardware.bluetooth'",
+              ):
+                  if forbidden in badging:
+                      raise SystemExit(f"unexpected required hardware feature in {abi}: {forbidden}")
+              for feature in (
+                  "android.hardware.touchscreen",
+                  "android.hardware.camera",
+                  "android.software.leanback",
+              ):
+                  if feature not in xml:
+                      raise SystemExit(f"missing explicit uses-feature {feature} in {abi}")
+              if not re.search(r"extractNativeLibs[^\n]*(true|0xffffffff)", xml):
+                  raise SystemExit(f"extractNativeLibs=true missing from {abi} manifest")
+              print(
+                  f"LEGACY_APK_COMPAT_VERIFY_OK abi={abi} package=com.netrust.app.legacy "
+                  f"version=0.45.3-legacy minSdk=24 targetSdk=35 v1={v1} v2={v2} v3={v3} "
+                  f"certSha256={cert.group(1)} extractNativeLibs=true nativeCode={native_line}"
+              )
+          PY
+
+      - name: Verify legacy split APK contents
+        run: |
+          set -euo pipefail
+          for abi in armeabi-v7a arm64-v8a; do
+            apk="netrust-legacy-${abi}.apk"
+            echo "Inspecting $apk"
+            unzip -l "$apk"
+            for soname in libnetrust_ffi.so libc++_shared.so; do
+              entry="lib/$abi/$soname"
+              size=$(unzip -l "$apk" | awk -v target="$entry" '$4 == target {print $1; exit}')
+              if ! [[ "${size:-}" =~ ^[0-9]+$ ]] || [ "$size" -le 0 ]; then
+                echo "missing or empty $entry in $apk" >&2
+                exit 1
+              fi
+              echo "APK contains $entry ($size bytes)"
+            done
+            for other in armeabi-v7a arm64-v8a x86_64; do
+              if [ "$other" = "$abi" ]; then
+                continue
+              fi
+              if unzip -Z1 "$apk" | grep -q "^lib/$other/"; then
+                echo "unexpected foreign ABI lib/$other/ in $apk" >&2
+                exit 1
+              fi
+            done
+            if unzip -Z1 "$apk" | grep -q "^lib/x86_64/"; then
+              echo "unexpected x86_64 native library in $apk" >&2
+              exit 1
+            fi
+          done
+
+      - name: Report legacy APK sizes and SHA-256 digests
+        run: |
+          set -euo pipefail
+          stat -c '%n %s bytes' netrust-legacy-armeabi-v7a.apk netrust-legacy-arm64-v8a.apk | tee /tmp/legacy_sizes.txt
+          sha256sum netrust-legacy-armeabi-v7a.apk netrust-legacy-arm64-v8a.apk | tee /tmp/legacy_sha256.txt
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### Legacy APK artifacts"
+              echo '```'
+              cat /tmp/legacy_sizes.txt
+              cat /tmp/legacy_sha256.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload legacy split APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: netrust-legacy-apks
+          path: |
+            netrust-legacy-armeabi-v7a.apk
+            netrust-legacy-arm64-v8a.apk
+          if-no-files-found: error

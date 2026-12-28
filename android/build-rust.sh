@@ -3,12 +3,47 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP="$ROOT/android/app"
-JNI_DIR="$APP/src/main/jniLibs"
 BINDINGS_DIR="$APP/src/main/java"
 
 PROFILE="${NETRUST_ANDROID_PROFILE:-release}"
 SKIP_ABIS="${NETRUST_ANDROID_SKIP_ABIS:-0}"
 SKIP_BINDGEN="${NETRUST_ANDROID_SKIP_BINDGEN:-0}"
+API_LEVEL="${NETRUST_ANDROID_API_LEVEL:-26}"
+JNI_DIR="${NETRUST_ANDROID_JNI_DIR:-$APP/src/main/jniLibs}"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --api-level)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --api-level requires a value" >&2
+                exit 2
+            fi
+            API_LEVEL="$2"
+            shift 2
+            ;;
+        --jni-dir)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --jni-dir requires a value" >&2
+                exit 2
+            fi
+            JNI_DIR="$2"
+            shift 2
+            ;;
+        *)
+            echo "error: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if ! [[ "$API_LEVEL" =~ ^[0-9]+$ ]] || (( API_LEVEL < 21 || API_LEVEL > 35 )); then
+    echo "error: invalid Android API level: $API_LEVEL (expected 21..35)" >&2
+    exit 1
+fi
+if [[ "$JNI_DIR" != /* ]]; then
+    JNI_DIR="$ROOT/$JNI_DIR"
+fi
+
 if [[ -n "${NETRUST_ANDROID_ABI:-}" ]]; then
     ABIS=("$NETRUST_ANDROID_ABI")
 else
@@ -40,11 +75,11 @@ if [[ "$SKIP_ABIS" != "1" ]]; then
         ndk_targets+=(-t "$abi")
     done
     if [[ "$PROFILE" == "release" ]]; then
-        cargo ndk --link-libcxx-shared \
+        cargo ndk -P "$API_LEVEL" --link-libcxx-shared \
             "${ndk_targets[@]}" \
             -o "$JNI_DIR" build --release -p netrust-ffi
     else
-        cargo ndk --link-libcxx-shared \
+        cargo ndk -P "$API_LEVEL" --link-libcxx-shared \
             "${ndk_targets[@]}" \
             -o "$JNI_DIR" build --profile "$PROFILE" -p netrust-ffi
     fi
@@ -79,7 +114,7 @@ fi
 if [[ "$SKIP_ABIS" == "1" ]]; then
     echo "Generated Kotlin bindings."
 elif [[ "$SKIP_BINDGEN" == "1" ]]; then
-    echo "Built libnetrust_ffi.so for ${ABIS[*]} (profile $PROFILE)."
+    echo "Built libnetrust_ffi.so for ${ABIS[*]} (profile $PROFILE, API $API_LEVEL, output $JNI_DIR)."
 else
-    echo "Built libnetrust_ffi.so for ${ABIS[*]} (profile $PROFILE), and generated Kotlin bindings."
+    echo "Built libnetrust_ffi.so for ${ABIS[*]} (profile $PROFILE, API $API_LEVEL, output $JNI_DIR), and generated Kotlin bindings."
 fi

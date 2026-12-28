@@ -481,7 +481,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 )
             }
         }
-        createNotificationChannel()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            createNotificationChannel()
+        }
         // Android 8+ requires a foreground service to post within five
         // seconds. Claim the slot before reading profile JSON or establishing
         // the TUN, so a slow disk or a sticky restart cannot ANR the service.
@@ -2841,6 +2843,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     // --- Notification -------------------------------------------------------
 
     private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,

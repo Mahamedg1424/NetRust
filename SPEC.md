@@ -5,7 +5,7 @@
 | Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that merges the built-in V2Nodes source with 563 curated subscription feeds and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, a two-phase steady-state RTT test for Profiles/Bulk, and a 2.5-second fail-fast Free Nodes Alive Check; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.40.2 release adds a lock-free native tunnel stop that signals the engine/TUN/event pump before any join, a 1.5-second Android JNI bound with a 2.5-second repository Disconnecting watchdog, and unconditional duplicate-stop state reset; the 0.41.0 release strips regional-indicator flags, pictographs, and broken leading bracket artifacts from node/profile display names, maps Cloudflare HTTP 520-526 origin failures to named diagnostics that fail free-node pings, persists a list of secondary-proxy launch apps in settings schema 8 (migrating the single `secondary_app_path`), and closes the remaining Android stop paths that could still block on a lock or join; the 0.41.1 release fixes right-edge horizontal clipping on Home and Free Nodes by bounding every selector and toolbar row to the available column width; the 0.41.2 release hard-clamps the Home dashboard to one shared page-width budget with explicit 31/26/43 column allocations and fixed-width ellipsized profile selectors; the 0.41.3 release aligns the Home control strip and LIVE TRAFFIC card to the exact same outer width with columns summing flush to the inner budget, fills the ENDPOINT column with a compact endpoint/gateway info block, and vertically centers the SESSION orb block; the 0.41.4 release removes a ~32 px right-edge overhang on the Home control strip caused by egui item spacing stacking on explicit column gaps; the 0.42.0 release adds bounded TCP keep-alive, a stale-while-revalidate DNS cache with a 25 ms primary/secondary resolver race, a 1380-byte TUN MTU with an MSS clamp, optional 256 KiB download sampling in Free Nodes and the Bulk Tester, and automatic loopback listener port fallback for WinNAT/address-in-use failures; the 0.43.6 release cuts Free Nodes memory with a process-wide interned source table and compact `u16` source ids, 48-way/192 KiB/120-node streaming inside the same 9.5-second network and 10-second Refresh cap, a top-2,500 score-and-country retention cap, a single UI node list, lazy tab unload, and immediate working-set trims; the 0.44.0 release removes fixed 200 ms TUN/hotspot startup sleeps in favor of a first-device-poll readiness signal, runs independent route, interface-index, and DNS commands concurrently with a 1.5-second disconnect cleanup bound, tags every TUN session with a monotonic epoch so a late stop cannot clear its replacement, serializes route-table install/teardown through a lifecycle gate so a timed-out cleanup cannot race a fast restart, and caps the per-country Free Nodes source cache at 8,000 retained nodes with shrink-on-clear; the 0.44.1 release adds a Host/SNI absence filter (All Host / SNI, No Host, No SNI, No Host & No SNI), restores V2Nodes in the desktop Refresh catalog and source picker, and resets every toolbar filter with Clear Filters; the 0.44.2 release gives V2Nodes a Wave-1 4.5-second browser-UA fetch with HTML inline-URI scraping and 300 guaranteed retention slots (plus 300 for custom feeds), logs empty V2Nodes fetches to Logs, and splits the Free Nodes protocol pills onto their own wrapped toolbar row at 1000x700; the 0.44.3 release scales V2Nodes from one 25-row subscription page to 12 concurrent server-list pages plus concurrent detail-page extraction (up to 300 nodes) inside the same Refresh budget; the 0.43.4 release adds exact technical-config deduplication that ignores only the display name, a 9.5-second network/10-second total refresh pipeline over one 128-way HTTP/2 pooled client with 1.2/2.2-second timeouts, 384 KiB bodies, 200 nodes per source, priority custom/verified/REALITY ordering, ETag conditional reuse, and a live elapsed timer with Stop; the 0.43.3 release ships 563 curated HTTPS URI feeds with canonical-URL deduplication, multi-source attribution that keeps every contributing feed id so per-source counts no longer show zero, and a searchable virtualized source picker with counts and greyed zero rows; the 0.43.2 release adds a 2.5-second two-stage fail-fast Alive Check with 48 concurrent streaming/cancellable probes, Recommended heuristic liveness ranking with Hide Dead and automatic top-48 probing, and availability-aware country pickers with disabled zero-count entries and automatic empty-country fallback; the 0.43.1 release adds an instant disk snapshot for Free Nodes, bounds catalog fetches to 10 concurrent 5-second requests with 1.5 MiB bodies and 350 nodes per source, memoizes filtered/sorted rows behind a filter fingerprint, and refetches only selected sources; the 0.43.0 release replaces the desktop source list with 25 curated GitHub URI feeds, adds a multi-select source filter with quick actions and per-source counts, and adds a separate Reality-only selector plus compound Reality/TLS transport filters with a distinct REALITY badge; the 0.40.1 release added a full task/socket and memory lifecycle audit, Android session uptime on Home and Server Details, and a notification speed/teardown path that shares the service StateFlow; the 0.40.0-era Secondary Proxy Outbound work adds the bounded V2Nodes source cache, and the independent Secondary Proxy Outbound listener with a parallel-exit TUN bypass and app launcher; the 0.39.0 release adds Free Nodes source badges and toggles on both hosts and accepts non-standard VLESS ids; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers; the 0.44.6 release adds a persistent sanitized `crash.log` panic hook, a 15-second session watchdog with a monotonic epoch and 2/5/15-second bounded recovery, Windows execution-state and Android wake/Wi-Fi locks, 45/30-second TCP keepalive, and automatic Android default-network session rebuilds; the 0.44.6 release stops the DNS cache from degrading a stored answer on a stale hit and releases an abandoned refresh slot so a name can be revalidated again, keeps a feed's cached Free Nodes rows when a `200 OK` arrives with an unparseable or empty body, decodes named and numeric HTML character references in feed payloads in one non-recursive left-to-right pass, and caches the wrapped log rows plus borrows the memoized Free Nodes view instead of re-wrapping or copying them on every repaint; the 0.44.7 release moves Android resume, status, stats, and log reads off the main thread onto bounded background coroutines, serves UI status from lock-free Rust atomics and watch snapshots with log tails capped at 100 lines, bounds the Rust and Android log rings, runs 60-second TUN/DNS maintenance with a 1,024-entry DNS cache cap and reusable TUN packet buffers, and restores fallback Android release signing with arm64/armv7 APK aliases; the 0.44.8 release builds Linux inside Ubuntu 22.04 with a verified GLIBC 2.35 ceiling and AppImage packaging, and adds a Windows Inno Setup installer with optional desktop shortcut and per-user scheduled-task autostart while preserving the existing ZIP updater targets. |
 | Spec version | 0.30 |
 | Application version | 0.45.3 |
-| Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
+| Primary platforms | Linux, Windows 10/11, Android 8.0+ standard flavor and Android 7.0+ legacy flavor (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
 | Async runtime | Tokio on one dedicated background thread |
@@ -566,8 +566,11 @@ VpnService descriptor. Bindings are generated from the compiled cdylib with the 
 
 ### 3.2 Android app (`android/`)
 
-A Gradle Kotlin DSL project with `minSdk = 26`, `targetSdk = 35`, Compose and Material 3 (no
-networking, DI, image, or analytics libraries). Package `com.netrust.app`. The checked-in Gradle
+A Gradle Kotlin DSL project with an `edition` flavor dimension, `targetSdk = 35`, Compose and Material 3 (no
+networking, DI, image, or analytics libraries). The standard flavor keeps package `com.netrust.app` and
+`minSdk = 26`; the legacy flavor targets Android 7.0 (`minSdk = 24`) as
+`com.netrust.app.legacy` with label `NetRust Legacy`, version suffix `-legacy`, ARM-only
+ABIs, `extractNativeLibs=true`, and no in-app update checks. The checked-in Gradle
 8.10.2 wrapper plus AGP 8.7.3/Kotlin 2.0.21 build the APK. Runtime dependencies are
 Compose/Material 3, JNA (`net.java.dev.jna:jna:5.14.0@aar`) for UniFFI's Kotlin bindings,
 Shizuku (`dev.rikka.shizuku:api:13.1.5` and `provider:13.1.5`) for the privileged hotspot
@@ -878,22 +881,32 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   log only) and are shown as a short message on the manual path. The banner,
   update dialog, and Settings card share one `UpdateUiState`; the banner's
   **Later** action sets `bannerDismissed` without changing the available update.
+  The legacy flavor sets `BuildConfig.LEGACY_EDITION = true`: `ensureAutoCheck`,
+  `check`, `download`, `install`, `resumePendingInstall`, and `setReceiveNightly`
+  return before touching the Rust updater or manifests, the banner/dialog return
+  immediately, and Info/Updates plus Settings show "Legacy build (Android 7.0+) -
+  manual updates only" with a manual Releases link.
 - `android/build-rust.sh` runs `cargo ndk --link-libcxx-shared -t arm64-v8a -t armeabi-v7a
-  -t x86_64 -o app/src/main/jniLibs build --release -p netrust-ffi`, verifies both
+  -t x86_64 -o app/src/main/jniLibs build --release -p netrust-ffi` with an explicit
+  `-P <api-level>` (default 26; `--api-level` / `NETRUST_ANDROID_API_LEVEL` overrides it,
+  `--jni-dir` / `NETRUST_ANDROID_JNI_DIR` overrides the output directory), verifies both
   `libnetrust_ffi.so` and `libc++_shared.so` per ABI, and generates the Kotlin bindings into
   `app/src/main/java/uniffi/netrust_ffi`. BoringSSL (via meow-transport's reality TLS) needs
   the NDK C++ runtime, so the shared runtime must ship next to the bridge or JNA's first
-  native call fails with `dlopen`/`UnsatisfiedLinkError`. The release APK includes
+  native call fails with `dlopen`/`UnsatisfiedLinkError`. The standard release APK includes
   `arm64-v8a`, `armeabi-v7a` (32-bit ARM), and `x86_64`; the build script fails when any
   expected ABI directory lacks either shared library. jniLibs and generated bindings are
-  not committed; `./gradlew assembleDebug` builds the APK after the script (see the README for
-  prerequisites).
+  not committed; `./gradlew assembleStandardDebug` builds the standard APK after the script.
+  The legacy flavor builds with API 24 into `app/src/legacy/jniLibs` and packages separate
+  `armeabi-v7a` and `arm64-v8a` split APKs via `assembleLegacyRelease -PlegacyAbi=<abi>`
+  (see the README for prerequisites).
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.45.3` (Android `versionCode = 4522`,
-`versionName = "0.45.3"`, with `buildConfig = true`). The Info screen
-shows the project name `NetRust`, that version, a `NIGHTLY`/`STABLE` badge, the
+Both applications report version `0.45.3` (standard Android `versionCode = 4522`,
+`versionName = "0.45.3"`; legacy Android uses the same code with
+`versionName = "0.45.3-legacy"`, `buildConfig = true`). The Info screen
+shows the project name `NetRust`, that version, a `NIGHTLY`/`STABLE`/`LEGACY` badge, the
 GitHub repository `https://github.com/Mahamedg1424/NetRust`, the Releases page
 `https://github.com/Mahamedg1424/NetRust/releases`, and the official Telegram
 channel `https://t.me/net_rust`. The channel constant lives in
@@ -3010,7 +3023,7 @@ cargo check -p netrust-ffi
 cargo test -p netrust-ffi
 # Android artifacts (needs NDK + cargo-ndk; generates jniLibs and Kotlin bindings)
 ./android/build-rust.sh
-(cd android && ./gradlew assembleDebug)
+(cd android && ./gradlew assembleStandardDebug)
 ```
 
 The binary is `target/debug/netrust` or `target/release/netrust`
@@ -3111,7 +3124,7 @@ including any pre-release suffix:
   installer is compiled by `packaging/windows/build_installer.ps1` with Inno
   Setup 6 (installed through Chocolatey when it is absent).
 - `netrust-<version>-android-arm64.apk` on Ubuntu with JDK 17, NDK 27.2,
-  cargo-ndk, and `./gradlew assembleRelease`. The file name is retained for
+  cargo-ndk, and `./gradlew testStandardDebugUnitTest assembleStandardRelease`. The file name is retained for
   update compatibility, but the APK contains `arm64-v8a`, `armeabi-v7a`
   (32-bit ARM), and `x86_64` native libraries, and the job verifies that each
   ABI has both `libnetrust_ffi.so` and `libc++_shared.so`. The same universal
@@ -3136,10 +3149,24 @@ including any pre-release suffix:
   35.0.0). Therefore CI verifies v1 cryptographically with
   `apksigner verify --verbose --min-sdk-version 21` (asserting v1 `true`) in
   addition to default `apksigner verify --verbose` (asserting v2/v3 `true`).
-  `minSdk` stays `26` (Android 8.0 Oreo) and `targetSdk`/`compileSdk` stay `35`;
-  `packaging.jniLibs.useLegacyPackaging` stays `false` because API 26+ supports
-  uncompressed aligned native libraries natively and re-enabling it would only
-  bloat APKs without helping API < 26 boxes that are already rejected by minSdk.
+  Standard flavor `minSdk` stays `26` (Android 8.0 Oreo), `targetSdk`/`compileSdk` stay
+  `35`, and `packaging.jniLibs.useLegacyPackaging` stays `false`. The separate
+  `legacy` flavor sets `minSdk = 24`, `applicationIdSuffix = ".legacy"`, label
+  `NetRust Legacy`, `versionNameSuffix = "-legacy"`, ARM-only ABIs, and
+  `useLegacyPackaging = true` so older PackageParser/installers can extract native
+  libraries. API 26+ calls are guarded or isolated: `LifecycleDiag` uses a guarded
+  `Files.move` API 26 path with `renameTo` fallback on API 24/25, and
+  `NetRustVpnService` creates its `NotificationChannel` only on API 26+. Legacy
+  `UpdateManager`/UI paths never call `checkForUpdateChannel` and never poll
+  `latest.json`/`nightly.json`; Info/Updates show "Legacy build (Android 7.0+) -
+  manual updates only". `.github/workflows/android-legacy.yml` builds both ARM ABIs
+  with `cargo-ndk -P 24`, runs `testLegacyDebugUnitTest`, signs split APKs, and
+  verifies `sdkVersion:'24'`, `targetSdkVersion:'35'`, `extractNativeLibs=true`,
+  non-required hardware features, v1/v2/v3 signatures, ELF API-level 24 notes, and
+  absence of API-26+ versioned symbol leaks. Standard `android-apk.yml` and
+  `release.yml` use `testStandardDebugUnitTest`, `assembleStandardDebug`, and
+  `assembleStandardRelease` with flavor output paths; legacy artifacts are workflow
+  artifacts only and are never added to `latest.json` or `nightly.json`.
   `AndroidManifest.xml` declares `android.hardware.touchscreen`,
   `android.hardware.camera`, `android.hardware.camera.autofocus`,
   `android.hardware.camera.flash`, `android.hardware.microphone`,
@@ -3149,9 +3176,9 @@ including any pre-release suffix:
   intent-filter on `MainActivity` that does not affect phone `LAUNCHER`
   resolution. CI also runs `aapt dump badging` and `aapt dump xmltree`
   (asserting `sdkVersion:'26'`, `targetSdkVersion:'35'`, and non-required
-  touchscreen/camera features). Lowering `minSdk` to API 21–25 for
-  older Holo/TV boxes would require a separately built and hardware-tested
-  legacy flavor rather than a blind version change.
+  touchscreen/camera features). The legacy flavor is a separately built,
+  API-24-targeted, hardware-verification-pending edition rather than a blind
+  lowering of the standard flavor's `minSdk`.
 
 Pre-release version handling:
 
