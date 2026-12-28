@@ -624,7 +624,9 @@ jobs:
           find android/app/build/outputs/mapping -name mapping.txt -print 2>/dev/null || true
           while IFS= read -r mapping; do
             echo "--- $mapping"
-            grep -nE 'Api28Reachability|Api26FileMove|ReachabilityCompat| -> (C0\.w|b0\.x)( |$)' "$mapping" | head -80 || true
+            grep -nE 'Api28Reachability|Api26FileMove|ReachabilityCompat| -> (C0\.w|b0\.x):' "$mapping" | head -80 || true
+            grep -n -A6 '^com\.netrust\.app\.Api28Reachability ->' "$mapping" | head -20 || true
+            grep -n -A6 '^com\.netrust\.app\.Api26FileMove ->' "$mapping" | head -20 || true
           done < <(find android/app/build/outputs/mapping -name mapping.txt -print 2>/dev/null)
 
       - name: Report legacy APK sizes and SHA-256 digests
