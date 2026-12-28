@@ -891,7 +891,11 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `-P <api-level>` (default 26; `--api-level` / `NETRUST_ANDROID_API_LEVEL` overrides it,
   `--jni-dir` / `NETRUST_ANDROID_JNI_DIR` overrides the output directory), verifies both
   `libnetrust_ffi.so` and `libc++_shared.so` per ABI, and generates the Kotlin bindings into
-  `app/src/main/java/uniffi/netrust_ffi`. BoringSSL (via meow-transport's reality TLS) needs
+  `app/src/main/java/uniffi/netrust_ffi`. After generation, the script rewrites UniFFI's
+  `java.lang.ref.Reference.reachabilityFence(` call in `uniffiCloneHandle` to
+  `com.netrust.app.ReachabilityCompat.keepAlive(`, failing if the expected pattern is absent
+  or unpatched; `ReachabilityCompat` uses an isolated `Api28Reachability` helper on API 28+
+  and a volatile write/clear fallback on API 24-27. BoringSSL (via meow-transport's reality TLS) needs
   the NDK C++ runtime, so the shared runtime must ship next to the bridge or JNA's first
   native call fails with `dlopen`/`UnsatisfiedLinkError`. The standard release APK includes
   `arm64-v8a`, `armeabi-v7a` (32-bit ARM), and `x86_64`; the build script fails when any
@@ -3157,6 +3161,12 @@ including any pre-release suffix:
   libraries. API 26+ calls are guarded or isolated: `LifecycleDiag` uses a guarded
   `Files.move` API 26 path with `renameTo` fallback on API 24/25, and
   `NetRustVpnService` creates its `NotificationChannel` only on API 26+. Legacy
+  UniFFI bindings route `Reference.reachabilityFence` through `ReachabilityCompat`
+  (API 28+ call isolated in `Api28Reachability`, volatile write/clear fallback below 28);
+  ProGuard keeps `Api26FileMove`, `ReachabilityCompat`, and `Api28Reachability` separate
+  for ART verification. CI audits generated bindings, runs `lintLegacyRelease` and fails on
+  NewApi errors, and scans both legacy APK DEX files to ensure `Reference.reachabilityFence`
+  and `Files.move` occur only inside their guarded helper classes. Legacy
   `UpdateManager`/UI paths never call `checkForUpdateChannel` and never poll
   `latest.json`/`nightly.json`; Info/Updates show "Legacy build (Android 7.0+) -
   manual updates only". `.github/workflows/android-legacy.yml` builds both ARM ABIs

@@ -251,6 +251,11 @@ jobs:
           test -n "$(find android/app/src/main/java/uniffi -name '*.kt' -print -quit)"
           echo "Generated Kotlin bindings are present."
 
+      - name: Audit generated UniFFI bindings for API 24-unsafe calls
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/audit_uniffi_bindings.py android/app/src/main/java/uniffi
+
       - name: Upload Kotlin bindings
         uses: actions/upload-artifact@v4
         with:
@@ -374,6 +379,70 @@ jobs:
           if failures or errors:
               raise SystemExit("Android legacy unit tests reported failures or errors")
           PY
+
+      - name: Lint legacy release variant and report NewApi errors
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018
+          cd android
+          chmod +x gradlew
+          set +e
+          ./gradlew lintLegacyRelease
+          lint_status=$?
+          set -e
+          echo "lintLegacyRelease exit=$lint_status"
+          cd ..
+          python3 - <<'PY'
+          import glob
+          import xml.etree.ElementTree as ET
+
+          reports = sorted(glob.glob("android/app/build/reports/lint-results-legacyRelease.xml"))
+          if not reports:
+              reports = sorted(glob.glob("android/app/build/reports/lint-results-*.xml"))
+          if not reports:
+              raise SystemExit("no legacy lint XML report found")
+          errors = 0
+          new_api_errors = 0
+          for path in reports:
+              root = ET.parse(path).getroot()
+              for issue in root.iter("issue"):
+                  issue_id = issue.attrib.get("id", "")
+                  severity = issue.attrib.get("severity", "")
+                  location = issue.find("location")
+                  where = "?"
+                  if location is not None:
+                      where = (
+                          f"{location.attrib.get('file', '?')}:"
+                          f"{location.attrib.get('line', '?')}"
+                      )
+                  message = issue.attrib.get("message", "")
+                  if issue_id in ("NewApi", "InlinedApi", "ObsoleteSdkInt") or severity in (
+                      "Error",
+                      "Fatal",
+                  ):
+                      print(
+                          f"LINT_ISSUE id={issue_id} severity={severity} "
+                          f"location={where} message={message}"
+                      )
+                  if severity in ("Error", "Fatal"):
+                      errors += 1
+                      if issue_id in ("NewApi", "InlinedApi", "ObsoleteSdkInt"):
+                          new_api_errors += 1
+          if errors:
+              raise SystemExit(
+                  f"lint reported {errors} error/fatal issue(s), "
+                  f"{new_api_errors} NewApi/InlinedApi/ObsoleteSdkInt error(s)"
+              )
+          print(
+              f"LINT_NEWAPI_CHECK_OK reports={len(reports)} errors=0 "
+              f"newapi_errors={new_api_errors}"
+          )
+          PY
+          if [ "$lint_status" -ne 0 ]; then
+            echo "lintLegacyRelease failed with exit code $lint_status" >&2
+            exit "$lint_status"
+          fi
 
       - name: Build signed split legacy release APKs
         working-directory: android
@@ -537,6 +606,15 @@ jobs:
               exit 1
             fi
           done
+
+      - name: Scan legacy APK DEX for unguarded reachabilityFence and API 25+ references
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          python3 .github/scripts/verify_dex_compat.py \
+            --dexdump "$ANDROID_HOME/build-tools/35.0.0/dexdump" \
+            netrust-legacy-armeabi-v7a.apk \
+            netrust-legacy-arm64-v8a.apk
 
       - name: Report legacy APK sizes and SHA-256 digests
         run: |

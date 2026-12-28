@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Build
 import android.os.Process
 import android.os.SystemClock
+import androidx.annotation.RequiresApi
 import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
@@ -21,6 +22,7 @@ import java.util.concurrent.atomic.AtomicLong
  * the object is only touched inside an SDK_INT >= O branch.
  */
 private object Api26FileMove {
+    @RequiresApi(Build.VERSION_CODES.O)
     fun replace(tmp: File, target: File): Boolean = runCatching {
         Files.move(
             tmp.toPath(),

@@ -154,6 +154,11 @@ jobs:
           test -n "$(find android/app/src/main/java/uniffi -name '*.kt' -print -quit)"
           echo "Generated Kotlin bindings are present."
 
+      - name: Audit generated UniFFI bindings for API 24-unsafe calls
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/audit_uniffi_bindings.py android/app/src/main/java/uniffi
+
       - name: Upload Kotlin bindings
         uses: actions/upload-artifact@v4
         with:
@@ -277,6 +282,14 @@ jobs:
               echo "APK contains lib/$abi/$soname ($size bytes)"
             done
           done
+
+      - name: Scan standard APK DEX for unguarded reachabilityFence and API 25+ references
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          python3 .github/scripts/verify_dex_compat.py \
+            --dexdump "$ANDROID_HOME/build-tools/35.0.0/dexdump" \
+            android/app/build/outputs/apk/standard/debug/app-standard-debug.apk
 
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
