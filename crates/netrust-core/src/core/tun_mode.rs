@@ -374,6 +374,37 @@ pub(crate) fn physical_interface_index(server_ip: Ipv4Addr) -> Result<u32, Strin
     windows_best_interface_index(server_ip)
 }
 
+/// Linux interface name the OS would use to reach `server_ip` before the TUN
+/// split-default routes are installed. The default route is preferred because
+/// TUN mode never replaces `0.0.0.0/0`; a route lookup is only a fallback for
+/// hosts without a default route.
+#[cfg(target_os = "linux")]
+pub(crate) fn physical_interface_name(server_ip: Ipv4Addr) -> Result<String, String> {
+    let default_error = match platform_detect_physical_route(server_ip) {
+        Ok(route) if !route.interface.is_empty() => return Ok(route.interface),
+        Ok(_) => String::from("the physical default route has no interface"),
+        Err(error) => error,
+    };
+    let output = run_linux_command(&["route", "get", &server_ip.to_string()])
+        .map_err(|error| format!("{default_error}; route lookup failed: {error}"))?;
+    parse_linux_route_get_interface(&output)
+        .ok_or_else(|| format!("{default_error}; route lookup did not report a device"))
+}
+
+/// Extract the device from `ip route get <address>` output, e.g.
+/// `203.0.113.7 via 192.0.2.1 dev eth0 src 192.0.2.10 uid 1000`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_route_get_interface(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        fields
+            .iter()
+            .position(|field| *field == "dev")
+            .and_then(|index| fields.get(index + 1))
+            .map(|interface| (*interface).to_owned())
+    })
+}
+
 /// Privilege guidance shown when TUN is selected or setup is denied.
 pub const fn privilege_guidance() -> &'static str {
     #[cfg(target_os = "linux")]
@@ -4738,6 +4769,20 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
         assert_eq!(route.gateway, Ipv4Addr::new(192, 168, 1, 1));
         assert_eq!(route.interface, "wlp2s0");
         assert_eq!(route.local_ip, Ipv4Addr::new(192, 168, 1, 20));
+    }
+
+    #[test]
+    fn parses_linux_route_get_interface() {
+        let output = "203.0.113.7 via 192.0.2.1 dev eth0 src 192.0.2.10 uid 1000\n    cache";
+        assert_eq!(
+            parse_linux_route_get_interface(output).as_deref(),
+            Some("eth0")
+        );
+        assert_eq!(parse_linux_route_get_interface("unreachable"), None);
+        assert_eq!(
+            parse_linux_route_get_interface("local 203.0.113.7 dev lo table local").as_deref(),
+            Some("lo")
+        );
     }
 
     #[test]

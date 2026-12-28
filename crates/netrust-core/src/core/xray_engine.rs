@@ -53,7 +53,8 @@ use crate::core::tun_mode;
 use crate::models::{
     CompiledRoutingPolicy, ConnectionMode, HostCheckResult, LogLevel, NetworkOptions,
     PROBE_CONCURRENCY, ProbeKind, ProbeOutcome, ProbeRequest, Profile, Protocol, RouteAction,
-    Security, Transport, normalize_connection_id, normalize_vless_flow, standard_uuid_bytes,
+    RoutingPolicyHandle, Security, Transport, normalize_connection_id, normalize_vless_flow,
+    standard_uuid_bytes,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1282,6 +1283,12 @@ pub trait OutboundConnector: Send + Sync {
         self.connect(target).await
     }
 
+    /// Dial a fixed infrastructure endpoint on the physical network, bypassing
+    /// the tunnel and destination rules. TUN DNS uses this for `Direct` rules.
+    async fn connect_direct_service(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+        self.connect_service(target).await
+    }
+
     fn supports_udp(&self) -> bool {
         false
     }
@@ -1406,6 +1413,10 @@ enum EngineCommand {
     },
     Disconnect {
         reason: LifecycleReason,
+    },
+    /// Swap the active route's compiled routing policy without reconnecting.
+    UpdateRouting {
+        routing_plan: Arc<CompiledRoutingPolicy>,
     },
     /// Android's default physical network changed (Wi-Fi <-> cellular).
     /// Rebuild the upstream transport immediately on the new network.
@@ -1593,6 +1604,16 @@ impl EngineHandle {
 
     pub fn disconnect(&self) -> bool {
         self.disconnect_with_reason(LifecycleReason::UserStop)
+    }
+
+    /// Replace the live route's routing policy. Returns false when the command
+    /// queue is full or the engine has shut down.
+    pub fn update_routing(&self, routing_plan: Arc<CompiledRoutingPolicy>) -> bool {
+        self.commands.as_ref().is_some_and(|commands| {
+            commands
+                .try_send(EngineCommand::UpdateRouting { routing_plan })
+                .is_ok()
+        })
     }
 
     /// Disconnect with an explicit host-supplied reason.
@@ -1802,7 +1823,7 @@ struct SessionSpec {
     profile: Profile,
     mode: ConnectionMode,
     network: NetworkOptions,
-    routing_plan: Arc<CompiledRoutingPolicy>,
+    routing: RoutingPolicyHandle,
     sudo_password: Option<String>,
     dns_cache: Arc<DnsCache>,
     traffic: Arc<TrafficCounters>,
@@ -1828,7 +1849,7 @@ fn spawn_prepare(
             spec.profile,
             spec.mode,
             spec.network,
-            spec.routing_plan,
+            spec.routing,
             spec.sudo_password,
             spec.dns_cache,
             spec.traffic,
@@ -2828,7 +2849,7 @@ async fn run_engine(
                             profile: *profile,
                             mode,
                             network,
-                            routing_plan,
+                            routing: RoutingPolicyHandle::new(routing_plan),
                             sudo_password,
                             dns_cache,
                             traffic,
@@ -2872,6 +2893,24 @@ async fn run_engine(
                         dns::clear_resolution_cache();
                         tun_failure = None;
                         log(&events, LogLevel::Info, "CORE", "Route stopped.");
+                    }
+                    Some(EngineCommand::UpdateRouting { routing_plan }) => {
+                        if let Some(spec) = active_spec.as_mut() {
+                            spec.routing.replace(routing_plan);
+                            spec.dns_cache.clear();
+                            dns::clear_resolution_cache();
+                            let policy = spec.routing.current();
+                            log(
+                                &events,
+                                LogLevel::Info,
+                                "ROUTING",
+                                format!(
+                                    "Routing policy updated live: default {}, {} rules.",
+                                    policy.default_action.label(),
+                                    policy.rule_count()
+                                ),
+                            );
+                        }
                     }
                     Some(EngineCommand::NotifyNetworkChanged { network_handle }) => {
                         if active_spec.is_none() {
@@ -3468,7 +3507,7 @@ async fn prepare_route(
     profile: Profile,
     mode: ConnectionMode,
     network: NetworkOptions,
-    routing_plan: Arc<CompiledRoutingPolicy>,
+    routing: RoutingPolicyHandle,
     sudo_password: Option<String>,
     dns_cache: Arc<DnsCache>,
     traffic: Arc<TrafficCounters>,
@@ -3485,7 +3524,7 @@ async fn prepare_route(
     // A previous TUN session may have pinned upstream sockets to a NIC that is
     // no longer correct. Only the TUN branch below installs a new index.
     outbound_iface::clear_pin();
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     let mut interface_pin: Option<outbound_iface::PinGuard> = None;
     log(
         events,
@@ -3619,6 +3658,82 @@ async fn prepare_route(
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    if let Some(server_ip) = tun_server {
+        let interface = match tokio::task::spawn_blocking(move || {
+            tun_mode::physical_interface_name(server_ip)
+        })
+        .await
+        {
+            Ok(Ok(interface)) => Some(interface),
+            Ok(Err(message)) => {
+                log(
+                    events,
+                    LogLevel::Warn,
+                    "TUN",
+                    format!(
+                        "Could not detect the physical interface for Linux SO_BINDTODEVICE pinning: {message}; falling back to source-address binding."
+                    ),
+                );
+                None
+            }
+            Err(error) => {
+                log(
+                    events,
+                    LogLevel::Warn,
+                    "TUN",
+                    format!(
+                        "Physical interface detection task failed: {error}; falling back to source-address binding."
+                    ),
+                );
+                None
+            }
+        };
+        let local_ipv4 = outbound_bind;
+        let pinned = match interface {
+            Some(interface) => match outbound_iface::set_interface_name(&interface) {
+                Ok(()) => {
+                    log(
+                        events,
+                        LogLevel::Info,
+                        "TUN",
+                        format!(
+                            "Pinning outbound sockets to physical interface {interface} with SO_BINDTODEVICE from source {}.",
+                            local_ipv4
+                                .map(|address| address.to_string())
+                                .unwrap_or_else(|| String::from("unknown"))
+                        ),
+                    );
+                    true
+                }
+                Err(error) => {
+                    log(
+                        events,
+                        LogLevel::Warn,
+                        "TUN",
+                        format!(
+                            "SO_BINDTODEVICE pinning on physical interface {interface} is unavailable: {error}; falling back to source-address binding."
+                        ),
+                    );
+                    false
+                }
+            },
+            None => false,
+        };
+        if let Some(local_ipv4) = local_ipv4 {
+            interface_pin = Some(outbound_iface::PinGuard::new_linux(local_ipv4));
+            if !pinned {
+                log(
+                    events,
+                    LogLevel::Info,
+                    "TUN",
+                    format!(
+                        "Linux physical fallback keeps source-address binding to {local_ipv4}."
+                    ),
+                );
+            }
+        }
+    }
     // A new route starts a new session meter even when the same host-owned
     // counters are reused across reconnects.
     traffic.reset();
@@ -3690,7 +3805,8 @@ async fn prepare_route(
         "CORE",
         format!("Transport ready: {}.", connector.describe()),
     );
-    if routing_plan.is_passthrough() {
+    let initial_policy = routing.current();
+    if initial_policy.is_passthrough() {
         log(
             events,
             LogLevel::Debug,
@@ -3704,9 +3820,9 @@ async fn prepare_route(
             "ROUTING",
             format!(
                 "{} of {} rule(s) enabled; unmatched destinations use {}.",
-                routing_plan.enabled_rule_count(),
-                routing_plan.rule_count(),
-                routing_plan.default_action.label()
+                initial_policy.enabled_rule_count(),
+                initial_policy.rule_count(),
+                initial_policy.default_action.label()
             ),
         );
     }
@@ -3797,11 +3913,11 @@ async fn prepare_route(
             address: crate::core::tun_mode::DNS_ADDRESS,
             upstream: network.tun_dns,
             upstream_secondary: network.tun_dns_secondary,
-            policy: Arc::clone(&routing_plan),
+            policy: routing.clone(),
             cache: Arc::clone(&dns_cache),
             upstream_pool: Arc::new(crate::core::tun_dns::DnsUpstreamPool::new()),
         }),
-        sniff_domains: tun_server.is_some() && !routing_plan.is_passthrough(),
+        sniff_domains: tun_server.is_some(),
         block_quic: tun_server.is_some() && network.block_quic,
         auth: network
             .lan_auth
@@ -3811,7 +3927,7 @@ async fn prepare_route(
                 password: auth.password,
             }),
     };
-    let connector = wrap_with_routing(connector, routing_plan, outbound_bind, events.clone());
+    let connector = wrap_with_routing(connector, routing, outbound_bind, events.clone());
 
     let (tun, tun_failure) = if let Some(server_ip) = tun_server {
         let sink: tun_mode::LogSink = {
@@ -3863,7 +3979,7 @@ async fn prepare_route(
     };
 
     let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     if let Some(pin) = interface_pin.as_mut() {
         pin.commit();
     }
@@ -5530,10 +5646,17 @@ impl PhysicalDialer {
     ) -> io::Result<Arc<dyn ProxyPacketConn>> {
         let mut last_error = None;
         for remote in candidates {
-            if self.binds_ipv4() && !remote.is_ipv4() {
+            let loopback = !outbound_iface::should_pin_destination(remote.ip());
+            if !loopback && self.binds_ipv4() && !remote.is_ipv4() {
                 continue;
             }
-            let local = if remote.is_ipv4() {
+            let local = if loopback {
+                if remote.is_ipv4() {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+                } else {
+                    SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+                }
+            } else if remote.is_ipv4() {
                 self.bind_addr()
                     .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
             } else {
@@ -5554,11 +5677,11 @@ impl PhysicalDialer {
             }
             note_protect_result(true);
             if remote.is_ipv4() {
-                if let Err(error) = outbound_iface::pin_ipv4(&socket) {
+                if let Err(error) = outbound_iface::pin_ipv4(&socket, remote.ip()) {
                     last_error = Some(error);
                     continue;
                 }
-            } else if let Err(error) = outbound_iface::pin_ipv6(&socket) {
+            } else if let Err(error) = outbound_iface::pin_ipv6(&socket, remote.ip()) {
                 last_error = Some(error);
                 continue;
             }
@@ -5836,7 +5959,10 @@ fn dial_candidates(
 ) -> Vec<SocketAddr> {
     let mut candidates = Vec::new();
     for address in addresses {
-        if bind_ip.is_some() && !address.is_ipv4() {
+        if bind_ip.is_some()
+            && !address.is_ipv4()
+            && outbound_iface::should_pin_destination(address.ip())
+        {
             continue;
         }
         if !candidates.contains(&address) {
@@ -5849,7 +5975,9 @@ fn dial_candidates(
 
 fn direct_dial_candidates(mut candidates: Vec<SocketAddr>, kind: DialKind) -> Vec<SocketAddr> {
     if kind == DialKind::Direct && !direct_ipv6_usable() {
-        candidates.retain(|address| address.is_ipv4());
+        candidates.retain(|address| {
+            address.is_ipv4() || !outbound_iface::should_pin_destination(address.ip())
+        });
     }
     candidates
 }
@@ -5862,11 +5990,17 @@ async fn connect_address(
     bind_ip: Option<Ipv4Addr>,
     kind: DialKind,
 ) -> io::Result<TcpStream> {
-    // The explicit physical bind wins. If a TUN session pinned the physical
+    // The explicit physical bind wins, except for loopback destinations, which
+    // must stay on the local stack so loopback DNS resolvers and upstream
+    // proxies keep working under TUN mode. If a TUN session pinned the physical
     // interface but a caller did not thread its address through, recover it
     // from the shared pin state: setting IP_UNICAST_IF on an unbound socket
     // lets Windows source the SYN from Wintun's lower-metric 198.19.255.1.
-    let bind_ip = bind_ip.or_else(outbound_iface::local_ipv4);
+    let bind_ip = if !outbound_iface::should_pin_destination(address.ip()) {
+        None
+    } else {
+        bind_ip.or_else(outbound_iface::local_ipv4)
+    };
     if bind_ip.is_some() && !address.is_ipv4() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -5899,9 +6033,9 @@ async fn connect_address(
     // interface option forces the physical NIC even when Wintun owns a
     // matching route. Outside TUN mode both helpers are no-ops.
     if address.is_ipv4() {
-        outbound_iface::pin_ipv4(&socket)?;
+        outbound_iface::pin_ipv4(&socket, address.ip())?;
     } else {
-        outbound_iface::pin_ipv6(&socket)?;
+        outbound_iface::pin_ipv6(&socket, address.ip())?;
     }
     if kind == DialKind::Proxy {
         note_dial_stage(4);
@@ -6181,7 +6315,14 @@ async fn direct_connect(
     target: &Target,
     bind_ip: Option<Ipv4Addr>,
 ) -> Result<BoxedStream, ConnectError> {
-    if target.host.parse::<std::net::Ipv6Addr>().is_ok() && !direct_ipv6_usable() {
+    let literal_loopback = target
+        .host
+        .parse::<IpAddr>()
+        .is_ok_and(|address| !outbound_iface::should_pin_destination(address));
+    if !literal_loopback
+        && target.host.parse::<std::net::Ipv6Addr>().is_ok()
+        && !direct_ipv6_usable()
+    {
         return Err(ConnectError::expected(
             "direct connect",
             "IPv6 is unavailable on the physical network (cached)",
@@ -6234,7 +6375,14 @@ impl OutboundUdp for DirectUdp {
 /// Open a direct UDP association for a `Direct` rule.
 async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedUdp, ConnectError> {
     let bind_ip = bind_ip.or_else(outbound_iface::local_ipv4);
-    if target.host.parse::<std::net::Ipv6Addr>().is_ok() && !direct_ipv6_usable() {
+    let literal_loopback = target
+        .host
+        .parse::<IpAddr>()
+        .is_ok_and(|address| !outbound_iface::should_pin_destination(address));
+    if !literal_loopback
+        && target.host.parse::<std::net::Ipv6Addr>().is_ok()
+        && !direct_ipv6_usable()
+    {
         return Err(ConnectError::expected(
             "direct udp connect",
             "IPv6 is unavailable on the physical network (cached)",
@@ -6253,10 +6401,14 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
                 })?;
             let mut chosen = None;
             for address in addresses {
-                // A physical bind can only carry IPv4, so skip IPv6 candidates
-                // when TUN mode pinned the source address. Direct IPv6 is also
-                // skipped while the physical network is known IPv4-only.
-                if (bind_ip.is_some() || !direct_ipv6_usable()) && !address.is_ipv4() {
+                // A physical bind can only carry IPv4, so skip non-loopback
+                // IPv6 candidates when TUN mode pinned the source address.
+                // Direct IPv6 is also skipped while the physical network is
+                // known IPv4-only; loopback always keeps its local stack.
+                if outbound_iface::should_pin_destination(address.ip())
+                    && (bind_ip.is_some() || !direct_ipv6_usable())
+                    && !address.is_ipv4()
+                {
                     continue;
                 }
                 chosen = Some(address);
@@ -6277,7 +6429,9 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
             })?
         }
     };
-    if bind_ip.is_some() && remote.is_ipv6() {
+    let loopback = !outbound_iface::should_pin_destination(remote.ip());
+    let physical_bind = if loopback { None } else { bind_ip };
+    if physical_bind.is_some() && remote.is_ipv6() {
         return Err(ConnectError::new(
             "direct udp bind",
             "physical IPv4 bind cannot carry IPv6 UDP",
@@ -6285,7 +6439,7 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
     }
     let local = match remote {
         SocketAddr::V4(_) => SocketAddr::new(
-            bind_ip
+            physical_bind
                 .map(IpAddr::V4)
                 .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
             0,
@@ -6299,10 +6453,10 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
     socket_protect::guard_socket(&socket)
         .map_err(|error| ConnectError::new("direct udp protect", error.to_string()))?;
     if remote.is_ipv4() {
-        outbound_iface::pin_ipv4(&socket)
+        outbound_iface::pin_ipv4(&socket, remote.ip())
             .map_err(|error| ConnectError::new("direct udp interface", error.to_string()))?;
     } else {
-        outbound_iface::pin_ipv6(&socket)
+        outbound_iface::pin_ipv6(&socket, remote.ip())
             .map_err(|error| ConnectError::new("direct udp interface", error.to_string()))?;
     }
     if let Err(error) = socket.connect(remote).await {
@@ -6326,12 +6480,13 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
 
 /// Per-destination routing decisions layered over one tunnel.
 ///
-/// The wrapper is installed only when the saved policy is not a pure
-/// passthrough, so an install without rules keeps the previous behaviour and
-/// pays nothing per connection.
+/// The wrapper always holds a live [`RoutingPolicyHandle`], so an update sent
+/// while connected can enable rules without rebuilding the route. An empty
+/// `ProxyAuto` plan still skips destination sniffing and takes the proxy fast
+/// path.
 struct RoutingRoute {
     inner: Arc<dyn OutboundConnector>,
-    policy: Arc<CompiledRoutingPolicy>,
+    policy: RoutingPolicyHandle,
     /// Physical IPv4 address of a TUN session, reused for direct dials.
     direct_bind: Option<Ipv4Addr>,
     events: EventSender,
@@ -6343,15 +6498,20 @@ impl RoutingRoute {
     }
 
     /// Name the rule a decision came from, or the fallback policy.
-    fn rule_label(&self, index: Option<usize>) -> String {
-        self.policy.rule_label(index)
+    fn rule_label(&self, policy: &CompiledRoutingPolicy, index: Option<usize>) -> String {
+        policy.rule_label(index)
     }
 
-    fn blocked(&self, target: &Target, index: Option<usize>) -> ConnectError {
+    fn blocked(
+        &self,
+        policy: &CompiledRoutingPolicy,
+        target: &Target,
+        index: Option<usize>,
+    ) -> ConnectError {
         let message = format!(
             "{} blocked by {}",
             target.authority(),
-            self.rule_label(index)
+            self.rule_label(policy, index)
         );
         self.note(LogLevel::Warn, message.clone());
         ConnectError::new("routing", message)
@@ -6360,6 +6520,7 @@ impl RoutingRoute {
     /// Resolve the family-restricted target, logging the pinned literal.
     async fn pinned(
         &self,
+        policy: &CompiledRoutingPolicy,
         target: &Target,
         family: AddressFamily,
         index: Option<usize>,
@@ -6382,7 +6543,7 @@ impl RoutingRoute {
                     target.authority(),
                     family.socket_label(),
                     pinned.host,
-                    self.rule_label(index)
+                    self.rule_label(policy, index)
                 ),
             );
         }
@@ -6393,15 +6554,20 @@ impl RoutingRoute {
 #[async_trait]
 impl OutboundConnector for RoutingRoute {
     async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
-        let (action, index) = self.policy.action_for(&target.host);
+        let policy = self.policy.current();
+        let (action, index) = policy.action_for(&target.host);
         match action {
             RouteAction::ProxyAuto => self.inner.connect(target).await,
             RouteAction::ProxyIpv4Only => {
-                let pinned = self.pinned(target, AddressFamily::V4, index).await?;
+                let pinned = self
+                    .pinned(&policy, target, AddressFamily::V4, index)
+                    .await?;
                 self.inner.connect(&pinned).await
             }
             RouteAction::ProxyIpv6Only => {
-                let pinned = self.pinned(target, AddressFamily::V6, index).await?;
+                let pinned = self
+                    .pinned(&policy, target, AddressFamily::V6, index)
+                    .await?;
                 self.inner.connect(&pinned).await
             }
             RouteAction::Direct => {
@@ -6410,12 +6576,12 @@ impl OutboundConnector for RoutingRoute {
                     format!(
                         "{} dialed directly by {}.",
                         target.authority(),
-                        self.rule_label(index)
+                        self.rule_label(&policy, index)
                     ),
                 );
                 direct_connect(target, self.direct_bind).await
             }
-            RouteAction::Block => Err(self.blocked(target, index)),
+            RouteAction::Block => Err(self.blocked(&policy, target, index)),
         }
     }
 
@@ -6423,26 +6589,36 @@ impl OutboundConnector for RoutingRoute {
         self.inner.connect(target).await
     }
 
+    async fn connect_direct_service(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+        direct_connect(target, self.direct_bind).await
+    }
+
     fn supports_udp(&self) -> bool {
+        let policy = self.policy.current();
         self.inner.supports_udp()
-            || self.policy.default_action == RouteAction::Direct
-            || self.policy.has_direct_rule()
+            || policy.default_action == RouteAction::Direct
+            || policy.has_direct_rule()
     }
 
     async fn connect_udp(&self, target: &Target) -> Result<BoxedUdp, ConnectError> {
-        let (action, index) = self.policy.action_for(&target.host);
+        let policy = self.policy.current();
+        let (action, index) = policy.action_for(&target.host);
         match action {
             RouteAction::ProxyAuto => self.inner.connect_udp(target).await,
             RouteAction::ProxyIpv4Only => {
-                let pinned = self.pinned(target, AddressFamily::V4, index).await?;
+                let pinned = self
+                    .pinned(&policy, target, AddressFamily::V4, index)
+                    .await?;
                 self.inner.connect_udp(&pinned).await
             }
             RouteAction::ProxyIpv6Only => {
-                let pinned = self.pinned(target, AddressFamily::V6, index).await?;
+                let pinned = self
+                    .pinned(&policy, target, AddressFamily::V6, index)
+                    .await?;
                 self.inner.connect_udp(&pinned).await
             }
             RouteAction::Direct => direct_udp(target, self.direct_bind).await,
-            RouteAction::Block => Err(self.blocked(target, index)),
+            RouteAction::Block => Err(self.blocked(&policy, target, index)),
         }
     }
 
@@ -6462,13 +6638,10 @@ impl OutboundConnector for RoutingRoute {
 /// Layer the saved routing policy over the live connector.
 fn wrap_with_routing(
     connector: Arc<dyn OutboundConnector>,
-    policy: Arc<CompiledRoutingPolicy>,
+    policy: RoutingPolicyHandle,
     direct_bind: Option<Ipv4Addr>,
     events: EventSender,
 ) -> Arc<dyn OutboundConnector> {
-    if policy.is_passthrough() {
-        return connector;
-    }
     Arc::new(RoutingRoute {
         inner: connector,
         policy,
@@ -6705,7 +6878,11 @@ impl OutboundConnector for Socks5Route {
         .await
         .map_err(|_| ConnectError::new("socks5 handshake", "proxy handshake timed out"))??;
 
-        let bind_ip = self.bind_ip.or_else(outbound_iface::local_ipv4);
+        let bind_ip = if !outbound_iface::should_pin_destination(endpoint.ip()) {
+            None
+        } else {
+            self.bind_ip.or_else(outbound_iface::local_ipv4)
+        };
         if endpoint.is_ipv6() && bind_ip.is_some() {
             return Err(ConnectError::new(
                 "socks5 udp socket",
@@ -6724,9 +6901,9 @@ impl OutboundConnector for Socks5Route {
         socket_protect::guard_socket(&socket)
             .map_err(|error| ConnectError::new("socks5 udp protect", error.to_string()))?;
         if bind.is_ipv4() {
-            outbound_iface::pin_ipv4(&socket)
+            outbound_iface::pin_ipv4(&socket, endpoint.ip())
                 .map_err(|error| ConnectError::new("socks5 udp interface", error.to_string()))?;
-        } else if let Err(error) = outbound_iface::pin_ipv6(&socket) {
+        } else if let Err(error) = outbound_iface::pin_ipv6(&socket, endpoint.ip()) {
             return Err(ConnectError::new("socks5 udp interface", error.to_string()));
         }
         Ok(Box::new(Socks5Udp {
@@ -8339,7 +8516,9 @@ mod tests {
         (
             RoutingRoute {
                 inner: tunnel.clone(),
-                policy: Arc::new(CompiledRoutingPolicy::compile(&policy)),
+                policy: RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(
+                    &policy,
+                ))),
                 direct_bind: None,
                 events: EventSender::new(tx),
             },
@@ -8374,7 +8553,9 @@ mod tests {
         (
             RoutingRoute {
                 inner: Arc::new(TunnelNeverUsed),
-                policy: Arc::new(CompiledRoutingPolicy::compile(&policy)),
+                policy: RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(
+                    &policy,
+                ))),
                 direct_bind: None,
                 events: EventSender::new(tx),
             },
@@ -8657,21 +8838,46 @@ mod tests {
         );
     }
 
-    #[test]
-    fn passthrough_policy_skips_the_routing_layer() {
+    #[tokio::test]
+    async fn loopback_destination_skips_physical_bind_and_pin() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let physical = Ipv4Addr::new(192, 0, 2, 10);
+        let stream = connect_address(address, Some(physical), DialKind::Direct)
+            .await
+            .expect("loopback destination must skip physical bind and pin");
+        drop(stream);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .is_ok(),
+            "the loopback dial must reach the local listener"
+        );
+    }
+
+    #[tokio::test]
+    async fn passthrough_policy_keeps_live_routing_wrapper() {
         let (tx, _rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
         let events = EventSender::new(tx);
         let plain: Arc<dyn OutboundConnector> = Arc::new(TunnelNeverUsed);
-        let unwrapped = wrap_with_routing(
+        let live = RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(
+            &RoutingPolicy::default(),
+        )));
+        let wrapped = wrap_with_routing(
             Arc::clone(&plain),
-            Arc::new(CompiledRoutingPolicy::compile(&RoutingPolicy::default())),
+            live.clone(),
             None,
             events.clone(),
         );
-        assert_eq!(unwrapped.describe(), "unused tunnel");
+        assert_eq!(wrapped.describe(), "unused tunnel (routing rules)");
 
-        // A disabled rule cannot fire, so it must not pay for the wrapper
-        // either.
+        // A disabled rule cannot fire, but the wrapper stays in place so a
+        // live policy update can enable rules without rebuilding the route.
         let mut disabled = routing_rule(
             "example.com",
             RuleMatchType::DomainSuffix,
@@ -8680,13 +8886,37 @@ mod tests {
         disabled.enabled = false;
         let policy = routing_policy(vec![disabled], RouteAction::ProxyAuto);
         assert!(policy.is_passthrough());
-        let unwrapped = wrap_with_routing(
+        live.replace(Arc::new(CompiledRoutingPolicy::compile(&policy)));
+        assert_eq!(wrapped.describe(), "unused tunnel (routing rules)");
+        let disabled_target = Target::new("example.com", 443).expect("target");
+        assert!(
+            wrapped.connect(&disabled_target).await.is_err(),
+            "the disabled rule must not block, so the tunnel stub still errors"
+        );
+
+        // The same wrapper picks up a newly enabled rule immediately.
+        live.replace(Arc::new(CompiledRoutingPolicy::compile(&routing_policy(
+            vec![routing_rule(
+                "blocked.example.com",
+                RuleMatchType::DomainExact,
+                RouteAction::Block,
+            )],
+            RouteAction::ProxyAuto,
+        ))));
+        let blocked = Target::new("blocked.example.com", 443).expect("target");
+        let error = match wrapped.connect(&blocked).await {
+            Ok(_) => panic!("a live policy update must block new connections"),
+            Err(error) => error,
+        };
+        assert!(error.message.contains("blocked by"));
+
+        let enabled = wrap_with_routing(
             Arc::clone(&plain),
-            Arc::new(CompiledRoutingPolicy::compile(&policy)),
+            RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(&policy))),
             None,
             events.clone(),
         );
-        assert_eq!(unwrapped.describe(), "unused tunnel");
+        assert_eq!(enabled.describe(), "unused tunnel (routing rules)");
 
         let policy = routing_policy(
             vec![routing_rule(
@@ -8699,7 +8929,7 @@ mod tests {
         assert!(!policy.is_passthrough());
         let wrapped = wrap_with_routing(
             plain,
-            Arc::new(CompiledRoutingPolicy::compile(&policy)),
+            RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(&policy))),
             None,
             events,
         );

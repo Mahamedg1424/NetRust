@@ -1,4 +1,4 @@
-//! Physical-interface pinning for outbound tunnel sockets on Windows.
+//! Physical-interface pinning for outbound tunnel sockets on Windows and Linux.
 //!
 //! TUN mode installs a `/32` bypass route for the tunnel server so the route
 //! table points tunnel traffic at the physical gateway. A source-address bind
@@ -7,18 +7,24 @@
 //! and `IPV6_UNICAST_IF` pin each upstream socket to the physical interface,
 //! so the adapter can never capture the tunnel's own transport.
 //!
-//! The engine records the interface index and local IPv4 address for the
-//! active TUN session. Outside TUN mode both values are unset and every helper
-//! is a no-op, which also keeps non-Windows builds free of platform code.
+//! On Linux the same helpers pin sockets with `SO_BINDTODEVICE`, so a
+//! split-default TUN route cannot capture Direct traffic or the proxy
+//! transport. The engine records the physical interface name and local IPv4
+//! for the active TUN session. Outside TUN mode both values are unset and
+//! every helper is a no-op.
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(target_os = "linux")]
 use std::ffi::CString;
 #[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
 use std::sync::Mutex;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicBool;
 
 /// Interface index of the active TUN session's physical NIC, or zero.
 static INTERFACE_INDEX: AtomicU32 = AtomicU32::new(0);
@@ -32,6 +38,9 @@ static LOCAL_IPV4: AtomicU32 = AtomicU32::new(0);
 /// Physical interface name used for Linux `SO_BINDTODEVICE` pinning.
 #[cfg(target_os = "linux")]
 static INTERFACE_NAME: Mutex<Option<CString>> = Mutex::new(None);
+/// Set after the first per-socket `SO_BINDTODEVICE` fallback warning.
+#[cfg(target_os = "linux")]
+static DEVICE_PIN_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Clear the active physical-interface pin and its source address.
 pub(crate) fn clear_pin() {
@@ -42,6 +51,7 @@ pub(crate) fn clear_pin() {
         *INTERFACE_NAME
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
+        DEVICE_PIN_WARNED.store(false, Ordering::Relaxed);
     }
 }
 
@@ -72,7 +82,7 @@ pub(crate) fn interface_index() -> Option<u32> {
 }
 
 /// Clears the active pin unless the route that set it started successfully.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) struct PinGuard {
     committed: bool,
 }
@@ -89,7 +99,21 @@ impl PinGuard {
     }
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
+impl PinGuard {
+    /// Record the physical source address and roll back both the source pin
+    /// and interface name if TUN setup fails before commit.
+    pub(crate) fn new_linux(local_ipv4: Ipv4Addr) -> Self {
+        LOCAL_IPV4.store(u32::from(local_ipv4), Ordering::Relaxed);
+        Self { committed: false }
+    }
+
+    pub(crate) fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 impl Drop for PinGuard {
     fn drop(&mut self) {
         if !self.committed {
@@ -126,11 +150,25 @@ fn pin<S: std::os::windows::io::AsRawSocket>(
     }
 }
 
+/// Whether a destination needs the active physical-interface pin.
+///
+/// Loopback destinations keep the default local-stack binding so loopback DNS
+/// resolvers and upstream proxies are never forced onto the physical NIC.
+pub(crate) fn should_pin_destination(destination: IpAddr) -> bool {
+    !destination.to_canonical().is_loopback()
+}
+
 /// Pin an IPv4 TCP or UDP socket to the active physical interface.
 #[cfg(windows)]
-pub(crate) fn pin_ipv4<S: std::os::windows::io::AsRawSocket>(socket: &S) -> io::Result<()> {
+pub(crate) fn pin_ipv4<S: std::os::windows::io::AsRawSocket>(
+    socket: &S,
+    destination: IpAddr,
+) -> io::Result<()> {
     use windows_sys::Win32::Networking::WinSock::{IP_UNICAST_IF, IPPROTO_IP};
 
+    if !should_pin_destination(destination) {
+        return Ok(());
+    }
     match interface_index() {
         // IP_UNICAST_IF takes the interface index in network byte order.
         Some(index) => pin(socket, IPPROTO_IP, IP_UNICAST_IF, index.to_be()),
@@ -140,9 +178,15 @@ pub(crate) fn pin_ipv4<S: std::os::windows::io::AsRawSocket>(socket: &S) -> io::
 
 /// Pin an IPv6 TCP or UDP socket to the active physical interface.
 #[cfg(windows)]
-pub(crate) fn pin_ipv6<S: std::os::windows::io::AsRawSocket>(socket: &S) -> io::Result<()> {
+pub(crate) fn pin_ipv6<S: std::os::windows::io::AsRawSocket>(
+    socket: &S,
+    destination: IpAddr,
+) -> io::Result<()> {
     use windows_sys::Win32::Networking::WinSock::{IPPROTO_IPV6, IPV6_UNICAST_IF};
 
+    if !should_pin_destination(destination) {
+        return Ok(());
+    }
     match interface_index() {
         // IPV6_UNICAST_IF takes the interface index in host byte order.
         Some(index) => pin(socket, IPPROTO_IPV6, IPV6_UNICAST_IF, index),
@@ -158,24 +202,80 @@ pub(crate) fn pin_ipv6<S: std::os::windows::io::AsRawSocket>(socket: &S) -> io::
 /// bypass needs elevated privileges the GUI does not have.
 #[cfg(target_os = "linux")]
 pub(crate) fn set_interface_name(name: &str) -> io::Result<()> {
-    let name = CString::new(name)
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "interface name is empty",
+        ));
+    }
+    let name = CString::new(trimmed)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface name contains NUL"))?;
-    *INTERFACE_NAME
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(name);
+    let previous = {
+        let mut guard = INTERFACE_NAME
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        guard.replace(name)
+    };
+    // Probe the option once on a throwaway UDP socket. If the kernel denies
+    // SO_BINDTODEVICE, restore the previous name so callers fall back to
+    // source binding.
+    let probe = match std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+        Ok(probe) => probe,
+        Err(error) => {
+            *INTERFACE_NAME
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = previous;
+            return Err(error);
+        }
+    };
+    if let Err(error) = bind_device(probe.as_raw_fd()) {
+        *INTERFACE_NAME
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = previous;
+        return Err(error);
+    }
+    DEVICE_PIN_WARNED.store(false, Ordering::Relaxed);
     Ok(())
 }
 
 /// Pin an IPv4 socket on Linux with `SO_BINDTODEVICE`; no-op on other targets.
 #[cfg(target_os = "linux")]
-pub(crate) fn pin_ipv4<S: std::os::fd::AsRawFd>(socket: &S) -> io::Result<()> {
-    bind_device(socket.as_raw_fd())
+pub(crate) fn pin_ipv4<S: std::os::fd::AsRawFd>(
+    socket: &S,
+    destination: IpAddr,
+) -> io::Result<()> {
+    if !should_pin_destination(destination) {
+        return Ok(());
+    }
+    pin_best_effort(socket.as_raw_fd())
 }
 
 /// Pin an IPv6 socket on Linux with `SO_BINDTODEVICE`; no-op on other targets.
 #[cfg(target_os = "linux")]
-pub(crate) fn pin_ipv6<S: std::os::fd::AsRawFd>(socket: &S) -> io::Result<()> {
-    bind_device(socket.as_raw_fd())
+pub(crate) fn pin_ipv6<S: std::os::fd::AsRawFd>(
+    socket: &S,
+    destination: IpAddr,
+) -> io::Result<()> {
+    if !should_pin_destination(destination) {
+        return Ok(());
+    }
+    pin_best_effort(socket.as_raw_fd())
+}
+
+#[cfg(target_os = "linux")]
+fn pin_best_effort(fd: std::os::fd::RawFd) -> io::Result<()> {
+    match bind_device(fd) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if !DEVICE_PIN_WARNED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "[TUN] SO_BINDTODEVICE failed: {error}; falling back to source-address binding"
+                );
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -209,12 +309,46 @@ fn bind_device(fd: std::os::fd::RawFd) -> io::Result<()> {
 
 /// Pin an IPv4 socket on non-Linux, non-Windows builds: nothing to do.
 #[cfg(not(any(windows, target_os = "linux")))]
-pub(crate) fn pin_ipv4<S>(_socket: &S) -> io::Result<()> {
+pub(crate) fn pin_ipv4<S>(_socket: &S, _destination: IpAddr) -> io::Result<()> {
     Ok(())
 }
 
 /// Pin an IPv6 socket on non-Linux, non-Windows builds: nothing to do.
 #[cfg(not(any(windows, target_os = "linux")))]
-pub(crate) fn pin_ipv6<S>(_socket: &S) -> io::Result<()> {
+pub(crate) fn pin_ipv6<S>(_socket: &S, _destination: IpAddr) -> io::Result<()> {
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interface_name_validation_and_missing_probe_fall_back_cleanly() {
+        clear_pin();
+        assert!(set_interface_name("").is_err());
+        assert!(set_interface_name("   ").is_err());
+        assert!(set_interface_name("eth0\0evil").is_err());
+        assert!(local_ipv4().is_none());
+        assert!(set_interface_name("netrust-missing0").is_err());
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("udp socket");
+        assert!(
+            pin_ipv4(&socket, IpAddr::V4(Ipv4Addr::LOCALHOST)).is_ok(),
+            "without a stored interface the pin is a no-op"
+        );
+    }
+
+    #[test]
+    fn loopback_destinations_skip_physical_pinning() {
+        let loopback_v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let loopback_v6 = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        let mapped_loopback = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+        assert!(!should_pin_destination(loopback_v4));
+        assert!(!should_pin_destination(loopback_v6));
+        assert!(!should_pin_destination(mapped_loopback));
+        assert!(should_pin_destination(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))));
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("udp socket");
+        assert!(pin_ipv4(&socket, loopback_v4).is_ok());
+        assert!(pin_ipv6(&socket, loopback_v6).is_ok());
+    }
 }

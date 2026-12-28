@@ -1127,6 +1127,7 @@ Conceptual command surface:
 ```text
 EngineCommand
   Connect(Profile, ConnectionMode, NetworkOptions, Arc<CompiledRoutingPolicy>, Option<String>)
+  UpdateRouting(Arc<CompiledRoutingPolicy>)
   Disconnect
 ```
 
@@ -1136,11 +1137,14 @@ primary/secondary TUN DNS resolvers, `bypass_lan`, and `block_ipv6_in_tun` — s
 `AppSettings` when the UI queues the command, so a settings edit never mutates a running
 connection. When LAN sharing is enabled the effective port is the validated `lan_port`;
 otherwise it is the loopback `local_socks_port`.
-`CompiledRoutingPolicy` is the same snapshot for the ordered routing rules: every pattern is
+`CompiledRoutingPolicy` is the compiled form of the ordered routing rules: every pattern is
 pre-parsed once and the plan is shared behind an `Arc` with the queued command, the live route,
-and the TUN DNS interceptor, so editing rules never changes the policy of a live route and a
-connection never clones the rule vector. An empty plan with the `ProxyAuto` default is a
-passthrough that installs no routing layer.
+and the TUN DNS interceptor, so a connection never clones the rule vector. The live route and
+the TUN DNS interceptor read the current plan through a shared `RoutingPolicyHandle`; the UI
+sends `UpdateRouting` whenever saved rules change while a route is active, so edits apply to
+new connections and DNS queries immediately without reconnecting. An empty plan with the
+`ProxyAuto` default takes the fast path: no destination sniffing is performed and every
+destination uses the ordinary proxy path.
 The optional string is the sudo password for a Linux TUN worker. It is never placed in argv,
 logged, or returned in an event. `EngineEvent::SudoAuthFailed` distinguishes rejected sudo
 credentials from a generic start failure. Other events carry lifecycle transitions, traffic
@@ -1176,7 +1180,11 @@ schema 7 single `secondary_app_path` string: a schema 7 file with a non-blank le
 `tun_dns_server` value migrates into
 `primary_dns`; the secondary defaults to `1.0.0.1`. Routing keys are additive inside schema 4,
 so a file written before they existed loads with no rules and keeps the dual-stack behaviour.
-`normalize()` drops rules whose pattern is blank or whose CIDR cannot be parsed, so a
+`normalize()` normalizes valid rule patterns (trim surrounding whitespace, lowercase domain
+patterns, strip a trailing dot, accept an `http://`/`https://` URL as its hostname for domain
+match types — discarding any URL port or path — reject bare `host:port` values, and normalize
+a leading `*.`/`.` prefix for suffix rules) and drops rules whose
+pattern is blank, malformed, or uses a wildcard with an exact/keyword match type, so a
 hand-edited typo can never widen a match. Settings are normalized on load: `local_socks_port`
 and `lan_port`/`secondary_proxy_port` must be `1024..=65535`, and both resolvers must parse as
 IPv4 or IPv6 literals, otherwise the defaults `10808`, `10808`, `10809`, `1.1.1.1`, and
@@ -1436,7 +1444,8 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
   `Domain keyword`, `IP / CIDR`), action, and pattern. The pattern field takes focus, its hint
   follows the match type, and validation (blank pattern, malformed CIDR, non-ASCII domain)
   renders inside the modal. `Esc` cancels, `Enter` saves, and delete asks for confirmation.
-- Changes apply on the next connection; the page never mutates a live route.
+- Changes apply immediately to the active connection without reconnecting (and to the next
+  connection when disconnected); the page sends the updated compiled policy to the engine.
 
 ### 5.4 Tools
 
@@ -1540,8 +1549,9 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
      wide so every IPv4 preset, including `95.85.95.85` and `149.112.112.112`, stays fully
      visible. The OS
      resolver is pointed at the intercepted `198.18.0.1`; intercepted queries are forwarded to
-     the primary over DNS-over-TCP through the tunnel, and retried against the secondary when the
-     primary connection or exchange fails. This card renders above LAN sharing: the resolvers
+     the primary over DNS-over-TCP through the tunnel for proxy actions (or over the physical
+     direct service for `Direct` actions), and retried against the secondary when the primary
+     connection or exchange fails. This card renders above LAN sharing: the resolvers
      apply to every TUN session, while LAN sharing only changes who may reach the listener.
   3. **LAN & Hotspot Sharing:** the `Allow LAN / Hotspot connections (0.0.0.0)` switch
      (`allow_lan`), the `lan_port` input (`1024..=65535`, default `10808`), optional
@@ -1874,8 +1884,11 @@ It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hot
 - Preserve hostnames end-to-end so remote DNS resolution happens at the outbound, not locally.
   This is a DNS-leak requirement.
 - `OutboundConnector::connect_service` dials one fixed infrastructure endpoint through the raw
-  tunnel, bypassing the destination rule list. The TUN DNS upstream uses it so a `Direct` or
-  `Block` rule can never loop the resolver back into the TUN.
+  tunnel, bypassing the destination rule list. `OutboundConnector::connect_direct_service`
+  dials a fixed endpoint on the physical network (bound to the physical interface when TUN is
+  active, except loopback endpoints, which skip physical binding and pinning). The TUN DNS
+  upstream uses the direct path for `Direct` rules and the tunnel path for
+  proxy rules, so a `Direct` or `Block` rule can never loop the resolver back into the TUN.
 - Local-only destinations are refused before any outbound socket is opened, because forwarding
   them would push non-routable traffic to the upstream proxy. The blocked set is IPv4 multicast
   `224.0.0.0/4` (including mDNS `224.0.0.251:5353`), `255.255.255.255/32`, link-local
@@ -1948,7 +1961,9 @@ It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hot
   - **DNS interception.** A SOCKS5 CONNECT to the virtual DNS address (`198.18.0.1:53`) is
     answered in-process instead of opening a tunnel. tun2proxy relays every port-53 UDP flow as
     DNS-over-TCP there, and `tun_dns.rs` either suppresses a record type or races the configured
-    primary and secondary upstream resolvers over DNS-over-TCP through the tunnel. The primary
+    primary and secondary upstream resolvers over DNS-over-TCP. Proxy actions use the tunnel
+    service; `Direct` queries use the physical direct service (bound to the physical interface
+    when TUN is active) and are not shared with tunnel upstream pool connections. The primary
     starts immediately; the secondary starts after a 25 ms stagger; the fastest valid response
     wins and the losing stream is discarded. Answers are real records; the fake-IP mapping that
     made a pinned rule dial `198.18.0.0/15` is gone. Forwarded answers are cached in-process in
@@ -1963,15 +1978,17 @@ It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hot
     hits, and a refresh that claimed the single-flight slot but never released it (a relay aborted
     mid-refresh) frees that slot after 8 s so the name is revalidated again instead of serving
     stale answers until the entry expires. The cache is flushed when the route/TUN
-    session stops, the profile switches, or the engine shuts down.
+    session stops, the profile switches, the routing policy updates, or the engine
+    shuts down.
   - **LAN authentication.** `RelayPolicy.auth` carries the optional credential pair; only
     non-loopback peers are challenged, so tun2proxy and the host browser stay zero-config.
-  - **Destination sniffing.** When the rule list is not a passthrough and the SOCKS5 destination
-    is a literal IP, the listener replies SOCKS5 success first (tun2proxy releases the client
+  - **Destination sniffing.** When the current shared rule list needs domain matching and the
+    SOCKS5 destination is a literal IP, the listener replies SOCKS5 success first (tun2proxy releases the client
     bytes only after that reply), peeks up to 250 ms for a TLS ClientHello SNI or an HTTP `Host`
     header, and re-targets the dial to that name so domain rules match in TUN mode. A peek that
-    yields nothing keeps the literal destination. Only this path can report an error after the
-    success reply, in which case the socket is closed.
+  yields nothing keeps the literal destination. Only this path can report an error after the
+  success reply, in which case the socket is closed. Because the policy handle is live, adding
+  the first domain rule while connected enables sniffing for new connections immediately.
   - **QUIC blocking.** With `block_quic_udp` on (default), UDP port 443 datagrams are dropped
     with one debug log while other UDP flows keep working, and a TCP-only outbound refuses the
     association with a QUIC-specific log line.
@@ -2075,7 +2092,8 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
   throttled ISP link is not cut off prematurely. The first success wins and the remaining
   attempts are aborted, so a blocked or throttled CDN edge (for example `172.67.69.52`)
   fails over to a healthy A record (`104.21.x.x`) instead of holding the dial for the caller's
-  20-25 s timeout. TUN sessions still filter IPv6 and bind/pin IPv4, and every connected
+  20-25 s timeout. TUN sessions still filter IPv6 and bind/pin IPv4 (on Linux also with
+  `SO_BINDTODEVICE`), except loopback destinations, and every connected
   socket sets `TCP_NODELAY`. Proxy endpoint lookups use a bounded 2,048-entry in-memory cache
   with a 30-second TTL for successful address sets, capped at 16 addresses per hostname. Cache
   locks cover only map operations and never span DNS or socket awaits. Android's explicit
@@ -2086,21 +2104,29 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
 - Ordered routing rules are evaluated in the outbound forwarder for every new destination. The
   advisory startup probe uses the raw connector before ingress routing is applied, so a rule can
   never cut NetRust's own handshake to its server. Rules are
-  compiled once into an `Arc<CompiledRoutingPolicy>`: suffix, exact, keyword, and CIDR patterns
-  are parsed up front, and every connection shares that immutable snapshot. The plan is rebuilt
-  only when a saved rule, its enabled flag, the default action, or the loaded settings change;
-  the live route and the TUN DNS interceptor hold the same `Arc`, so no connection clones the
-  rule vector or re-parses a CIDR. The first enabled match wins and unmatched destinations use
+  compiled into an `Arc<CompiledRoutingPolicy>`: suffix, exact, keyword, and CIDR patterns are
+  normalized and parsed up front, and every connection reads the shared `RoutingPolicyHandle`.
+  The plan is rebuilt when a saved rule, its enabled flag, the default action, or the loaded
+  settings change; while connected the UI sends `UpdateRouting` and the live route and TUN DNS
+  interceptor switch to the new plan without reconnecting, so no connection clones the rule
+  vector or re-parses a CIDR. Domain patterns accept surrounding whitespace, mixed case, a
+  trailing dot, and an `http://`/`https://` URL (reduced to its hostname, dropping any URL
+  port/path); bare `host:port` values are rejected, and a leading `*.` is
+  accepted only for suffix rules and normalized away. The first enabled match wins and unmatched destinations use
   `default_route_action`: `ProxyAuto` keeps the
   existing dual-stack path, `Block` rejects before any socket opens and logs one `WARN` line on
   the `ROUTING` target, `Direct` dials without the tunnel (bound to the physical interface
-  address in TUN mode so the adapter cannot capture it), `ProxyIpv4Only` resolves only `A`
+  address and, on Linux, pinned with `SO_BINDTODEVICE` in TUN mode so the adapter cannot
+  capture it), `ProxyIpv4Only` resolves only `A`
   answers, and `ProxyIpv6Only` only `AAAA` answers, then hands the tunnel the pinned literal. A
   literal of the other family is refused immediately, so a browser fails over instead of waiting
   for an upstream timeout. Family-pinned rules resolve the name locally, which is the deliberate
-  trade-off for never letting the upstream pick the wrong family. UDP follows the same decisions
-  and `Direct` opens a plain UDP socket instead of a tunnel association. A policy with no enabled
-  rules and a `ProxyAuto` default installs no wrapper at all.
+  trade-off for never letting the upstream pick the wrong family. In TUN mode `Direct` is
+  IPv4-only and `tun_dns` suppresses `AAAA` for Direct queries so clients do not send IPv6
+  traffic into the TUN blackhole. UDP follows the same decisions and `Direct` opens a plain UDP
+  socket instead of a tunnel association. The routing layer is always installed around the
+  connector so a live policy update can enable rules without rebuilding the route; an empty
+  `ProxyAuto` plan still skips destination sniffing and takes the proxy fast path.
 - Run on one named `netrust-engine` thread with a two-worker Tokio runtime capped at 16 blocking
   threads and 1 MiB worker stacks. Commands arrive on a bounded channel; events leave on a
   bounded channel drained by the UI. The DNS cache drops its entries and shrinks the map when a
@@ -2233,6 +2259,13 @@ A password is never passed in argv or written to a log.
   are emitted to the Logs tab.
 - In TUN mode, bind outbound TCP and UDP sockets to the detected physical local IPv4 address
   before connecting, including the VLESS/VMess direct dialer and the SOCKS5/HTTP proxy sockets.
+  Loopback destinations (`127.0.0.0/8`, `::1`, and IPv4-mapped loopback) skip both the physical
+  source bind and interface pinning, so loopback DNS resolvers and upstream proxies are never
+  forced onto the physical NIC. On Linux also set `SO_BINDTODEVICE` to the detected physical
+  default-route interface for non-loopback sockets (including `Direct` TCP/UDP and `Direct` DNS).
+  If the kernel denies the
+  `SO_BINDTODEVICE` probe, log a warning and fall back to source-address binding; a per-socket
+  denial is logged once and does not fail the connection.
   On Windows, store the local IPv4 together with the interface index returned by
   `GetBestInterface(server_ip)`, then bind that exact source address before setting
   `IP_UNICAST_IF` (IPv4) or `IPV6_UNICAST_IF` (IPv6) and calling `connect`. The bind is
@@ -2277,10 +2310,13 @@ A password is never passed in argv or written to a log.
   port-53 packet that reaches the TUN becomes one DNS-over-TCP stream to `198.18.0.1:53` - the
   virtual address that stays outside the `/32` TUN address and outside the on-link subnet, so the
   query enters the device instead of being delivered locally. The local listener recognizes that
-  destination (`tun_dns.rs`) and answers in-process: `AAAA` for a `ProxyIpv4Only` rule and `A`
-  for a `ProxyIpv6Only` rule are answered with an empty `NOERROR` (0 answers) so the browser uses
-  only the permitted family; every other query is forwarded over DNS-over-TCP to `primary_dns`
-  (default `1.1.1.1`, validated as an IPv4 or IPv6 address) **through the tunnel**, retrying
+  destination (`tun_dns.rs`) and answers in-process: `AAAA` for a `ProxyIpv4Only` rule or a
+  `Direct` action (Direct is IPv4-only in TUN mode) and `A` for a `ProxyIpv6Only` rule are
+  answered with an empty `NOERROR` (0 answers) so the browser uses only the permitted family;
+  every other query is forwarded over DNS-over-TCP to `primary_dns` (default `1.1.1.1`,
+  validated as an IPv4 or IPv6 address) through the tunnel for proxy actions and over the
+  physical direct service for `Direct` actions (loopback resolvers skip physical binding and
+  pinning), retrying
   `secondary_dns` (default `1.0.0.1`) when the primary connection or exchange fails, so answers
   are real records and no lookup leaks. Under `ProxyAuto` both `A` and `AAAA` answers are relayed
   unchanged. Whether tun2proxy strips IPv6 records from relayed answers follows the leak-block
@@ -2292,7 +2328,7 @@ A password is never passed in argv or written to a log.
   physical route can still bypass the TUN; the answers are then real records and the browser
   falls back from the blackholed IPv6 family to IPv4.
 - Sniff the destination name. A TUN delivers raw IP packets, so domain rules could never match
-  `142.250.x.y:443`. For a non-passthrough rule list the listener peeks the first client bytes
+  `142.250.x.y:443`. When the current shared policy needs domain sniffing the listener peeks the first client bytes
   (250 ms budget) for a TLS ClientHello SNI (TLS record `0x16`, server_name extension) or an HTTP
   `Host` header, and dials the sniffed name so the rule list, including `ProxyIpv4Only` family
   pinning, applies. A connection that yields no name keeps its literal destination.
