@@ -875,7 +875,13 @@ async fn handle_socks5(
     // first: tun2proxy forwards the ClientHello only once it has the reply.
     let mut target = target;
     let mut replied = false;
-    if relay.sniff_domains && tun_sniff::is_literal(&target.host) {
+    if relay.sniff_domains
+        && relay
+            .dns
+            .as_ref()
+            .is_none_or(|dns| dns.policy.current().needs_domain_sniff())
+        && tun_sniff::is_literal(&target.host)
+    {
         socks_success(stream).await?;
         replied = true;
         if let Some(domain) = tun_sniff::peek_domain(stream).await
@@ -4718,7 +4724,9 @@ mod tests {
                 address: Ipv4Addr::new(198, 18, 0, 1),
                 upstream: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 upstream_secondary: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                policy: Arc::new(crate::models::CompiledRoutingPolicy::compile(&policy)),
+                policy: crate::models::RoutingPolicyHandle::new(Arc::new(
+                    crate::models::CompiledRoutingPolicy::compile(&policy),
+                )),
                 cache: Arc::new(crate::core::dns_cache::DnsCache::new(8)),
                 upstream_pool: Arc::new(tun_dns::DnsUpstreamPool::new()),
             }),

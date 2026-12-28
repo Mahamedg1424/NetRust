@@ -1,8 +1,8 @@
 //! Routing page: the ordered outbound rule list, the default strategy, and the
 //! two one-click presets.
 //!
-//! This page only edits the saved policy. A running route keeps the policy it
-//! started with, so every change here applies on the next connection.
+//! This page edits the saved policy. The desktop shell sends live policy
+//! updates to a running route, so changes apply without reconnecting.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -1310,7 +1310,7 @@ fn routing_page_header(ui: &mut Ui, state: &AppState) {
             ui.label(RichText::new("Routing").size(20.0).strong().color(TEXT));
             ui.add(
                 egui::Label::new(
-                    RichText::new("First-match outbound policy · applies on the next connection")
+                    RichText::new("First-match outbound policy · applies live to the active connection")
                         .size(11.0)
                         .color(MUTED),
                 )
@@ -1972,7 +1972,7 @@ pub fn show_delete_modal(ctx: &egui::Context, state: &mut AppState) {
             ui.add_space(6.0);
             ui.label(
                 RichText::new(format!(
-                    "\"{name}\" will stop applying on the next connection."
+                    "\"{name}\" will stop applying immediately to the active connection."
                 ))
                 .size(12.0)
                 .color(MUTED),

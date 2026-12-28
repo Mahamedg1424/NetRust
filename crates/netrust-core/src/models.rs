@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -528,8 +528,11 @@ impl AppSettings {
         if self.routing_rules.len() > MAX_ROUTING_RULES {
             self.routing_rules.truncate(MAX_ROUTING_RULES);
         }
-        for rule in &mut self.routing_rules {
-            rule.pattern = rule.pattern.trim().to_owned();
+        self.routing_rules.retain_mut(|rule| {
+            let Ok(pattern) = normalize_rule_pattern(rule.match_type, &rule.pattern) else {
+                return false;
+            };
+            rule.pattern = pattern;
             rule.name = rule.name.trim().to_owned();
             if rule.name.is_empty() {
                 rule.name = rule.pattern.clone();
@@ -541,9 +544,8 @@ impl AppSettings {
                     .take(MAX_ROUTING_RULE_NAME_CHARS)
                     .collect();
             }
-        }
-        self.routing_rules
-            .retain(|rule| validate_rule_pattern(rule.match_type, &rule.pattern).is_ok());
+            true
+        });
     }
 
     /// The validated listener port, even if the field was never normalized.
@@ -744,10 +746,11 @@ pub struct ConnectionRequest {
     pub profile: Profile,
     pub mode: ConnectionMode,
     pub network: NetworkOptions,
-    /// Routing rules captured when the attempt was queued, so editing the list
-    /// while connected cannot change the policy of a live tunnel. The plan is
-    /// pre-parsed and shared with the engine route; cloning the request or
-    /// queueing it behind another retry only bumps an `Arc`.
+    /// Routing rules compiled when the attempt is queued. The plan is
+    /// pre-parsed and shared with the engine route; once connected, live rule
+    /// edits are sent separately through `EngineHandle::update_routing`.
+    /// Cloning the request or queueing it behind another retry only bumps an
+    /// `Arc`.
     pub routing_plan: Arc<CompiledRoutingPolicy>,
     pub sudo_password: Option<String>,
 }
@@ -817,8 +820,7 @@ impl RoutingRuleEditor {
     /// Validate the draft and produce the rule to store. `fallback_id` is used
     /// for a new rule; an edited rule keeps its own id.
     pub fn into_rule(self, fallback_id: u64) -> Result<RoutingRule, String> {
-        validate_rule_pattern(self.match_type, &self.pattern)?;
-        let pattern = self.pattern.trim().to_owned();
+        let pattern = normalize_rule_pattern(self.match_type, &self.pattern)?;
         let name = self.name.trim();
         let name = if name.is_empty() {
             pattern.clone()
@@ -1203,23 +1205,18 @@ impl RoutingRule {
 
     /// Pure matcher, independent of the rule's `enabled` flag.
     pub fn pattern_matches(match_type: RuleMatchType, pattern: &str, host: &str) -> bool {
-        let pattern = pattern.trim();
+        let Ok(pattern) = normalize_rule_pattern(match_type, pattern) else {
+            return false;
+        };
         let host = trim_fqdn_dot(host.trim());
         if pattern.is_empty() || host.is_empty() {
             return false;
         }
         match match_type {
-            RuleMatchType::DomainSuffix => {
-                let suffix = pattern
-                    .strip_prefix("*.")
-                    .or_else(|| pattern.strip_prefix('.'))
-                    .unwrap_or(pattern);
-                let suffix = trim_fqdn_dot(suffix);
-                domain_suffix_matches(host, suffix)
-            }
-            RuleMatchType::DomainExact => host.eq_ignore_ascii_case(trim_fqdn_dot(pattern)),
-            RuleMatchType::DomainKeyword => contains_ascii_case_insensitive(host, pattern),
-            RuleMatchType::IpCidr => match parse_ip_cidr(pattern) {
+            RuleMatchType::DomainSuffix => domain_suffix_matches(host, &pattern),
+            RuleMatchType::DomainExact => host.eq_ignore_ascii_case(&pattern),
+            RuleMatchType::DomainKeyword => contains_ascii_case_insensitive(host, &pattern),
+            RuleMatchType::IpCidr => match parse_ip_cidr(&pattern) {
                 Some((prefix, bits)) => host
                     .parse::<std::net::IpAddr>()
                     .is_ok_and(|address| ip_in_prefix(prefix, bits, address)),
@@ -1297,6 +1294,21 @@ pub const MAX_ROUTING_RULES: usize = 256;
 /// Validates a rule pattern for its match type. `Err` carries a message that is
 /// safe to show next to a form field.
 pub fn validate_rule_pattern(match_type: RuleMatchType, pattern: &str) -> Result<(), String> {
+    normalize_rule_pattern(match_type, pattern).map(|_| ())
+}
+
+/// Normalize a rule pattern into the canonical form stored in settings and
+/// compiled into the live routing policy.
+///
+/// Domain patterns trim surrounding whitespace, accept an `http://` or
+/// `https://` URL as its hostname, lowercase ASCII letters, drop one trailing
+/// root dot, and normalize a leading `*.`/`.` prefix for suffix rules. A
+/// wildcard prefix on an exact or keyword rule is rejected instead of silently
+/// never matching.
+pub fn normalize_rule_pattern(
+    match_type: RuleMatchType,
+    pattern: &str,
+) -> Result<String, String> {
     let pattern = pattern.trim();
     if pattern.is_empty() {
         return Err(String::from("Pattern cannot be empty"));
@@ -1319,18 +1331,44 @@ pub fn validate_rule_pattern(match_type: RuleMatchType, pattern: &str) -> Result
                     "Enter an IP address or CIDR block, for example 192.168.0.0/16 or fd00::/8",
                 ));
             }
-            Ok(())
+            Ok(pattern.to_owned())
         }
-        _ => {
-            if pattern.contains(['/', '\\']) {
+        RuleMatchType::DomainSuffix
+        | RuleMatchType::DomainExact
+        | RuleMatchType::DomainKeyword => {
+            let candidate = if pattern.contains("://") {
+                let url = url::Url::parse(pattern).map_err(|_| {
+                    String::from("Enter a valid http:// or https:// URL or a domain name")
+                })?;
+                if !matches!(url.scheme(), "http" | "https") {
+                    return Err(String::from(
+                        "Only http:// and https:// URLs can be normalized to a domain",
+                    ));
+                }
+                url.host_str()
+                    .ok_or_else(|| String::from("URL does not contain a hostname"))?
+                    .to_owned()
+            } else {
+                pattern.to_owned()
+            };
+            if candidate.contains(['/', '\\']) {
                 return Err(String::from(
                     "A domain pattern cannot contain path separators",
                 ));
             }
-            let host = pattern
-                .strip_prefix("*.")
-                .or_else(|| pattern.strip_prefix('.'))
-                .unwrap_or(pattern);
+            let (has_wildcard, host) = if let Some(rest) = candidate.strip_prefix("*.") {
+                (true, rest)
+            } else if let Some(rest) = candidate.strip_prefix('.') {
+                (true, rest)
+            } else {
+                (false, candidate.as_str())
+            };
+            if has_wildcard && match_type != RuleMatchType::DomainSuffix {
+                return Err(String::from(
+                    "A wildcard prefix is only supported for domain suffix rules",
+                ));
+            }
+            let host = host.trim_end_matches('.');
             if host.is_empty() {
                 return Err(String::from("Pattern has no domain after the wildcard"));
             }
@@ -1339,13 +1377,18 @@ pub fn validate_rule_pattern(match_type: RuleMatchType, pattern: &str) -> Result
                     "Use an ASCII or punycode domain, for example xn--abc.example",
                 ));
             }
-            Ok(())
+            if host.contains('*') {
+                return Err(String::from(
+                    "A wildcard is only supported as a leading *.",
+                ));
+            }
+            Ok(host.to_ascii_lowercase())
         }
     }
 }
 
-/// The ordered rule list plus the fallback action, snapshotted into one
-/// connection attempt so a running route keeps the policy it started with.
+/// The ordered rule list plus the fallback action, compiled into the plan
+/// shared with a running route through [`RoutingPolicyHandle`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RoutingPolicy {
     pub default_action: RouteAction,
@@ -1445,6 +1488,22 @@ impl CompiledRoutingPolicy {
         self.default_action == RouteAction::ProxyAuto && !self.rules.iter().any(|rule| rule.enabled)
     }
 
+    /// True when an enabled domain rule needs a sniffed hostname to match a
+    /// raw-IP TUN destination.
+    pub fn needs_domain_sniff(&self) -> bool {
+        self.rules.iter().any(|rule| {
+            rule.enabled
+                && matches!(
+                    rule.matcher,
+                    Some(
+                        CompiledRouteMatcher::DomainSuffix(_)
+                            | CompiledRouteMatcher::DomainExact(_)
+                            | CompiledRouteMatcher::DomainKeyword(_)
+                    )
+                )
+        })
+    }
+
     /// Number of rules retained from the source policy, for diagnostics.
     pub fn rule_count(&self) -> usize {
         self.rules.len()
@@ -1491,6 +1550,46 @@ impl CompiledRoutingPolicy {
     }
 }
 
+/// Shared, live-swappable handle to the active compiled routing policy.
+///
+/// The engine route and the TUN DNS interceptor keep this handle; the desktop
+/// UI sends `UpdateRouting` when saved rules change so new connections and DNS
+/// queries see the new plan without reconnecting.
+#[derive(Clone, Debug)]
+pub struct RoutingPolicyHandle {
+    inner: Arc<RwLock<Arc<CompiledRoutingPolicy>>>,
+}
+
+impl RoutingPolicyHandle {
+    pub fn new(policy: Arc<CompiledRoutingPolicy>) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(policy)),
+        }
+    }
+
+    pub fn current(&self) -> Arc<CompiledRoutingPolicy> {
+        Arc::clone(
+            &self
+                .inner
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    pub fn replace(&self, policy: Arc<CompiledRoutingPolicy>) {
+        *self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy;
+    }
+}
+
+impl Default for RoutingPolicyHandle {
+    fn default() -> Self {
+        Self::new(Arc::new(CompiledRoutingPolicy::default()))
+    }
+}
+
 impl CompiledRouteMatcher {
     fn matches(&self, host: &str) -> bool {
         match self {
@@ -1505,32 +1604,13 @@ impl CompiledRouteMatcher {
 }
 
 fn compile_route_matcher(match_type: RuleMatchType, pattern: &str) -> Option<CompiledRouteMatcher> {
-    let pattern = pattern.trim();
-    if pattern.is_empty() {
-        return None;
-    }
+    let pattern = normalize_rule_pattern(match_type, pattern).ok()?;
     match match_type {
-        RuleMatchType::DomainSuffix => {
-            let suffix = pattern
-                .strip_prefix("*.")
-                .or_else(|| pattern.strip_prefix('.'))
-                .unwrap_or(pattern);
-            let suffix = trim_fqdn_dot(suffix);
-            if suffix.is_empty() {
-                None
-            } else {
-                Some(CompiledRouteMatcher::DomainSuffix(String::from(suffix)))
-            }
-        }
-        RuleMatchType::DomainExact => Some(CompiledRouteMatcher::DomainExact(String::from(
-            trim_fqdn_dot(pattern),
-        ))),
-        RuleMatchType::DomainKeyword => {
-            Some(CompiledRouteMatcher::DomainKeyword(String::from(pattern)))
-        }
-        RuleMatchType::IpCidr => {
-            parse_ip_cidr(pattern).map(|(prefix, bits)| CompiledRouteMatcher::IpCidr(prefix, bits))
-        }
+        RuleMatchType::DomainSuffix => Some(CompiledRouteMatcher::DomainSuffix(pattern)),
+        RuleMatchType::DomainExact => Some(CompiledRouteMatcher::DomainExact(pattern)),
+        RuleMatchType::DomainKeyword => Some(CompiledRouteMatcher::DomainKeyword(pattern)),
+        RuleMatchType::IpCidr => parse_ip_cidr(&pattern)
+            .map(|(prefix, bits)| CompiledRouteMatcher::IpCidr(prefix, bits)),
     }
 }
 
@@ -2642,6 +2722,11 @@ impl AppState {
         // Drop the stale snapshot now; the next connection rebuilds it from
         // the edited list.
         self.routing_plan = None;
+    }
+
+    /// Monotonic revision of the saved routing policy.
+    pub fn routing_revision(&self) -> u64 {
+        self.routing_revision
     }
 
     /// Return the cached compiled plan, rebuilding it only after a routing
@@ -5369,6 +5454,61 @@ mod tests {
     }
 
     #[test]
+    fn rule_normalization_accepts_urls_whitespace_case_and_suffix_wildcards() {
+        assert_eq!(
+            normalize_rule_pattern(
+                RuleMatchType::DomainSuffix,
+                "  HTTPS://Music.YouTube.com/watch?v=1  "
+            )
+            .expect("URL normalizes to hostname"),
+            "music.youtube.com"
+        );
+        assert_eq!(
+            normalize_rule_pattern(RuleMatchType::DomainSuffix, " *.Example.COM. ")
+                .expect("wildcard suffix normalizes"),
+            "example.com"
+        );
+        assert_eq!(
+            normalize_rule_pattern(RuleMatchType::DomainExact, "Example.COM.")
+                .expect("exact domain normalizes"),
+            "example.com"
+        );
+        assert_eq!(
+            normalize_rule_pattern(RuleMatchType::DomainKeyword, " GOOG ")
+                .expect("keyword normalizes"),
+            "goog"
+        );
+        assert!(normalize_rule_pattern(RuleMatchType::DomainExact, "*.example.com").is_err());
+        assert!(normalize_rule_pattern(RuleMatchType::DomainKeyword, "*.google").is_err());
+        assert!(normalize_rule_pattern(RuleMatchType::DomainSuffix, "ftp://example.com").is_err());
+        assert!(normalize_rule_pattern(RuleMatchType::DomainSuffix, "example.com/path").is_err());
+
+        let suffix = rule(
+            " HTTPS://Example.COM./path ",
+            RuleMatchType::DomainSuffix,
+            RouteAction::Direct,
+        );
+        assert!(suffix.matches("example.com"));
+        assert!(suffix.matches("www.EXAMPLE.com."));
+        assert!(!suffix.matches("notexample.com"));
+
+        let compiled = CompiledRoutingPolicy::compile(&RoutingPolicy {
+            default_action: RouteAction::ProxyAuto,
+            rules: vec![rule(
+                " HTTPS://Example.COM. ",
+                RuleMatchType::DomainExact,
+                RouteAction::Block,
+            )],
+        });
+        assert_eq!(
+            compiled.action_for("example.com").0,
+            RouteAction::Block,
+            "compiled matchers use the same normalization"
+        );
+        assert!(compiled.needs_domain_sniff());
+    }
+
+    #[test]
     fn cidr_rules_match_ipv4_and_ipv6_literals() {
         let v4 = rule("10.0.0.0/8", RuleMatchType::IpCidr, RouteAction::Direct);
         assert!(v4.matches("10.1.2.3"));
@@ -5633,17 +5773,28 @@ mod tests {
                     action: RouteAction::Direct,
                     ..RoutingRule::default()
                 },
+                RoutingRule {
+                    pattern: String::from("  HTTPS://Example.COM./path  "),
+                    match_type: RuleMatchType::DomainSuffix,
+                    ..RoutingRule::default()
+                },
+                RoutingRule {
+                    pattern: String::from("*.example.com"),
+                    match_type: RuleMatchType::DomainExact,
+                    ..RoutingRule::default()
+                },
             ],
             ..AppSettings::default()
         };
         settings.normalize();
-        assert_eq!(settings.routing_rules.len(), 2);
+        assert_eq!(settings.routing_rules.len(), 3);
         assert_eq!(settings.routing_rules[0].pattern, "google.com");
         assert_eq!(
             settings.routing_rules[0].name, "google.com",
             "a blank name falls back to the pattern"
         );
         assert_eq!(settings.routing_rules[1].pattern, "10.0.0.0/8");
+        assert_eq!(settings.routing_rules[2].pattern, "example.com");
     }
 
     #[test]

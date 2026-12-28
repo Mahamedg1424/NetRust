@@ -29,7 +29,7 @@ use tokio::time::timeout;
 use crate::core::dns_cache::{CacheRefresh, DnsCache};
 use crate::core::socket_config;
 use crate::core::xray_engine::{BoxedStream, EventSender, OutboundConnector, Target};
-use crate::models::{CompiledRoutingPolicy, LogLevel, RouteAction};
+use crate::models::{LogLevel, RouteAction, RoutingPolicyHandle};
 
 /// UDP/TCP port every forwarded DNS message uses.
 pub const DNS_PORT: u16 = 53;
@@ -100,8 +100,8 @@ pub struct DnsIntercept {
     pub upstream: IpAddr,
     /// Fallback resolver tried when the primary connection or exchange fails.
     pub upstream_secondary: IpAddr,
-    /// Pre-parsed rules that decide which records are suppressed.
-    pub policy: Arc<CompiledRoutingPolicy>,
+    /// Live pre-parsed rules that decide routing and suppressed records.
+    pub policy: RoutingPolicyHandle,
     /// Bounded TTL cache shared by every DNS connection of this session.
     pub cache: Arc<DnsCache>,
     /// One idle upstream DNS-over-TCP stream per resolver, shared across
@@ -235,7 +235,7 @@ pub fn parse_question(message: &[u8]) -> Option<Question> {
 /// Whether `query_type` must be answered empty for the rule's action.
 pub fn suppresses(query_type: u16, action: RouteAction) -> bool {
     match action {
-        RouteAction::ProxyIpv4Only => query_type == TYPE_AAAA,
+        RouteAction::ProxyIpv4Only | RouteAction::Direct => query_type == TYPE_AAAA,
         RouteAction::ProxyIpv6Only => query_type == TYPE_A,
         _ => false,
     }
@@ -309,7 +309,8 @@ pub(crate) async fn serve_stream(
             write_frame(stream, &response).await?;
             continue;
         };
-        let (action, index) = intercept.policy.action_for(&question.name);
+        let policy = intercept.policy.current();
+        let (action, index) = policy.action_for(&question.name);
         if suppresses(question.query_type, action) {
             let response = empty_answer(&message)
                 .ok_or_else(|| String::from("DNS query was too short to answer"))?;
@@ -320,7 +321,7 @@ pub(crate) async fn serve_stream(
                     "Answered {} {} with an empty NOERROR ({}).",
                     question.name,
                     record_label(question.query_type),
-                    intercept.policy.rule_label(index)
+                    policy.rule_label(index)
                 ),
             );
             write_frame(stream, &response).await?;
@@ -359,13 +360,16 @@ pub(crate) async fn serve_stream(
             continue;
         }
 
-        let race = race_resolvers(connector, intercept, &message).await;
+        let direct = action == RouteAction::Direct;
+        let race = race_resolvers(connector, intercept, &message, direct).await;
         let short_circuited = race.short_circuited;
-        if let Some(stream) = race.primary {
-            intercept.upstream_pool.put_primary(stream).await;
-        }
-        if let Some(stream) = race.secondary {
-            intercept.upstream_pool.put_secondary(stream).await;
+        if !direct {
+            if let Some(stream) = race.primary {
+                intercept.upstream_pool.put_primary(stream).await;
+            }
+            if let Some(stream) = race.secondary {
+                intercept.upstream_pool.put_secondary(stream).await;
+            }
         }
         match race.result {
             Ok(response) => {
@@ -413,10 +417,16 @@ async fn race_resolvers(
     connector: &Arc<dyn OutboundConnector>,
     intercept: &DnsIntercept,
     message: &[u8],
+    direct: bool,
 ) -> RaceResult {
-    let primary = intercept.upstream_pool.take_primary().await;
+    let primary = if direct {
+        None
+    } else {
+        intercept.upstream_pool.take_primary().await
+    };
     if intercept.upstream == intercept.upstream_secondary {
-        let (stream, result) = forward(primary, connector, intercept.upstream, message).await;
+        let (stream, result) =
+            forward(primary, connector, intercept.upstream, message, direct).await;
         return RaceResult {
             primary: stream,
             secondary: None,
@@ -425,7 +435,13 @@ async fn race_resolvers(
         };
     }
 
-    let mut primary_future = Box::pin(forward(primary, connector, intercept.upstream, message));
+    let mut primary_future = Box::pin(forward(
+        primary,
+        connector,
+        intercept.upstream,
+        message,
+        direct,
+    ));
     let mut primary_done: Option<ForwardOutcome> = None;
     tokio::select! {
         outcome = &mut primary_future => {
@@ -461,12 +477,17 @@ async fn race_resolvers(
         _ = tokio::time::sleep(DNS_RACE_STAGGER) => {}
     }
 
-    let secondary = intercept.upstream_pool.take_secondary().await;
+    let secondary = if direct {
+        None
+    } else {
+        intercept.upstream_pool.take_secondary().await
+    };
     let mut secondary_future = Box::pin(forward(
         secondary,
         connector,
         intercept.upstream_secondary,
         message,
+        direct,
     ));
     let mut secondary_done: Option<ForwardOutcome> = None;
     loop {
@@ -590,6 +611,7 @@ async fn forward(
     connector: &Arc<dyn OutboundConnector>,
     resolver: IpAddr,
     message: &[u8],
+    direct: bool,
 ) -> (Option<BoxedStream>, Result<Vec<u8>, String>) {
     let mut stream = match upstream {
         Some(stream) => stream,
@@ -600,7 +622,14 @@ async fn forward(
                     return (None, Err(format!("invalid upstream resolver: {error}")));
                 }
             };
-            match timeout(UPSTREAM_TIMEOUT, connector.connect_service(&target)).await {
+            let connect = async {
+                if direct {
+                    connector.connect_direct_service(&target).await
+                } else {
+                    connector.connect_service(&target).await
+                }
+            };
+            match timeout(UPSTREAM_TIMEOUT, connect).await {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(error)) => return (None, Err(error.message)),
                 Err(_) => {
@@ -657,12 +686,18 @@ fn spawn_cache_refresh(
         return;
     };
     tokio::spawn(async move {
-        let race = race_resolvers(&connector, &intercept, &query).await;
-        if let Some(stream) = race.primary {
-            intercept.upstream_pool.put_primary(stream).await;
-        }
-        if let Some(stream) = race.secondary {
-            intercept.upstream_pool.put_secondary(stream).await;
+        let policy = intercept.policy.current();
+        let direct = parse_question(&query)
+            .map(|question| policy.action_for(&question.name).0)
+            .is_some_and(|action| action == RouteAction::Direct);
+        let race = race_resolvers(&connector, &intercept, &query, direct).await;
+        if !direct {
+            if let Some(stream) = race.primary {
+                intercept.upstream_pool.put_primary(stream).await;
+            }
+            if let Some(stream) = race.secondary {
+                intercept.upstream_pool.put_secondary(stream).await;
+            }
         }
         let now = Instant::now();
         match race.result {
@@ -840,6 +875,12 @@ mod tests {
         assert!(suppresses(TYPE_A, action));
         assert!(!suppresses(TYPE_AAAA, action));
 
+        let direct = policy(RouteAction::Direct);
+        let action = direct.action_for("gemini.google.com").0;
+        assert_eq!(action, RouteAction::Direct);
+        assert!(suppresses(TYPE_AAAA, action));
+        assert!(!suppresses(TYPE_A, action));
+
         // An unmatched name keeps the default action and is never filtered.
         let action = ipv4_only.action_for("example.org").0;
         assert!(!suppresses(TYPE_AAAA, action));
@@ -914,6 +955,7 @@ mod tests {
             &upstream_connector,
             IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
             &request,
+            false,
         )
         .await;
         let response = response.expect("forwarded response");
@@ -986,9 +1028,9 @@ mod tests {
             address: Ipv4Addr::new(198, 18, 0, 1),
             upstream: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
             upstream_secondary: IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)),
-            policy: Arc::new(crate::models::CompiledRoutingPolicy::compile(&policy(
-                RouteAction::ProxyAuto,
-            ))),
+            policy: RoutingPolicyHandle::new(Arc::new(
+                crate::models::CompiledRoutingPolicy::compile(&policy(RouteAction::ProxyAuto)),
+            )),
             cache: Arc::new(DnsCache::new(8)),
             upstream_pool: Arc::new(DnsUpstreamPool::new()),
         }
@@ -1016,6 +1058,36 @@ mod tests {
 
         fn describe(&self) -> String {
             String::from("failing transport")
+        }
+    }
+
+    struct DirectServiceConnector {
+        tunnel: std::sync::Mutex<Vec<Target>>,
+        direct: std::sync::Mutex<Vec<Target>>,
+    }
+
+    #[async_trait]
+    impl OutboundConnector for DirectServiceConnector {
+        async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+            self.tunnel.lock().expect("tunnel lock").push(target.clone());
+            Err(ConnectError::new("test", "h2 send stream closed"))
+        }
+
+        async fn connect_service(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+            self.tunnel.lock().expect("tunnel lock").push(target.clone());
+            Err(ConnectError::new("test", "h2 send stream closed"))
+        }
+
+        async fn connect_direct_service(
+            &self,
+            target: &Target,
+        ) -> Result<BoxedStream, ConnectError> {
+            self.direct.lock().expect("direct lock").push(target.clone());
+            Err(ConnectError::new("test", "h2 send stream closed"))
+        }
+
+        fn describe(&self) -> String {
+            String::from("direct service recorder")
         }
     }
 
@@ -1094,7 +1166,7 @@ mod tests {
         });
         let upstream: Arc<dyn OutboundConnector> = connector.clone();
         let intercept = test_intercept();
-        let race = race_resolvers(&upstream, &intercept, &query("example.com", TYPE_A)).await;
+        let race = race_resolvers(&upstream, &intercept, &query("example.com", TYPE_A), false).await;
         assert!(race.short_circuited);
         assert!(
             race.result
@@ -1104,6 +1176,39 @@ mod tests {
         let dialed = connector.dialed.lock().expect("dial lock");
         assert_eq!(dialed.len(), 1, "secondary must not be queried");
         assert_eq!(dialed[0].host, "1.1.1.1");
+    }
+
+    #[tokio::test]
+    async fn direct_dns_uses_physical_service_and_not_tunnel_pool() {
+        let connector = Arc::new(DirectServiceConnector {
+            tunnel: std::sync::Mutex::new(Vec::new()),
+            direct: std::sync::Mutex::new(Vec::new()),
+        });
+        let upstream: Arc<dyn OutboundConnector> = connector.clone();
+        let intercept = test_intercept();
+        let request = query("example.com", TYPE_A);
+        let _ = race_resolvers(&upstream, &intercept, &request, true).await;
+        assert!(
+            connector.tunnel.lock().expect("tunnel lock").is_empty(),
+            "Direct DNS must not use the tunnel service"
+        );
+        let direct = connector.direct.lock().expect("direct lock");
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].host, "1.1.1.1");
+        assert_eq!(direct[0].port, DNS_PORT);
+        drop(direct);
+
+        let _ = race_resolvers(&upstream, &intercept, &request, false).await;
+        assert_eq!(
+            connector.tunnel.lock().expect("tunnel lock").len(),
+            1,
+            "proxy DNS keeps using the tunnel service"
+        );
+        assert_eq!(
+            connector.direct.lock().expect("direct lock").len(),
+            1,
+            "proxy DNS must not use the physical service"
+        );
     }
 
     #[tokio::test]
@@ -1126,7 +1231,7 @@ mod tests {
         });
         let upstream: Arc<dyn OutboundConnector> = connector.clone();
         let intercept = test_intercept();
-        let race = race_resolvers(&upstream, &intercept, &request).await;
+        let race = race_resolvers(&upstream, &intercept, &request, false).await;
         assert!(!race.short_circuited);
         let response = race.result.expect("secondary NXDOMAIN response");
         assert_eq!(response[3] & 0x0F, 3);

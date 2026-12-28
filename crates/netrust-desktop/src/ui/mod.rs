@@ -166,6 +166,9 @@ pub struct NetrustApp {
     /// successful connection updates `AppSettings`; this field makes the app
     /// persist that change once instead of on every frame.
     persisted_selection: (Option<u64>, Option<u64>),
+    /// Last routing revision sent to the live engine route. `None` forces a
+    /// fresh policy update after connect/reconnect.
+    routing_revision_sent: Option<u64>,
     /// Native main-window handle, resolved on the first Windows frame. The
     /// tray click handler restores the window with Win32 directly so Windows
     /// wakes the message loop before the queued viewport commands run.
@@ -331,6 +334,7 @@ impl NetrustApp {
             lifecycle_diag: crate::lifecycle_diag::LifecycleDiag::new(),
             diag_watchdog_recovering: false,
             persisted_selection,
+            routing_revision_sent: None,
             #[cfg(windows)]
             main_hwnd: None,
         }
@@ -729,6 +733,8 @@ impl NetrustApp {
                 self.state
                     .notify(ToastKind::Warning, "Engine is busy; try again");
                 self.state.restore_after_failed_stop();
+            } else {
+                self.routing_revision_sent = None;
             }
         }
         if let Some(request) = self.state.take_pending_connection() {
@@ -741,9 +747,19 @@ impl NetrustApp {
                 request.sudo_password,
             ) {
                 self.watchdog.record_request(recorded);
+                self.routing_revision_sent = None;
             } else {
                 self.state
                     .mark_failed(String::from("Engine command queue is full"));
+            }
+        }
+        if self.state.status == ConnectionStatus::Connected {
+            let revision = self.state.routing_revision();
+            if self.routing_revision_sent != Some(revision) {
+                let plan = self.state.compiled_routing();
+                if self.engine.update_routing(plan) {
+                    self.routing_revision_sent = Some(revision);
+                }
             }
         }
         if let Some(request) = self.state.take_pending_probe() {
