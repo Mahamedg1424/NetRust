@@ -2,6 +2,7 @@ package com.netrust.app
 
 import android.annotation.SuppressLint
 import android.os.Build
+import androidx.annotation.Keep
 import androidx.annotation.RequiresApi
 import java.lang.ref.Reference
 
@@ -13,6 +14,7 @@ import java.lang.ref.Reference
  * lives in a separate, non-merged class so ART on older releases never has to
  * resolve java.lang.ref.Reference.reachabilityFence while verifying callers.
  */
+@Keep
 object ReachabilityCompat {
     @Volatile
     private var sink: Any? = null
@@ -36,6 +38,7 @@ object ReachabilityCompat {
     }
 }
 
+@Keep
 internal object Api28Reachability {
     @RequiresApi(Build.VERSION_CODES.P)
     @JvmStatic

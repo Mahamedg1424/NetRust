@@ -616,6 +616,17 @@ jobs:
             netrust-legacy-armeabi-v7a.apk \
             netrust-legacy-arm64-v8a.apk
 
+      - name: Report R8 mapping for API compatibility helpers
+        if: always()
+        run: |
+          set -euo pipefail
+          grep -nE 'Api28Reachability|Api26FileMove|ReachabilityCompat' android/app/proguard-rules.pro || true
+          find android/app/build/outputs/mapping -name mapping.txt -print 2>/dev/null || true
+          while IFS= read -r mapping; do
+            echo "--- $mapping"
+            grep -nE 'Api28Reachability|Api26FileMove|ReachabilityCompat| -> (C0\.w|b0\.x)( |$)' "$mapping" | head -80 || true
+          done < <(find android/app/build/outputs/mapping -name mapping.txt -print 2>/dev/null)
+
       - name: Report legacy APK sizes and SHA-256 digests
         run: |
           set -euo pipefail
