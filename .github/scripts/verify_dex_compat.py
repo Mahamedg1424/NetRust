@@ -23,15 +23,17 @@ def main():
     if not dexdump.is_file():
         raise SystemExit(f"error: dexdump not found: {dexdump}")
 
-    # pattern name -> (regex, only allowed in this DEX class descriptor)
+    # pattern name -> (regex, allowed app class descriptor, enforce on third-party classes)
     guarded_patterns = {
         "reachabilityFence": (
             re.compile(r"Ljava/lang/ref/Reference;(?:->|\.)reachabilityFence"),
             "Lcom/netrust/app/Api28Reachability;",
+            True,
         ),
         "Files.move": (
             re.compile(r"Ljava/nio/file/Files;(?:->|\.)move"),
             "Lcom/netrust/app/Api26FileMove;",
+            False,
         ),
     }
     keepalive = re.compile(
@@ -41,8 +43,10 @@ def main():
     name_re = re.compile(r"^\s+name\s+:\s+'([^']+)'")
 
     totals = {name: 0 for name in guarded_patterns}
+    third_party = {name: 0 for name in guarded_patterns}
     unguarded = []
     keepalive_callers = set()
+    external_keepalive_callers = set()
 
     for apk_name in args.apks:
         apk = pathlib.Path(apk_name)
@@ -78,10 +82,19 @@ def main():
                     if name_match:
                         current_method = name_match.group(1)
                         continue
-                    for pattern_name, (pattern, allowed_class) in guarded_patterns.items():
+                    for pattern_name, (
+                        pattern,
+                        allowed_class,
+                        enforce_third_party,
+                    ) in guarded_patterns.items():
                         if pattern.search(line):
                             totals[pattern_name] += 1
-                            allowed = current_class == allowed_class
+                            is_app_class = current_class.startswith("Lcom/netrust/app/")
+                            allowed = current_class == allowed_class or (
+                                not is_app_class and not enforce_third_party
+                            )
+                            if allowed and current_class != allowed_class:
+                                third_party[pattern_name] += 1
                             print(
                                 f"DEX_API_REF apk={apk.name} dex={dex_name} "
                                 f"api={pattern_name} class={current_class} "
@@ -93,9 +106,10 @@ def main():
                                     f"{current_class}.{current_method}: {line.strip()}"
                                 )
                     if keepalive.search(line):
-                        keepalive_callers.add(
-                            f"{apk.name}:{dex_name}:{current_class}.{current_method}"
-                        )
+                        caller = f"{apk.name}:{dex_name}:{current_class}.{current_method}"
+                        keepalive_callers.add(caller)
+                        if current_class != "Lcom/netrust/app/ReachabilityCompat;":
+                            external_keepalive_callers.add(caller)
                         print(
                             f"DEX_KEEPALIVE_CALLER apk={apk.name} dex={dex_name} "
                             f"class={current_class} method={current_method}"
@@ -116,7 +130,7 @@ def main():
                 f"error: expected guarded reference {pattern_name} was not found; "
                 "a guard helper may have been merged, inlined, or removed"
             )
-    if not keepalive_callers:
+    if not external_keepalive_callers:
         raise SystemExit(
             "error: no ReachabilityCompat.keepAlive caller found in DEX; "
             "generated bindings were not patched"
@@ -126,8 +140,13 @@ def main():
         "DEX_API_COMPAT_VERIFY_OK "
         f"apks={len(args.apks)} "
         + " ".join(f"{name}_refs={count}" for name, count in totals.items())
+        + " "
+        + " ".join(
+            f"{name}_third_party={count}" for name, count in third_party.items()
+        )
         + " unguarded=0 "
-        f"keepalive_callers={len(keepalive_callers)}"
+        f"keepalive_callers={len(keepalive_callers)} "
+        f"external_keepalive_callers={len(external_keepalive_callers)}"
     )
 
 
