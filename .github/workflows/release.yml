@@ -270,9 +270,165 @@ jobs:
             netrust-${{ env.VERSION }}-desktop-windows-x86_64-setup.exe
           if-no-files-found: error
 
+  build-android-rust:
+    name: Build Android FFI (${{ matrix.abi }})
+    needs: [version, verify]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: armeabi-v7a
+            target: armv7-linux-androideabi
+          - abi: arm64-v8a
+            target: aarch64-linux-android
+          - abi: x86_64
+            target: x86_64-linux-android
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/27.2.12479018
+      ANDROID_NDK_VERSION: 27.2.12479018
+      NETRUST_ANDROID_PROFILE: release
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+
+      - name: Remove local host Cargo config
+        run: rm -f .cargo/config.toml
+
+      - name: Install Android NDK
+        run: |
+          set -euo pipefail
+          export PATH="$PATH:$ANDROID_HOME/cmdline-tools/latest/bin"
+          if [ -d "$ANDROID_NDK_HOME" ]; then
+            echo "Using preinstalled NDK at $ANDROID_NDK_HOME"
+          else
+            yes | sdkmanager --licenses > /dev/null || true
+            sdkmanager "ndk;$ANDROID_NDK_VERSION"
+          fi
+
+      - name: Set up Rust and Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Read Rust toolchain version
+        id: rust-version
+        run: echo "version=$(rustc --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo dependencies and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-android-rust-${{ matrix.abi }}
+          cache-on-failure: true
+
+      - name: Cache cargo-ndk binary
+        id: cargo-ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: ${{ runner.os }}-cargo-ndk-v1
+
+      - name: Install cargo-ndk
+        if: steps.cargo-ndk-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-ndk --locked
+
+      - name: Cache compiled native library
+        id: native-cache
+        uses: actions/cache@v4
+        with:
+          path: android/app/src/main/jniLibs/${{ matrix.abi }}
+          key: ${{ runner.os }}-android-rust-${{ matrix.abi }}-ndk-${{ env.ANDROID_NDK_VERSION }}-rust-${{ steps.rust-version.outputs.version }}-profile-${{ env.NETRUST_ANDROID_PROFILE }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/netrust-core/**', 'crates/netrust-ffi/**', 'vendor/**', 'android/build-rust.sh') }}
+
+      - name: Build native library
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        working-directory: android
+        env:
+          NETRUST_ANDROID_ABI: ${{ matrix.abi }}
+          NETRUST_ANDROID_SKIP_BINDGEN: '1'
+        run: |
+          chmod +x build-rust.sh
+          ./build-rust.sh
+
+      - name: Verify native library
+        run: |
+          set -euo pipefail
+          for soname in libnetrust_ffi.so libc++_shared.so; do
+            path="android/app/src/main/jniLibs/${{ matrix.abi }}/$soname"
+            test -s "$path"
+            echo "Ready $path ($(stat -c%s "$path") bytes)"
+          done
+
+      - name: Upload native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-jni-${{ matrix.abi }}
+          path: |
+            android/app/src/main/jniLibs/${{ matrix.abi }}/libnetrust_ffi.so
+            android/app/src/main/jniLibs/${{ matrix.abi }}/libc++_shared.so
+          if-no-files-found: error
+
+  build-android-bindings:
+    name: Generate Android Kotlin bindings
+    needs: [version, verify]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+
+      - name: Remove local host Cargo config
+        run: rm -f .cargo/config.toml
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Read Rust toolchain version
+        id: rust-version
+        run: echo "version=$(rustc --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo dependencies and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-android-bindings
+          cache-on-failure: true
+
+      - name: Cache generated Kotlin bindings
+        id: bindings-cache
+        uses: actions/cache@v4
+        with:
+          path: android/app/src/main/java/uniffi
+          key: ${{ runner.os }}-android-bindings-rust-${{ steps.rust-version.outputs.version }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/netrust-core/**', 'crates/netrust-ffi/**', 'vendor/**', 'android/build-rust.sh') }}
+
+      - name: Generate Kotlin bindings
+        if: steps.bindings-cache.outputs.cache-hit != 'true'
+        working-directory: android
+        env:
+          NETRUST_ANDROID_SKIP_ABIS: '1'
+        run: |
+          chmod +x build-rust.sh
+          ./build-rust.sh
+
+      - name: Verify generated Kotlin bindings
+        run: |
+          set -euo pipefail
+          test -d android/app/src/main/java/uniffi
+          test -n "$(find android/app/src/main/java/uniffi -name '*.kt' -print -quit)"
+          echo "Generated Kotlin bindings are present."
+
+      - name: Upload Kotlin bindings
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-bindings
+          path: android/app/src/main/java/uniffi
+          if-no-files-found: error
+
   build-android:
     name: Build Android APK
-    needs: [version, verify]
+    needs: [version, verify, build-android-rust, build-android-bindings]
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -291,20 +447,24 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Install Android NDK and build tools
+      - name: Install Android SDK and NDK
         run: |
+          set -euo pipefail
           export ANDROID_HOME=/usr/local/lib/android/sdk
           export PATH="$PATH:$ANDROID_HOME/cmdline-tools/latest/bin"
-          yes | sdkmanager --licenses > /dev/null
-          sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          missing=()
+          [ -d "$ANDROID_HOME/ndk/27.2.12479018" ] || missing+=("ndk;27.2.12479018")
+          [ -d "$ANDROID_HOME/platforms/android-35" ] || missing+=("platforms;android-35")
+          [ -d "$ANDROID_HOME/build-tools/35.0.0" ] || missing+=("build-tools;35.0.0")
+          if [ "${#missing[@]}" -eq 0 ]; then
+            echo "Using preinstalled Android SDK/NDK components."
+          else
+            yes | sdkmanager --licenses > /dev/null || true
+            sdkmanager "${missing[@]}"
+          fi
 
-      - name: Set up Rust and Android targets
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: armv7-linux-androideabi,aarch64-linux-android,x86_64-linux-android
-
-      - name: Install cargo-ndk
-        run: cargo install cargo-ndk
+      - name: Set up Gradle with caching
+        uses: gradle/actions/setup-gradle@v4
 
       - name: Prepare signing key
         env:
@@ -330,21 +490,37 @@ jobs:
           echo "ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
           echo "ANDROID_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
 
-      - name: Build Rust FFI and Kotlin bindings
-        working-directory: android
-        run: |
-          export ANDROID_HOME=/usr/local/lib/android/sdk
-          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018
-          chmod +x build-rust.sh
-          ./build-rust.sh
+      - name: Download armeabi-v7a native library
+        uses: actions/download-artifact@v4
+        with:
+          name: android-jni-armeabi-v7a
+          path: android/app/src/main/jniLibs/armeabi-v7a
+
+      - name: Download arm64-v8a native library
+        uses: actions/download-artifact@v4
+        with:
+          name: android-jni-arm64-v8a
+          path: android/app/src/main/jniLibs/arm64-v8a
+
+      - name: Download x86_64 native library
+        uses: actions/download-artifact@v4
+        with:
+          name: android-jni-x86_64
+          path: android/app/src/main/jniLibs/x86_64
+
+      - name: Download Kotlin bindings
+        uses: actions/download-artifact@v4
+        with:
+          name: android-bindings
+          path: android/app/src/main/java/uniffi
 
       - name: Build signed release APK
         working-directory: android
         run: |
           export ANDROID_HOME=/usr/local/lib/android/sdk
+          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018
           chmod +x gradlew
-          ./gradlew testDebugUnitTest
-          ./gradlew assembleRelease
+          ./gradlew testDebugUnitTest assembleRelease
 
       - name: Sign release APK with v1/v2/v3 and verify compatibility
         run: |
