@@ -465,6 +465,22 @@ jobs:
               ):
                   if forbidden in badging:
                       raise SystemExit(f"unexpected required hardware feature in {abi}: {forbidden}")
+              for required_name in (
+                  "android.hardware.touchscreen",
+                  "android.hardware.camera",
+                  "android.hardware.camera.autofocus",
+                  "android.hardware.microphone",
+                  "android.hardware.bluetooth",
+              ):
+                  if re.search(
+                      r"(?:feature|uses-feature):\s*(?:name=)?'"
+                      + re.escape(required_name)
+                      + r"'",
+                      badging,
+                  ):
+                      raise SystemExit(
+                          f"unexpected required hardware feature in {abi}: {required_name}"
+                      )
               for line in badging.splitlines():
                   if "feature" in line:
                       print(f"AAPT_BADGING_FEATURE[{abi}]: {line.strip()}")
@@ -476,7 +492,9 @@ jobs:
                   if feature not in xml:
                       raise SystemExit(f"missing explicit uses-feature {feature} in {abi}")
                   if not re.search(
-                      r"uses-feature-not-required:\s*'" + re.escape(feature) + r"'",
+                      r"uses-feature-not-required:\s*name='"
+                      + re.escape(feature)
+                      + r"'",
                       badging,
                   ):
                       raise SystemExit(f"missing uses-feature-not-required {feature} in {abi} badging")
