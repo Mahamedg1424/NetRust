@@ -895,7 +895,10 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   `java.lang.ref.Reference.reachabilityFence(` call in `uniffiCloneHandle` to
   `com.netrust.app.ReachabilityCompat.keepAlive(`, failing if the expected pattern is absent
   or unpatched; `ReachabilityCompat` uses an isolated `Api28Reachability` helper on API 28+
-  and a volatile write/clear fallback on API 24-27. BoringSSL (via meow-transport's reality TLS) needs
+  and a volatile write/clear fallback on API 24-27. `crates/netrust-ffi/uniffi.toml` sets
+  `android_cleaner = true`, so the generated cleaner uses the API-34-guarded Android
+  SystemCleaner path with the JNA fallback instead of an unguarded `java.lang.ref.Cleaner`
+  reference. BoringSSL (via meow-transport's reality TLS) needs
   the NDK C++ runtime, so the shared runtime must ship next to the bridge or JNA's first
   native call fails with `dlopen`/`UnsatisfiedLinkError`. The standard release APK includes
   `arm64-v8a`, `armeabi-v7a` (32-bit ARM), and `x86_64`; the build script fails when any
@@ -3164,9 +3167,14 @@ including any pre-release suffix:
   UniFFI bindings route `Reference.reachabilityFence` through `ReachabilityCompat`
   (API 28+ call isolated in `Api28Reachability`, volatile write/clear fallback below 28);
   ProGuard keeps `Api26FileMove`, `ReachabilityCompat`, and `Api28Reachability` separate
-  for ART verification. CI audits generated bindings, runs `lintLegacyRelease` and fails on
-  NewApi errors, and scans both legacy APK DEX files to ensure `Reference.reachabilityFence`
-  and `Files.move` occur only inside their guarded helper classes. Legacy
+  for ART verification; R8 API modeling may emit `ExternalSyntheticApiModelOutline`
+  classes from those helpers, which the DEX gate allows only through the R8 mapping file.
+  Legacy CI audits generated bindings, runs `lintLegacyRelease` with zero errors/NewApi
+  findings, and scans both legacy APK DEX files to ensure `Reference.reachabilityFence`
+  and `Files.move` occur only inside their guarded helpers or mapped synthetic outlines.
+  Additional API guards cover API-30 Shizuku hotspot stop calls, API-29 MediaStore
+  downloads, API-26 install-settings intents, API-33 notification-permission checks, and
+  the required exact-alarm declaration for the systemExempted foreground service. Legacy
   `UpdateManager`/UI paths never call `checkForUpdateChannel` and never poll
   `latest.json`/`nightly.json`; Info/Updates show "Legacy build (Android 7.0+) -
   manual updates only". `.github/workflows/android-legacy.yml` builds both ARM ABIs

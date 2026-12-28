@@ -613,6 +613,7 @@ jobs:
           export ANDROID_HOME=/usr/local/lib/android/sdk
           python3 .github/scripts/verify_dex_compat.py \
             --dexdump "$ANDROID_HOME/build-tools/35.0.0/dexdump" \
+            --mapping android/app/build/outputs/mapping/legacyRelease/mapping.txt \
             netrust-legacy-armeabi-v7a.apk \
             netrust-legacy-arm64-v8a.apk
 

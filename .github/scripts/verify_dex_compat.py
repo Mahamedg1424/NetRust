@@ -13,6 +13,10 @@ import zipfile
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dexdump", required=True, help="path to Android SDK dexdump")
+    parser.add_argument(
+        "--mapping",
+        help="R8 mapping file; allows synthetic API outline classes generated from guarded helpers",
+    )
     parser.add_argument("apks", nargs="+")
     return parser.parse_args()
 
@@ -23,16 +27,45 @@ def main():
     if not dexdump.is_file():
         raise SystemExit(f"error: dexdump not found: {dexdump}")
 
-    # pattern name -> (regex, allowed app class descriptor, enforce on third-party classes)
+    allowed_reachability = {"Lcom/netrust/app/Api28Reachability;"}
+    allowed_files_move = {"Lcom/netrust/app/Api26FileMove;"}
+    if args.mapping:
+        mapping = pathlib.Path(args.mapping)
+        if not mapping.is_file():
+            raise SystemExit(f"error: mapping file not found: {mapping}")
+        for line in mapping.read_text(encoding="utf-8").splitlines():
+            match = re.match(r"^(\S+) -> (\S+):$", line)
+            if not match:
+                continue
+            origin, obfuscated = match.groups()
+            descriptor = "L" + obfuscated.replace(".", "/") + ";"
+            if origin.startswith(
+                "com.netrust.app.Api28Reachability$$ExternalSyntheticApiModelOutline"
+            ):
+                allowed_reachability.add(descriptor)
+                print(
+                    "MAPPING_ALLOWED_SYNTHETIC api=reachabilityFence "
+                    f"origin={origin} class={descriptor}"
+                )
+            if origin.startswith(
+                "com.netrust.app.Api26FileMove$$ExternalSyntheticApiModelOutline"
+            ):
+                allowed_files_move.add(descriptor)
+                print(
+                    "MAPPING_ALLOWED_SYNTHETIC api=Files.move "
+                    f"origin={origin} class={descriptor}"
+                )
+
+    # pattern name -> (regex, allowed class descriptors, enforce on third-party classes)
     guarded_patterns = {
         "reachabilityFence": (
             re.compile(r"Ljava/lang/ref/Reference;(?:->|\.)reachabilityFence"),
-            "Lcom/netrust/app/Api28Reachability;",
+            allowed_reachability,
             True,
         ),
         "Files.move": (
             re.compile(r"Ljava/nio/file/Files;(?:->|\.)move"),
-            "Lcom/netrust/app/Api26FileMove;",
+            allowed_files_move,
             False,
         ),
     }
@@ -84,16 +117,16 @@ def main():
                         continue
                     for pattern_name, (
                         pattern,
-                        allowed_class,
+                        allowed_classes,
                         enforce_third_party,
                     ) in guarded_patterns.items():
                         if pattern.search(line):
                             totals[pattern_name] += 1
                             is_app_class = current_class.startswith("Lcom/netrust/app/")
-                            allowed = current_class == allowed_class or (
+                            allowed = current_class in allowed_classes or (
                                 not is_app_class and not enforce_third_party
                             )
-                            if allowed and current_class != allowed_class:
+                            if allowed and current_class not in allowed_classes:
                                 third_party[pattern_name] += 1
                             print(
                                 f"DEX_API_REF apk={apk.name} dex={dex_name} "
@@ -116,8 +149,7 @@ def main():
                         )
 
         print(
-            f"DEX_APK_SCAN_OK apk={apk.name} dex_files={len(dex_names)} "
-            f"unguarded=0"
+            f"DEX_APK_SCANNED apk={apk.name} dex_files={len(dex_names)}"
         )
 
     if unguarded:
