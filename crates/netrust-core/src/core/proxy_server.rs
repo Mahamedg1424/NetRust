@@ -35,11 +35,17 @@ use crate::core::xray_engine::{
 use crate::models::LogLevel;
 
 const MAX_CONNECTIONS: usize = 256;
-/// Per-class admission budgets reserve capacity in both directions: a burst of
-/// loopback clients (the phone's own VPN flows) can never consume the slots a
-/// LAN PC needs, and a LAN burst can never starve loopback.
+/// Fair-share budgets under contention. They are deliberately work-conserving:
+/// while the other class has no active or waiting clients, either class may
+/// use the whole [`MAX_CONNECTIONS`] pool. Once both classes compete, loopback
+/// stops at this budget so a LAN client always has a free slot, and LAN stops
+/// at [`MAX_LAN_CONNECTIONS`] so loopback always has headroom.
 const MAX_LOOPBACK_CONNECTIONS: usize = 192;
 const MAX_LAN_CONNECTIONS: usize = 128;
+/// Minimum spacing between capacity warnings. A held-open browser can retry
+/// continuously; collapsing the warning keeps the log ring usable while the
+/// next warning carries the number of suppressed rejections.
+const CAPACITY_LOG_INTERVAL: Duration = Duration::from_secs(5);
 /// Per-direction copy buffer. 64 KiB matches a full TCP window on high-BDP
 /// broadband, so a multi-hundred-Mbit relay is not split into 16 KiB
 /// userspace round trips. The 256-connection cap bounds the worst-case
@@ -58,6 +64,14 @@ const ORIGIN_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// reset by every chunk, so active long downloads stay open indefinitely while
 /// a wedged peer is still released.
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Idle timeout for an established SOCKS5/HTTP CONNECT tunnel. Any byte read
+/// or written in either direction resets it, so an active long-lived download
+/// or stream stays open while a half-open/stalled peer releases its slot.
+const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Idle timeout for the outer SOCKS5 UDP ASSOCIATE TCP control association.
+/// Datagrams in either direction or control bytes keep it alive; an abandoned
+/// association releases its slot instead of pinning it for the whole session.
+const UDP_ASSOCIATION_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Declared `Content-Length` ceiling for forwarded request bodies. Bodies are
 /// streamed, never buffered, so this is only an explicit guard that answers
 /// `413` instead of attempting an unbounded upload.
@@ -235,10 +249,14 @@ pub(crate) async fn serve_listeners(
     // tasks instead of dropping clients in the kernel backlog.
     let (accepted_tx, mut accepted_rx) =
         mpsc::channel::<std::io::Result<(TcpStream, SocketAddr)>>(MAX_CONNECTIONS);
+    let loopback_waiting = Arc::new(AtomicUsize::new(0));
+    let lan_waiting = Arc::new(AtomicUsize::new(0));
     let mut accept_tasks = JoinSet::new();
     for listener in listeners {
         let accepted_tx = accepted_tx.clone();
         let mut listener_shutdown = shutdown.clone();
+        let loopback_waiting = Arc::clone(&loopback_waiting);
+        let lan_waiting = Arc::clone(&lan_waiting);
         accept_tasks.spawn(async move {
             loop {
                 if *listener_shutdown.borrow() {
@@ -252,8 +270,24 @@ pub(crate) async fn serve_listeners(
                         }
                     }
                     accepted = listener.accept() => {
-                        if accepted_tx.send(accepted).await.is_err() {
-                            break;
+                        match accepted {
+                            Ok((stream, peer)) => {
+                                let waiting = if canonical_ip(peer.ip()).is_loopback() {
+                                    Arc::clone(&loopback_waiting)
+                                } else {
+                                    Arc::clone(&lan_waiting)
+                                };
+                                waiting.fetch_add(1, Ordering::Relaxed);
+                                if accepted_tx.send(Ok((stream, peer))).await.is_err() {
+                                    waiting.fetch_sub(1, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                if accepted_tx.send(Err(error)).await.is_err() {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -264,8 +298,9 @@ pub(crate) async fn serve_listeners(
 
     let loopback_active = Arc::new(AtomicUsize::new(0));
     let lan_active = Arc::new(AtomicUsize::new(0));
+    let activity = Arc::new(ConnectionActivity::default());
     let mut tasks = JoinSet::new();
-    let mut limit_logged = false;
+    let mut capacity_log = CapacityLogLimiter::new();
     loop {
         if *shutdown.borrow() {
             break;
@@ -299,25 +334,45 @@ pub(crate) async fn serve_listeners(
                 match accepted {
                     Ok((stream, peer)) => {
                         let is_loopback = canonical_ip(peer.ip()).is_loopback();
+                        if is_loopback {
+                            loopback_waiting.fetch_sub(1, Ordering::Relaxed);
+                        } else {
+                            lan_waiting.fetch_sub(1, Ordering::Relaxed);
+                        }
                         let loopback_count = loopback_active.load(Ordering::Relaxed);
                         let lan_count = lan_active.load(Ordering::Relaxed);
-                        if !class_has_capacity(is_loopback, tasks.len(), loopback_count, lan_count) {
-                            // One warning per saturation episode: a held-open
-                            // browser would otherwise flood the log ring.
-                            if !limit_logged {
-                                limit_logged = true;
+                        let loopback_waiting_count = loopback_waiting.load(Ordering::Relaxed);
+                        let lan_waiting_count = lan_waiting.load(Ordering::Relaxed);
+                        let total = loopback_count.saturating_add(lan_count);
+                        if !class_has_capacity(
+                            is_loopback,
+                            total,
+                            loopback_count,
+                            lan_count,
+                            loopback_waiting_count,
+                            lan_waiting_count,
+                        ) {
+                            let (should_log, suppressed) =
+                                capacity_log.should_log(Instant::now());
+                            if should_log {
+                                let phases = activity.snapshot();
                                 log(
                                     &events,
                                     LogLevel::Warn,
                                     "PROXY",
                                     format!(
-                                        "Connection limit reached ({}/{} total, loopback {}/{}, LAN {}/{}); new clients receive an explicit capacity error.",
-                                        tasks.len(),
+                                        "Connection limit reached ({}/{} total, loopback={} (fair share {}), LAN={} (fair share {}), phases: handshaking={}, tcp={}, http={}, udp={}, suppressed={}); new clients receive an explicit capacity error.",
+                                        total,
                                         MAX_CONNECTIONS,
                                         loopback_count,
                                         MAX_LOOPBACK_CONNECTIONS,
                                         lan_count,
-                                        MAX_LAN_CONNECTIONS
+                                        MAX_LAN_CONNECTIONS,
+                                        phases.handshaking,
+                                        phases.tcp,
+                                        phases.http,
+                                        phases.udp,
+                                        suppressed
                                     ),
                                 );
                             }
@@ -330,16 +385,6 @@ pub(crate) async fn serve_listeners(
                             });
                             continue;
                         }
-                        if limit_logged
-                            && class_has_capacity(
-                                is_loopback,
-                                tasks.len() + 1,
-                                loopback_count,
-                                lan_count,
-                            )
-                        {
-                            limit_logged = false;
-                        }
                         let connector = Arc::clone(&connector);
                         let events = events.clone();
                         let traffic = Arc::clone(&traffic);
@@ -349,10 +394,15 @@ pub(crate) async fn serve_listeners(
                         } else {
                             Arc::clone(&lan_active)
                         };
-                        class_counter.fetch_add(1, Ordering::Relaxed);
+                        let slot = ClassSlotGuard::acquire(class_counter);
+                        let phase = ConnectionPhaseGuard::start(Arc::clone(&activity));
                         tasks.spawn(async move {
-                            let _slot = ClassSlotGuard(class_counter);
-                            handle_client(stream, peer, connector, events, traffic, relay).await;
+                            let _slot = slot;
+                            let mut phase = phase;
+                            handle_client(
+                                stream, peer, connector, events, traffic, relay, &mut phase,
+                            )
+                            .await;
                         });
                     }
                     Err(error) => {
@@ -392,9 +442,136 @@ pub(crate) async fn serve_listeners(
 /// (including aborts and panics).
 struct ClassSlotGuard(Arc<AtomicUsize>);
 
+impl ClassSlotGuard {
+    fn acquire(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
 impl Drop for ClassSlotGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ConnectionBreakdown {
+    handshaking: usize,
+    tcp: usize,
+    http: usize,
+    udp: usize,
+}
+
+#[derive(Default)]
+struct ConnectionActivity {
+    handshaking: AtomicUsize,
+    tcp: AtomicUsize,
+    http: AtomicUsize,
+    udp: AtomicUsize,
+}
+
+impl ConnectionActivity {
+    fn snapshot(&self) -> ConnectionBreakdown {
+        ConnectionBreakdown {
+            handshaking: self.handshaking.load(Ordering::Relaxed),
+            tcp: self.tcp.load(Ordering::Relaxed),
+            http: self.http.load(Ordering::Relaxed),
+            udp: self.udp.load(Ordering::Relaxed),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectionPhase {
+    Handshaking,
+    Tcp,
+    Http,
+    Udp,
+}
+
+/// Tracks which phase an admitted connection is in so capacity warnings show
+/// whether handshakes, CONNECT relays, HTTP forwarding, or UDP associations
+/// filled the pool. Created before the task is spawned so aborting an unpolled
+/// task still drops the guard and releases its counter.
+struct ConnectionPhaseGuard {
+    activity: Arc<ConnectionActivity>,
+    phase: ConnectionPhase,
+}
+
+impl ConnectionPhaseGuard {
+    fn start(activity: Arc<ConnectionActivity>) -> Self {
+        activity.handshaking.fetch_add(1, Ordering::Relaxed);
+        Self {
+            activity,
+            phase: ConnectionPhase::Handshaking,
+        }
+    }
+
+    fn set(&mut self, phase: ConnectionPhase) {
+        if self.phase == phase {
+            return;
+        }
+        self.decrement();
+        self.phase = phase;
+        self.increment();
+    }
+
+    fn increment(&self) {
+        match self.phase {
+            ConnectionPhase::Handshaking => &self.activity.handshaking,
+            ConnectionPhase::Tcp => &self.activity.tcp,
+            ConnectionPhase::Http => &self.activity.http,
+            ConnectionPhase::Udp => &self.activity.udp,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn decrement(&self) {
+        match self.phase {
+            ConnectionPhase::Handshaking => &self.activity.handshaking,
+            ConnectionPhase::Tcp => &self.activity.tcp,
+            ConnectionPhase::Http => &self.activity.http,
+            ConnectionPhase::Udp => &self.activity.udp,
+        }
+        .fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for ConnectionPhaseGuard {
+    fn drop(&mut self) {
+        self.decrement();
+    }
+}
+
+/// Rate limiter for capacity warnings. Emits at most once per
+/// [`CAPACITY_LOG_INTERVAL`] and returns how many rejections were suppressed
+/// since the previous emitted warning.
+struct CapacityLogLimiter {
+    last_logged: Option<Instant>,
+    suppressed: u64,
+}
+
+impl CapacityLogLimiter {
+    const fn new() -> Self {
+        Self {
+            last_logged: None,
+            suppressed: 0,
+        }
+    }
+
+    fn should_log(&mut self, now: Instant) -> (bool, u64) {
+        if self
+            .last_logged
+            .is_some_and(|last| now.saturating_duration_since(last) < CAPACITY_LOG_INTERVAL)
+        {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return (false, 0);
+        }
+        let suppressed = self.suppressed;
+        self.suppressed = 0;
+        self.last_logged = Some(now);
+        (true, suppressed)
     }
 }
 
@@ -410,14 +587,22 @@ fn class_has_capacity(
     total: usize,
     loopback_active: usize,
     lan_active: usize,
+    loopback_waiting: usize,
+    lan_waiting: usize,
 ) -> bool {
     if total >= MAX_CONNECTIONS {
         return false;
     }
     if is_loopback {
-        loopback_active < MAX_LOOPBACK_CONNECTIONS
-    } else {
+        if lan_active > 0 || lan_waiting > 0 {
+            loopback_active < MAX_LOOPBACK_CONNECTIONS
+        } else {
+            true
+        }
+    } else if loopback_active > 0 || loopback_waiting > 0 {
         lan_active < MAX_LAN_CONNECTIONS
+    } else {
+        true
     }
 }
 
@@ -466,6 +651,7 @@ async fn handle_client(
     events: EventSender,
     traffic: Arc<TrafficCounters>,
     relay: Arc<RelayPolicy>,
+    phase: &mut ConnectionPhaseGuard,
 ) {
     let _connection = traffic.connection_guard();
     socket_config::configure_tcp_best_effort(&stream);
@@ -495,7 +681,10 @@ async fn handle_client(
     }
 
     let result = if first[0] == 0x05 {
-        handle_socks5(&mut stream, peer, &connector, &events, &traffic, &relay).await
+        handle_socks5(
+            &mut stream, peer, &connector, &events, &traffic, &relay, phase,
+        )
+        .await
     } else if first[0].is_ascii_uppercase() {
         handle_http(
             &mut stream,
@@ -504,6 +693,7 @@ async fn handle_client(
             &events,
             &traffic,
             &relay,
+            phase,
         )
         .await
     } else {
@@ -533,6 +723,7 @@ async fn handle_socks5(
     events: &EventSender,
     traffic: &Arc<TrafficCounters>,
     relay: &Arc<RelayPolicy>,
+    phase: &mut ConnectionPhaseGuard,
 ) -> Result<(), String> {
     let deadline = Instant::now() + CLIENT_HEAD_TIMEOUT;
     let mut greeting = [0u8; 2];
@@ -624,6 +815,7 @@ async fn handle_socks5(
                 traffic,
                 relay,
                 (address, port),
+                phase,
             )
             .await;
         }
@@ -668,6 +860,7 @@ async fn handle_socks5(
             "DNS",
             format!("Intercepted a DNS-over-TCP session from {peer}."),
         );
+        phase.set(ConnectionPhase::Tcp);
         return tun_dns::serve_stream(stream, dns, connector, events).await;
     }
 
@@ -735,6 +928,7 @@ async fn handle_socks5(
         "CORE",
         format!("SOCKS5 tunnel established to {}.", target.authority()),
     );
+    phase.set(ConnectionPhase::Tcp);
     let (uploaded, downloaded) = bridge(
         stream,
         remote,
@@ -770,6 +964,7 @@ async fn handle_socks5_udp_associate(
     traffic: &Arc<TrafficCounters>,
     relay: &Arc<RelayPolicy>,
     client_hint: (String, u16),
+    phase: &mut ConnectionPhaseGuard,
 ) -> Result<(), String> {
     let (client_host, client_port) = client_hint;
     if !connector.supports_udp() {
@@ -836,6 +1031,7 @@ async fn handle_socks5_udp_associate(
             connector.describe()
         ),
     );
+    phase.set(ConnectionPhase::Udp);
 
     let socket = Arc::new(socket);
     let mut sessions: HashMap<Target, UdpSessionEntry> = HashMap::new();
@@ -848,6 +1044,12 @@ async fn handle_socks5_udp_associate(
     let mut limit_logged = false;
     let mut local_only_logged = false;
     let mut quic_logged = false;
+    let association_idle_ms = u64::try_from(UDP_ASSOCIATION_IDLE_TIMEOUT.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let mut last_association_activity = udp_activity_now();
+    let mut idle_tick = interval(Duration::from_secs(1));
+    idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
@@ -855,7 +1057,31 @@ async fn handle_socks5_udp_associate(
             read = stream.read(&mut control) => {
                 match read {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => {}
+                    Ok(_) => {
+                        last_association_activity = udp_activity_now();
+                    }
+                }
+            }
+            _ = idle_tick.tick() => {
+                let now = udp_activity_now();
+                let newest_session = sessions
+                    .values()
+                    .map(|entry| entry.last_active.load(Ordering::Relaxed))
+                    .max()
+                    .unwrap_or(0);
+                if now.saturating_sub(last_association_activity) >= association_idle_ms
+                    && now.saturating_sub(newest_session) >= association_idle_ms
+                {
+                    log(
+                        events,
+                        LogLevel::Debug,
+                        "PROXY",
+                        format!(
+                            "SOCKS5 UDP ASSOCIATE from {peer} closed after {}s idle.",
+                            UDP_ASSOCIATION_IDLE_TIMEOUT.as_secs()
+                        ),
+                    );
+                    break;
                 }
             }
             Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
@@ -885,6 +1111,7 @@ async fn handle_socks5_udp_associate(
                     Some(_) => {}
                     None => client = Some(source),
                 }
+                last_association_activity = udp_activity_now();
 
                 let (target, payload_offset) = match parse_udp_packet(&buffer[..length]) {
                     Ok(datagram) => (datagram.0, length - datagram.1.len()),
@@ -1058,6 +1285,11 @@ struct UdpSessionEntry {
 }
 
 fn udp_activity_now() -> u64 {
+    activity_now_ms()
+}
+
+/// Monotonic millisecond clock shared by UDP and relay idle tracking.
+fn activity_now_ms() -> u64 {
     static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     let elapsed = ORIGIN.get_or_init(Instant::now).elapsed();
     u64::try_from(elapsed.as_millis())
@@ -1370,6 +1602,7 @@ async fn handle_http(
     events: &EventSender,
     traffic: &Arc<TrafficCounters>,
     relay: &RelayPolicy,
+    phase: &mut ConnectionPhaseGuard,
 ) -> Result<(), String> {
     let (head, extra) = match timeout(CLIENT_HEAD_TIMEOUT, read_http_head(stream)).await {
         Ok(Ok(result)) => result,
@@ -1433,7 +1666,7 @@ async fn handle_http(
             }
         };
         return handle_http_forward(
-            stream, peer, connector, events, traffic, method, version, &head, extra, forward,
+            stream, peer, connector, events, traffic, method, version, &head, extra, forward, phase,
         )
         .await;
     }
@@ -1500,6 +1733,7 @@ async fn handle_http(
         "CORE",
         format!("HTTP tunnel established to {}.", target.authority()),
     );
+    phase.set(ConnectionPhase::Tcp);
 
     let mut remote = remote;
     let initial_up = extra.len() as u64;
@@ -2343,6 +2577,7 @@ async fn handle_http_forward(
     head: &[u8],
     early: Vec<u8>,
     request: ForwardRequest,
+    phase: &mut ConnectionPhaseGuard,
 ) -> Result<(), String> {
     if reject_local_target(&request.target, events, peer) {
         write_http_status(stream, 403, "Forbidden", false).await?;
@@ -2393,6 +2628,7 @@ async fn handle_http_forward(
             return Ok(());
         }
     };
+    phase.set(ConnectionPhase::Http);
 
     let (request_head, keep_upgrade) = rewrite_forward_request_head(head, method, version, &request);
     let (client_read, mut client_write) = stream.split();
@@ -2682,8 +2918,7 @@ async fn bridge(
     };
 
     let copy_result =
-        tokio::io::copy_bidirectional_with_sizes(local, &mut counted, RELAY_BUFFER, RELAY_BUFFER)
-            .await;
+        copy_bidirectional_with_idle(local, counted, RELAY_BUFFER, RELAY_IDLE_TIMEOUT).await;
     // copy_bidirectional half-closes each side as the peer reaches EOF. If the
     // tunnel errored mid-transfer, still close the local write side gracefully
     // instead of leaving a reset to be inferred by the browser/OS.
@@ -2905,6 +3140,118 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for CountingIo<S> {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Wraps one relay direction so any completed read or write refreshes the
+/// shared last-activity stamp. `copy_bidirectional_with_sizes` owns the actual
+/// half-close semantics (shutting down the peer's write side at EOF).
+struct ActivityIo<T> {
+    inner: T,
+    last_activity: Arc<AtomicU64>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for ActivityIo<T> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let result = std::pin::Pin::new(&mut this.inner).poll_read(cx, buf);
+        match result {
+            std::task::Poll::Ready(Ok(())) => {
+                if buf.filled().len() > before {
+                    this.last_activity
+                        .store(activity_now_ms(), Ordering::Relaxed);
+                }
+                std::task::Poll::Ready(Ok(()))
+            }
+            other => other,
+        }
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for ActivityIo<T> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let result = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        match result {
+            std::task::Poll::Ready(Ok(written)) => {
+                if written > 0 {
+                    this.last_activity
+                        .store(activity_now_ms(), Ordering::Relaxed);
+                }
+                std::task::Poll::Ready(Ok(written))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        std::pin::Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        std::pin::Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+/// Bidirectional relay with a per-tunnel idle timeout. Activity in either
+/// direction resets the deadline; EOF still half-closes the opposite write
+/// side through `copy_bidirectional_with_sizes`, while a stalled/half-open
+/// peer is aborted after `idle_timeout`.
+async fn copy_bidirectional_with_idle<A, B>(
+    local: &mut A,
+    remote: B,
+    buffer_size: usize,
+    idle_timeout: Duration,
+) -> std::io::Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    let last_activity = Arc::new(AtomicU64::new(activity_now_ms()));
+    let mut tracked = ActivityIo {
+        inner: remote,
+        last_activity: Arc::clone(&last_activity),
+    };
+    let copy = tokio::io::copy_bidirectional_with_sizes(
+        local,
+        &mut tracked,
+        buffer_size,
+        buffer_size,
+    );
+    tokio::pin!(copy);
+    let idle_ms = u64::try_from(idle_timeout.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    loop {
+        let elapsed = activity_now_ms().saturating_sub(last_activity.load(Ordering::Relaxed));
+        let remaining_ms = idle_ms.saturating_sub(elapsed);
+        if remaining_ms == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("relay idle timeout after {}s", idle_timeout.as_secs()),
+            ));
+        }
+        tokio::select! {
+            result = &mut copy => return result.map(|_| ()),
+            _ = tokio::time::sleep(Duration::from_millis(remaining_ms)) => {}
+        }
     }
 }
 
@@ -3754,6 +4101,58 @@ mod tests {
             .expect("proxy task");
         assert!(traffic.up.load(Ordering::Relaxed) >= 8);
         assert!(traffic.down.load(Ordering::Relaxed) >= 8);
+        echo_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn malformed_and_disconnected_clients_release_admission_slots() {
+        let (echo_addr, echo_task) = echo_server().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("proxy bind");
+        let proxy_addr = listener.local_addr().expect("proxy addr");
+        let (events, _events_rx) = tokio::sync::mpsc::channel(16);
+        let events = EventSender::new(events);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let proxy = tokio::spawn(serve(
+            listener,
+            Arc::new(EchoConnector(echo_addr)),
+            events,
+            shutdown_rx,
+            Arc::new(TrafficCounters::default()),
+            RelayPolicy::default(),
+        ));
+
+        // More malformed/early-EOF clients than the whole pool: any leaked
+        // admission slot would make the final valid connection fail capacity.
+        for _ in 0..300 {
+            let mut client = TcpStream::connect(proxy_addr)
+                .await
+                .expect("churn client connect");
+            client
+                .write_all(&[0x05, 0x00])
+                .await
+                .expect("malformed greeting");
+            let mut reply = [0u8; 2];
+            timeout(Duration::from_secs(2), client.read_exact(&mut reply))
+                .await
+                .expect("churn reply timeout")
+                .expect("churn reply");
+            assert_eq!(reply, [0x05, 0xFF]);
+        }
+
+        let mut valid = socks5_connect(proxy_addr, "203.0.113.9", 443).await;
+        valid.write_all(b"ping").await.expect("valid write");
+        let mut echoed = [0u8; 4];
+        timeout(Duration::from_secs(2), valid.read_exact(&mut echoed))
+            .await
+            .expect("valid echo timeout")
+            .expect("valid echo");
+        assert_eq!(&echoed, b"ping");
+
+        let _ = shutdown_tx.send(true);
+        timeout(Duration::from_secs(2), proxy)
+            .await
+            .expect("proxy stop timeout")
+            .expect("proxy task");
         echo_task.abort();
     }
 
@@ -4666,18 +5065,200 @@ mod tests {
     }
 
     #[test]
-    fn class_budgets_reserve_capacity_for_both_listener_classes() {
-        assert!(class_has_capacity(true, 0, 0, 0));
-        assert!(class_has_capacity(false, 0, 0, 0));
-        // A saturated loopback class must not consume the LAN reservation.
-        assert!(!class_has_capacity(true, 192, 192, 0));
-        assert!(class_has_capacity(false, 192, 192, 0));
-        // A saturated LAN class must not starve loopback clients.
-        assert!(!class_has_capacity(false, 128, 0, 128));
-        assert!(class_has_capacity(true, 128, 0, 128));
-        // The total cap applies to both classes.
-        assert!(!class_has_capacity(true, MAX_CONNECTIONS, 0, 0));
-        assert!(!class_has_capacity(false, MAX_CONNECTIONS, 0, 0));
+    fn class_budgets_are_work_conserving_when_other_class_is_idle() {
+        assert!(class_has_capacity(true, 0, 0, 0, 0, 0));
+        assert!(class_has_capacity(false, 0, 0, 0, 0, 0));
+        // With LAN idle, loopback may use the full pool, not just its fair share.
+        assert!(class_has_capacity(true, 192, 192, 0, 0, 0));
+        assert!(class_has_capacity(true, 255, 255, 0, 0, 0));
+        assert!(!class_has_capacity(true, MAX_CONNECTIONS, 255, 0, 0, 0));
+        // With loopback idle, LAN may also use the full pool.
+        assert!(class_has_capacity(false, 192, 0, 192, 0, 0));
+        assert!(class_has_capacity(false, 255, 0, 255, 0, 0));
+        assert!(!class_has_capacity(false, MAX_CONNECTIONS, 0, 255, 0, 0));
+    }
+
+    #[test]
+    fn class_budgets_reserve_headroom_under_contention() {
+        // A LAN client that is active or waiting caps loopback at its fair share.
+        assert!(class_has_capacity(true, 192, 191, 1, 0, 0));
+        assert!(!class_has_capacity(true, 192, 192, 1, 0, 0));
+        assert!(!class_has_capacity(true, 192, 192, 0, 0, 1));
+        // A loopback client that is active or waiting caps LAN at its fair share.
+        assert!(class_has_capacity(false, 128, 1, 127, 0, 0));
+        assert!(!class_has_capacity(false, 128, 1, 128, 0, 0));
+        assert!(!class_has_capacity(false, 128, 0, 128, 1, 0));
+        // Under simultaneous saturation, reserved headroom still admits the
+        // other class until the shared total cap is reached.
+        assert!(class_has_capacity(false, 255, 192, 63, 0, 0));
+        assert!(!class_has_capacity(false, 256, 192, 64, 0, 0));
+        assert!(class_has_capacity(true, 255, 127, 128, 0, 0));
+        assert!(!class_has_capacity(true, 256, 128, 128, 0, 0));
+    }
+
+    #[test]
+    fn capacity_warning_limiter_emits_once_per_interval_with_suppressed_count() {
+        let mut limiter = CapacityLogLimiter::new();
+        let start = Instant::now();
+        assert_eq!(limiter.should_log(start), (true, 0));
+        assert_eq!(
+            limiter.should_log(start + Duration::from_secs(1)),
+            (false, 0)
+        );
+        assert_eq!(
+            limiter.should_log(start + Duration::from_millis(4_999)),
+            (false, 0)
+        );
+        assert_eq!(
+            limiter.should_log(start + CAPACITY_LOG_INTERVAL),
+            (true, 2)
+        );
+        assert_eq!(
+            limiter.should_log(start + Duration::from_secs(6)),
+            (false, 0)
+        );
+        assert_eq!(
+            limiter.should_log(start + CAPACITY_LOG_INTERVAL * 2),
+            (true, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn slot_and_phase_guards_release_on_early_return_and_abort() {
+        let active = Arc::new(AtomicUsize::new(0));
+        {
+            let _slot = ClassSlotGuard::acquire(Arc::clone(&active));
+            assert_eq!(active.load(Ordering::Relaxed), 1);
+        }
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+
+        let activity = Arc::new(ConnectionActivity::default());
+        {
+            let mut phase = ConnectionPhaseGuard::start(Arc::clone(&activity));
+            assert_eq!(
+                activity.snapshot(),
+                ConnectionBreakdown {
+                    handshaking: 1,
+                    ..ConnectionBreakdown::default()
+                }
+            );
+            phase.set(ConnectionPhase::Tcp);
+            assert_eq!(
+                activity.snapshot(),
+                ConnectionBreakdown {
+                    tcp: 1,
+                    ..ConnectionBreakdown::default()
+                }
+            );
+            phase.set(ConnectionPhase::Http);
+            assert_eq!(
+                activity.snapshot(),
+                ConnectionBreakdown {
+                    http: 1,
+                    ..ConnectionBreakdown::default()
+                }
+            );
+            phase.set(ConnectionPhase::Udp);
+            assert_eq!(
+                activity.snapshot(),
+                ConnectionBreakdown {
+                    udp: 1,
+                    ..ConnectionBreakdown::default()
+                }
+            );
+        }
+        assert_eq!(activity.snapshot(), ConnectionBreakdown::default());
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let slot = ClassSlotGuard::acquire(Arc::clone(&active));
+        let activity = Arc::new(ConnectionActivity::default());
+        let phase = ConnectionPhaseGuard::start(Arc::clone(&activity));
+        let task = tokio::spawn(async move {
+            let _slot = slot;
+            let _phase = phase;
+            std::future::pending::<()>().await;
+        });
+        task.abort();
+        let _ = task.await;
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+        assert_eq!(activity.snapshot(), ConnectionBreakdown::default());
+    }
+
+    #[tokio::test]
+    async fn relay_idle_timeout_reaps_stalled_tunnel_but_keeps_active_streams() {
+        let (client, mut local) = tokio::io::duplex(64);
+        let (remote, origin) = tokio::io::duplex(64);
+        let error = copy_bidirectional_with_idle(
+            &mut local,
+            remote,
+            1024,
+            Duration::from_millis(40),
+        )
+        .await
+        .expect_err("a stalled relay must hit the idle timeout");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("relay idle timeout"));
+        drop(client);
+        drop(origin);
+
+        let (mut client, mut local) = tokio::io::duplex(1024);
+        let (remote, mut origin) = tokio::io::duplex(1024);
+        let relay = copy_bidirectional_with_idle(
+            &mut local,
+            remote,
+            1024,
+            Duration::from_millis(200),
+        );
+        let driver = async {
+            for value in 0..4u8 {
+                client.write_all(&[value]).await.expect("client write");
+                let mut echoed = [0u8; 1];
+                origin.read_exact(&mut echoed).await.expect("origin read");
+                assert_eq!(echoed[0], value);
+                origin.write_all(&[value]).await.expect("origin write");
+                client.read_exact(&mut echoed).await.expect("client read");
+                assert_eq!(echoed[0], value);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+            drop(client);
+            drop(origin);
+        };
+        let (result, ()) = tokio::join!(relay, driver);
+        result.expect("active traffic in either direction must keep the relay open");
+
+        let (mut client, mut local) = tokio::io::duplex(1024);
+        let (remote, mut origin) = tokio::io::duplex(1024);
+        let relay = copy_bidirectional_with_idle(
+            &mut local,
+            remote,
+            1024,
+            Duration::from_millis(250),
+        );
+        let driver = async {
+            client.write_all(b"ping").await.expect("client write");
+            client.shutdown().await.expect("client half-close");
+            let mut request = [0u8; 4];
+            origin.read_exact(&mut request).await.expect("origin read");
+            assert_eq!(&request, b"ping");
+            let mut eof = [0u8; 1];
+            let read = origin.read(&mut eof).await.expect("origin eof read");
+            assert_eq!(read, 0, "client half-close must propagate to origin");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            origin.write_all(b"pong").await.expect("origin write");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            drop(origin);
+            let mut response = [0u8; 4];
+            client
+                .read_exact(&mut response)
+                .await
+                .expect("client response");
+            assert_eq!(&response, b"pong");
+            let mut eof = [0u8; 1];
+            let read = client.read(&mut eof).await.expect("client eof read");
+            assert_eq!(read, 0);
+        };
+        let (result, ()) = tokio::join!(relay, driver);
+        result.expect("a half-closed stream with response activity must not be reaped");
     }
 
     #[test]

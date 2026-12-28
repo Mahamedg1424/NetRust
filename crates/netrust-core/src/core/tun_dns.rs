@@ -42,6 +42,9 @@ const MAX_MESSAGE: usize = 65_535;
 /// Bound on one upstream exchange so a blackholed resolver never wedges a
 /// browser's lookup for the engine's whole lifetime.
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// Idle bound on an intercepted DNS-over-TCP client stream so a dead TUN flow
+/// releases its listener slot instead of holding it for the whole session.
+const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 /// Start the secondary resolver only after the primary has had this long to
 /// answer. Healthy primary resolvers almost always win before this fires.
 const DNS_RACE_STAGGER: Duration = Duration::from_millis(25);
@@ -290,10 +293,14 @@ pub(crate) async fn serve_stream(
     let mut chunk = [0u8; READ_CHUNK];
 
     loop {
-        let Some(message) = read_frame(stream, &mut pending, &mut chunk)
-            .await
-            .map_err(|error| format!("DNS read failed: {error}"))?
-        else {
+        let frame = timeout(
+            CLIENT_IDLE_TIMEOUT,
+            read_frame(stream, &mut pending, &mut chunk),
+        )
+        .await
+        .map_err(|_| String::from("DNS client idle timeout"))?
+        .map_err(|error| format!("DNS read failed: {error}"))?;
+        let Some(message) = frame else {
             return Ok(());
         };
         let Some(question) = parse_question(&message) else {
