@@ -17,6 +17,8 @@ forbidden = {
     "Reference.reachabilityFence": re.compile(
         r"(?:java\.lang\.ref\.)?Reference\.reachabilityFence\("
     ),
+    "java.lang.ref.Cleaner.create": re.compile(r"java\.lang\.ref\.Cleaner\.create\("),
+    "Class.forName(Cleaner)": re.compile(r"Class\.forName\(\"java\.lang\.ref\.Cleaner\"\)"),
     "ThreadLocal.withInitial": re.compile(r"\bThreadLocal\.withInitial\("),
     "List/Set/Map.of": re.compile(r"\b(?:List|Set|Map)\.of\("),
     "java.nio.file": re.compile(r"\bjava\.nio\.file\."),

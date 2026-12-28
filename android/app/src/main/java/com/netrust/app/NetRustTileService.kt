@@ -1,5 +1,6 @@
 package com.netrust.app
 
+import android.annotation.SuppressLint
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
@@ -65,6 +66,7 @@ class NetRustTileService : TileService() {
         }
     }
 
+    @SuppressLint("StartActivityAndCollapseDeprecated")
     private fun requestStart() {
         val approval = VpnService.prepare(this)
         if (approval != null) {

@@ -466,16 +466,18 @@ object UpdateManager {
                         error = "Allow NetRust to install unknown apps, then return to install.",
                     )
                 }
-                val intent = Intent(
-                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:" + context.packageName),
-                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                runCatching { context.startActivity(intent) }
-                    .onFailure {
-                        _state.update {
-                            it.copy(error = "Open Settings and allow installs from NetRust.")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + context.packageName),
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    runCatching { context.startActivity(intent) }
+                        .onFailure {
+                            _state.update {
+                                it.copy(error = "Open Settings and allow installs from NetRust.")
+                            }
                         }
-                    }
+                }
             }
             UpdateInstallGate.READY -> {
                 pendingInstallPath = null

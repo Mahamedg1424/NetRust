@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import androidx.annotation.RequiresApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -312,6 +313,7 @@ object ProfileFileTransfer {
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.Q)
     private fun writeToMediaStoreDownloads(context: Context, safeName: String, bytes: ByteArray) {
         val resolver = context.contentResolver
         val values = ContentValues().apply {
