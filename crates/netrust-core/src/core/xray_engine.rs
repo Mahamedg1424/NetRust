@@ -8516,9 +8516,7 @@ mod tests {
         (
             RoutingRoute {
                 inner: tunnel.clone(),
-                policy: RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(
-                    &policy,
-                ))),
+                policy: RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(&policy))),
                 direct_bind: None,
                 events: EventSender::new(tx),
             },
@@ -8553,9 +8551,7 @@ mod tests {
         (
             RoutingRoute {
                 inner: Arc::new(TunnelNeverUsed),
-                policy: RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(
-                    &policy,
-                ))),
+                policy: RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(&policy))),
                 direct_bind: None,
                 events: EventSender::new(tx),
             },
@@ -8868,12 +8864,7 @@ mod tests {
         let live = RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(
             &RoutingPolicy::default(),
         )));
-        let wrapped = wrap_with_routing(
-            Arc::clone(&plain),
-            live.clone(),
-            None,
-            events.clone(),
-        );
+        let wrapped = wrap_with_routing(Arc::clone(&plain), live.clone(), None, events.clone());
         assert_eq!(wrapped.describe(), "unused tunnel (routing rules)");
 
         // A disabled rule cannot fire, but the wrapper stays in place so a

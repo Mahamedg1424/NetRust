@@ -1306,10 +1306,7 @@ pub fn validate_rule_pattern(match_type: RuleMatchType, pattern: &str) -> Result
 /// port or path is discarded with the rest of the URL; a bare `host:port` is
 /// rejected. A wildcard prefix on an exact or keyword rule is rejected instead
 /// of silently never matching.
-pub fn normalize_rule_pattern(
-    match_type: RuleMatchType,
-    pattern: &str,
-) -> Result<String, String> {
+pub fn normalize_rule_pattern(match_type: RuleMatchType, pattern: &str) -> Result<String, String> {
     let pattern = pattern.trim();
     if pattern.is_empty() {
         return Err(String::from("Pattern cannot be empty"));
@@ -1334,9 +1331,7 @@ pub fn normalize_rule_pattern(
             }
             Ok(pattern.to_owned())
         }
-        RuleMatchType::DomainSuffix
-        | RuleMatchType::DomainExact
-        | RuleMatchType::DomainKeyword => {
+        RuleMatchType::DomainSuffix | RuleMatchType::DomainExact | RuleMatchType::DomainKeyword => {
             let candidate = if pattern.contains("://") {
                 let url = url::Url::parse(pattern).map_err(|_| {
                     String::from("Enter a valid http:// or https:// URL or a domain name")
@@ -1384,9 +1379,7 @@ pub fn normalize_rule_pattern(
                 ));
             }
             if host.contains('*') {
-                return Err(String::from(
-                    "A wildcard is only supported as a leading *.",
-                ));
+                return Err(String::from("A wildcard is only supported as a leading *."));
             }
             Ok(host.to_ascii_lowercase())
         }
@@ -1615,8 +1608,9 @@ fn compile_route_matcher(match_type: RuleMatchType, pattern: &str) -> Option<Com
         RuleMatchType::DomainSuffix => Some(CompiledRouteMatcher::DomainSuffix(pattern)),
         RuleMatchType::DomainExact => Some(CompiledRouteMatcher::DomainExact(pattern)),
         RuleMatchType::DomainKeyword => Some(CompiledRouteMatcher::DomainKeyword(pattern)),
-        RuleMatchType::IpCidr => parse_ip_cidr(&pattern)
-            .map(|(prefix, bits)| CompiledRouteMatcher::IpCidr(prefix, bits)),
+        RuleMatchType::IpCidr => {
+            parse_ip_cidr(&pattern).map(|(prefix, bits)| CompiledRouteMatcher::IpCidr(prefix, bits))
+        }
     }
 }
 

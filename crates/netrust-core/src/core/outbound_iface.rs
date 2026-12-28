@@ -241,10 +241,7 @@ pub(crate) fn set_interface_name(name: &str) -> io::Result<()> {
 
 /// Pin an IPv4 socket on Linux with `SO_BINDTODEVICE`; no-op on other targets.
 #[cfg(target_os = "linux")]
-pub(crate) fn pin_ipv4<S: std::os::fd::AsRawFd>(
-    socket: &S,
-    destination: IpAddr,
-) -> io::Result<()> {
+pub(crate) fn pin_ipv4<S: std::os::fd::AsRawFd>(socket: &S, destination: IpAddr) -> io::Result<()> {
     if !should_pin_destination(destination) {
         return Ok(());
     }
@@ -253,10 +250,7 @@ pub(crate) fn pin_ipv4<S: std::os::fd::AsRawFd>(
 
 /// Pin an IPv6 socket on Linux with `SO_BINDTODEVICE`; no-op on other targets.
 #[cfg(target_os = "linux")]
-pub(crate) fn pin_ipv6<S: std::os::fd::AsRawFd>(
-    socket: &S,
-    destination: IpAddr,
-) -> io::Result<()> {
+pub(crate) fn pin_ipv6<S: std::os::fd::AsRawFd>(socket: &S, destination: IpAddr) -> io::Result<()> {
     if !should_pin_destination(destination) {
         return Ok(());
     }
@@ -346,7 +340,9 @@ mod tests {
         assert!(!should_pin_destination(loopback_v4));
         assert!(!should_pin_destination(loopback_v6));
         assert!(!should_pin_destination(mapped_loopback));
-        assert!(should_pin_destination(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))));
+        assert!(should_pin_destination(IpAddr::V4(Ipv4Addr::new(
+            192, 0, 2, 10
+        ))));
         let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("udp socket");
         assert!(pin_ipv4(&socket, loopback_v4).is_ok());
         assert!(pin_ipv6(&socket, loopback_v6).is_ok());

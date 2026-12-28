@@ -1072,12 +1072,18 @@ mod tests {
     #[async_trait]
     impl OutboundConnector for DirectServiceConnector {
         async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
-            self.tunnel.lock().expect("tunnel lock").push(target.clone());
+            self.tunnel
+                .lock()
+                .expect("tunnel lock")
+                .push(target.clone());
             Err(ConnectError::new("test", "h2 send stream closed"))
         }
 
         async fn connect_service(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
-            self.tunnel.lock().expect("tunnel lock").push(target.clone());
+            self.tunnel
+                .lock()
+                .expect("tunnel lock")
+                .push(target.clone());
             Err(ConnectError::new("test", "h2 send stream closed"))
         }
 
@@ -1085,7 +1091,10 @@ mod tests {
             &self,
             target: &Target,
         ) -> Result<BoxedStream, ConnectError> {
-            self.direct.lock().expect("direct lock").push(target.clone());
+            self.direct
+                .lock()
+                .expect("direct lock")
+                .push(target.clone());
             Err(ConnectError::new("test", "h2 send stream closed"))
         }
 
@@ -1169,7 +1178,8 @@ mod tests {
         });
         let upstream: Arc<dyn OutboundConnector> = connector.clone();
         let intercept = test_intercept();
-        let race = race_resolvers(&upstream, &intercept, &query("example.com", TYPE_A), false).await;
+        let race =
+            race_resolvers(&upstream, &intercept, &query("example.com", TYPE_A), false).await;
         assert!(race.short_circuited);
         assert!(
             race.result

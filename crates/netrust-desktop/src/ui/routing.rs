@@ -1310,9 +1310,11 @@ fn routing_page_header(ui: &mut Ui, state: &AppState) {
             ui.label(RichText::new("Routing").size(20.0).strong().color(TEXT));
             ui.add(
                 egui::Label::new(
-                    RichText::new("First-match outbound policy · applies live to the active connection")
-                        .size(11.0)
-                        .color(MUTED),
+                    RichText::new(
+                        "First-match outbound policy · applies live to the active connection",
+                    )
+                    .size(11.0)
+                    .color(MUTED),
                 )
                 .truncate(),
             );
