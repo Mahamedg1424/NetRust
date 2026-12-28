@@ -5646,10 +5646,17 @@ impl PhysicalDialer {
     ) -> io::Result<Arc<dyn ProxyPacketConn>> {
         let mut last_error = None;
         for remote in candidates {
-            if self.binds_ipv4() && !remote.is_ipv4() {
+            let loopback = !outbound_iface::should_pin_destination(remote.ip());
+            if !loopback && self.binds_ipv4() && !remote.is_ipv4() {
                 continue;
             }
-            let local = if remote.is_ipv4() {
+            let local = if loopback {
+                if remote.is_ipv4() {
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+                } else {
+                    SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+                }
+            } else if remote.is_ipv4() {
                 self.bind_addr()
                     .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
             } else {
@@ -5670,11 +5677,11 @@ impl PhysicalDialer {
             }
             note_protect_result(true);
             if remote.is_ipv4() {
-                if let Err(error) = outbound_iface::pin_ipv4(&socket) {
+                if let Err(error) = outbound_iface::pin_ipv4(&socket, remote.ip()) {
                     last_error = Some(error);
                     continue;
                 }
-            } else if let Err(error) = outbound_iface::pin_ipv6(&socket) {
+            } else if let Err(error) = outbound_iface::pin_ipv6(&socket, remote.ip()) {
                 last_error = Some(error);
                 continue;
             }
@@ -5952,7 +5959,10 @@ fn dial_candidates(
 ) -> Vec<SocketAddr> {
     let mut candidates = Vec::new();
     for address in addresses {
-        if bind_ip.is_some() && !address.is_ipv4() {
+        if bind_ip.is_some()
+            && !address.is_ipv4()
+            && outbound_iface::should_pin_destination(address.ip())
+        {
             continue;
         }
         if !candidates.contains(&address) {
@@ -5965,7 +5975,9 @@ fn dial_candidates(
 
 fn direct_dial_candidates(mut candidates: Vec<SocketAddr>, kind: DialKind) -> Vec<SocketAddr> {
     if kind == DialKind::Direct && !direct_ipv6_usable() {
-        candidates.retain(|address| address.is_ipv4());
+        candidates.retain(|address| {
+            address.is_ipv4() || !outbound_iface::should_pin_destination(address.ip())
+        });
     }
     candidates
 }
@@ -5978,11 +5990,17 @@ async fn connect_address(
     bind_ip: Option<Ipv4Addr>,
     kind: DialKind,
 ) -> io::Result<TcpStream> {
-    // The explicit physical bind wins. If a TUN session pinned the physical
+    // The explicit physical bind wins, except for loopback destinations, which
+    // must stay on the local stack so loopback DNS resolvers and upstream
+    // proxies keep working under TUN mode. If a TUN session pinned the physical
     // interface but a caller did not thread its address through, recover it
     // from the shared pin state: setting IP_UNICAST_IF on an unbound socket
     // lets Windows source the SYN from Wintun's lower-metric 198.19.255.1.
-    let bind_ip = bind_ip.or_else(outbound_iface::local_ipv4);
+    let bind_ip = if !outbound_iface::should_pin_destination(address.ip()) {
+        None
+    } else {
+        bind_ip.or_else(outbound_iface::local_ipv4)
+    };
     if bind_ip.is_some() && !address.is_ipv4() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -6015,9 +6033,9 @@ async fn connect_address(
     // interface option forces the physical NIC even when Wintun owns a
     // matching route. Outside TUN mode both helpers are no-ops.
     if address.is_ipv4() {
-        outbound_iface::pin_ipv4(&socket)?;
+        outbound_iface::pin_ipv4(&socket, address.ip())?;
     } else {
-        outbound_iface::pin_ipv6(&socket)?;
+        outbound_iface::pin_ipv6(&socket, address.ip())?;
     }
     if kind == DialKind::Proxy {
         note_dial_stage(4);
@@ -6297,7 +6315,14 @@ async fn direct_connect(
     target: &Target,
     bind_ip: Option<Ipv4Addr>,
 ) -> Result<BoxedStream, ConnectError> {
-    if target.host.parse::<std::net::Ipv6Addr>().is_ok() && !direct_ipv6_usable() {
+    let literal_loopback = target
+        .host
+        .parse::<IpAddr>()
+        .is_ok_and(|address| !outbound_iface::should_pin_destination(address));
+    if !literal_loopback
+        && target.host.parse::<std::net::Ipv6Addr>().is_ok()
+        && !direct_ipv6_usable()
+    {
         return Err(ConnectError::expected(
             "direct connect",
             "IPv6 is unavailable on the physical network (cached)",
@@ -6350,7 +6375,14 @@ impl OutboundUdp for DirectUdp {
 /// Open a direct UDP association for a `Direct` rule.
 async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedUdp, ConnectError> {
     let bind_ip = bind_ip.or_else(outbound_iface::local_ipv4);
-    if target.host.parse::<std::net::Ipv6Addr>().is_ok() && !direct_ipv6_usable() {
+    let literal_loopback = target
+        .host
+        .parse::<IpAddr>()
+        .is_ok_and(|address| !outbound_iface::should_pin_destination(address));
+    if !literal_loopback
+        && target.host.parse::<std::net::Ipv6Addr>().is_ok()
+        && !direct_ipv6_usable()
+    {
         return Err(ConnectError::expected(
             "direct udp connect",
             "IPv6 is unavailable on the physical network (cached)",
@@ -6369,10 +6401,14 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
                 })?;
             let mut chosen = None;
             for address in addresses {
-                // A physical bind can only carry IPv4, so skip IPv6 candidates
-                // when TUN mode pinned the source address. Direct IPv6 is also
-                // skipped while the physical network is known IPv4-only.
-                if (bind_ip.is_some() || !direct_ipv6_usable()) && !address.is_ipv4() {
+                // A physical bind can only carry IPv4, so skip non-loopback
+                // IPv6 candidates when TUN mode pinned the source address.
+                // Direct IPv6 is also skipped while the physical network is
+                // known IPv4-only; loopback always keeps its local stack.
+                if outbound_iface::should_pin_destination(address.ip())
+                    && (bind_ip.is_some() || !direct_ipv6_usable())
+                    && !address.is_ipv4()
+                {
                     continue;
                 }
                 chosen = Some(address);
@@ -6393,7 +6429,9 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
             })?
         }
     };
-    if bind_ip.is_some() && remote.is_ipv6() {
+    let loopback = !outbound_iface::should_pin_destination(remote.ip());
+    let physical_bind = if loopback { None } else { bind_ip };
+    if physical_bind.is_some() && remote.is_ipv6() {
         return Err(ConnectError::new(
             "direct udp bind",
             "physical IPv4 bind cannot carry IPv6 UDP",
@@ -6401,7 +6439,7 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
     }
     let local = match remote {
         SocketAddr::V4(_) => SocketAddr::new(
-            bind_ip
+            physical_bind
                 .map(IpAddr::V4)
                 .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
             0,
@@ -6415,10 +6453,10 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
     socket_protect::guard_socket(&socket)
         .map_err(|error| ConnectError::new("direct udp protect", error.to_string()))?;
     if remote.is_ipv4() {
-        outbound_iface::pin_ipv4(&socket)
+        outbound_iface::pin_ipv4(&socket, remote.ip())
             .map_err(|error| ConnectError::new("direct udp interface", error.to_string()))?;
     } else {
-        outbound_iface::pin_ipv6(&socket)
+        outbound_iface::pin_ipv6(&socket, remote.ip())
             .map_err(|error| ConnectError::new("direct udp interface", error.to_string()))?;
     }
     if let Err(error) = socket.connect(remote).await {
@@ -6840,7 +6878,11 @@ impl OutboundConnector for Socks5Route {
         .await
         .map_err(|_| ConnectError::new("socks5 handshake", "proxy handshake timed out"))??;
 
-        let bind_ip = self.bind_ip.or_else(outbound_iface::local_ipv4);
+        let bind_ip = if !outbound_iface::should_pin_destination(endpoint.ip()) {
+            None
+        } else {
+            self.bind_ip.or_else(outbound_iface::local_ipv4)
+        };
         if endpoint.is_ipv6() && bind_ip.is_some() {
             return Err(ConnectError::new(
                 "socks5 udp socket",
@@ -6859,9 +6901,9 @@ impl OutboundConnector for Socks5Route {
         socket_protect::guard_socket(&socket)
             .map_err(|error| ConnectError::new("socks5 udp protect", error.to_string()))?;
         if bind.is_ipv4() {
-            outbound_iface::pin_ipv4(&socket)
+            outbound_iface::pin_ipv4(&socket, endpoint.ip())
                 .map_err(|error| ConnectError::new("socks5 udp interface", error.to_string()))?;
-        } else if let Err(error) = outbound_iface::pin_ipv6(&socket) {
+        } else if let Err(error) = outbound_iface::pin_ipv6(&socket, endpoint.ip()) {
             return Err(ConnectError::new("socks5 udp interface", error.to_string()));
         }
         Ok(Box::new(Socks5Udp {
@@ -8793,6 +8835,28 @@ mod tests {
                 .await
                 .is_ok(),
             "the direct dial must actually reach the local listener"
+        );
+    }
+
+    #[tokio::test]
+    async fn loopback_destination_skips_physical_bind_and_pin() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let address = listener.local_addr().expect("listener address");
+        let server = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let physical = Ipv4Addr::new(192, 0, 2, 10);
+        let stream = connect_address(address, Some(physical), DialKind::Direct)
+            .await
+            .expect("loopback destination must skip physical bind and pin");
+        drop(stream);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), server)
+                .await
+                .is_ok(),
+            "the loopback dial must reach the local listener"
         );
     }
 

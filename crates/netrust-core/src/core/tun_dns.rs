@@ -875,8 +875,11 @@ mod tests {
         assert!(suppresses(TYPE_A, action));
         assert!(!suppresses(TYPE_AAAA, action));
 
-        let direct = policy(RouteAction::Direct);
-        let action = direct.action_for("gemini.google.com").0;
+        let direct = RoutingPolicy {
+            default_action: RouteAction::Direct,
+            rules: Vec::new(),
+        };
+        let action = direct.action_for("app.example.com").0;
         assert_eq!(action, RouteAction::Direct);
         assert!(suppresses(TYPE_AAAA, action));
         assert!(!suppresses(TYPE_A, action));

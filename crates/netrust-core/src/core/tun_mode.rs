@@ -4773,10 +4773,10 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
 
     #[test]
     fn parses_linux_route_get_interface() {
-        let output = "203.0.113.7 via 192.0.2.1 dev eno1 src 192.0.2.10 uid 1000\n    cache";
+        let output = "203.0.113.7 via 192.0.2.1 dev eth0 src 192.0.2.10 uid 1000\n    cache";
         assert_eq!(
             parse_linux_route_get_interface(output).as_deref(),
-            Some("eno1")
+            Some("eth0")
         );
         assert_eq!(parse_linux_route_get_interface("unreachable"), None);
         assert_eq!(

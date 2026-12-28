@@ -1182,7 +1182,8 @@ schema 7 single `secondary_app_path` string: a schema 7 file with a non-blank le
 so a file written before they existed loads with no rules and keeps the dual-stack behaviour.
 `normalize()` normalizes valid rule patterns (trim surrounding whitespace, lowercase domain
 patterns, strip a trailing dot, accept an `http://`/`https://` URL as its hostname for domain
-match types, and normalize a leading `*.`/`.` prefix for suffix rules) and drops rules whose
+match types — discarding any URL port or path — reject bare `host:port` values, and normalize
+a leading `*.`/`.` prefix for suffix rules) and drops rules whose
 pattern is blank, malformed, or uses a wildcard with an exact/keyword match type, so a
 hand-edited typo can never widen a match. Settings are normalized on load: `local_socks_port`
 and `lan_port`/`secondary_proxy_port` must be `1024..=65535`, and both resolvers must parse as
@@ -1885,7 +1886,8 @@ It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hot
 - `OutboundConnector::connect_service` dials one fixed infrastructure endpoint through the raw
   tunnel, bypassing the destination rule list. `OutboundConnector::connect_direct_service`
   dials a fixed endpoint on the physical network (bound to the physical interface when TUN is
-  active). The TUN DNS upstream uses the direct path for `Direct` rules and the tunnel path for
+  active, except loopback endpoints, which skip physical binding and pinning). The TUN DNS
+  upstream uses the direct path for `Direct` rules and the tunnel path for
   proxy rules, so a `Direct` or `Block` rule can never loop the resolver back into the TUN.
 - Local-only destinations are refused before any outbound socket is opened, because forwarding
   them would push non-routable traffic to the upstream proxy. The blocked set is IPv4 multicast
@@ -2091,7 +2093,7 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
   attempts are aborted, so a blocked or throttled CDN edge (for example `172.67.69.52`)
   fails over to a healthy A record (`104.21.x.x`) instead of holding the dial for the caller's
   20-25 s timeout. TUN sessions still filter IPv6 and bind/pin IPv4 (on Linux also with
-  `SO_BINDTODEVICE`), and every connected
+  `SO_BINDTODEVICE`), except loopback destinations, and every connected
   socket sets `TCP_NODELAY`. Proxy endpoint lookups use a bounded 2,048-entry in-memory cache
   with a 30-second TTL for successful address sets, capped at 16 addresses per hostname. Cache
   locks cover only map operations and never span DNS or socket awaits. Android's explicit
@@ -2108,7 +2110,8 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
   settings change; while connected the UI sends `UpdateRouting` and the live route and TUN DNS
   interceptor switch to the new plan without reconnecting, so no connection clones the rule
   vector or re-parses a CIDR. Domain patterns accept surrounding whitespace, mixed case, a
-  trailing dot, and an `http://`/`https://` URL (reduced to its hostname); a leading `*.` is
+  trailing dot, and an `http://`/`https://` URL (reduced to its hostname, dropping any URL
+  port/path); bare `host:port` values are rejected, and a leading `*.` is
   accepted only for suffix rules and normalized away. The first enabled match wins and unmatched destinations use
   `default_route_action`: `ProxyAuto` keeps the
   existing dual-stack path, `Block` rejects before any socket opens and logs one `WARN` line on
@@ -2256,8 +2259,11 @@ A password is never passed in argv or written to a log.
   are emitted to the Logs tab.
 - In TUN mode, bind outbound TCP and UDP sockets to the detected physical local IPv4 address
   before connecting, including the VLESS/VMess direct dialer and the SOCKS5/HTTP proxy sockets.
-  On Linux also set `SO_BINDTODEVICE` to the detected physical default-route interface for
-  those sockets (including `Direct` TCP/UDP and `Direct` DNS). If the kernel denies the
+  Loopback destinations (`127.0.0.0/8`, `::1`, and IPv4-mapped loopback) skip both the physical
+  source bind and interface pinning, so loopback DNS resolvers and upstream proxies are never
+  forced onto the physical NIC. On Linux also set `SO_BINDTODEVICE` to the detected physical
+  default-route interface for non-loopback sockets (including `Direct` TCP/UDP and `Direct` DNS).
+  If the kernel denies the
   `SO_BINDTODEVICE` probe, log a warning and fall back to source-address binding; a per-socket
   denial is logged once and does not fail the connection.
   On Windows, store the local IPv4 together with the interface index returned by
@@ -2309,7 +2315,8 @@ A password is never passed in argv or written to a log.
   answered with an empty `NOERROR` (0 answers) so the browser uses only the permitted family;
   every other query is forwarded over DNS-over-TCP to `primary_dns` (default `1.1.1.1`,
   validated as an IPv4 or IPv6 address) through the tunnel for proxy actions and over the
-  physical direct service for `Direct` actions, retrying
+  physical direct service for `Direct` actions (loopback resolvers skip physical binding and
+  pinning), retrying
   `secondary_dns` (default `1.0.0.1`) when the primary connection or exchange fails, so answers
   are real records and no lookup leaks. Under `ProxyAuto` both `A` and `AAAA` answers are relayed
   unchanged. Whether tun2proxy strips IPv6 records from relayed answers follows the leak-block

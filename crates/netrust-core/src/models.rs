@@ -1302,9 +1302,10 @@ pub fn validate_rule_pattern(match_type: RuleMatchType, pattern: &str) -> Result
 ///
 /// Domain patterns trim surrounding whitespace, accept an `http://` or
 /// `https://` URL as its hostname, lowercase ASCII letters, drop one trailing
-/// root dot, and normalize a leading `*.`/`.` prefix for suffix rules. A
-/// wildcard prefix on an exact or keyword rule is rejected instead of silently
-/// never matching.
+/// root dot, and normalize a leading `*.`/`.` prefix for suffix rules. A URL
+/// port or path is discarded with the rest of the URL; a bare `host:port` is
+/// rejected. A wildcard prefix on an exact or keyword rule is rejected instead
+/// of silently never matching.
 pub fn normalize_rule_pattern(
     match_type: RuleMatchType,
     pattern: &str,
@@ -1351,6 +1352,11 @@ pub fn normalize_rule_pattern(
             } else {
                 pattern.to_owned()
             };
+            if candidate.contains(':') {
+                return Err(String::from(
+                    "A domain pattern cannot include a port or IP address; enter a hostname such as example.com",
+                ));
+            }
             if candidate.contains(['/', '\\']) {
                 return Err(String::from(
                     "A domain pattern cannot contain path separators",
@@ -5458,10 +5464,15 @@ mod tests {
         assert_eq!(
             normalize_rule_pattern(
                 RuleMatchType::DomainSuffix,
-                "  HTTPS://Music.YouTube.com/watch?v=1  "
+                "  HTTPS://Music.Example.com/watch?v=1  "
             )
             .expect("URL normalizes to hostname"),
-            "music.youtube.com"
+            "music.example.com"
+        );
+        assert_eq!(
+            normalize_rule_pattern(RuleMatchType::DomainExact, "https://Example.COM:8443/path")
+                .expect("URL port and path are discarded"),
+            "example.com"
         );
         assert_eq!(
             normalize_rule_pattern(RuleMatchType::DomainSuffix, " *.Example.COM. ")
@@ -5474,14 +5485,21 @@ mod tests {
             "example.com"
         );
         assert_eq!(
-            normalize_rule_pattern(RuleMatchType::DomainKeyword, " GOOG ")
+            normalize_rule_pattern(RuleMatchType::DomainKeyword, " EXAM ")
                 .expect("keyword normalizes"),
-            "goog"
+            "exam"
         );
         assert!(normalize_rule_pattern(RuleMatchType::DomainExact, "*.example.com").is_err());
-        assert!(normalize_rule_pattern(RuleMatchType::DomainKeyword, "*.google").is_err());
+        assert!(normalize_rule_pattern(RuleMatchType::DomainKeyword, "*.example").is_err());
         assert!(normalize_rule_pattern(RuleMatchType::DomainSuffix, "ftp://example.com").is_err());
         assert!(normalize_rule_pattern(RuleMatchType::DomainSuffix, "example.com/path").is_err());
+        let port_error = normalize_rule_pattern(RuleMatchType::DomainExact, "example.com:8443")
+            .expect_err("bare host:port is rejected");
+        assert!(
+            port_error.contains("port"),
+            "error explains the port: {port_error}"
+        );
+        assert!(normalize_rule_pattern(RuleMatchType::DomainSuffix, "*.example.com:8443").is_err());
 
         let suffix = rule(
             " HTTPS://Example.COM./path ",

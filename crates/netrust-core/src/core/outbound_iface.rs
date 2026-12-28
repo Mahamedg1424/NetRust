@@ -14,7 +14,7 @@
 //! every helper is a no-op.
 
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(target_os = "linux")]
@@ -150,11 +150,25 @@ fn pin<S: std::os::windows::io::AsRawSocket>(
     }
 }
 
+/// Whether a destination needs the active physical-interface pin.
+///
+/// Loopback destinations keep the default local-stack binding so loopback DNS
+/// resolvers and upstream proxies are never forced onto the physical NIC.
+pub(crate) fn should_pin_destination(destination: IpAddr) -> bool {
+    !destination.to_canonical().is_loopback()
+}
+
 /// Pin an IPv4 TCP or UDP socket to the active physical interface.
 #[cfg(windows)]
-pub(crate) fn pin_ipv4<S: std::os::windows::io::AsRawSocket>(socket: &S) -> io::Result<()> {
+pub(crate) fn pin_ipv4<S: std::os::windows::io::AsRawSocket>(
+    socket: &S,
+    destination: IpAddr,
+) -> io::Result<()> {
     use windows_sys::Win32::Networking::WinSock::{IP_UNICAST_IF, IPPROTO_IP};
 
+    if !should_pin_destination(destination) {
+        return Ok(());
+    }
     match interface_index() {
         // IP_UNICAST_IF takes the interface index in network byte order.
         Some(index) => pin(socket, IPPROTO_IP, IP_UNICAST_IF, index.to_be()),
@@ -164,9 +178,15 @@ pub(crate) fn pin_ipv4<S: std::os::windows::io::AsRawSocket>(socket: &S) -> io::
 
 /// Pin an IPv6 TCP or UDP socket to the active physical interface.
 #[cfg(windows)]
-pub(crate) fn pin_ipv6<S: std::os::windows::io::AsRawSocket>(socket: &S) -> io::Result<()> {
+pub(crate) fn pin_ipv6<S: std::os::windows::io::AsRawSocket>(
+    socket: &S,
+    destination: IpAddr,
+) -> io::Result<()> {
     use windows_sys::Win32::Networking::WinSock::{IPPROTO_IPV6, IPV6_UNICAST_IF};
 
+    if !should_pin_destination(destination) {
+        return Ok(());
+    }
     match interface_index() {
         // IPV6_UNICAST_IF takes the interface index in host byte order.
         Some(index) => pin(socket, IPPROTO_IPV6, IPV6_UNICAST_IF, index),
@@ -221,13 +241,25 @@ pub(crate) fn set_interface_name(name: &str) -> io::Result<()> {
 
 /// Pin an IPv4 socket on Linux with `SO_BINDTODEVICE`; no-op on other targets.
 #[cfg(target_os = "linux")]
-pub(crate) fn pin_ipv4<S: std::os::fd::AsRawFd>(socket: &S) -> io::Result<()> {
+pub(crate) fn pin_ipv4<S: std::os::fd::AsRawFd>(
+    socket: &S,
+    destination: IpAddr,
+) -> io::Result<()> {
+    if !should_pin_destination(destination) {
+        return Ok(());
+    }
     pin_best_effort(socket.as_raw_fd())
 }
 
 /// Pin an IPv6 socket on Linux with `SO_BINDTODEVICE`; no-op on other targets.
 #[cfg(target_os = "linux")]
-pub(crate) fn pin_ipv6<S: std::os::fd::AsRawFd>(socket: &S) -> io::Result<()> {
+pub(crate) fn pin_ipv6<S: std::os::fd::AsRawFd>(
+    socket: &S,
+    destination: IpAddr,
+) -> io::Result<()> {
+    if !should_pin_destination(destination) {
+        return Ok(());
+    }
     pin_best_effort(socket.as_raw_fd())
 }
 
@@ -277,13 +309,13 @@ fn bind_device(fd: std::os::fd::RawFd) -> io::Result<()> {
 
 /// Pin an IPv4 socket on non-Linux, non-Windows builds: nothing to do.
 #[cfg(not(any(windows, target_os = "linux")))]
-pub(crate) fn pin_ipv4<S>(_socket: &S) -> io::Result<()> {
+pub(crate) fn pin_ipv4<S>(_socket: &S, _destination: IpAddr) -> io::Result<()> {
     Ok(())
 }
 
 /// Pin an IPv6 socket on non-Linux, non-Windows builds: nothing to do.
 #[cfg(not(any(windows, target_os = "linux")))]
-pub(crate) fn pin_ipv6<S>(_socket: &S) -> io::Result<()> {
+pub(crate) fn pin_ipv6<S>(_socket: &S, _destination: IpAddr) -> io::Result<()> {
     Ok(())
 }
 
@@ -301,8 +333,22 @@ mod tests {
         assert!(set_interface_name("netrust-missing0").is_err());
         let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("udp socket");
         assert!(
-            pin_ipv4(&socket).is_ok(),
+            pin_ipv4(&socket, IpAddr::V4(Ipv4Addr::LOCALHOST)).is_ok(),
             "without a stored interface the pin is a no-op"
         );
+    }
+
+    #[test]
+    fn loopback_destinations_skip_physical_pinning() {
+        let loopback_v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let loopback_v6 = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        let mapped_loopback = IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+        assert!(!should_pin_destination(loopback_v4));
+        assert!(!should_pin_destination(loopback_v6));
+        assert!(!should_pin_destination(mapped_loopback));
+        assert!(should_pin_destination(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))));
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("udp socket");
+        assert!(pin_ipv4(&socket, loopback_v4).is_ok());
+        assert!(pin_ipv6(&socket, loopback_v6).is_ok());
     }
 }
