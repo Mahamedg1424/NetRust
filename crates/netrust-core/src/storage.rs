@@ -67,6 +67,7 @@ struct SettingsDocument<'a> {
     minimize_to_tray_on_close: bool,
     connection_mode: ConnectionMode,
     auto_connect_on_startup: bool,
+    launch_on_startup: bool,
     default_route_action: RouteAction,
     routing_rules: &'a [RoutingRule],
     secondary_proxy_enabled: bool,
@@ -125,6 +126,8 @@ struct LoadedSettings {
     connection_mode: ConnectionMode,
     #[serde(default)]
     auto_connect_on_startup: bool,
+    #[serde(default)]
+    launch_on_startup: bool,
     /// Added after schema 4 shipped; a file without these keys keeps the
     /// no-rules, dual-stack behaviour.
     #[serde(default)]
@@ -315,6 +318,7 @@ fn load_settings_from(path: &Path) -> Result<Option<AppSettings>, String> {
         minimize_to_tray_on_close: loaded.minimize_to_tray_on_close,
         connection_mode: loaded.connection_mode,
         auto_connect_on_startup: loaded.auto_connect_on_startup,
+        launch_on_startup: loaded.launch_on_startup,
         default_route_action: loaded.default_route_action,
         routing_rules: loaded.routing_rules,
         secondary_proxy_enabled: loaded.secondary_proxy_enabled,
@@ -379,6 +383,7 @@ fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<(), String> {
         minimize_to_tray_on_close: settings.minimize_to_tray_on_close,
         connection_mode: settings.connection_mode,
         auto_connect_on_startup: settings.auto_connect_on_startup,
+        launch_on_startup: settings.launch_on_startup,
         default_route_action: settings.default_route_action,
         routing_rules: settings.routing_rules.as_slice(),
         secondary_proxy_enabled: settings.secondary_proxy_enabled,
@@ -952,6 +957,7 @@ mod tests {
             minimize_to_tray_on_close: false,
             connection_mode: ConnectionMode::Tun,
             auto_connect_on_startup: true,
+            launch_on_startup: true,
             secondary_proxy_enabled: true,
             secondary_profile_id: Some(String::from("7")),
             secondary_proxy_port: 18089,
@@ -987,6 +993,7 @@ mod tests {
         assert!(raw.contains("\"minimize_to_tray_on_close\": false"));
         assert!(raw.contains("\"connection_mode\": \"tun\""));
         assert!(raw.contains("\"auto_connect_on_startup\": true"));
+        assert!(raw.contains("\"launch_on_startup\": true"));
         assert!(raw.contains("\"secondary_proxy_enabled\": true"));
         assert!(raw.contains("\"secondary_profile_id\": \"7\""));
         assert!(raw.contains("\"secondary_proxy_port\": 18089"));
@@ -1073,6 +1080,10 @@ mod tests {
         assert_eq!(
             loaded.secondary_apps,
             vec![SecondaryAppEntry::new("/usr/bin/capy")]
+        );
+        assert!(
+            !loaded.launch_on_startup,
+            "schema 8 files default the additive launch-on-startup field to false"
         );
         assert!(loaded.secondary_apps[0].desktop_id.is_none());
         assert!(loaded.secondary_apps[0].exec.is_none());

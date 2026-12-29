@@ -1181,7 +1181,7 @@ holding `save_sudo_password`, the optional plaintext sudo password,
 `lan_username`/`lan_password`, `primary_dns`, `secondary_dns`,
 `selected_profile_id`, `last_connected_profile_id`, `bypass_lan`,
 `block_ipv6_in_tun`, `block_quic_udp`, `minimize_to_tray_on_close`, `connection_mode`,
-`auto_connect_on_startup`, `default_route_action`, `routing_rules`,
+`auto_connect_on_startup`, `launch_on_startup`, `default_route_action`, `routing_rules`,
 `secondary_proxy_enabled`, `secondary_profile_id`, `secondary_proxy_port`, and
 `secondary_apps` (a list of `{path, name}` launch entries with optional `desktop_id`,
 `exec`, and `icon` desktop-entry metadata); schemas 1-8 still load and every new field falls back to its default,
@@ -1189,9 +1189,11 @@ including `secondary_proxy_enabled = false`, `secondary_profile_id = None`,
 `secondary_proxy_port = 10809`, and an empty `secondary_apps` list. Schema 9 adds the optional
 desktop-entry metadata (`desktop_id`, `exec` argv list, `icon`) to secondary launch entries;
 schema 8 entries load unchanged with those fields absent and the executable path in `path`.
+Schema 9 also carries the additive `launch_on_startup` boolean (default `false`): older
+schema 9 files without it load as disabled, and no schema bump is required.
 Schema 8 replaces the
 schema 7 single `secondary_app_path` string: a schema 7 file with a non-blank legacy path migrates to a one-entry list (name derived from the executable stem), and saving writes only `secondary_apps`; older defaults: `minimize_to_tray_on_close = true`,
-`connection_mode = "proxy"`, `auto_connect_on_startup = false`,
+`connection_mode = "proxy"`, `auto_connect_on_startup = false`, `launch_on_startup = false`,
 `default_route_action = "proxy_auto"`, an empty rule list, `block_quic_udp = true`,
 `allow_lan = false`, `lan_port = 10808`, and no LAN credentials. A schema 4
 `tun_dns_server` value migrates into
@@ -1590,7 +1592,16 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
   5. **App Behavior:** the `Minimize to tray when closing` switch
      (`minimize_to_tray_on_close`, default on) with a short explanation of tray **Quit** versus
      hiding the window, plus `Auto-connect to the first saved profile on startup`
-     (`auto_connect_on_startup`, default off). The selected profile and the last profile that
+     (`auto_connect_on_startup`, default off) and `Launch on system startup`
+     (`launch_on_startup`, default off). The launch toggle is reconciled with the real OS
+     registration (Linux `$XDG_CONFIG_HOME/autostart/netrust.desktop` or
+     `~/.config/autostart/netrust.desktop` with `Exec` pointing at `$APPIMAGE` when set and
+     otherwise the current executable, paths quoted; Windows
+     `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `NetRust` with a quoted
+     executable path). Read/write failures keep the checkbox on the actual OS state, show an
+     inline error, and log it without silently claiming success. Startup auto-connect retries
+     a bounded number of times (1, 2, 3, 5, 8 seconds) when the initial attempt fails before a
+     session becomes ready. The selected profile and the last profile that
      actually connected are persisted as `selected_profile_id` / `last_connected_profile_id`
      in `settings.json`; startup restores the selected row, then the last connected row, then
      the first profile. The routing mode used for that automatic connection is the persisted
@@ -3369,6 +3380,9 @@ backend or enabling additional transports requires a spec update.
 ### 12.3 Manual and platform tests
 
 - Linux X11 and Wayland startup, OpenGL context creation, and window close cleanup.
+- Desktop launch-at-login on Linux (XDG autostart file, including an AppImage `$APPIMAGE`
+  path) and Windows (HKCU Run value), toggling it off removes the entry, and a failed write
+  shows an inline error instead of reporting success.
 - Linux AppImage launch on Ubuntu 22.04 (or another GLIBC 2.35 baseline host)
   with FUSE, and with `APPIMAGE_EXTRACT_AND_RUN=1` when FUSE is unavailable.
 - Windows 10 and 11 startup, DPI scaling, process termination, and path/permission behavior.

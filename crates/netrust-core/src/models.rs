@@ -368,6 +368,10 @@ pub struct AppSettings {
     pub connection_mode: ConnectionMode,
     /// Connect to the last selected profile as soon as the app starts.
     pub auto_connect_on_startup: bool,
+    /// Register NetRust to launch automatically when the user signs in
+    /// (Linux XDG autostart entry or Windows per-user Run value).
+    #[serde(default)]
+    pub launch_on_startup: bool,
     /// Ordered outbound rules. The engine walks the list top to bottom and the
     /// first enabled match wins; `default_route_action` handles the rest.
     #[serde(default)]
@@ -420,6 +424,7 @@ impl Default for AppSettings {
             minimize_to_tray_on_close: true,
             connection_mode: ConnectionMode::Proxy,
             auto_connect_on_startup: false,
+            launch_on_startup: false,
             routing_rules: Vec::new(),
             default_route_action: RouteAction::ProxyAuto,
             secondary_proxy_enabled: false,
@@ -644,6 +649,7 @@ impl std::fmt::Debug for AppSettings {
             .field("minimize_to_tray_on_close", &self.minimize_to_tray_on_close)
             .field("connection_mode", &self.connection_mode)
             .field("auto_connect_on_startup", &self.auto_connect_on_startup)
+            .field("launch_on_startup", &self.launch_on_startup)
             .field("routing_rules", &self.routing_rules.len())
             .field("default_route_action", &self.default_route_action)
             .finish()
@@ -2443,6 +2449,8 @@ pub struct AppState {
     pub secondary_proxy_name: String,
     pub secondary_proxy_port: u16,
     pub secondary_proxy_error: Option<String>,
+    /// Inline error from the last launch-on-startup registration attempt.
+    pub autostart_error: Option<String>,
     pub sudo_password_draft: String,
     pub sudo_prompt: Option<SudoPrompt>,
     /// Add/edit modal for one outbound routing rule.
@@ -2553,6 +2561,7 @@ impl AppState {
             secondary_proxy_name: String::new(),
             secondary_proxy_port: DEFAULT_SECONDARY_PROXY_PORT,
             secondary_proxy_error: None,
+            autostart_error: None,
             sudo_password_draft: String::new(),
             sudo_prompt: None,
             routing_editor: None,

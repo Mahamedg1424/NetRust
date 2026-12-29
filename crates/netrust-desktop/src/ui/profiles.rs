@@ -46,11 +46,12 @@ fn show_inner(
         "Saved endpoints for proxies, tunnels, and local gateways.",
     );
     ui.add_space(12.0);
-    // Actions get their own wrapped toolbar row. Sharing one row with the
-    // heading clipped the rightmost button at the 1000 px minimum window
-    // width, because the subtitle alone is about 330 px wide.
+    // Actions get two deliberate toolbar rows with uniform button heights so
+    // narrow windows never orphan a single button on a third row.
     let busy = state.ping_all.in_progress || state.ping.in_progress;
-    ui.horizontal_wrapped(|ui| {
+    ui.spacing_mut().interact_size.y = 34.0;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         if primary_button(ui, icon_text(PLUS, "New Profile"))
             .on_hover_text("Create a profile by hand")
             .clicked()
@@ -72,6 +73,32 @@ fn show_inner(
         {
             state.open_bulk_import();
         }
+        let label = if busy {
+            icon_text(X, "Cancel Ping")
+        } else {
+            icon_text(ARROW_CLOCKWISE, "Test All Ping")
+        };
+        if secondary_button(ui, label)
+            .on_hover_text(if busy {
+                "Stop the probes that are still running"
+            } else {
+                "Measure steady-state RTT for every saved profile, four probes at a time"
+            })
+            .clicked()
+        {
+            if busy {
+                state.cancel_profile_probes();
+            } else {
+                state.start_ping_all();
+            }
+        }
+        if busy {
+            ui.spinner();
+        }
+    });
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
         ui.add_enabled_ui(!files.is_busy(), |ui| {
             if secondary_button(ui, icon_text(FOLDER, "Import .nr / QR"))
                 .on_hover_text(
@@ -99,28 +126,6 @@ fn show_inner(
                 ui.spinner();
             }
         });
-        let label = if busy {
-            icon_text(X, "Cancel Ping")
-        } else {
-            icon_text(ARROW_CLOCKWISE, "Test All Ping")
-        };
-        if secondary_button(ui, label)
-            .on_hover_text(if busy {
-                "Stop the probes that are still running"
-            } else {
-                "Measure steady-state RTT for every saved profile, four probes at a time"
-            })
-            .clicked()
-        {
-            if busy {
-                state.cancel_profile_probes();
-            } else {
-                state.start_ping_all();
-            }
-        }
-        if busy {
-            ui.spinner();
-        }
     });
 
     if state.clipboard_import_pending {
@@ -229,7 +234,7 @@ fn show_inner(
             return;
         }
 
-        let height = (ui.available_height() - 2.0).max(180.0);
+        let height = (ui.available_height() - 4.0).max(160.0);
         ui.spacing_mut().item_spacing.y = 0.0;
         // Variable row heights: group headers are shorter than profile
         // cards, so the viewport binary-searches the cached offsets instead
@@ -242,7 +247,14 @@ fn show_inner(
             .auto_shrink([false, false])
             .max_height(height)
             .show_viewport(ui, |ui, viewport| {
-                ui.set_height(total_height);
+                let width = ui.available_width();
+                // Allocate the full virtual height and lay rows out from the
+                // returned area's top. The scroll translation is already
+                // baked into `area.top()`; using `ui.max_rect().top()` here
+                // drew rows at the wrong vertical offset once scrolled and
+                // clipped the active row's controls.
+                let (area, _) =
+                    ui.allocate_exact_size(vec2(width, total_height), Sense::hover());
                 let start = offsets
                     .partition_point(|top| *top <= viewport.min.y)
                     .saturating_sub(1)
@@ -251,14 +263,17 @@ fn show_inner(
                     .partition_point(|top| *top < viewport.max.y)
                     .max(start + 1)
                     .min(items.len());
-                let top = ui.max_rect().top() + offsets[start];
-                let bottom = ui.max_rect().top() + offsets[end].min(total_height);
-                let rect = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=bottom);
+                let top = area.top() + offsets[start];
+                let bottom = area.top() + offsets[end].min(total_height);
+                let rect = Rect::from_x_y_ranges(area.x_range(), top..=bottom);
+                let clip = ui.clip_rect().intersect(rect.expand(1.0));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |viewport_ui| {
+                    // Never let a row paint outside the scroll viewport or
+                    // into the area below the card.
+                    viewport_ui.set_clip_rect(clip);
                     // Keep widget ids stable while scrolling, exactly like
                     // ScrollArea::show_rows does.
                     viewport_ui.skip_ahead_auto_ids(start);
-                    let width = viewport_ui.available_width();
                     for index in start..end {
                         match &items[index] {
                             ProfileListItem::Header {
@@ -409,14 +424,16 @@ fn short_label(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Inner padding of a profile row card (12 horizontal, 10 vertical).
-const PROFILE_ROW_PADDING: Margin = Margin::symmetric(12, 10);
+/// Inner padding of a profile row card (12 horizontal, 12 vertical). The
+/// extra vertical padding keeps badges and action buttons clear of the card
+/// edge in the active row.
+const PROFILE_ROW_PADDING: Margin = Margin::symmetric(12, 12);
 /// Height shared by both row zones: two identity lines with the 28 px action
 /// zone vertically centred inside. Fixing it on both sides keeps the zones
 /// aligned to the same baseline and stops the card from growing.
 const PROFILE_ROW_CONTENT_HEIGHT: f32 = 50.0;
 /// Height of the card itself: shared content height plus vertical padding.
-const PROFILE_CARD_HEIGHT: f32 = PROFILE_ROW_CONTENT_HEIGHT + 20.0;
+const PROFILE_CARD_HEIGHT: f32 = PROFILE_ROW_CONTENT_HEIGHT + 24.0;
 /// Vertical gutter between consecutive profile cards.
 const PROFILE_CARD_GAP: f32 = 10.0;
 /// Height shared by every row action and the latency pill.
@@ -664,7 +681,10 @@ fn profile_row(
     let active = state.active_profile_id() == Some(profile.id);
     let selected = state.selected_profile_id == Some(profile.id);
     let fill = if active {
-        GREEN.gamma_multiply(0.07)
+        // An opaque tint keeps the active row from letting the card or the
+        // panel behind it bleed through; gamma_multiply on GREEN left alpha
+        // at 0.07, which looked like an unpainted strip under the row.
+        opaque_tint(CARD, GREEN, 0.12)
     } else if selected {
         CARD_ALT
     } else {
@@ -741,6 +761,19 @@ fn profile_row(
         identity: identity_rect,
         actions: actions_rect,
     }
+}
+
+/// Blend two opaque surface colors and return an opaque result. Used for the
+/// active profile row so its tint never depends on what is painted behind it.
+fn opaque_tint(base: Color32, tint: Color32, amount: f32) -> Color32 {
+    let mix = |from: u8, to: u8| -> u8 {
+        (from as f32 + (to as f32 - from as f32) * amount).round().clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(
+        mix(base.r(), tint.r()),
+        mix(base.g(), tint.g()),
+        mix(base.b(), tint.b()),
+    )
 }
 
 /// Left zone: protocol pill, title, and state badge on row one; endpoint and
@@ -3238,6 +3271,20 @@ mod tests {
         assert_eq!(
             matching_profiles(profiles, "", Some(Protocol::Trojan)).count(),
             0
+        );
+    }
+
+    #[test]
+    fn active_row_fill_is_opaque_and_padded_for_badges() {
+        let fill = opaque_tint(CARD, GREEN, 0.12);
+        assert_eq!(fill.a(), 255, "active row fill must be fully opaque");
+        assert_ne!(fill, CARD, "active row must remain visually distinct");
+        assert_eq!(PROFILE_ROW_PADDING.top, 12);
+        assert_eq!(PROFILE_ROW_PADDING.bottom, 12);
+        let min_height = PROFILE_ROW_CONTENT_HEIGHT + PROFILE_ROW_PADDING.top as f32 * 2.0;
+        assert!(
+            PROFILE_CARD_HEIGHT >= min_height,
+            "card height must include the full vertical padding"
         );
     }
 }
