@@ -17,6 +17,7 @@
 //! itself through sudo with `--tun-worker`; that process creates the TUN
 //! bridge, reports readiness on stdout, and waits for a STOP line on stdin.
 
+mod autostart;
 mod crash;
 mod lifecycle_diag;
 mod memory;

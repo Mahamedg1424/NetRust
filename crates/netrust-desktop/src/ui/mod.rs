@@ -106,6 +106,17 @@ const CONNECT_TRIM_DELAY: Duration = Duration::from_secs(3);
 const HIDDEN_TRIM_INTERVAL: Duration = Duration::from_secs(30);
 /// Delay before the first hidden trim. A quick restore stays on warm pages.
 const HIDDEN_FIRST_TRIM_DELAY: Duration = Duration::from_secs(5);
+/// Grace period before the login-time auto-connect so the session network and
+/// DNS configuration can settle before the first dial.
+const STARTUP_CONNECT_GRACE: Duration = Duration::from_millis(1_500);
+
+/// Bounded startup auto-connect retry state.
+struct StartupAutoConnect {
+    attempts: usize,
+    next_at: Instant,
+    connect_queued: bool,
+    retry_scheduled: bool,
+}
 
 /// The eframe application. All durable widget state lives in [`AppState`].
 pub struct NetrustApp {
@@ -169,6 +180,8 @@ pub struct NetrustApp {
     /// Last routing revision sent to the live engine route. `None` forces a
     /// fresh policy update after connect/reconnect.
     routing_revision_sent: Option<u64>,
+    /// Bounded retry state for the login-time auto-connect.
+    startup_auto_connect: Option<StartupAutoConnect>,
     /// Native main-window handle, resolved on the first Windows frame. The
     /// tray click handler restores the window with Win32 directly so Windows
     /// wakes the message loop before the queued viewport commands run.
@@ -241,19 +254,36 @@ impl NetrustApp {
                 format!("Could not load profiles: {error}"),
             ),
         }
-        // Restore the last routing mode and, when the user asked for it, queue
-        // the automatic connection before the first frame is drawn.
-        let auto_connected = state.auto_connect_on_startup();
-        if auto_connected {
-            state.push_log(
-                LogLevel::Info,
-                "CORE",
-                format!(
-                    "Auto-connect on startup queued for the selected profile in {}.",
-                    state.mode.label()
-                ),
-            );
+        // Reconcile the persisted launch-on-startup preference with the OS
+        // registration so a stale settings file never reports an entry that
+        // does not exist (or hides one that does).
+        match crate::autostart::is_registered() {
+            Ok(registered) => {
+                if state.settings.launch_on_startup != registered {
+                    state.settings.launch_on_startup = registered;
+                    persist_settings_quiet(&mut state);
+                }
+            }
+            Err(error) => state.push_log(
+                LogLevel::Warn,
+                "SETTINGS",
+                format!("Could not read launch-on-startup state: {error}"),
+            ),
         }
+        // Auto-connect after login can race the desktop session's network/DNS
+        // setup. Give the network a short grace period and retry a failed
+        // startup dial with bounded delays instead of burning an immediate
+        // doomed preflight.
+        let startup_auto_connect = if state.settings.auto_connect_on_startup {
+            Some(StartupAutoConnect {
+                attempts: 0,
+                next_at: Instant::now() + STARTUP_CONNECT_GRACE,
+                connect_queued: false,
+                retry_scheduled: false,
+            })
+        } else {
+            None
+        };
         let engine = EngineHandle::spawn();
         state.push_log(
             LogLevel::Debug,
@@ -335,6 +365,7 @@ impl NetrustApp {
             diag_watchdog_recovering: false,
             persisted_selection,
             routing_revision_sent: None,
+            startup_auto_connect,
             #[cfg(windows)]
             main_hwnd: None,
         }
@@ -599,6 +630,7 @@ impl NetrustApp {
                 EngineEvent::Connecting => {}
                 EngineEvent::Connected { local_port } => {
                     self.state.mark_connected_on_port(local_port);
+                    self.startup_auto_connect = None;
                     self.watchdog.on_connected();
                     self.lifecycle_diag.connected(&self.state);
                     crate::core::power::set_system_required(true);
@@ -621,6 +653,13 @@ impl NetrustApp {
                     );
                 }
                 EngineEvent::Disconnected => {
+                    if self
+                        .startup_auto_connect
+                        .as_ref()
+                        .is_some_and(|startup| !startup.retry_scheduled)
+                    {
+                        self.startup_auto_connect = None;
+                    }
                     self.lifecycle_diag
                         .event("disconnected", "EngineDisconnected", "");
                     crate::core::power::set_system_required(false);
@@ -679,6 +718,7 @@ impl NetrustApp {
                     }
                     self.watchdog
                         .on_route_failed(&mut self.state, &mut self.engine);
+                    self.schedule_startup_retry();
                 }
                 EngineEvent::Traffic {
                     uploaded,
@@ -1039,6 +1079,7 @@ impl eframe::App for NetrustApp {
             }
             self.last_page = self.state.page;
         }
+        self.poll_startup_auto_connect(&ctx);
         self.drain_engine_events(&ctx);
         self.update.poll(&mut self.state);
         ctx.request_repaint_after(self.update.next_wake_in());
@@ -1109,6 +1150,7 @@ impl eframe::App for NetrustApp {
             // Connect/Disconnect leaves the icon and tooltip on Starting or
             // Stopping until the window is restored. The queue is bounded and
             // the busy wake below limits this to 4 Hz during a transition.
+            self.poll_startup_auto_connect(&ctx);
             self.drain_engine_events(&ctx);
             self.sync_system_proxy();
             self.sync_tray(&ctx);
@@ -1232,7 +1274,71 @@ impl eframe::App for NetrustApp {
             // frame while the tunnel is idle.
             ctx.request_repaint_after(retry_at.saturating_duration_since(Instant::now()));
         }
+        if let Some(startup) = &self.startup_auto_connect {
+            ctx.request_repaint_after(startup.next_at.saturating_duration_since(Instant::now()));
+        }
         self.schedule_connected_trim(&ctx);
+    }
+
+    /// Queue the login-time auto-connect once its grace period or retry delay
+    /// elapses. No network I/O happens on the UI thread.
+    fn poll_startup_auto_connect(&mut self, ctx: &egui::Context) {
+        let Some(startup) = self.startup_auto_connect.as_ref() else {
+            return;
+        };
+        let now = Instant::now();
+        if now < startup.next_at {
+            ctx.request_repaint_after(startup.next_at.saturating_duration_since(now));
+            return;
+        }
+        if self.state.auto_connect_on_startup() {
+            if let Some(startup) = self.startup_auto_connect.as_mut() {
+                startup.connect_queued = true;
+                startup.retry_scheduled = false;
+            }
+            self.state.push_log(
+                LogLevel::Info,
+                "CORE",
+                format!(
+                    "Auto-connect on startup queued for the selected profile in {}.",
+                    self.state.mode.label()
+                ),
+            );
+        } else if !self
+            .startup_auto_connect
+            .as_ref()
+            .is_some_and(|startup| startup.connect_queued)
+        {
+            self.startup_auto_connect = None;
+        }
+    }
+
+    /// Schedule the next bounded startup retry after an engine failure.
+    fn schedule_startup_retry(&mut self) {
+        let Some(startup) = self.startup_auto_connect.as_ref() else {
+            return;
+        };
+        let Some(delay) = crate::autostart::startup_retry_delay(startup.attempts) else {
+            self.startup_auto_connect = None;
+            return;
+        };
+        let Some(startup) = self.startup_auto_connect.as_mut() else {
+            return;
+        };
+        startup.attempts += 1;
+        startup.retry_scheduled = true;
+        startup.connect_queued = false;
+        startup.next_at = Instant::now() + delay;
+        let attempt = startup.attempts;
+        let total = crate::autostart::startup_retry_attempts();
+        self.state.push_log(
+            LogLevel::Warn,
+            "CORE",
+            format!(
+                "Auto-connect failed at startup; retrying in {}s (attempt {attempt}/{total}).",
+                delay.as_secs()
+            ),
+        );
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

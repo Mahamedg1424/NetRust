@@ -8,7 +8,7 @@ use eframe::egui::{
     ScrollArea, Sense, Stroke, Ui, vec2,
 };
 
-use crate::models::{AppState, MIN_LOCAL_PORT, ToastKind};
+use crate::models::{AppState, LogLevel, MIN_LOCAL_PORT, ToastKind};
 use crate::ui::{
     ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, BORDER, CARD, CHECK, COPY, CYAN, FAINT, GEAR, GLOBE,
     GREEN, MAGNIFYING_GLASS, MUTED, RED, SHIELD_CHECK, TEXT, TRASH, X, card, chip,
@@ -750,6 +750,49 @@ fn behavior_card(ui: &mut Ui, state: &mut AppState) {
                 "Uses the restored {} routing mode and the first saved profile. Nothing is dialed until the app has loaded.",
                 state.settings.connection_mode.label()
             ))
+            .size(10.0)
+            .color(FAINT),
+        );
+
+        ui.add_space(10.0);
+        let registered = crate::autostart::is_registered();
+        let mut launch_on_startup = match &registered {
+            Ok(actual) => *actual,
+            Err(_) => state.settings.launch_on_startup,
+        };
+        if ui
+            .checkbox(&mut launch_on_startup, "Launch on system startup")
+            .changed()
+        {
+            match crate::autostart::set_enabled(launch_on_startup) {
+                Ok(()) => {
+                    state.settings.launch_on_startup = launch_on_startup;
+                    state.autostart_error = None;
+                    persist_settings(state);
+                }
+                Err(error) => {
+                    state.autostart_error = Some(error.clone());
+                    state.push_log(
+                        LogLevel::Error,
+                        "SETTINGS",
+                        format!("Could not update launch on system startup: {error}"),
+                    );
+                }
+            }
+        }
+        if let Err(error) = &registered {
+            ui.label(RichText::new(error.as_str()).size(10.0).color(RED));
+        } else if let Some(error) = &state.autostart_error {
+            ui.label(RichText::new(error.as_str()).size(10.0).color(RED));
+        }
+        ui.label(
+            RichText::new(if cfg!(target_os = "linux") {
+                "Adds a per-user XDG autostart entry under $XDG_CONFIG_HOME/autostart (or ~/.config/autostart). AppImage launches use the $APPIMAGE path. No administrator rights are needed."
+            } else if cfg!(target_os = "windows") {
+                "Adds a per-user HKCU Run registry value. No administrator rights are needed."
+            } else {
+                "Launch on system startup is only supported on Linux and Windows."
+            })
             .size(10.0)
             .color(FAINT),
         );
