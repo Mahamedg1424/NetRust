@@ -416,8 +416,7 @@ fn negative_cached(host: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-pub(crate) type TestLookup =
-    Arc<dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
+pub(crate) type TestLookup = Arc<dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
 
 #[cfg(test)]
 static TEST_LOOKUP: Mutex<Option<TestLookup>> = Mutex::new(None);
@@ -866,10 +865,7 @@ mod tests {
         set_test_lookup(Some(Arc::new(move |_host, port| {
             lookup_calls.fetch_add(1, Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(60));
-            Ok(vec![SocketAddr::new(
-                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
-                port,
-            )])
+            Ok(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), port)])
         })));
         let host = "singleflight.example";
         invalidate_host(host);
