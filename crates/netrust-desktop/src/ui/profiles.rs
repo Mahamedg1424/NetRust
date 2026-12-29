@@ -272,12 +272,13 @@ fn show_inner(
                 let top = area.top() + offsets[start];
                 let bottom = area.top() + offsets[end].min(total_height);
                 let rect = Rect::from_x_y_ranges(area.x_range(), top..=bottom);
+                let viewport_clip = ui.clip_rect();
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |viewport_ui| {
                     // The ScrollArea already clips to the viewport. Keep that
                     // clip intact instead of intersecting it with a row-span
                     // rect, which could cut a partially visible row at a
                     // synthetic horizontal boundary.
-                    viewport_ui.set_clip_rect(ui.clip_rect());
+                    viewport_ui.set_clip_rect(viewport_clip);
                     // Keep widget ids stable while scrolling, exactly like
                     // ScrollArea::show_rows does.
                     viewport_ui.skip_ahead_auto_ids(start);
