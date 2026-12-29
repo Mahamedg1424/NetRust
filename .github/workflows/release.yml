@@ -138,7 +138,7 @@ jobs:
           import pathlib
           import xml.etree.ElementTree as ET
 
-          files = sorted(pathlib.Path("android/app/src/main").rglob("*.xml"))
+          files = sorted(pathlib.Path("android/app/src").rglob("*.xml"))
           if not files:
               raise SystemExit("no Android XML files found")
           for path in files:
@@ -520,13 +520,13 @@ jobs:
           export ANDROID_HOME=/usr/local/lib/android/sdk
           export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018
           chmod +x gradlew
-          ./gradlew testDebugUnitTest assembleRelease
+          ./gradlew testStandardDebugUnitTest assembleStandardRelease
 
       - name: Sign release APK with v1/v2/v3 and verify compatibility
         run: |
           set -euo pipefail
           export ANDROID_HOME=/usr/local/lib/android/sdk
-          APK="$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)"
+          APK="$(ls android/app/build/outputs/apk/standard/release/*.apk | head -n 1)"
           test -n "$APK" && test -f "$APK"
           BT="$ANDROID_HOME/build-tools/35.0.0"
           export KS_PASS="${ANDROID_KEYSTORE_PASSWORD:-netrust-ci-fallback}"
@@ -603,7 +603,7 @@ jobs:
           import os
           import xml.etree.ElementTree as ET
 
-          files = sorted(glob.glob("android/app/build/test-results/testDebugUnitTest/*.xml"))
+          files = sorted(glob.glob("android/app/build/test-results/testStandardDebugUnitTest/*.xml"))
           if not files:
               raise SystemExit("no Android JUnit XML results found")
           tests = failures = errors = skipped = 0
@@ -635,7 +635,7 @@ jobs:
       - name: Verify both ARM ABIs are packaged
         run: |
           set -euo pipefail
-          apk="android/app/build/outputs/apk/release/app-release.apk"
+          apk="android/app/build/outputs/apk/standard/release/app-standard-release.apk"
           unzip -l "$apk"
           for abi in armeabi-v7a arm64-v8a x86_64; do
             for soname in libnetrust_ffi.so libc++_shared.so; do
@@ -651,8 +651,8 @@ jobs:
 
       - name: Stage APK
         run: |
-          cp android/app/build/outputs/apk/release/app-release.apk "netrust-${VERSION}-android-arm64.apk"
-          cp android/app/build/outputs/apk/release/app-release.apk "netrust-${VERSION}-android-armv7.apk"
+          cp android/app/build/outputs/apk/standard/release/app-standard-release.apk "netrust-${VERSION}-android-arm64.apk"
+          cp android/app/build/outputs/apk/standard/release/app-standard-release.apk "netrust-${VERSION}-android-armv7.apk"
           ls -l "netrust-${VERSION}-android-arm64.apk" "netrust-${VERSION}-android-armv7.apk"
 
       - name: Upload Android package

@@ -5,6 +5,8 @@ import android.content.Context
 import android.os.Build
 import android.os.Process
 import android.os.SystemClock
+import androidx.annotation.Keep
+import androidx.annotation.RequiresApi
 import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
@@ -15,6 +17,37 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Kept in its own class so API 24/25 never resolve java.nio.file classes:
+ * the object is only touched inside an SDK_INT >= O branch.
+ */
+@Keep
+private object Api26FileMove {
+    @RequiresApi(Build.VERSION_CODES.O)
+    fun replace(tmp: File, target: File): Boolean = runCatching {
+        Files.move(
+            tmp.toPath(),
+            target.toPath(),
+            StandardCopyOption.REPLACE_EXISTING,
+        )
+    }.isSuccess
+}
+
+/**
+ * Atomic replace on API 26+, falling back to a bounded rename on API 24/25.
+ * Pure apart from the injected callbacks, so JVM tests can exercise both paths.
+ */
+internal fun replaceDiagFile(
+    sdkInt: Int,
+    atomicMove: () -> Boolean,
+    renameFallback: () -> Boolean,
+): Boolean {
+    if (sdkInt >= Build.VERSION_CODES.O) {
+        if (runCatching(atomicMove).getOrDefault(false)) return true
+    }
+    return runCatching(renameFallback).getOrDefault(false)
+}
 
 /**
  * Small, persistent lifecycle trail used to prove why a tunnel transitioned.
@@ -172,13 +205,15 @@ object LifecycleDiag {
                 val content = boundedDiagContent(existing, line)
                 val tmp = File(context.filesDir, "$FILE_NAME.tmp")
                 tmp.writeText(content, Charsets.UTF_8)
-                val moved = runCatching {
-                    Files.move(
-                        tmp.toPath(),
-                        file.toPath(),
-                        StandardCopyOption.REPLACE_EXISTING,
-                    )
-                }.isSuccess
+                val moved = replaceDiagFile(
+                    sdkInt = Build.VERSION.SDK_INT,
+                    atomicMove = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        { Api26FileMove.replace(tmp, file) }
+                    } else {
+                        { false }
+                    },
+                    renameFallback = { tmp.renameTo(file) },
+                )
                 if (!moved) {
                     runCatching { file.writeText(content, Charsets.UTF_8) }
                     tmp.delete()

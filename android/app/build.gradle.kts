@@ -16,11 +16,38 @@ android {
         targetSdk = 35
         versionCode = 4522
         versionName = "0.45.3"
+    }
 
-        ndk {
-            // Ship a single universal APK with 64-bit and 32-bit ARM plus the
-            // emulator ABI. CI builds and verifies every Rust target below.
-            abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86_64")
+    flavorDimensions += "edition"
+    productFlavors {
+        create("standard") {
+            dimension = "edition"
+            minSdk = 26
+            buildConfigField("boolean", "LEGACY_EDITION", "false")
+            ndk {
+                // Ship a single universal APK with 64-bit and 32-bit ARM plus
+                // the emulator ABI. CI builds and verifies every Rust target.
+                abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a", "x86_64"))
+            }
+        }
+        create("legacy") {
+            dimension = "edition"
+            applicationIdSuffix = ".legacy"
+            minSdk = 24
+            versionNameSuffix = "-legacy"
+            buildConfigField("boolean", "LEGACY_EDITION", "true")
+            ndk {
+                // Legacy CI packages one split APK per ABI by passing
+                // -PlegacyAbi=<abi>; local builds default to both ARM ABIs.
+                val requestedAbi = (project.findProperty("legacyAbi") as? String)
+                    ?.trim()
+                    .orEmpty()
+                if (requestedAbi.isNotEmpty()) {
+                    abiFilters.add(requestedAbi)
+                } else {
+                    abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a"))
+                }
+            }
         }
     }
 
@@ -71,6 +98,19 @@ android {
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
+            )
+        }
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        if (variant.flavorName == "legacy") {
+            // Android 7.0/7.1 package parsers and several TV-box installers
+            // need an extracted native-lib layout; keep standard unchanged.
+            variant.packaging.jniLibs.useLegacyPackaging.set(true)
+            variant.proguardFiles.add(
+                project.layout.projectDirectory.file("proguard-legacy-rules.pro"),
             )
         }
     }

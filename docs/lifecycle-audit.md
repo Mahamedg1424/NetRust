@@ -353,4 +353,5 @@ The architecture above is implemented in the current working tree:
   `core::config_fingerprint`; watchdog probe/wake/idle/event-headroom tests in
   `xray_engine`; FFI lifecycle-reason and concurrent lock-free status tests;
   Android JVM tests for `NetworkChangeTracker` and `TunnelSessionPolicy`.
-  Android CI runs `testDebugUnitTest` before building the release APK.
+  Android CI runs `testStandardDebugUnitTest` before building the release APK
+  (and `testLegacyDebugUnitTest` for the Android 7.0+ legacy flavor).
