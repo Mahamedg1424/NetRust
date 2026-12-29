@@ -767,9 +767,7 @@ fn profile_row(
 /// active profile row so its tint never depends on what is painted behind it.
 fn opaque_tint(base: Color32, tint: Color32, amount: f32) -> Color32 {
     let mix = |from: u8, to: u8| -> u8 {
-        (from as f32 + (to as f32 - from as f32) * amount)
-            .round()
-            .clamp(0.0, 255.0) as u8
+        (from as f32 + (to as f32 - from as f32) * amount).round().clamp(0.0, 255.0) as u8
     };
     Color32::from_rgb(
         mix(base.r(), tint.r()),
@@ -3283,8 +3281,9 @@ mod tests {
         assert_ne!(fill, CARD, "active row must remain visually distinct");
         assert_eq!(PROFILE_ROW_PADDING.top, 12);
         assert_eq!(PROFILE_ROW_PADDING.bottom, 12);
+        let min_height = PROFILE_ROW_CONTENT_HEIGHT + PROFILE_ROW_PADDING.top as f32 * 2.0;
         assert!(
-            PROFILE_CARD_HEIGHT >= PROFILE_ROW_CONTENT_HEIGHT + PROFILE_ROW_PADDING.top as f32 * 2.0,
+            PROFILE_CARD_HEIGHT >= min_height,
             "card height must include the full vertical padding"
         );
     }
