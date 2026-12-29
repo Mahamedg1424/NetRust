@@ -479,7 +479,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                     EngineHolder.active()?.notifyNetworkChangedWithHandle(0UL)
                 }
                 LifecycleDiag.record(
-                    this,
+                    this@NetRustVpnService,
                     "network",
                     "NetworkDnsChanged",
                     "handle=${identity.handle} dns_servers=${identity.dnsServers.size}",
