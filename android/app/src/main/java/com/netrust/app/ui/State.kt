@@ -463,6 +463,10 @@ object EngineHolder {
             return currentHost()?.bindFd(fd) ?: true
         }
 
+        override fun resolveIpv4(host: String): List<String> {
+            return currentHost()?.resolveIpv4(host) ?: emptyList()
+        }
+
         override fun onLog(level: String, tag: String, message: String) {
             val host = currentHost()
             if (host != null) host.onLog(level, tag, message) else NetRustState.log(level, tag, message)

@@ -54,6 +54,7 @@ import uniffi.netrust_ffi.FfiException
 import uniffi.netrust_ffi.NetRustEngine
 import uniffi.netrust_ffi.TunnelConfigHashes
 import uniffi.netrust_ffi.tunnelConfigHashes
+import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicLong
@@ -109,6 +110,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
         /** Let the old listener/TUN sockets leave TIME_WAIT before rebinding. */
         private const val SOCKET_SETTLE_MS = 250L
+        /** Bounded wait for a validated, DNS-configured network on boot/cold-start. */
+        private const val NETWORK_READY_WAIT_MS = 4_000L
+        private const val NETWORK_READY_POLL_MS = 200L
 
         /**
          * IPv4 route complement used on Android 12 and older while LAN
@@ -344,6 +348,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     @Volatile
     private var activePhysicalNetwork: Network? = null
 
+    /** DNS servers last observed on the active physical network. */
+    @Volatile
+    private var activeDnsServers: List<String> = emptyList()
+
     private val networkTracker = NetworkChangeTracker(
         settleDelayMs = NETWORK_SETTLE_MS,
         lostConfirmMs = NETWORK_LOST_CONFIRM_MS,
@@ -410,6 +418,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             val usable = isUsablePhysicalNetwork(capabilities)
             if (usable) {
                 activePhysicalNetwork = network
+                activeDnsServers = identity.dnsServers
             } else if (activePhysicalNetwork?.networkHandle == network.networkHandle) {
                 activePhysicalNetwork = null
             }
@@ -430,6 +439,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             updatePhysicalIpv6Hint(identity)
             if (isUsablePhysicalNetwork(capabilities)) {
                 activePhysicalNetwork = network
+                activeDnsServers = identity.dnsServers
                 resumeWaitingAutomaticStart()
             } else if (activePhysicalNetwork?.networkHandle == network.networkHandle) {
                 activePhysicalNetwork = null
@@ -449,7 +459,33 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             val capabilities = getSystemService(ConnectivityManager::class.java)
                 ?.getNetworkCapabilities(network)
             val identity = physicalIdentity(network, capabilities, linkProperties) ?: return
+            val usable = isUsablePhysicalNetwork(capabilities)
+            if (usable) {
+                activePhysicalNetwork = network
+            } else if (activePhysicalNetwork?.networkHandle == network.networkHandle) {
+                activePhysicalNetwork = null
+            }
             updatePhysicalIpv6Hint(identity)
+            val previousDns = activeDnsServers
+            if (usable) activeDnsServers = identity.dnsServers
+            val dnsChanged = previousDns.isNotEmpty() && previousDns != identity.dnsServers
+            if (dnsChanged && identity.handle == activeNetworkHandle && isRunning &&
+                !stopping && connectJob?.isActive != true && reconnectJob?.isActive != true
+            ) {
+                // The active network's DNS servers changed without a handle
+                // change. Force the engine to drop its cached server pin and
+                // resolve the tunnel server through the new DNS configuration.
+                runCatching {
+                    EngineHolder.active()?.notifyNetworkChangedWithHandle(0UL)
+                }
+                LifecycleDiag.record(
+                    this@NetRustVpnService,
+                    "network",
+                    "NetworkDnsChanged",
+                    "handle=${identity.handle} dns_servers=${identity.dnsServers.size}",
+                    currentSessionId,
+                )
+            }
             dispatchNetworkDecision(
                 networkTracker.onLinkPropertiesChanged(
                     identity,
@@ -660,6 +696,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         val identity = physicalIdentity(network, capabilities) ?: return 0L
         if (isUsablePhysicalNetwork(capabilities)) {
             activePhysicalNetwork = network
+            activeDnsServers = identity.dnsServers
         } else if (activePhysicalNetwork?.networkHandle == network.networkHandle) {
             activePhysicalNetwork = null
         }
@@ -714,6 +751,91 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             hasNotSuspended = notSuspended,
             isVpnTransport = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
             isValidated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+        )
+    }
+
+    private fun hasDialReadyPhysicalNetwork(): Boolean {
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return false
+        fun ready(candidate: Network): Boolean {
+            val capabilities = runCatching { manager.getNetworkCapabilities(candidate) }.getOrNull()
+            val links = runCatching { manager.getLinkProperties(candidate) }.getOrNull()
+            return isDialReadyPhysicalNetwork(capabilities, links)
+        }
+        val active = manager.activeNetwork
+        if (active != null && ready(active)) {
+            activePhysicalNetwork = active
+            return true
+        }
+        val fallback = runCatching { manager.allNetworks }.getOrNull()?.firstOrNull(::ready)
+        if (fallback != null) {
+            activePhysicalNetwork = fallback
+            return true
+        }
+        return false
+    }
+
+    private fun isDialReadyPhysicalNetwork(
+        capabilities: NetworkCapabilities?,
+        links: LinkProperties?,
+    ): Boolean {
+        if (capabilities == null || links == null) return false
+        val supportedTransport =
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) ||
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+        val notSuspended =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+            } else {
+                true
+            }
+        return supportedTransport && NetworkReadinessPolicy.isReadyForDial(
+            hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+            hasNotVpn = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN),
+            hasNotSuspended = notSuspended,
+            isVpnTransport = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+            isValidated = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+            hasDnsServers = links.dnsServers.isNotEmpty(),
+        )
+    }
+
+    /**
+     * Boot/cold-start networks can report INTERNET before validation or DNS
+     * configuration completes. Wait briefly for a validated network with DNS
+     * so the first dial does not burn its timeout on a doomed resolve.
+     */
+    private suspend fun awaitDialReadyNetwork(token: Long) {
+        if (hasDialReadyPhysicalNetwork()) return
+        val deadline = SystemClock.elapsedRealtime() + NETWORK_READY_WAIT_MS
+        LifecycleDiag.record(
+            this,
+            "boot",
+            "BootWaitingForValidatedNetwork",
+            "bounded_wait_ms=$NETWORK_READY_WAIT_MS",
+            currentSessionId,
+        )
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (stopping || token != commandEpoch.get()) return
+            delay(NETWORK_READY_POLL_MS)
+            if (hasDialReadyPhysicalNetwork()) {
+                LifecycleDiag.record(
+                    this,
+                    "boot",
+                    "BootNetworkReady",
+                    "validated physical network with DNS is ready",
+                    currentSessionId,
+                )
+                return
+            }
+        }
+        LifecycleDiag.record(
+            this,
+            "boot",
+            "BootNetworkReadyTimeout",
+            "proceeding after bounded_wait_ms=$NETWORK_READY_WAIT_MS without validated DNS",
+            currentSessionId,
         )
     }
 
@@ -780,16 +902,21 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 applyPhysicalNetworkHandle(0L)
             }
             is NetworkDecision.Ignored -> {
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastIgnoredNetworkLogAt >= 60_000L) {
-                    lastIgnoredNetworkLogAt = now
-                    LifecycleDiag.record(
-                        this,
-                        "network",
-                        "NetworkCallbackIgnored",
-                        decision.detail,
-                        currentSessionId,
-                    )
+                if (decision.detail == "same_handle" && shouldRetrySamePhysicalHandle()) {
+                    val handle = networkTracker.currentHandle() ?: 0L
+                    applyPhysicalNetworkHandle(handle, forceRetry = true)
+                } else {
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastIgnoredNetworkLogAt >= 60_000L) {
+                        lastIgnoredNetworkLogAt = now
+                        LifecycleDiag.record(
+                            this,
+                            "network",
+                            "NetworkCallbackIgnored",
+                            decision.detail,
+                            currentSessionId,
+                        )
+                    }
                 }
             }
             NetworkDecision.None -> {}
@@ -805,7 +932,17 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         }
     }
 
-    private fun applyPhysicalNetworkHandle(handle: Long) {
+    private fun shouldRetrySamePhysicalHandle(): Boolean {
+        val health = runCatching { EngineHolder.active()?.stabilitySnapshot() }.getOrNull()
+            ?: return true
+        return NetworkReadinessPolicy.shouldRetrySameHandle(
+            hasPinnedServerAddress = health.serverPin,
+            dialStage = health.dialStage,
+            dnsErrors = health.dnsErr.toLong(),
+        )
+    }
+
+    private fun applyPhysicalNetworkHandle(handle: Long, forceRetry: Boolean = false) {
         synchronized(lifecycleLock) {
             if (stopping || !isRunning || connectJob?.isActive == true ||
                 reconnectJob?.isActive == true || lastProfileJson.isBlank()
@@ -820,14 +957,16 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 return
             }
             if (handle != 0L && handle == activeNetworkHandle) {
-                LifecycleDiag.record(
-                    this,
-                    "network",
-                    "NetworkCallbackIgnored",
-                    "same_handle=$handle",
-                    currentSessionId,
-                )
-                return
+                if (!forceRetry && !shouldRetrySamePhysicalHandle()) {
+                    LifecycleDiag.record(
+                        this,
+                        "network",
+                        "NetworkCallbackIgnored",
+                        "same_handle=$handle",
+                        currentSessionId,
+                    )
+                    return
+                }
             }
         }
         val accepted = runCatching {
@@ -836,6 +975,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         if (accepted) {
             activeNetworkHandle = handle
             networkTracker.currentIdentity()?.let { identity ->
+                activeDnsServers = identity.dnsServers
                 runCatching { EngineHolder.active()?.setPhysicalIpv6Available(identity.hasIpv6) }
             }
             reconnectAttempts = 0
@@ -1159,6 +1299,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             }
             bootInitiatedStart = true
             bootStartReasonLabel = requestedReason
+            if (automaticStart && commandToken == commandEpoch.get() && hasUsablePhysicalNetwork()) {
+                awaitDialReadyNetwork(commandToken)
+                if (commandToken != commandEpoch.get()) return
+            }
             if (firstBootAttemptAtMs <= 0L) firstBootAttemptAtMs = SystemClock.elapsedRealtime()
             var waitForNetwork = false
             synchronized(lifecycleLock) {
@@ -2665,6 +2809,32 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             }
             true
         }.getOrDefault(false)
+    }
+
+    /**
+     * Resolve the tunnel server through the active physical network's DNS
+     * configuration before the engine falls back to public-resolver UDP.
+     * Called from a Rust worker thread; Android's resolver is blocking.
+     */
+    override fun resolveIpv4(host: String): List<String> {
+        val manager = getSystemService(ConnectivityManager::class.java)
+        val network = activePhysicalNetwork ?: run {
+            val active = manager?.activeNetwork
+            if (active != null &&
+                isUsablePhysicalNetwork(manager?.getNetworkCapabilities(active))
+            ) {
+                activePhysicalNetwork = active
+                active
+            } else {
+                null
+            }
+        } ?: return emptyList()
+        return runCatching {
+            network.getAllByName(host)
+                .filterIsInstance<Inet4Address>()
+                .mapNotNull { it.hostAddress }
+                .distinct()
+        }.getOrDefault(emptyList())
     }
 
     override fun onLog(level: String, tag: String, message: String) {

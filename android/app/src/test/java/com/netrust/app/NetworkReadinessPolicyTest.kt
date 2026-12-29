@@ -70,4 +70,70 @@ class NetworkReadinessPolicyTest {
             ),
         )
     }
+
+    @Test
+    fun dialReadinessRequiresValidationAndDnsServers() {
+        assertTrue(
+            NetworkReadinessPolicy.isReadyForDial(
+                hasInternet = true,
+                hasNotVpn = true,
+                hasNotSuspended = true,
+                isVpnTransport = false,
+                isValidated = true,
+                hasDnsServers = true,
+            ),
+        )
+        assertFalse(
+            NetworkReadinessPolicy.isReadyForDial(
+                hasInternet = true,
+                hasNotVpn = true,
+                hasNotSuspended = true,
+                isVpnTransport = false,
+                isValidated = false,
+                hasDnsServers = true,
+            ),
+        )
+        assertFalse(
+            NetworkReadinessPolicy.isReadyForDial(
+                hasInternet = true,
+                hasNotVpn = true,
+                hasNotSuspended = true,
+                isVpnTransport = false,
+                isValidated = true,
+                hasDnsServers = false,
+            ),
+        )
+    }
+
+    @Test
+    fun sameHandleRetriesWhenPinMissingOrResolveFailed() {
+        assertFalse(
+            NetworkReadinessPolicy.shouldRetrySameHandle(
+                hasPinnedServerAddress = true,
+                dialStage = "connect",
+                dnsErrors = 0,
+            ),
+        )
+        assertTrue(
+            NetworkReadinessPolicy.shouldRetrySameHandle(
+                hasPinnedServerAddress = false,
+                dialStage = "connect",
+                dnsErrors = 0,
+            ),
+        )
+        assertTrue(
+            NetworkReadinessPolicy.shouldRetrySameHandle(
+                hasPinnedServerAddress = true,
+                dialStage = "resolve",
+                dnsErrors = 0,
+            ),
+        )
+        assertTrue(
+            NetworkReadinessPolicy.shouldRetrySameHandle(
+                hasPinnedServerAddress = true,
+                dialStage = "connect",
+                dnsErrors = 2,
+            ),
+        )
+    }
 }

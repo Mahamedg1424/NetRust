@@ -416,6 +416,8 @@ const DIRECT_IPV6_COOLDOWN_MS: u64 = 45_000;
 static DIAL_FAMILY: AtomicU64 = AtomicU64::new(0);
 /// 0 unknown, 1 resolve, 2 protect, 3 bind, 4 connect, 5 handshake.
 static DIAL_STAGE: AtomicU64 = AtomicU64::new(0);
+/// Whether the current route has a resolved, pinned proxy-server address.
+static SERVER_PINNED: AtomicBool = AtomicBool::new(false);
 static LAST_PROTECT_OK: AtomicBool = AtomicBool::new(true);
 /// Monotonic timestamp of the most recent origin-side HTTP failure
 /// (Cloudflare 520-526 or HTTP 500) that arms the short probe cooldown.
@@ -435,6 +437,24 @@ fn note_dial_context(address: Option<SocketAddr>, stage: u64) {
 
 pub(crate) fn note_dial_stage(stage: u64) {
     DIAL_STAGE.store(stage, Ordering::Relaxed);
+}
+
+/// Whether a network callback for the same physical handle should force a
+/// retry instead of being ignored. A healthy live route is left untouched,
+/// while a route that failed in the resolve stage (or has no active route to
+/// pin an address for) must rebuild when the network reports readiness again.
+fn should_retry_same_network_handle(
+    network_handle: u64,
+    last_network_handle: u64,
+    has_active_route: bool,
+    resolve_failures: u64,
+    dial_stage: u64,
+    server_pinned: bool,
+) -> bool {
+    if network_handle == 0 || network_handle != last_network_handle {
+        return true;
+    }
+    !has_active_route || resolve_failures > 0 || dial_stage == 1 || !server_pinned
 }
 
 pub(crate) fn note_protect_result(ok: bool) {
@@ -680,6 +700,8 @@ pub struct StabilitySnapshot {
     /// Last outbound dial stage: `resolve`, `protect`, `bind`, `connect`,
     /// `handshake`, or `unknown`.
     pub dial_stage: &'static str,
+    /// Whether the active route already pinned a resolved server address.
+    pub server_pin: bool,
     /// Bounded slug, never free-form error text.
     pub last_err_class: &'static str,
 }
@@ -709,6 +731,7 @@ impl Default for StabilitySnapshot {
             direct_v6_unreach: 0,
             dial_family: "unknown",
             dial_stage: "unknown",
+            server_pin: false,
             last_err_class: "none",
         }
     }
@@ -768,6 +791,7 @@ impl TrafficCounters {
         CLOUDFLARE_525_AT_MS.store(0, Ordering::Relaxed);
         DIAL_FAMILY.store(0, Ordering::Relaxed);
         DIAL_STAGE.store(0, Ordering::Relaxed);
+        SERVER_PINNED.store(false, Ordering::Relaxed);
         LAST_PROTECT_OK.store(true, Ordering::Relaxed);
         LAST_GLOBAL_ERR_CLASS.store(ERR_NONE, Ordering::Relaxed);
         self.last_error_class.store(ERR_NONE, Ordering::Relaxed);
@@ -917,6 +941,7 @@ impl TrafficCounters {
                 5 => "handshake",
                 _ => "unknown",
             },
+            server_pin: SERVER_PINNED.load(Ordering::Relaxed),
             last_err_class: if class == ERR_STREAM_TIMEOUT
                 && route_class == ERR_NONE
                 && ws_ping_timeout > 0
@@ -2916,7 +2941,18 @@ async fn run_engine(
                         if active_spec.is_none() {
                             continue;
                         }
-                        if network_handle != 0 && network_handle == last_network_handle {
+                        let has_active_route = active.is_some();
+                        let resolve_failures = dns::resolution_error_count();
+                        let dial_stage = DIAL_STAGE.load(Ordering::Relaxed);
+                        let server_pinned = SERVER_PINNED.load(Ordering::Relaxed);
+                        if !should_retry_same_network_handle(
+                            network_handle,
+                            last_network_handle,
+                            has_active_route,
+                            resolve_failures,
+                            dial_stage,
+                            server_pinned,
+                        ) {
                             let detail = format!("same_network_handle={network_handle}");
                             let _ = events.send(EngineEvent::Lifecycle {
                                 reason: LifecycleReason::NetworkCallbackIgnored,
@@ -2932,6 +2968,9 @@ async fn run_engine(
                         }
                         last_network_handle = network_handle;
                         reset_direct_ipv6_cooldown();
+                        // A retry after a resolve-stage failure must not reuse
+                        // the stale cached answer or the failed negative entry.
+                        dns::clear_resolution_cache();
                         if active.is_some() {
                             tun_failure = None;
                             probes.cancel_all().await;
@@ -3554,6 +3593,52 @@ async fn prepare_route(
     }
 
     let mut profile = profile;
+    // Android attaches tun2proxy after the engine starts, so the desktop TUN
+    // pre-resolve path below never runs for it. Warm the platform resolver
+    // before the listener is published so the first tunnel flow dials the
+    // pinned IPv4 address instead of starting a DNS resolve storm. The
+    // original hostname stays in `profile` for TLS SNI and WebSocket Host,
+    // and a network-handle change rebuilds the dialer's own pin.
+    if mode == ConnectionMode::Proxy && crate::core::host_resolver::installed() {
+        let host = profile
+            .address
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
+        if !host.is_empty() && host.parse::<IpAddr>().is_err() {
+            match timeout(Duration::from_secs(3), dns::resolve(host, profile.port)).await {
+                Ok(Ok(addresses)) => {
+                    if let Some(address) = addresses.first() {
+                        log(
+                            events,
+                            LogLevel::Info,
+                            "TUN",
+                            format!(
+                                "Pre-resolved tunnel server {host} to {} through the platform network resolver; keeping the original hostname for TLS SNI and WebSocket Host.",
+                                address.ip()
+                            ),
+                        );
+                    }
+                }
+                Ok(Err(error)) => log(
+                    events,
+                    LogLevel::Warn,
+                    "TUN",
+                    format!(
+                        "Could not pre-resolve tunnel server {host} through the platform network resolver: {error}"
+                    ),
+                ),
+                Err(_) => log(
+                    events,
+                    LogLevel::Warn,
+                    "TUN",
+                    format!(
+                        "Timed out pre-resolving tunnel server {host} through the platform network resolver."
+                    ),
+                ),
+            }
+        }
+    }
     let (tun_server, tun_bypass_ips) = if mode == ConnectionMode::Tun {
         log(
             events,
@@ -5495,6 +5580,7 @@ impl ServerAddressPin {
         state.addresses = addresses;
         state.expires_at = Some(now + SERVER_ADDRESS_PIN_TTL);
         state.consecutive_failures = 0;
+        SERVER_PINNED.store(true, Ordering::Relaxed);
     }
 
     fn note_success(&self, host: &str) {
@@ -5520,6 +5606,7 @@ impl ServerAddressPin {
             state.addresses.clear();
             state.expires_at = None;
             state.consecutive_failures = 0;
+            SERVER_PINNED.store(false, Ordering::Relaxed);
         }
     }
 
@@ -5532,6 +5619,7 @@ impl ServerAddressPin {
             state.addresses.clear();
             state.expires_at = None;
             state.consecutive_failures = 0;
+            SERVER_PINNED.store(false, Ordering::Relaxed);
         }
     }
 
@@ -5545,6 +5633,7 @@ impl ServerAddressPin {
         state.addresses.clear();
         state.expires_at = None;
         state.consecutive_failures = 0;
+        SERVER_PINNED.store(false, Ordering::Relaxed);
     }
 }
 
@@ -8610,6 +8699,29 @@ mod tests {
             pin.cached("edge.example.com", now + Duration::from_secs(2))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn same_handle_retries_only_when_resolution_is_stalled_or_route_missing() {
+        assert!(!should_retry_same_network_handle(7, 7, true, 0, 4, true));
+        assert!(
+            should_retry_same_network_handle(7, 7, true, 1, 4, true),
+            "a previous resolve failure must not be ignored for the same handle"
+        );
+        assert!(
+            should_retry_same_network_handle(7, 7, true, 0, 1, true),
+            "a dial stuck at the resolve stage must retry"
+        );
+        assert!(
+            should_retry_same_network_handle(7, 7, false, 0, 0, false),
+            "no active route means the server pin is missing"
+        );
+        assert!(
+            should_retry_same_network_handle(7, 7, true, 0, 4, false),
+            "a live route without a pinned server address must retry"
+        );
+        assert!(should_retry_same_network_handle(8, 7, true, 0, 4, true));
+        assert!(should_retry_same_network_handle(0, 7, true, 0, 4, true));
     }
 
     #[tokio::test(flavor = "current_thread")]

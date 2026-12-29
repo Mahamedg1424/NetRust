@@ -83,6 +83,12 @@ pub trait AndroidVpnHost: Send + Sync {
     /// `false` is recorded for diagnostics and does not fail the dial.
     fn bind_fd(&self, fd: i32) -> bool;
 
+    /// Resolve a hostname through the active non-VPN physical network's DNS
+    /// configuration (`android.net.Network.getAllByName`). Returned IPv4
+    /// literals are used before the engine's public-resolver UDP fallback;
+    /// an empty list means the platform lookup was unavailable or failed.
+    fn resolve_ipv4(&self, host: String) -> Vec<String>;
+
     /// One log line. `level` is `debug`, `info`, `success`, `warn`, or `error`.
     fn on_log(&self, level: String, tag: String, message: String);
 
@@ -732,6 +738,7 @@ pub struct EngineStabilitySnapshot {
     pub direct_v6_unreach: u64,
     pub dial_family: String,
     pub dial_stage: String,
+    pub server_pin: bool,
     pub last_err_class: String,
 }
 
@@ -864,6 +871,10 @@ impl AndroidVpnHost for ObservedHost {
         self.inner.bind_fd(fd)
     }
 
+    fn resolve_ipv4(&self, host: String) -> Vec<String> {
+        self.inner.resolve_ipv4(host)
+    }
+
     fn on_log(&self, level: String, tag: String, message: String) {
         self.logs.push(&level, &tag, &message);
         self.inner.on_log(level, tag, message);
@@ -888,6 +899,19 @@ impl SocketProtector for HostProtector {
 
     fn bind_fd(&self, fd: i32) -> bool {
         self.0.bind_fd(fd)
+    }
+}
+
+/// Adapts the UniFFI callback object to the core's platform-resolver hook.
+struct HostResolverAdapter(Arc<dyn AndroidVpnHost>);
+
+impl netrust_core::core::host_resolver::HostResolver for HostResolverAdapter {
+    fn resolve_ipv4(&self, host: &str) -> Vec<std::net::Ipv4Addr> {
+        self.0
+            .resolve_ipv4(host.to_owned())
+            .into_iter()
+            .filter_map(|address| address.parse().ok())
+            .collect()
     }
 }
 
@@ -1046,6 +1070,9 @@ impl NetRustEngine {
                 ),
             );
         }
+        let _ = netrust_core::core::host_resolver::install_host_resolver(Arc::new(
+            HostResolverAdapter(Arc::clone(&host)),
+        ));
         Arc::new(Self {
             host,
             session: Mutex::new(None),
@@ -1098,6 +1125,7 @@ impl NetRustEngine {
             direct_v6_unreach: snapshot.direct_v6_unreach,
             dial_family: snapshot.dial_family.to_string(),
             dial_stage: snapshot.dial_stage.to_string(),
+            server_pin: snapshot.server_pin,
             last_err_class: snapshot.last_err_class.to_string(),
         }
     }
@@ -2478,6 +2506,10 @@ mod tests {
             true
         }
 
+        fn resolve_ipv4(&self, _host: String) -> Vec<String> {
+            Vec::new()
+        }
+
         fn on_log(&self, level: String, tag: String, message: String) {
             self.logs
                 .lock()
@@ -2514,6 +2546,10 @@ mod tests {
 
         fn bind_fd(&self, fd: i32) -> bool {
             self.0.bind_fd(fd)
+        }
+
+        fn resolve_ipv4(&self, host: String) -> Vec<String> {
+            self.0.resolve_ipv4(host)
         }
 
         fn on_log(&self, level: String, tag: String, message: String) {

@@ -33,6 +33,10 @@ const DNS_SERVERS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 
 const DNS_TOTAL_TIMEOUT: Duration = Duration::from_millis(2_500);
 const DNS_LOOKUP_CACHE_CAPACITY: usize = 1024;
 const DNS_LOOKUP_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Brief negative cache so a burst of flows shares one failed lookup instead
+/// of every queued singleflight waiter retrying a full resolver race.
+const DNS_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(3);
+const DNS_NEGATIVE_CACHE_CAPACITY: usize = 256;
 const MAX_RESOLVED_ADDRESSES: usize = 16;
 /// How long an address family that returned ENETUNREACH is demoted behind
 /// working families. Short enough to recover after a handoff, long enough to
@@ -81,8 +85,14 @@ struct CachedAddresses {
     demoted_until: HashMap<IpAddr, tokio::time::Instant>,
 }
 
+struct NegativeEntry {
+    expires_at: tokio::time::Instant,
+    message: String,
+}
+
 struct AddressCache {
     entries: HashMap<String, CachedAddresses>,
+    negative: HashMap<String, NegativeEntry>,
     tick: u64,
 }
 
@@ -90,6 +100,7 @@ impl AddressCache {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            negative: HashMap::new(),
             tick: 0,
         }
     }
@@ -141,7 +152,9 @@ impl AddressCache {
     }
 
     fn invalidate(&mut self, host: &str) {
-        self.entries.remove(&normalize_host(host));
+        let key = normalize_host(host);
+        self.entries.remove(&key);
+        self.negative.remove(&key);
     }
 
     fn insert(&mut self, host: &str, addresses: Vec<IpAddr>, now: tokio::time::Instant) {
@@ -149,6 +162,7 @@ impl AddressCache {
             return;
         }
         let key = normalize_host(host);
+        self.negative.remove(&key);
         if !self.entries.contains_key(&key) && self.entries.len() >= DNS_LOOKUP_CACHE_CAPACITY {
             self.entries.retain(|_, entry| entry.expires_at > now);
             if self.entries.len() >= DNS_LOOKUP_CACHE_CAPACITY
@@ -179,11 +193,43 @@ impl AddressCache {
     fn clear(&mut self) {
         self.entries.clear();
         self.entries.shrink_to_fit();
+        self.negative.clear();
+        self.negative.shrink_to_fit();
+    }
+
+    fn negative_message(&mut self, host: &str, now: tokio::time::Instant) -> Option<String> {
+        let key = normalize_host(host);
+        if self
+            .negative
+            .get(&key)
+            .is_some_and(|entry| entry.expires_at <= now)
+        {
+            self.negative.remove(&key);
+            return None;
+        }
+        self.negative.get(&key).map(|entry| entry.message.clone())
+    }
+
+    fn note_negative(&mut self, host: &str, message: String, now: tokio::time::Instant) {
+        let key = normalize_host(host);
+        if !self.negative.contains_key(&key) && self.negative.len() >= DNS_NEGATIVE_CACHE_CAPACITY {
+            self.negative.retain(|_, entry| entry.expires_at > now);
+            if self.negative.len() >= DNS_NEGATIVE_CACHE_CAPACITY
+                && let Some(oldest) = self.negative.keys().next().cloned()
+            {
+                self.negative.remove(&oldest);
+            }
+        }
+        let expires_at = now
+            .checked_add(DNS_NEGATIVE_CACHE_TTL)
+            .unwrap_or_else(|| now + DNS_NEGATIVE_CACHE_TTL);
+        self.negative.insert(key, NegativeEntry { expires_at, message });
     }
 
     fn maintenance(&mut self, now: tokio::time::Instant) -> usize {
         let before = self.entries.len();
         self.entries.retain(|_, entry| entry.expires_at > now);
+        self.negative.retain(|_, entry| entry.expires_at > now);
         if self.entries.capacity() > self.entries.len().saturating_mul(4).saturating_add(64) {
             self.entries.shrink_to_fit();
         }
@@ -312,6 +358,9 @@ pub(crate) async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>
             .map(|address| SocketAddr::new(address, port))
             .collect());
     }
+    if let Some(message) = negative_cached(host) {
+        return Err(io::Error::new(io::ErrorKind::NotFound, message));
+    }
 
     // Singleflight per hostname: concurrent identical lookups wait here and
     // then observe the first lookup's cache entry instead of opening their own
@@ -324,39 +373,31 @@ pub(crate) async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>
             .map(|address| SocketAddr::new(address, port))
             .collect());
     }
-
-    let mut addresses = Vec::new();
-    #[cfg(not(target_os = "android"))]
-    if let Ok(Ok(found)) = timeout(SYSTEM_TIMEOUT, tokio::net::lookup_host((host, port))).await {
-        addresses.extend(found);
+    if let Some(message) = negative_cached(host) {
+        return Err(io::Error::new(io::ErrorKind::NotFound, message));
     }
 
-    if addresses.is_empty() || cfg!(target_os = "android") {
-        match explicit_lookup(host, port).await {
-            Ok(found) if !found.is_empty() => {
-                addresses = found;
-            }
-            Ok(_) => {}
-            Err(error) => {
-                if addresses.is_empty() {
-                    DNS_ERRORS.fetch_add(1, Ordering::Relaxed);
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!(
-                            "cannot resolve {host} through the fallback DNS resolvers: {error}"
-                        ),
-                    ));
-                }
-            }
+    let addresses = match lookup_addresses(host, port).await {
+        Ok(addresses) => addresses,
+        Err(message) => {
+            let now = tokio::time::Instant::now();
+            address_cache()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .note_negative(host, message.clone(), now);
+            DNS_ERRORS.fetch_add(1, Ordering::Relaxed);
+            return Err(io::Error::new(io::ErrorKind::NotFound, message));
         }
-    }
-
+    };
     if addresses.is_empty() {
+        let message = format!("{host} resolved to no addresses");
+        let now = tokio::time::Instant::now();
+        address_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .note_negative(host, message.clone(), now);
         DNS_ERRORS.fetch_add(1, Ordering::Relaxed);
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("{host} resolved to no addresses"),
-        ));
+        return Err(io::Error::new(io::ErrorKind::NotFound, message));
     }
     let addresses = bound_addresses(addresses);
     let cached = addresses.iter().map(SocketAddr::ip).collect();
@@ -364,6 +405,87 @@ pub(crate) async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .insert(host, cached, tokio::time::Instant::now());
+    Ok(addresses)
+}
+
+fn negative_cached(host: &str) -> Option<String> {
+    address_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .negative_message(host, tokio::time::Instant::now())
+}
+
+#[cfg(test)]
+pub(crate) type TestLookup = Arc<dyn Fn(&str, u16) -> io::Result<Vec<SocketAddr>> + Send + Sync>;
+
+#[cfg(test)]
+static TEST_LOOKUP: Mutex<Option<TestLookup>> = Mutex::new(None);
+
+#[cfg(test)]
+fn test_lookup(host: &str, port: u16) -> Option<io::Result<Vec<SocketAddr>>> {
+    let lookup = TEST_LOOKUP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    lookup.map(|lookup| lookup(host, port))
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_lookup(lookup: Option<TestLookup>) {
+    *TEST_LOOKUP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = lookup;
+}
+
+async fn lookup_addresses(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
+    #[cfg(test)]
+    if let Some(result) = test_lookup(host, port) {
+        return result.map_err(|error| error.to_string());
+    }
+
+    let mut addresses = Vec::new();
+    // Android's active physical Network knows the DNS servers the platform
+    // actually configured (Wi-Fi, cellular, VPN-exempt). Prefer it over the
+    // public-resolver UDP fallback, which carriers or boot-time state can
+    // block even though the socket is protected.
+    let platform = crate::core::host_resolver::resolve_ipv4(host);
+    if cfg!(target_os = "android") && !platform.is_empty() {
+        addresses.extend(
+            platform
+                .iter()
+                .copied()
+                .map(|address| SocketAddr::new(IpAddr::V4(address), port)),
+        );
+    }
+    #[cfg(not(target_os = "android"))]
+    if addresses.is_empty()
+        && let Ok(Ok(found)) =
+            timeout(SYSTEM_TIMEOUT, tokio::net::lookup_host((host, port))).await
+    {
+        addresses.extend(found);
+    }
+    if addresses.is_empty() && !platform.is_empty() {
+        addresses.extend(
+            platform
+                .into_iter()
+                .map(|address| SocketAddr::new(IpAddr::V4(address), port)),
+        );
+    }
+
+    if addresses.is_empty() {
+        match explicit_lookup(host, port).await {
+            Ok(found) if !found.is_empty() => addresses = found,
+            Ok(_) => {}
+            Err(error) => {
+                return Err(format!(
+                    "cannot resolve {host} through the fallback DNS resolvers: {error}"
+                ));
+            }
+        }
+    }
+    if addresses.is_empty() {
+        return Err(format!("{host} resolved to no addresses"));
+    }
     Ok(addresses)
 }
 
@@ -674,6 +796,7 @@ mod tests {
     use super::*;
 
     static TIMEOUT_COUNTER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    static LOOKUP_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
     fn address_cache_is_case_insensitive_and_expires_entries() {
@@ -699,6 +822,115 @@ mod tests {
             cache.insert(&format!("{index}.example"), vec![address], now);
         }
         assert_eq!(cache.entries.len(), DNS_LOOKUP_CACHE_CAPACITY);
+    }
+
+    #[test]
+    fn negative_cache_expires_and_is_cleared_by_success_or_invalidate() {
+        let mut cache = AddressCache::new();
+        let now = tokio::time::Instant::now();
+        cache.note_negative("negative.example", String::from("failed"), now);
+        assert_eq!(
+            cache.negative_message("negative.example", now + Duration::from_millis(1)),
+            Some(String::from("failed"))
+        );
+        assert!(
+            cache
+                .negative_message("negative.example", now + DNS_NEGATIVE_CACHE_TTL)
+                .is_none(),
+            "negative entry must expire after the backoff window"
+        );
+        cache.note_negative("negative.example", String::from("failed"), now);
+        let address = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        cache.insert("negative.example", vec![address], now);
+        assert!(
+            cache
+                .negative_message("negative.example", now + Duration::from_millis(1))
+                .is_none(),
+            "a successful lookup clears the negative entry"
+        );
+        cache.note_negative("negative.example", String::from("failed"), now);
+        cache.invalidate("negative.example");
+        assert!(
+            cache
+                .negative_message("negative.example", now + Duration::from_millis(1))
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn singleflight_coalesces_concurrent_lookups_and_caches_the_result() {
+        let _guard = LOOKUP_TEST_LOCK.lock().await;
+        let calls = Arc::new(AtomicU64::new(0));
+        let lookup_calls = Arc::clone(&calls);
+        set_test_lookup(Some(Arc::new(move |_host, port| {
+            lookup_calls.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(60));
+            Ok(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), port)])
+        })));
+        let host = "singleflight.example";
+        invalidate_host(host);
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            tasks.push(tokio::spawn(async move { resolve(host, 443).await }));
+        }
+        for task in tasks {
+            let addresses = task.await.expect("task").expect("resolved");
+            assert_eq!(addresses.len(), 1);
+            assert_eq!(addresses[0].port(), 443);
+        }
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "concurrent lookups for one host must share a single resolver call"
+        );
+        // A positive TTL cache hit avoids another lookup.
+        assert!(resolve(host, 443).await.is_ok());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        invalidate_host(host);
+        set_test_lookup(None);
+    }
+
+    #[tokio::test]
+    async fn negative_backoff_fails_fast_until_the_window_expires() {
+        let _guard = LOOKUP_TEST_LOCK.lock().await;
+        let calls = Arc::new(AtomicU64::new(0));
+        let lookup_calls = Arc::clone(&calls);
+        set_test_lookup(Some(Arc::new(move |host, _port| {
+            lookup_calls.fetch_add(1, Ordering::Relaxed);
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "cannot resolve {host} through the fallback DNS resolvers: DNS query timed out"
+                ),
+            ))
+        })));
+        let host = "negative-backoff.example";
+        invalidate_host(host);
+        let first = resolve(host, 443).await.expect_err("first lookup fails");
+        assert!(first.to_string().contains("cannot resolve"));
+        let started = tokio::time::Instant::now();
+        for _ in 0..16 {
+            let error = resolve(host, 443).await.expect_err("negative cache hit");
+            assert!(error.to_string().contains("cannot resolve"));
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "queued flows must fail fast during the negative backoff window"
+        );
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "one failed lookup must cover the whole negative backoff window"
+        );
+        invalidate_host(host);
+        assert!(resolve(host, 443).await.is_err());
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "invalidating the host allows a fresh lookup"
+        );
+        invalidate_host(host);
+        set_test_lookup(None);
     }
 
     #[test]
