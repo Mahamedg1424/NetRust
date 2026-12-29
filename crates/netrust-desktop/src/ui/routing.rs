@@ -2631,13 +2631,30 @@ mod tests {
             let shapes = output.shapes.clone();
             output.textures_delta.clear();
 
+            let domain = shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text().trim() == "example.com" => {
+                        Some(Rect::from_min_size(text.pos, text.galley.size()))
+                    }
+                    _ => None,
+                })
+                .expect("short domain label must be painted");
             let badge = shapes
                 .iter()
                 .find_map(|clipped| match &clipped.shape {
-                    egui::Shape::Text(text) if text.galley.text().trim() == "Direct" => Some((
-                        Rect::from_min_size(text.pos, text.galley.size()),
-                        clipped.clip_rect,
-                    )),
+                    egui::Shape::Text(text)
+                        if text.galley.text().trim() == "Direct"
+                            && (text.pos.y + text.galley.size().y / 2.0
+                                - domain.center().y)
+                                .abs()
+                                <= 8.0 =>
+                    {
+                        Some((
+                            Rect::from_min_size(text.pos, text.galley.size()),
+                            clipped.clip_rect,
+                        ))
+                    }
                     _ => None,
                 })
                 .expect("Direct badge must be painted on the rule row");
@@ -2651,15 +2668,6 @@ mod tests {
                 "badge text touches its clip at width {width}: rect {badge_rect:?}, clip {badge_clip:?}"
             );
 
-            let domain = shapes
-                .iter()
-                .find_map(|clipped| match &clipped.shape {
-                    egui::Shape::Text(text) if text.galley.text().trim() == "example.com" => {
-                        Some(Rect::from_min_size(text.pos, text.galley.size()))
-                    }
-                    _ => None,
-                })
-                .expect("short domain label must be painted");
             let gap = badge_rect.left() - domain.right();
             assert!(
                 gap >= 0.0 && gap <= RULE_ROW_GAP + 10.0,
