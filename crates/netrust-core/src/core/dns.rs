@@ -223,7 +223,13 @@ impl AddressCache {
         let expires_at = now
             .checked_add(DNS_NEGATIVE_CACHE_TTL)
             .unwrap_or_else(|| now + DNS_NEGATIVE_CACHE_TTL);
-        self.negative.insert(key, NegativeEntry { expires_at, message });
+        self.negative.insert(
+            key,
+            NegativeEntry {
+                expires_at,
+                message,
+            },
+        );
     }
 
     fn maintenance(&mut self, now: tokio::time::Instant) -> usize {
@@ -459,8 +465,7 @@ async fn lookup_addresses(host: &str, port: u16) -> Result<Vec<SocketAddr>, Stri
     }
     #[cfg(not(target_os = "android"))]
     if addresses.is_empty()
-        && let Ok(Ok(found)) =
-            timeout(SYSTEM_TIMEOUT, tokio::net::lookup_host((host, port))).await
+        && let Ok(Ok(found)) = timeout(SYSTEM_TIMEOUT, tokio::net::lookup_host((host, port))).await
     {
         addresses.extend(found);
     }
@@ -865,7 +870,10 @@ mod tests {
         set_test_lookup(Some(Arc::new(move |_host, port| {
             lookup_calls.fetch_add(1, Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(60));
-            Ok(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), port)])
+            Ok(vec![SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+                port,
+            )])
         })));
         let host = "singleflight.example";
         invalidate_host(host);

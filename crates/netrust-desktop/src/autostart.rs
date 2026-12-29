@@ -315,11 +315,15 @@ mod tests {
         );
         assert_eq!(
             linux_autostart_path(None, Some(Path::new("/home/example"))),
-            Some(PathBuf::from("/home/example/.config/autostart/netrust.desktop"))
+            Some(PathBuf::from(
+                "/home/example/.config/autostart/netrust.desktop"
+            ))
         );
         assert_eq!(
             linux_autostart_path(Some(Path::new("")), Some(Path::new("/home/example"))),
-            Some(PathBuf::from("/home/example/.config/autostart/netrust.desktop"))
+            Some(PathBuf::from(
+                "/home/example/.config/autostart/netrust.desktop"
+            ))
         );
         assert_eq!(linux_autostart_path(None, None), None);
     }
@@ -343,7 +347,10 @@ mod tests {
             linux_launch_executable(mounted, Some("")),
             mounted.to_path_buf()
         );
-        assert_eq!(linux_launch_executable(mounted, None), mounted.to_path_buf());
+        assert_eq!(
+            linux_launch_executable(mounted, None),
+            mounted.to_path_buf()
+        );
 
         let entry = linux_desktop_entry(&appimage);
         assert!(entry.contains("[Desktop Entry]"));
@@ -383,10 +390,7 @@ mod tests {
             windows_run_value(Path::new("C:\\Dir with \"quote\"\\netrust.exe")),
             r#""C:\Dir with \"quote\"\netrust.exe""#
         );
-        assert_eq!(
-            windows_run_value(Path::new(r"C:\Dir\")),
-            r#""C:\Dir\\""#
-        );
+        assert_eq!(windows_run_value(Path::new(r"C:\Dir\")), r#""C:\Dir\\""#);
     }
 
     #[test]

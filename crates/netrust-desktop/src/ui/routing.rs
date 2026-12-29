@@ -2431,9 +2431,7 @@ mod tests {
         let badge_near = |y: f32| {
             rects
                 .iter()
-                .find(|(text, rect)| {
-                    text.trim() == "Direct" && (rect.center().y - y).abs() <= 8.0
-                })
+                .find(|(text, rect)| text.trim() == "Direct" && (rect.center().y - y).abs() <= 8.0)
                 .expect("Direct badge must be painted on the rule row")
         };
         let domain = rects

@@ -767,7 +767,9 @@ fn profile_row(
 /// active profile row so its tint never depends on what is painted behind it.
 fn opaque_tint(base: Color32, tint: Color32, amount: f32) -> Color32 {
     let mix = |from: u8, to: u8| -> u8 {
-        (from as f32 + (to as f32 - from as f32) * amount).round().clamp(0.0, 255.0) as u8
+        (from as f32 + (to as f32 - from as f32) * amount)
+            .round()
+            .clamp(0.0, 255.0) as u8
     };
     Color32::from_rgb(
         mix(base.r(), tint.r()),
