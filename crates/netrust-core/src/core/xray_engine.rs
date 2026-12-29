@@ -1057,7 +1057,6 @@ enum UpstreamWatchdogAction {
     None,
     WakeGrace { gap: Duration },
     ProbeRequired,
-    Confirmed(ConfirmedStall),
 }
 
 /// Pure liveness state machine for one active upstream route.
@@ -3116,22 +3115,6 @@ async fn run_engine(
                                 );
                             }
                         }
-                        UpstreamWatchdogAction::Confirmed(confirmed) => {
-                            tun_failure = None;
-                            probes.cancel_all().await;
-                            retire_active_route(
-                                &mut active,
-                                &mut startup,
-                                &mut watchdog,
-                                &mut reconnect,
-                                &events,
-                                active_spec.as_ref().map(|spec| spec.traffic.as_ref()),
-                                confirmed.reason,
-                                &confirmed.detail,
-                                false,
-                            )
-                            .await;
-                        }
                     }
                 }
             }
@@ -4926,7 +4909,7 @@ impl OutboundConnector for TrojanChainRoute {
                 ));
             }
         };
-        let mut stream = self.chain.connect(raw).await.map_err(|error| {
+        let stream = self.chain.connect(raw).await.map_err(|error| {
             let raw_message = error.to_string();
             let origin_http = error_text_is_origin_http_failure(&raw_message);
             if origin_http || error_text_is_h2_stream_closed(&raw_message) {

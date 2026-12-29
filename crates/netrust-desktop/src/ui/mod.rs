@@ -1964,6 +1964,11 @@ pub(crate) fn speed_label(kbps: Option<u32>) -> String {
 }
 
 pub fn chip(ui: &mut Ui, text: &str, color: Color32) {
+    let _ = chip_response(ui, text, color);
+}
+
+/// Compact status badge with its painted frame rect exposed for layout tests.
+pub fn chip_response(ui: &mut Ui, text: &str, color: Color32) -> Response {
     Frame::new()
         .fill(color.gamma_multiply(0.10))
         .stroke(Stroke::new(1.0, color.gamma_multiply(0.25)))
@@ -1971,7 +1976,8 @@ pub fn chip(ui: &mut Ui, text: &str, color: Color32) {
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(10.0).color(color));
-        });
+        })
+        .response
 }
 
 pub fn empty_state(ui: &mut Ui, title: &str, body: &str) {

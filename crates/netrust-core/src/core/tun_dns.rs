@@ -42,6 +42,11 @@ const MAX_MESSAGE: usize = 65_535;
 /// Bound on one upstream exchange so a blackholed resolver never wedges a
 /// browser's lookup for the engine's whole lifetime.
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// A pooled DNS-over-TCP stream is reused only if it answers promptly. A
+/// half-open idle stream fails this short budget, is discarded, and the query
+/// retries once on a fresh connection instead of stalling the browser for the
+/// full upstream timeout and returning a cascading SERVFAIL.
+const DNS_POOL_REUSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Idle bound on an intercepted DNS-over-TCP client stream so a dead TUN flow
 /// releases its listener slot instead of holding it for the whole session.
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -613,62 +618,86 @@ async fn forward(
     message: &[u8],
     direct: bool,
 ) -> (Option<BoxedStream>, Result<Vec<u8>, String>) {
-    let mut stream = match upstream {
-        Some(stream) => stream,
-        None => {
-            let target = match Target::new(resolver.to_string(), DNS_PORT) {
-                Ok(target) => target,
-                Err(error) => {
-                    return (None, Err(format!("invalid upstream resolver: {error}")));
-                }
-            };
-            let connect = async {
-                if direct {
-                    connector.connect_direct_service(&target).await
-                } else {
-                    connector.connect_service(&target).await
-                }
-            };
-            match timeout(UPSTREAM_TIMEOUT, connect).await {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(error)) => return (None, Err(error.message)),
-                Err(_) => {
-                    crate::core::dns::note_timeout();
-                    return (
-                        None,
-                        Err(String::from("upstream resolver connect timed out")),
-                    );
-                }
-            }
-        }
-    };
-
     let framed = match frame(message) {
         Ok(framed) => framed,
         Err(error) => return (None, Err(error)),
     };
-    let exchange = async {
-        stream.write_all(&framed).await?;
-        stream.flush().await?;
-        let mut pending = Vec::new();
-        let mut chunk = [0u8; READ_CHUNK];
-        read_frame(&mut stream, &mut pending, &mut chunk)
-            .await
-            .map_err(std::io::Error::other)
-    };
-    match timeout(UPSTREAM_TIMEOUT, exchange).await {
-        Ok(Ok(Some(response))) => (Some(stream), Ok(response)),
-        Ok(Ok(None)) => (
-            None,
-            Err(String::from("upstream resolver closed the connection")),
-        ),
-        Ok(Err(error)) => (
-            None,
-            Err(format!("upstream resolver exchange failed: {error}")),
-        ),
-        Err(_) => {
-            crate::core::dns::note_timeout();
-            (None, Err(String::from("upstream resolver timed out")))
+    let mut pooled = upstream;
+    loop {
+        let reused = pooled.is_some();
+        let mut stream = match pooled.take() {
+            Some(stream) => stream,
+            None => {
+                let target = match Target::new(resolver.to_string(), DNS_PORT) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        return (None, Err(format!("invalid upstream resolver: {error}")));
+                    }
+                };
+                let connect = async {
+                    if direct {
+                        connector.connect_direct_service(&target).await
+                    } else {
+                        connector.connect_service(&target).await
+                    }
+                };
+                match timeout(UPSTREAM_TIMEOUT, connect).await {
+                    Ok(Ok(stream)) => stream,
+                    Ok(Err(error)) => return (None, Err(error.message)),
+                    Err(_) => {
+                        crate::core::dns::note_timeout();
+                        return (
+                            None,
+                            Err(String::from("upstream resolver connect timed out")),
+                        );
+                    }
+                }
+            }
+        };
+        let exchange_timeout = if reused {
+            DNS_POOL_REUSE_TIMEOUT
+        } else {
+            UPSTREAM_TIMEOUT
+        };
+        let outcome = {
+            let exchange = async {
+                stream.write_all(&framed).await?;
+                stream.flush().await?;
+                let mut pending = Vec::new();
+                let mut chunk = [0u8; READ_CHUNK];
+                read_frame(&mut stream, &mut pending, &mut chunk)
+                    .await
+                    .map_err(std::io::Error::other)
+            };
+            timeout(exchange_timeout, exchange).await
+        };
+        match outcome {
+            Ok(Ok(Some(response))) => return (Some(stream), Ok(response)),
+            Ok(Ok(None)) => {
+                if reused {
+                    continue;
+                }
+                return (
+                    None,
+                    Err(String::from("upstream resolver closed the connection")),
+                );
+            }
+            Ok(Err(error)) => {
+                if reused {
+                    continue;
+                }
+                return (
+                    None,
+                    Err(format!("upstream resolver exchange failed: {error}")),
+                );
+            }
+            Err(_) => {
+                if reused {
+                    continue;
+                }
+                crate::core::dns::note_timeout();
+                return (None, Err(String::from("upstream resolver timed out")));
+            }
         }
     }
 }
@@ -971,6 +1000,71 @@ mod tests {
             &[Target::new("1.1.1.1", DNS_PORT).expect("target")]
         );
         assert!(upstream_stream.is_some(), "the upstream is kept for reuse");
+    }
+
+    struct PooledThenFreshUpstream {
+        dialed: std::sync::Mutex<Vec<Target>>,
+        fresh: std::sync::Mutex<Option<tokio::io::DuplexStream>>,
+    }
+
+    #[async_trait]
+    impl OutboundConnector for PooledThenFreshUpstream {
+        async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+            self.dialed.lock().expect("dial lock").push(target.clone());
+            let stream = self
+                .fresh
+                .lock()
+                .expect("fresh lock")
+                .take()
+                .ok_or_else(|| ConnectError::new("test", "fresh upstream dialed twice"))?;
+            Ok(Box::new(stream))
+        }
+
+        fn describe(&self) -> String {
+            String::from("pooled then fresh upstream")
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_pooled_dns_stream_is_discarded_and_retried_fresh() {
+        let request = query("example.com", TYPE_A);
+        let answer = response_with_rcode(&request, 0);
+        let (stale_peer, stale_stream) = tokio::io::duplex(1024);
+        drop(stale_peer);
+        let (mut fresh_peer, fresh_stream) = tokio::io::duplex(4096);
+        fresh_peer
+            .write_all(&frame(&answer).expect("frame"))
+            .await
+            .expect("preload fresh answer");
+        let connector = std::sync::Arc::new(PooledThenFreshUpstream {
+            dialed: std::sync::Mutex::new(Vec::new()),
+            fresh: std::sync::Mutex::new(Some(fresh_stream)),
+        });
+        let upstream_connector: std::sync::Arc<dyn OutboundConnector> = connector.clone();
+
+        let (returned, result) = forward(
+            Some(Box::new(stale_stream)),
+            &upstream_connector,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 53)),
+            &request,
+            false,
+        )
+        .await;
+        assert_eq!(
+            result.expect("fresh retry must answer the query"),
+            answer,
+            "the retry response must be returned to the client"
+        );
+        assert_eq!(
+            connector.dialed.lock().expect("dial lock").as_slice(),
+            &[Target::new("203.0.113.53", DNS_PORT).expect("target")],
+            "a stale pooled stream must be replaced by exactly one fresh dial"
+        );
+        assert!(
+            returned.is_some(),
+            "the fresh upstream stream is returned for reuse"
+        );
+        drop(fresh_peer);
     }
 
     #[test]
