@@ -22,7 +22,7 @@ use crate::ui::app_picker::{self, DesktopApp};
 use crate::ui::{
     ACCENT, ACCENT_BRIGHT, AMBER, ARROW_DOWN, ARROW_UP, BORDER, CARD, CARD_ALT, CYAN, FAINT, GREEN,
     LIGHTNING, MUTED, PLUS, PURPLE, RED, SHIELD_CHECK, SIGNPOST, TEXT, TRASH, WRENCH, X, card,
-    chip, danger_button, field_label, icon_text, persist_settings, primary_button,
+    chip, chip_response, danger_button, field_label, icon_text, persist_settings, primary_button,
     secondary_button, text_input,
 };
 
@@ -1548,38 +1548,223 @@ fn rules_card(ui: &mut Ui, state: &mut AppState) -> bool {
     changed
 }
 
-/// Horizontal gutter between the identity/matcher column and the trailing
-/// action badge. The pattern label is clipped to the middle rect, so this
-/// gap is guaranteed to stay empty no matter how long the domain is.
+/// Horizontal gutter between the identity column, the matcher column, the
+/// action badge, and the trailing row controls.
 const RULE_ROW_GAP: f32 = 12.0;
 const RULE_ROW_LEFT_WIDTH: f32 = 56.0;
-const RULE_ROW_RIGHT_WIDTH: f32 = 200.0;
+const RULE_ROW_ICON_SIZE: f32 = 28.0;
+const RULE_ROW_ICON_GAP: f32 = 5.0;
+const RULE_ROW_ACTIONS_WIDTH: f32 =
+    4.0 * RULE_ROW_ICON_SIZE + 3.0 * RULE_ROW_ICON_GAP;
+const RULE_ROW_BADGE_HEIGHT: f32 = 22.0;
+const RULE_ROW_INNER_GAP: f32 = 6.0;
+/// Chip frame inner padding (8 px each side) plus the 1 px stroke.
+const RULE_ROW_CHIP_CHROME: f32 = 18.0;
+/// Small safety margin so the painted chip always sits strictly inside its
+/// clip rect instead of touching an edge at fractional pixel scales.
+const RULE_ROW_BADGE_SLACK: f32 = 4.0;
+const RULE_ROW_COMPACT_WIDTH: f32 = 270.0;
 
 #[derive(Clone, Copy, Debug)]
 struct RuleRowZones {
     left: Rect,
     mid: Rect,
-    right: Rect,
+    badge: Rect,
+    badge_clip: Rect,
+    actions: Rect,
 }
 
-fn rule_row_zones(row_rect: Rect) -> RuleRowZones {
-    let right_w = RULE_ROW_RIGHT_WIDTH
-        .min((row_rect.width() - RULE_ROW_LEFT_WIDTH - 2.0 * RULE_ROW_GAP - 40.0).max(0.0));
-    let right = Rect::from_min_max(
-        pos2(row_rect.right() - right_w, row_rect.top()),
-        row_rect.right_bottom(),
-    );
+fn rule_text_width(ui: &Ui, text: &str, size: f32, monospace: bool) -> f32 {
+    let font = if monospace {
+        egui::FontId::monospace(size)
+    } else {
+        egui::FontId::proportional(size)
+    };
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::WHITE)
+        .size()
+        .x
+}
+
+fn rule_chip_width(ui: &Ui, text: &str) -> f32 {
+    rule_text_width(ui, text, 10.0, false) + RULE_ROW_CHIP_CHROME
+}
+
+fn rule_max_mid_width(row_rect: Rect, badge_width: f32) -> f32 {
+    let left_right =
+        row_rect.left() + RULE_ROW_LEFT_WIDTH.min(row_rect.width().max(0.0));
+    let actions_left =
+        row_rect.right() - RULE_ROW_ACTIONS_WIDTH.min(row_rect.width().max(0.0));
+    let mid_left = left_right + RULE_ROW_GAP;
+    let latest_badge_left = actions_left - RULE_ROW_GAP - badge_width;
+    (latest_badge_left - RULE_ROW_GAP - mid_left).max(0.0)
+}
+
+fn rule_row_zones(row_rect: Rect, content_width: f32, badge_width: f32) -> RuleRowZones {
+    let left_width = RULE_ROW_LEFT_WIDTH.min(row_rect.width().max(0.0));
     let left = Rect::from_min_max(
         row_rect.left_top(),
-        pos2(row_rect.left() + RULE_ROW_LEFT_WIDTH, row_rect.bottom()),
+        pos2(row_rect.left() + left_width, row_rect.bottom()),
     );
-    let mid_left = (left.right() + RULE_ROW_GAP).min(right.left());
-    let mid_right = (right.left() - RULE_ROW_GAP).max(mid_left);
+    let actions_width = RULE_ROW_ACTIONS_WIDTH.min(row_rect.width().max(0.0));
+    let actions = Rect::from_min_max(
+        pos2(row_rect.right() - actions_width, row_rect.top()),
+        row_rect.right_bottom(),
+    );
+    let mid_left = left.right() + RULE_ROW_GAP;
+    let max_mid_width = rule_max_mid_width(row_rect, badge_width);
+    let mid_width = content_width.clamp(0.0, max_mid_width);
     let mid = Rect::from_min_max(
         pos2(mid_left, row_rect.top()),
-        pos2(mid_right, row_rect.bottom()),
+        pos2(mid_left + mid_width, row_rect.bottom()),
     );
-    RuleRowZones { left, mid, right }
+    // The badge follows the pattern column immediately (fixed RULE_ROW_GAP),
+    // so a short pattern never leaves an artificial empty span before it. Long
+    // patterns expand the middle column up to the point where the badge would
+    // touch the trailing controls, then truncate with an ellipsis.
+    let badge_left = mid.right() + RULE_ROW_GAP;
+    let badge = Rect::from_min_max(
+        pos2(
+            badge_left,
+            row_rect.center().y - RULE_ROW_BADGE_HEIGHT / 2.0,
+        ),
+        pos2(
+            badge_left + badge_width,
+            row_rect.center().y + RULE_ROW_BADGE_HEIGHT / 2.0,
+        ),
+    );
+    let badge_clip = badge.expand(1.0).intersect(row_rect);
+    RuleRowZones {
+        left,
+        mid,
+        badge,
+        badge_clip,
+        actions,
+    }
+}
+
+struct RuleMidLayout {
+    compact: bool,
+    compact_line: String,
+    desired_width: f32,
+    chip_width: f32,
+    title_width: f32,
+    pattern_width: f32,
+    title_natural: f32,
+    pattern_natural: f32,
+    line_natural: f32,
+}
+
+fn plan_rule_mid(ui: &Ui, display: &RuleDisplayText, max_width: f32) -> RuleMidLayout {
+    let max_width = max_width.max(0.0);
+    if max_width < RULE_ROW_COMPACT_WIDTH {
+        let compact_line = if display.show_pattern {
+            format!("{} · {}", display.title, display.pattern)
+        } else {
+            display.title.clone()
+        };
+        let line_natural = rule_text_width(ui, &compact_line, 11.5, false);
+        return RuleMidLayout {
+            compact: true,
+            compact_line,
+            desired_width: line_natural.min(max_width),
+            chip_width: 0.0,
+            title_width: 0.0,
+            pattern_width: 0.0,
+            title_natural: 0.0,
+            pattern_natural: 0.0,
+            line_natural,
+        };
+    }
+
+    let chip_width = rule_chip_width(ui, display.matcher_chip);
+    let title_natural = rule_text_width(ui, &display.title, 12.0, false);
+    let pattern_natural = if display.show_pattern {
+        rule_text_width(ui, &display.pattern, 10.5, true)
+    } else {
+        0.0
+    };
+    let desired = if display.show_pattern {
+        chip_width
+            + RULE_ROW_INNER_GAP
+            + title_natural
+            + RULE_ROW_INNER_GAP
+            + pattern_natural
+    } else {
+        chip_width + RULE_ROW_INNER_GAP + title_natural
+    };
+    if desired <= max_width {
+        return RuleMidLayout {
+            compact: false,
+            compact_line: String::new(),
+            desired_width: desired,
+            chip_width,
+            title_width: title_natural,
+            pattern_width: pattern_natural,
+            title_natural,
+            pattern_natural,
+            line_natural: 0.0,
+        };
+    }
+
+    let remaining = (max_width - chip_width - RULE_ROW_INNER_GAP).max(0.0);
+    let (title_width, pattern_width) = if display.show_pattern {
+        let min_pattern = 60.0_f32.min(remaining * 0.5);
+        let title_width = title_natural
+            .min((remaining * 0.40).clamp(48.0, 220.0))
+            .min((remaining - RULE_ROW_INNER_GAP - min_pattern).max(0.0));
+        let pattern_width = (remaining - title_width - RULE_ROW_INNER_GAP).max(0.0);
+        (title_width, pattern_width)
+    } else {
+        (title_natural.min(remaining), 0.0)
+    };
+    let desired_width = (chip_width
+        + RULE_ROW_INNER_GAP
+        + title_width
+        + if display.show_pattern {
+            RULE_ROW_INNER_GAP + pattern_width
+        } else {
+            0.0
+        })
+    .min(max_width);
+    RuleMidLayout {
+        compact: false,
+        compact_line: String::new(),
+        desired_width,
+        chip_width,
+        title_width,
+        pattern_width,
+        title_natural,
+        pattern_natural,
+        line_natural: 0.0,
+    }
+}
+
+fn rule_label(
+    ui: &mut Ui,
+    text: &str,
+    size: f32,
+    strong: bool,
+    monospace: bool,
+    color: Color32,
+    natural_width: f32,
+    available_width: f32,
+    tooltip: &str,
+) {
+    let mut rich = RichText::new(text).size(size).color(color);
+    if strong {
+        rich = rich.strong();
+    }
+    if monospace {
+        rich = rich.monospace();
+    }
+    let label = egui::Label::new(rich)
+        .truncate()
+        .show_tooltip_when_elided(false);
+    let response = ui.add(label);
+    if natural_width > available_width + 0.5 {
+        response.on_hover_text(tooltip);
+    }
 }
 
 fn rule_row(ui: &mut Ui, index: usize, total: usize, rule: &RoutingRule) -> Option<RowAction> {
@@ -1603,11 +1788,17 @@ fn rule_row(ui: &mut Ui, index: usize, total: usize, rule: &RoutingRule) -> Opti
             // keep the domain column visually separated from "Direct".
             let row_width = ui.available_width();
             let (row_rect, _) = ui.allocate_exact_size(vec2(row_width, 26.0), Sense::hover());
+            let badge_width =
+                rule_chip_width(ui, display.action_badge) + RULE_ROW_BADGE_SLACK;
+            let max_mid_width = rule_max_mid_width(row_rect, badge_width);
+            let mid_layout = plan_rule_mid(ui, &display, max_mid_width);
             let RuleRowZones {
                 left: left_rect,
                 mid: mid_rect,
-                right: right_rect,
-            } = rule_row_zones(row_rect);
+                badge: badge_rect,
+                badge_clip: badge_clip_rect,
+                actions: actions_rect,
+            } = rule_row_zones(row_rect, mid_layout.desired_width, badge_width);
 
             // 1. Order badge + interactive enable/disable checkbox.
             ui.scope_builder(
@@ -1643,107 +1834,115 @@ fn rule_row(ui: &mut Ui, index: usize, total: usize, rule: &RoutingRule) -> Opti
                     .max_rect(mid_rect)
                     .layout(Layout::left_to_right(Align::Center)),
                 |ui| {
-                    // Hard-clip the middle column to its own rect so a
-                    // long title or pattern can never paint into the
-                    // gutter or under the trailing action badge.
                     ui.set_clip_rect(mid_rect.intersect(ui.clip_rect()));
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let mid_w = mid_rect.width();
+                    ui.spacing_mut().item_spacing.x = RULE_ROW_INNER_GAP;
                     let title_color = if enabled { TEXT } else { FAINT };
-                    if mid_w < 270.0 {
-                        let line = if display.show_pattern {
-                            format!("{} · {}", display.title, display.pattern)
-                        } else {
-                            display.title.clone()
-                        };
-                        ui.add(
-                            egui::Label::new(RichText::new(line).size(11.5).color(title_color))
-                                .truncate(),
-                        )
-                        .on_hover_text(display.tooltip.as_str());
+                    if mid_layout.compact {
+                        rule_label(
+                            ui,
+                            &mid_layout.compact_line,
+                            11.5,
+                            false,
+                            false,
+                            title_color,
+                            mid_layout.line_natural,
+                            mid_rect.width(),
+                            display.tooltip.as_str(),
+                        );
                         return;
                     }
 
-                    let chip_w = (display.matcher_chip.chars().count() as f32 * 5.8 + 20.0)
-                        .clamp(54.0, 98.0);
                     ui.allocate_ui_with_layout(
-                        vec2(chip_w, 22.0),
+                        vec2(mid_layout.chip_width, 22.0),
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             chip(ui, display.matcher_chip, MUTED);
                         },
                     );
-                    let inner_gap = ui.spacing().item_spacing.x;
-                    // The chip already consumed its slot; `remaining` is
-                    // the exact width left for title + pattern.
-                    let remaining = (mid_w - chip_w - inner_gap).max(0.0);
                     if display.show_pattern {
-                        let min_pattern = 60.0_f32.min(remaining * 0.5);
-                        let title_w = (remaining * 0.40)
-                            .clamp(48.0, 220.0)
-                            .min((remaining - inner_gap - min_pattern).max(24.0));
-                        let pattern_w = (remaining - title_w - inner_gap).max(0.0);
                         ui.allocate_ui_with_layout(
-                            vec2(title_w, 26.0),
+                            vec2(mid_layout.title_width, 26.0),
                             Layout::left_to_right(Align::Center),
                             |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(display.title.as_str())
-                                            .size(12.0)
-                                            .strong()
-                                            .color(title_color),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(display.tooltip.as_str());
+                                rule_label(
+                                    ui,
+                                    display.title.as_str(),
+                                    12.0,
+                                    true,
+                                    false,
+                                    title_color,
+                                    mid_layout.title_natural,
+                                    mid_layout.title_width,
+                                    display.tooltip.as_str(),
+                                );
                             },
                         );
                         ui.allocate_ui_with_layout(
-                            vec2(pattern_w, 26.0),
+                            vec2(mid_layout.pattern_width, 26.0),
                             Layout::left_to_right(Align::Center),
                             |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(display.pattern.as_str())
-                                            .size(10.5)
-                                            .monospace()
-                                            .color(if enabled { MUTED } else { FAINT }),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(&display.tooltip);
+                                rule_label(
+                                    ui,
+                                    display.pattern.as_str(),
+                                    10.5,
+                                    false,
+                                    true,
+                                    if enabled { MUTED } else { FAINT },
+                                    mid_layout.pattern_natural,
+                                    mid_layout.pattern_width,
+                                    display.tooltip.as_str(),
+                                );
                             },
                         );
                     } else {
                         ui.allocate_ui_with_layout(
-                            vec2(remaining, 26.0),
+                            vec2(mid_layout.title_width, 26.0),
                             Layout::left_to_right(Align::Center),
                             |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(display.title.as_str())
-                                            .size(12.0)
-                                            .strong()
-                                            .color(title_color),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(display.tooltip.as_str());
+                                rule_label(
+                                    ui,
+                                    display.title.as_str(),
+                                    12.0,
+                                    true,
+                                    false,
+                                    title_color,
+                                    mid_layout.title_natural,
+                                    mid_layout.title_width,
+                                    display.tooltip.as_str(),
+                                );
                             },
                         );
                     }
                 },
             );
 
-            // 3. Grouped trailing badge and reorder/edit/delete controls.
+            // 3. Action badge in its own non-clipping slot, followed by the
+            // right-aligned reorder/edit/delete controls.
             ui.scope_builder(
                 egui::UiBuilder::new()
-                    .max_rect(right_rect)
+                    .max_rect(badge_rect)
+                    .layout(Layout::left_to_right(Align::Center)),
+                |ui| {
+                    ui.set_clip_rect(badge_clip_rect.intersect(ui.clip_rect()));
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    let _ = chip_response(
+                        ui,
+                        display.action_badge,
+                        if enabled {
+                            action_color(rule.action)
+                        } else {
+                            FAINT
+                        },
+                    );
+                },
+            );
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(actions_rect)
                     .layout(Layout::right_to_left(Align::Center)),
                 |ui| {
-                    ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.set_clip_rect(actions_rect.expand(2.0).intersect(ui.clip_rect()));
+                    ui.spacing_mut().item_spacing.x = RULE_ROW_ICON_GAP;
                     if ui
                         .add(row_icon_button(TRASH, RED))
                         .on_hover_text("Delete rule")
@@ -1772,15 +1971,6 @@ fn rule_row(ui: &mut Ui, index: usize, total: usize, rule: &RoutingRule) -> Opti
                     {
                         action = Some(RowAction::MoveUp(index));
                     }
-                    chip(
-                        ui,
-                        display.action_badge,
-                        if enabled {
-                            action_color(rule.action)
-                        } else {
-                            FAINT
-                        },
-                    );
                 },
             );
         });
@@ -2375,19 +2565,105 @@ mod tests {
     fn rule_row_zones_reserve_a_clear_gutter_at_every_width() {
         for width in [900.0_f32, 724.0, 520.0, 360.0, 320.0] {
             let row = Rect::from_min_size(Pos2::new(10.0, 20.0), vec2(width, 26.0));
-            let zones = rule_row_zones(row);
+            let zones = rule_row_zones(row, 160.0, 54.0);
             assert!(row.contains_rect(zones.left), "left escaped at {width}");
             assert!(row.contains_rect(zones.mid), "middle escaped at {width}");
-            assert!(row.contains_rect(zones.right), "right escaped at {width}");
+            assert!(row.contains_rect(zones.badge), "badge escaped at {width}");
+            assert!(
+                row.contains_rect(zones.actions),
+                "actions escaped at {width}"
+            );
             assert!(
                 zones.left.right() + RULE_ROW_GAP <= zones.mid.left() + 0.001,
                 "left/middle gutter collapsed at {width}: {:?}",
                 zones
             );
             assert!(
-                zones.mid.right() + RULE_ROW_GAP <= zones.right.left() + 0.001,
-                "middle/right gutter collapsed at {width}: {:?}",
+                zones.mid.right() + RULE_ROW_GAP <= zones.badge.left() + 0.001,
+                "pattern/badge gutter collapsed at {width}: {:?}",
                 zones
+            );
+            assert!(
+                zones.badge.right() + RULE_ROW_GAP <= zones.actions.left() + 0.001,
+                "badge/actions gutter collapsed at {width}: {:?}",
+                zones
+            );
+            assert!(
+                zones.badge_clip.contains_rect(zones.badge)
+                    && zones.badge.left() > zones.badge_clip.left()
+                    && zones.badge.right() < zones.badge_clip.right()
+                    && zones.badge.top() > zones.badge_clip.top()
+                    && zones.badge.bottom() < zones.badge_clip.bottom(),
+                "badge is not strictly inside its clip rect at {width}: badge {:?}, clip {:?}",
+                zones.badge,
+                zones.badge_clip
+            );
+        }
+    }
+
+    #[test]
+    fn short_pattern_keeps_badge_close_and_fully_unclipped_across_widths() {
+        for width in [720.0_f32, 1000.0, 1400.0] {
+            let mut state = AppState::new();
+            state.apply_settings(AppSettings::default());
+            state.settings.routing_rules.clear();
+            let mut plain = synthetic_rule(1, "example.com", "example.com");
+            plain.action = RouteAction::Direct;
+            state.settings.routing_rules.push(plain);
+
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 760.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(
+                        Frame::new()
+                            .fill(crate::ui::BG)
+                            .inner_margin(Margin::symmetric(16, 12)),
+                    )
+                    .show(ctx, |ui| {
+                        let mut secondary = SecondaryProxyUi::default();
+                        show(ui, &mut state, &mut secondary);
+                    });
+            });
+            let shapes = output.shapes.clone();
+            output.textures_delta.clear();
+
+            let badge = shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text().trim() == "Direct" => Some((
+                        Rect::from_min_size(text.pos, text.galley.size()),
+                        clipped.clip_rect,
+                    )),
+                    _ => None,
+                })
+                .expect("Direct badge must be painted on the rule row");
+            let (badge_rect, badge_clip) = badge;
+            assert!(
+                badge_clip.contains_rect(badge_rect)
+                    && badge_rect.left() > badge_clip.left()
+                    && badge_rect.right() < badge_clip.right()
+                    && badge_rect.top() > badge_clip.top()
+                    && badge_rect.bottom() < badge_clip.bottom(),
+                "badge text touches its clip at width {width}: rect {badge_rect:?}, clip {badge_clip:?}"
+            );
+
+            let domain = shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text().trim() == "example.com" => {
+                        Some(Rect::from_min_size(text.pos, text.galley.size()))
+                    }
+                    _ => None,
+                })
+                .expect("short domain label must be painted");
+            let gap = badge_rect.left() - domain.right();
+            assert!(
+                gap >= 0.0 && gap <= RULE_ROW_GAP + 10.0,
+                "short pattern left a broken gap of {gap} px at width {width}"
             );
         }
     }

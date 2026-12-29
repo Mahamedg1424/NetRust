@@ -15,11 +15,11 @@ use crate::models::{
 use crate::ui::routing::SecondaryProxyUi;
 use crate::ui::{
     ACCENT, ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, ARROW_DOWN, ARROW_UP, BORDER, CARD, CARD_ALT,
-    CARET_DOWN, CARET_RIGHT, CHECK, CLIPBOARD_TEXT, COPY, CYAN, FAINT, FLAG_HEIGHT, FLAG_WIDTH,
-    FOLDER, GLOBE, GREEN, MUTED, PLUS, POWER, PURPLE, QR_CODE, RED, SHIELD_CHECK, TEXT, TRASH,
-    WRENCH, X, card, chip, danger_button, empty_state, field_label, icon_text, multiline_input,
-    page_heading_with_icon, paint_country_flag, persist_settings, primary_button, protocol_badge,
-    search_input, secondary_button, secret_input, text_input,
+    CARD_PADDING, CARET_DOWN, CARET_RIGHT, CHECK, CLIPBOARD_TEXT, COPY, CYAN, FAINT, FLAG_HEIGHT,
+    FLAG_WIDTH, FOLDER, GLOBE, GREEN, MUTED, PLUS, POWER, PURPLE, QR_CODE, RED, SHIELD_CHECK, TEXT,
+    TRASH, WRENCH, X, card, chip, danger_button, empty_state, field_label, icon_text,
+    multiline_input, page_heading_with_icon, paint_country_flag, persist_settings, primary_button,
+    protocol_badge, search_input, secondary_button, secret_input, text_input,
 };
 
 pub fn show(
@@ -192,6 +192,13 @@ fn show_inner(
     }
 
     let (items, offsets, visible_profiles) = filtered_profiles(ui, state);
+    // The card is a fixed-height viewport inside the page. Compute the list
+    // height from the space available *outside* the card so the card's own
+    // padding, header row, and gutter are all accounted for exactly; deriving
+    // it from `ui.available_height()` inside the frame and clamping it up to a
+    // minimum let the scroll viewport end short of the card's inner bottom,
+    // slicing the selected row and leaving an empty dark band below it.
+    let list_height = profiles_list_height(ui.available_height());
     card(ui, |ui| {
         // The search bar's own row is followed by exactly an 8 px gutter;
         // the viewport rows then manage their spacing inside the list.
@@ -234,7 +241,6 @@ fn show_inner(
             return;
         }
 
-        let height = (ui.available_height() - 4.0).max(160.0);
         ui.spacing_mut().item_spacing.y = 0.0;
         // Variable row heights: group headers are shorter than profile
         // cards, so the viewport binary-searches the cached offsets instead
@@ -245,7 +251,7 @@ fn show_inner(
         egui::ScrollArea::vertical()
             .id_salt("profiles_list_scroll")
             .auto_shrink([false, false])
-            .max_height(height)
+            .max_height(list_height)
             .show_viewport(ui, |ui, viewport| {
                 let width = ui.available_width();
                 // Allocate the full virtual height and lay rows out from the
@@ -266,11 +272,12 @@ fn show_inner(
                 let top = area.top() + offsets[start];
                 let bottom = area.top() + offsets[end].min(total_height);
                 let rect = Rect::from_x_y_ranges(area.x_range(), top..=bottom);
-                let clip = ui.clip_rect().intersect(rect.expand(1.0));
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |viewport_ui| {
-                    // Never let a row paint outside the scroll viewport or
-                    // into the area below the card.
-                    viewport_ui.set_clip_rect(clip);
+                    // The ScrollArea already clips to the viewport. Keep that
+                    // clip intact instead of intersecting it with a row-span
+                    // rect, which could cut a partially visible row at a
+                    // synthetic horizontal boundary.
+                    viewport_ui.set_clip_rect(ui.clip_rect());
                     // Keep widget ids stable while scrolling, exactly like
                     // ScrollArea::show_rows does.
                     viewport_ui.skip_ahead_auto_ids(start);
@@ -432,8 +439,10 @@ const PROFILE_ROW_PADDING: Margin = Margin::symmetric(12, 12);
 /// zone vertically centred inside. Fixing it on both sides keeps the zones
 /// aligned to the same baseline and stops the card from growing.
 const PROFILE_ROW_CONTENT_HEIGHT: f32 = 50.0;
-/// Height of the card itself: shared content height plus vertical padding.
-const PROFILE_CARD_HEIGHT: f32 = PROFILE_ROW_CONTENT_HEIGHT + 24.0;
+/// Height of the card itself: shared content height plus vertical padding and
+/// the 1 px frame stroke on both sides.
+const PROFILE_CARD_HEIGHT: f32 =
+    PROFILE_ROW_CONTENT_HEIGHT + 2.0 * PROFILE_ROW_PADDING.top as f32 + 2.0;
 /// Vertical gutter between consecutive profile cards.
 const PROFILE_CARD_GAP: f32 = 10.0;
 /// Height shared by every row action and the latency pill.
@@ -454,8 +463,21 @@ const PROFILE_GROUP_HEADER_HEIGHT: f32 = 46.0;
 const PROFILE_GROUP_GAP: f32 = 8.0;
 /// Gap between the list controls and the first visible row.
 const PROFILE_LIST_GAP: f32 = 8.0;
+/// Height of the search/filter row inside the saved-profiles card.
+const PROFILE_LIST_HEADER_HEIGHT: f32 = 32.0;
+/// Fixed card chrome around the virtualized list: inner padding, frame
+/// stroke, the search/filter row, its gutter, and a small bottom safety gap.
+const PROFILE_LIST_CHROME_HEIGHT: f32 = 2.0 * (CARD_PADDING as f32 + 1.0)
+    + PROFILE_LIST_HEADER_HEIGHT
+    + PROFILE_LIST_GAP
+    + 4.0;
 /// Height of one profile card plus the gutter before the next row.
 const PROFILE_ROW_SLOT: f32 = PROFILE_CARD_HEIGHT + PROFILE_CARD_GAP;
+
+/// Height available to the saved-profiles scroll viewport inside the card.
+fn profiles_list_height(available_height: f32) -> f32 {
+    (available_height - PROFILE_LIST_CHROME_HEIGHT).max(80.0)
+}
 
 /// Flattened list item: one collapsible group header or one profile row.
 #[derive(Clone)]
@@ -3283,10 +3305,69 @@ mod tests {
         assert_ne!(fill, CARD, "active row must remain visually distinct");
         assert_eq!(PROFILE_ROW_PADDING.top, 12);
         assert_eq!(PROFILE_ROW_PADDING.bottom, 12);
-        let min_height = PROFILE_ROW_CONTENT_HEIGHT + PROFILE_ROW_PADDING.top as f32 * 2.0;
+        let min_height =
+            PROFILE_ROW_CONTENT_HEIGHT + PROFILE_ROW_PADDING.top as f32 * 2.0 + 2.0;
         assert!(
             PROFILE_CARD_HEIGHT >= min_height,
-            "card height must include the full vertical padding"
+            "card height must include the full vertical padding and stroke"
+        );
+    }
+
+    #[test]
+    fn profiles_list_height_fills_the_card_without_a_dead_band() {
+        for available in [240.0_f32, 320.0, 420.0, 520.0, 760.0] {
+            let list_height = profiles_list_height(available);
+            let card_height = PROFILE_LIST_CHROME_HEIGHT + list_height;
+            assert!(
+                (card_height - available).abs() <= 0.001,
+                "available {available} produced a {card_height} card with a dead band"
+            );
+            assert!(
+                list_height >= 80.0,
+                "list viewport collapsed at available {available}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_card_height_matches_the_rendered_frame() {
+        let ctx = egui::Context::default();
+        let mut state = AppState::new();
+        state.apply_settings(crate::models::AppSettings::default());
+        let mut selected = Profile::new(1, Protocol::Vless, "selected", "edge.example.com", 443);
+        selected.transport = Transport::Ws;
+        selected.security = Security::Tls;
+        state.profiles = vec![selected];
+        state.selected_profile_id = Some(1);
+        let row = ProfileRow::new(&state.profiles[0]);
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(792.0, 676.0),
+            )),
+            ..Default::default()
+        };
+        let mut layout = RowLayout::default();
+        let output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let mut secondary = SecondaryProxyUi::default();
+                    let mut files = crate::ui::files::ProfileFilesUi::default();
+                    layout = profile_row(ui, &mut state, &mut secondary, &mut files, &row);
+                });
+        });
+        let mut textures = output.textures_delta;
+        textures.clear();
+        assert!(
+            (layout.card.height() - PROFILE_CARD_HEIGHT).abs() <= 1.0,
+            "rendered row height {} drifted from slot height {PROFILE_CARD_HEIGHT}",
+            layout.card.height()
+        );
+        assert!(
+            layout.card.contains_rect(layout.actions),
+            "selected row actions escaped the row card"
         );
     }
 }

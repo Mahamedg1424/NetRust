@@ -38,6 +38,7 @@ pub enum InstallKind {
     WindowsSetup,
     WindowsPortable,
     LinuxAppImage,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     LinuxPortable,
 }
 

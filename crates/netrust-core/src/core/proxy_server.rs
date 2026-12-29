@@ -2960,7 +2960,7 @@ async fn bridge(
             traffic.note_rx(initial_down);
         }
     }
-    let mut counted = CountingIo {
+    let counted = CountingIo {
         inner: remote,
         counters: Arc::clone(&counters),
         traffic: Arc::clone(traffic),

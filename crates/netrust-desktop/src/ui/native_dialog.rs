@@ -5,15 +5,22 @@
 //! treated as a clean cancel, zenity's exit code 5 and our own timeout are
 //! reported as a timeout, and any other failure surfaces stderr in a toast.
 
-use std::io::Read;
 use std::path::PathBuf;
+
+#[cfg(any(target_os = "linux", test))]
+use std::io::Read;
+#[cfg(any(target_os = "linux", test))]
 use std::process::{Child, Command, ExitStatus, Stdio};
+#[cfg(any(target_os = "linux", test))]
 use std::thread;
+#[cfg(any(target_os = "linux", test))]
 use std::time::{Duration, Instant};
 
 /// Maximum time to wait for a native dialog to return.
+#[cfg(any(target_os = "linux", test))]
 pub const DIALOG_TIMEOUT: Duration = Duration::from_secs(300);
 
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug)]
 pub struct ProcessOutput {
     pub status: Option<ExitStatus>,
@@ -24,6 +31,7 @@ pub struct ProcessOutput {
 
 /// Wait for a child process with a hard deadline, capturing stdout/stderr on
 /// reader threads so the child cannot block on a full pipe.
+#[cfg(any(target_os = "linux", test))]
 pub fn run_with_timeout(mut child: Child, timeout: Duration) -> std::io::Result<ProcessOutput> {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -73,6 +81,7 @@ pub fn run_with_timeout(mut child: Child, timeout: Duration) -> std::io::Result<
     })
 }
 
+#[cfg(any(target_os = "linux", test))]
 enum DialogAttempt {
     Picked(PathBuf),
     Cancelled,
@@ -81,6 +90,7 @@ enum DialogAttempt {
     Unavailable,
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn interpret_dialog_result(
     tool: &str,
     code: Option<i32>,
@@ -118,12 +128,14 @@ fn interpret_dialog_result(
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug)]
 enum DialogFailure {
     TimedOut,
     Failed(String),
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn run_dialog(program: &str, args: &[String]) -> DialogAttempt {
     let child = match Command::new(program)
         .args(args)
@@ -161,6 +173,7 @@ fn run_dialog(program: &str, args: &[String]) -> DialogAttempt {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn home_dir_string() -> String {
     std::env::var("HOME")
         .ok()
@@ -168,6 +181,7 @@ fn home_dir_string() -> String {
         .unwrap_or_else(|| String::from("."))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn finish_attempts(
     kdialog: DialogAttempt,
     zenity: DialogAttempt,
@@ -194,6 +208,7 @@ fn finish_attempts(
     ))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn run_dialog_with_fallback(
     kdialog_args: &[String],
     zenity_args: &[String],
