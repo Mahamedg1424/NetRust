@@ -3420,7 +3420,7 @@ fn log_connect_failure(
     error: &ConnectError,
 ) {
     let connector = connector.describe();
-    let message = connect_failure_message(&connector, target.authority(), error);
+    let message = connect_failure_message(&connector, &target.authority(), error);
     if connect_error_log_level(error) == LogLevel::Debug {
         log_expected_direct(events, "CORE", message);
     } else {
