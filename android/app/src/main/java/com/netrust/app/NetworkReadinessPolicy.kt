@@ -21,4 +21,38 @@ object NetworkReadinessPolicy {
         isVpnTransport: Boolean,
         isValidated: Boolean,
     ): Boolean = !isVpnTransport && hasInternet && hasNotVpn && hasNotSuspended
+
+    /**
+     * Stricter readiness used only for the bounded boot/cold-start wait: a
+     * validated network with at least one DNS server. A network that never
+     * reaches this state is still dialed after the short bounded wait so
+     * captive or zero-rated links are not blocked forever.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    fun isReadyForDial(
+        hasInternet: Boolean,
+        hasNotVpn: Boolean,
+        hasNotSuspended: Boolean,
+        isVpnTransport: Boolean,
+        isValidated: Boolean,
+        hasDnsServers: Boolean,
+    ): Boolean =
+        isUsablePhysicalNetwork(
+            hasInternet = hasInternet,
+            hasNotVpn = hasNotVpn,
+            hasNotSuspended = hasNotSuspended,
+            isVpnTransport = isVpnTransport,
+            isValidated = isValidated,
+        ) && isValidated && hasDnsServers
+
+    /**
+     * A same-handle network callback must not be ignored while the tunnel has
+     * no pinned server address or its previous dial failed in the resolve
+     * stage. A healthy live route still ignores capability-only churn.
+     */
+    fun shouldRetrySameHandle(
+        hasPinnedServerAddress: Boolean,
+        dialStage: String,
+        dnsErrors: Long,
+    ): Boolean = !hasPinnedServerAddress || dialStage == "resolve" || dnsErrors > 0
 }

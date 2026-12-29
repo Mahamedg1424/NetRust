@@ -9,6 +9,7 @@ pub mod config_fingerprint;
 pub mod dns;
 pub mod dns_cache;
 pub mod host_checker;
+pub mod host_resolver;
 pub mod hotspot;
 pub mod instance;
 pub mod lan;

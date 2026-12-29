@@ -286,7 +286,7 @@ fn health_fields(snapshot: &StabilitySnapshot, uptime_s: u64) -> String {
          dropped_flows_full={} backoff_ms={} mtu={} active_tcp={} active_udp={} \
          udp_err={} quic_drop={} dns_timeout={} tun_write_err={} \
          route_rebuild_count={} enetunreach_count={} direct_v6_unreach={} \
-         dial_family={} dial_stage={} last_err_class={}",
+         dial_family={} dial_stage={} server_pin={} last_err_class={}",
         snapshot.reconnect_count,
         snapshot.protect_fail,
         snapshot.bind_fail,
@@ -309,6 +309,7 @@ fn health_fields(snapshot: &StabilitySnapshot, uptime_s: u64) -> String {
         snapshot.direct_v6_unreach,
         snapshot.dial_family,
         snapshot.dial_stage,
+        snapshot.server_pin,
         snapshot.last_err_class
     )
 }
@@ -398,6 +399,7 @@ mod tests {
                 direct_v6_unreach: 19,
                 dial_family: "v4",
                 dial_stage: "connect",
+                server_pin: true,
                 last_err_class: "udp_error",
             },
             3661,
@@ -426,6 +428,7 @@ mod tests {
             "direct_v6_unreach=19",
             "dial_family=v4",
             "dial_stage=connect",
+            "server_pin=true",
             "last_err_class=udp_error",
         ] {
             assert!(fields.contains(expected), "missing {expected}: {fields}");

@@ -547,10 +547,18 @@ primary session's listener or TUN. `stop_hotspot_tun` is idempotent; `stop_vpn` 
 device behind. `active_listener_port` reports the live mixed-listener port (the ephemeral
 loopback port when LAN sharing is off), which is what the hotspot bridge targets.
 
-Android has no usable system resolver inside the engine process, so `core::dns::resolve` sends
-protected A/AAAA queries to `1.1.1.1` and `1.0.0.1` over the installed `SocketProtector`, with
-literal and non-Android system-lookup fast paths. Concurrent identical hostname lookups are
-singleflight-deduplicated per normalized host. An ENETUNREACH-class family error demotes that
+Android has no usable system resolver inside the engine process, so the Android host installs
+an optional `core::host_resolver` callback (`AndroidVpnHost.resolveIpv4` ->
+`Network.getAllByName` on the active non-VPN physical network) that `core::dns::resolve`
+consults before the protected A/AAAA fallback queries to `1.1.1.1` and `1.0.0.1` over the
+installed `SocketProtector`, with literal and non-Android system-lookup fast paths. Concurrent
+identical hostname lookups are singleflight-deduplicated per normalized host, positive answers
+are cached for 60 s, and failures are held in a bounded 3 s negative cache so queued flows fail
+fast instead of each retrying the full resolver race. In Proxy mode on a host with a platform
+resolver, `prepare_route` pre-resolves the server hostname before the listener is published so
+Android pins the server IP before tun2proxy attaches while keeping the original hostname for
+TLS SNI and WebSocket Host; the per-route `ServerAddressPin` is rebuilt on network changes. An
+ENETUNREACH-class family error demotes that
 address family for 30 s so Happy Eyeballs prefers the reachable family; if every candidate
 fails with a routing-family error the host cache entry is invalidated and re-resolved once
 before a bounded retry. Every core TCP/UDP dial guards its descriptor
@@ -623,9 +631,18 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
   callback as an observation of a **physical-network identity** (handle, transports, interface
   name, sorted link addresses and DNS), not as a restart signal. `onAvailable` duplicates,
   `VALIDATED`/RSSI/capability-only changes, and duplicate link snapshots are ignored with a
-  `NetworkCallbackIgnored` diagnostic. A real identity change is debounced for 800 ms and then
-  passed to Rust as `notifyNetworkChanged(networkHandle)`; the supervisor ignores a handle it
-  already applied and only retires/rebuilds the upstream route for a genuinely new handle.
+  `NetworkCallbackIgnored` diagnostic unless the engine reports no pinned server address yet,
+  a dial stalled in the `resolve` stage, or a non-zero `dns_err` counter; in those cases the
+  same-handle callback triggers a fresh resolve/route rebuild. A real identity change is
+  debounced for 800 ms and then passed to Rust as `notifyNetworkChanged(networkHandle)`; the
+  supervisor ignores a handle it already applied only when the route is live and pinned, and
+  otherwise clears the resolution cache and retires/rebuilds the upstream route. A DNS-server
+  change on the active link also forces a pin refresh through `notifyNetworkChanged(0)`.
+  Automatic boot/cold-start waits up to 4 s for a validated physical network with at least one
+  DNS server before dialing, then proceeds anyway so captive or zero-rated links are never
+  blocked forever; the wait runs inside the already-started foreground service and preserves
+  the existing API-24/26+ guards. The host also implements `AndroidVpnHost.resolveIpv4` from the
+  active physical network and `bindFd` keeps pinning protected sockets to that network.
   `onLost` waits for a 1.5 s lost-confirmation window and only reports a network loss if no
   replacement physical network appears; it never tears down a healthy route on a transient
   callback. A full service-session replacement is used only when the native supervisor has no

@@ -215,6 +215,31 @@ fn connect_error_log_level(error: &ConnectError) -> LogLevel {
     }
 }
 
+/// Whether a connect failure came from resolving the proxy server's hostname.
+/// Every flow shares that failure text even when each client asked for a
+/// different destination, so the per-destination authority is omitted to let
+/// the shared error limiter collapse a resolve storm into one line.
+fn is_server_resolution_error(error: &ConnectError) -> bool {
+    let message = error.message.to_ascii_lowercase();
+    message.contains("cannot resolve")
+        || message.contains("resolved to no addresses")
+        || message.contains("dns query timed out")
+        || message.contains("dns resolver race timed out")
+        || message.contains("timed out resolving")
+}
+
+fn connect_failure_message(
+    connector: &str,
+    target_authority: &str,
+    error: &ConnectError,
+) -> String {
+    if is_server_resolution_error(error) {
+        format!("{connector}: {error}")
+    } else {
+        format!("{connector} for {target_authority}: {error}")
+    }
+}
+
 /// Run the mixed listener on one socket until the engine stops it.
 #[cfg(test)]
 pub(crate) async fn serve(
@@ -3394,11 +3419,8 @@ fn log_connect_failure(
     target: &Target,
     error: &ConnectError,
 ) {
-    let message = format!(
-        "{} for {}: {error}",
-        connector.describe(),
-        target.authority()
-    );
+    let connector = connector.describe();
+    let message = connect_failure_message(&connector, target.authority(), error);
     if connect_error_log_level(error) == LogLevel::Debug {
         log_expected_direct(events, "CORE", message);
     } else {
@@ -3460,6 +3482,25 @@ mod tests {
         assert_eq!(lines.len(), 1, "one entry per window, with the count");
         assert!(lines[0].contains("2 identical repeats suppressed"));
         assert!(lines[0].contains("timed out after 25s"));
+    }
+
+    #[test]
+    fn dns_resolve_failures_collapse_across_destinations() {
+        let error = ConnectError::new(
+            "protocol handshake",
+            "IO error: cannot resolve edge.example:443 through the fallback DNS resolvers: DNS query timed out",
+        );
+        let first = connect_failure_message("VLESS WS TLS", "example.com:443", &error);
+        let second = connect_failure_message("VLESS WS TLS", "example.net:80", &error);
+        assert_eq!(
+            first, second,
+            "per-flow destinations must not defeat DNS error rate limiting"
+        );
+        assert!(!first.contains("example.com"));
+
+        let other = ConnectError::new("protocol handshake", "upstream reset");
+        let message = connect_failure_message("VLESS WS TLS", "example.com:443", &other);
+        assert!(message.contains("for example.com:443"));
     }
 
     #[test]
