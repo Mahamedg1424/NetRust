@@ -1554,8 +1554,7 @@ const RULE_ROW_GAP: f32 = 12.0;
 const RULE_ROW_LEFT_WIDTH: f32 = 56.0;
 const RULE_ROW_ICON_SIZE: f32 = 28.0;
 const RULE_ROW_ICON_GAP: f32 = 5.0;
-const RULE_ROW_ACTIONS_WIDTH: f32 =
-    4.0 * RULE_ROW_ICON_SIZE + 3.0 * RULE_ROW_ICON_GAP;
+const RULE_ROW_ACTIONS_WIDTH: f32 = 4.0 * RULE_ROW_ICON_SIZE + 3.0 * RULE_ROW_ICON_GAP;
 const RULE_ROW_BADGE_HEIGHT: f32 = 22.0;
 const RULE_ROW_INNER_GAP: f32 = 6.0;
 /// Chip frame inner padding (8 px each side) plus the 1 px stroke.
@@ -1591,10 +1590,8 @@ fn rule_chip_width(ui: &Ui, text: &str) -> f32 {
 }
 
 fn rule_max_mid_width(row_rect: Rect, badge_width: f32) -> f32 {
-    let left_right =
-        row_rect.left() + RULE_ROW_LEFT_WIDTH.min(row_rect.width().max(0.0));
-    let actions_left =
-        row_rect.right() - RULE_ROW_ACTIONS_WIDTH.min(row_rect.width().max(0.0));
+    let left_right = row_rect.left() + RULE_ROW_LEFT_WIDTH.min(row_rect.width().max(0.0));
+    let actions_left = row_rect.right() - RULE_ROW_ACTIONS_WIDTH.min(row_rect.width().max(0.0));
     let mid_left = left_right + RULE_ROW_GAP;
     let latest_badge_left = actions_left - RULE_ROW_GAP - badge_width;
     (latest_badge_left - RULE_ROW_GAP - mid_left).max(0.0)
@@ -1685,11 +1682,7 @@ fn plan_rule_mid(ui: &Ui, display: &RuleDisplayText, max_width: f32) -> RuleMidL
         0.0
     };
     let desired = if display.show_pattern {
-        chip_width
-            + RULE_ROW_INNER_GAP
-            + title_natural
-            + RULE_ROW_INNER_GAP
-            + pattern_natural
+        chip_width + RULE_ROW_INNER_GAP + title_natural + RULE_ROW_INNER_GAP + pattern_natural
     } else {
         chip_width + RULE_ROW_INNER_GAP + title_natural
     };
@@ -1788,8 +1781,7 @@ fn rule_row(ui: &mut Ui, index: usize, total: usize, rule: &RoutingRule) -> Opti
             // keep the domain column visually separated from "Direct".
             let row_width = ui.available_width();
             let (row_rect, _) = ui.allocate_exact_size(vec2(row_width, 26.0), Sense::hover());
-            let badge_width =
-                rule_chip_width(ui, display.action_badge) + RULE_ROW_BADGE_SLACK;
+            let badge_width = rule_chip_width(ui, display.action_badge) + RULE_ROW_BADGE_SLACK;
             let max_mid_width = rule_max_mid_width(row_rect, badge_width);
             let mid_layout = plan_rule_mid(ui, &display, max_mid_width);
             let RuleRowZones {
@@ -2645,8 +2637,7 @@ mod tests {
                 .find_map(|clipped| match &clipped.shape {
                     egui::Shape::Text(text)
                         if text.galley.text().trim() == "Direct"
-                            && (text.pos.y + text.galley.size().y / 2.0
-                                - domain.center().y)
+                            && (text.pos.y + text.galley.size().y / 2.0 - domain.center().y)
                                 .abs()
                                 <= 8.0 =>
                     {

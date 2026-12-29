@@ -468,10 +468,8 @@ const PROFILE_LIST_GAP: f32 = 8.0;
 const PROFILE_LIST_HEADER_HEIGHT: f32 = 32.0;
 /// Fixed card chrome around the virtualized list: inner padding, frame
 /// stroke, the search/filter row, its gutter, and a small bottom safety gap.
-const PROFILE_LIST_CHROME_HEIGHT: f32 = 2.0 * (CARD_PADDING as f32 + 1.0)
-    + PROFILE_LIST_HEADER_HEIGHT
-    + PROFILE_LIST_GAP
-    + 4.0;
+const PROFILE_LIST_CHROME_HEIGHT: f32 =
+    2.0 * (CARD_PADDING as f32 + 1.0) + PROFILE_LIST_HEADER_HEIGHT + PROFILE_LIST_GAP + 4.0;
 /// Height of one profile card plus the gutter before the next row.
 const PROFILE_ROW_SLOT: f32 = PROFILE_CARD_HEIGHT + PROFILE_CARD_GAP;
 
@@ -3306,8 +3304,7 @@ mod tests {
         assert_ne!(fill, CARD, "active row must remain visually distinct");
         assert_eq!(PROFILE_ROW_PADDING.top, 12);
         assert_eq!(PROFILE_ROW_PADDING.bottom, 12);
-        let min_height =
-            PROFILE_ROW_CONTENT_HEIGHT + PROFILE_ROW_PADDING.top as f32 * 2.0 + 2.0;
+        let min_height = PROFILE_ROW_CONTENT_HEIGHT + PROFILE_ROW_PADDING.top as f32 * 2.0 + 2.0;
         assert!(
             PROFILE_CARD_HEIGHT >= min_height,
             "card height must include the full vertical padding and stroke"
