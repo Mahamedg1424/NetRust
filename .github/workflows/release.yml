@@ -12,7 +12,7 @@ on:
       version:
         description: 'Version without the leading v; blank reads workspace Cargo.toml at the selected ref'
         required: false
-        default: '0.45.4'
+        default: '0.45.5'
         type: string
       ref:
         description: 'Git ref (branch, tag, or commit SHA) to build; blank uses the workflow ref'
@@ -938,7 +938,7 @@ jobs:
                   "tag": f"v{version}",
                   "android_version_code": android_version_code,
                   "mandatory": False,
-                  "changelog": f"NetRust {version} stable release: Android server-host DNS pinning through the active platform network with singleflight coalescing, a 60-second positive cache, a 3-second negative backoff, IPv6-only fallback and bounded boot network-readiness retries; desktop launch-on-startup support for Linux and Windows with bounded startup auto-connect retries; and desktop Profiles/Routing UI layout fixes.",
+                  "changelog": f"NetRust {version} stable release: desktop Profiles and Routing row layout fixes so selected rows and action badges are no longer clipped; stale pooled TUN DNS streams now retry once on a fresh connection instead of cascading into long SERVFAIL timeouts; and compiler warning cleanup across Windows/core builds.",
                   **artifacts,
               }
               output = Path("latest.json")
