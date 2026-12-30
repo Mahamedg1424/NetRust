@@ -2165,9 +2165,18 @@ mod tests {
 
     #[test]
     fn tray_hide_strategy_keeps_unmap_for_windows_macos_x11_and_xwayland() {
-        assert_eq!(tray_hide_strategy("windows", None, None), TrayHideStrategy::Unmap);
-        assert_eq!(tray_hide_strategy("macos", None, None), TrayHideStrategy::Unmap);
-        assert_eq!(tray_hide_strategy("linux", None, None), TrayHideStrategy::Unmap);
+        assert_eq!(
+            tray_hide_strategy("windows", None, None),
+            TrayHideStrategy::Unmap
+        );
+        assert_eq!(
+            tray_hide_strategy("macos", None, None),
+            TrayHideStrategy::Unmap
+        );
+        assert_eq!(
+            tray_hide_strategy("linux", None, None),
+            TrayHideStrategy::Unmap
+        );
         assert_eq!(
             tray_hide_strategy("linux", Some("wayland-0"), Some("x11")),
             TrayHideStrategy::Unmap
