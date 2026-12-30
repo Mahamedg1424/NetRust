@@ -53,6 +53,90 @@ pub const DEFAULT_TUN_MTU: u16 = 1380;
 /// Largest `?ed=` WebSocket early-data hint accepted from a share link.
 pub const MAX_WS_EARLY_DATA_BYTES: u16 = 4096;
 
+/// Adaptive HTTP/2 flow-control profile selected in Settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LatencyMode {
+    /// Proxy-sized 4 MiB stream / 16 MiB connection receive windows.
+    #[default]
+    Balanced,
+    /// Smaller 512 KiB stream / 2 MiB connection windows for smoother
+    /// interactive latency on congested links and shared h2mux connections.
+    LowLatency,
+}
+
+impl LatencyMode {
+    pub const ALL: [Self; 2] = [Self::Balanced, Self::LowLatency];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "Balanced",
+            Self::LowLatency => "Low latency",
+        }
+    }
+
+    pub const fn detail(self) -> &'static str {
+        match self {
+            Self::Balanced => "Large HTTP/2 receive windows for maximum bulk throughput.",
+            Self::LowLatency => "Smaller HTTP/2 windows reduce head-of-line buffering for games and calls.",
+        }
+    }
+}
+
+/// One Split DNS rule: names matching `pattern` are resolved by `server`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SplitDnsRule {
+    pub enabled: bool,
+    /// Domain suffix (for example `corp.example.com` matches the domain and its
+    /// subdomains).
+    pub pattern: String,
+    /// IPv4/IPv6 resolver address.
+    pub server: String,
+}
+
+impl Default for SplitDnsRule {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pattern: String::new(),
+            server: String::new(),
+        }
+    }
+}
+
+impl SplitDnsRule {
+    /// Whether this rule applies to `host` (case-insensitive suffix match).
+    pub fn matches(&self, host: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let pattern = self.pattern.trim().trim_start_matches("*.").trim_end_matches('.');
+        if pattern.is_empty() {
+            return false;
+        }
+        let host = host.trim().trim_end_matches('.');
+        if host.eq_ignore_ascii_case(pattern) {
+            return true;
+        }
+        let Some(start) = host.len().checked_sub(pattern.len()) else {
+            return false;
+        };
+        host.len() > pattern.len()
+            && host.as_bytes().get(start - 1) == Some(&b'.')
+            && host
+                .get(start..)
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(pattern))
+    }
+
+    /// Parsed resolver address when the rule is valid.
+    pub fn resolver(&self) -> Option<IpAddr> {
+        self.enabled
+            .then(|| self.server.trim().parse::<IpAddr>().ok())
+            .flatten()
+    }
+}
+
 /// Clamp a persisted or user-entered TUN MTU into the safe IPv4/IPv6 range.
 pub fn normalize_tun_mtu(mtu: u16) -> u16 {
     mtu.clamp(MIN_TUN_MTU, MAX_TUN_MTU)
@@ -408,6 +492,24 @@ pub struct AppSettings {
     /// TUN interface MTU, clamped to `1280..=1500` on load and save.
     #[serde(default = "default_tun_mtu")]
     pub tun_mtu: u16,
+    /// HTTP/2 flow-control profile. `Balanced` keeps the proxy-sized 4 MiB
+    /// stream / 16 MiB connection windows; `LowLatency` uses smaller windows
+    /// so a single bulk stream cannot buffer megabytes ahead of interactive
+    /// traffic on a shared connection.
+    #[serde(default)]
+    pub latency_mode: LatencyMode,
+    /// Optional Split DNS rules. The first enabled suffix match selects its
+    /// resolver for that name while keeping the same policy-filtered A/AAAA
+    /// answers; unmatched names use `primary_dns`/`secondary_dns`.
+    #[serde(default)]
+    pub split_dns_rules: Vec<SplitDnsRule>,
+    /// Ordered Auto-Failover candidates (profile ids). When enabled, a route
+    /// that repeatedly fails its health probe or rebuild handshake rotates to
+    /// the next candidate in this order.
+    #[serde(default)]
+    pub auto_failover_enabled: bool,
+    #[serde(default)]
+    pub auto_failover_profile_ids: Vec<u64>,
     /// Hide the window to the tray instead of quitting when it is closed.
     pub minimize_to_tray_on_close: bool,
     /// Routing mode restored on startup and persisted on every switch.
@@ -468,6 +570,10 @@ impl Default for AppSettings {
             block_ipv6_in_tun: true,
             block_quic_udp: false,
             tun_mtu: DEFAULT_TUN_MTU,
+            latency_mode: LatencyMode::Balanced,
+            split_dns_rules: Vec::new(),
+            auto_failover_enabled: false,
+            auto_failover_profile_ids: Vec::new(),
             minimize_to_tray_on_close: true,
             connection_mode: ConnectionMode::Proxy,
             auto_connect_on_startup: false,
@@ -517,10 +623,41 @@ impl AppSettings {
             .filter(|value| !value.is_empty());
         self.lan_password = self.lan_password.take().filter(|value| !value.is_empty());
         self.tun_mtu = normalize_tun_mtu(self.tun_mtu);
+        self.normalize_split_dns_rules();
+        self.normalize_auto_failover_profiles();
         let (primary, secondary) = self.validated_dns_pair();
         self.primary_dns = primary.to_string();
         self.secondary_dns = secondary.to_string();
         self.normalize_routing_rules();
+    }
+
+    fn normalize_split_dns_rules(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.split_dns_rules.retain_mut(|rule| {
+            let pattern = rule
+                .pattern
+                .trim()
+                .trim_start_matches("*.")
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            let server = rule.server.trim().to_owned();
+            if pattern.is_empty() || server.parse::<IpAddr>().is_err() {
+                return false;
+            }
+            if !seen.insert((pattern.clone(), server.clone())) {
+                return false;
+            }
+            rule.pattern = pattern;
+            rule.server = server;
+            true
+        });
+        self.split_dns_rules.truncate(64);
+    }
+
+    fn normalize_auto_failover_profiles(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.auto_failover_profile_ids.retain(|id| *id != 0 && seen.insert(*id));
+        self.auto_failover_profile_ids.truncate(16);
     }
 
     /// Trim, drop blank paths, dedupe, and cap the secondary launch apps.
@@ -762,6 +899,10 @@ pub struct NetworkOptions {
     pub block_quic: bool,
     /// TUN interface MTU used for the device, routes, and bridge MSS.
     pub tun_mtu: u16,
+    /// Adaptive HTTP/2 window profile applied before building connectors.
+    pub latency_mode: LatencyMode,
+    /// Split DNS overrides snapshotted for this session.
+    pub split_dns_rules: Vec<SplitDnsRule>,
 }
 
 impl NetworkOptions {
@@ -777,6 +918,8 @@ impl NetworkOptions {
             block_ipv6_in_tun: settings.block_ipv6_in_tun,
             block_quic: settings.block_quic_udp,
             tun_mtu: normalize_tun_mtu(settings.tun_mtu),
+            latency_mode: settings.latency_mode,
+            split_dns_rules: settings.split_dns_rules.clone(),
         }
     }
 }
@@ -1445,7 +1588,9 @@ pub fn normalize_rule_pattern(match_type: RuleMatchType, pattern: &str) -> Resul
 
 /// The ordered rule list plus the fallback action, compiled into the plan
 /// shared with a running route through [`RoutingPolicyHandle`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
 pub struct RoutingPolicy {
     pub default_action: RouteAction,
     pub rules: Vec<RoutingRule>,
@@ -1510,6 +1655,9 @@ enum CompiledRouteMatcher {
 pub struct CompiledRoutingPolicy {
     pub default_action: RouteAction,
     rules: Vec<CompiledRouteRule>,
+    /// Original serializable policy retained for the privileged Linux worker
+    /// handshake and diagnostics.
+    source: RoutingPolicy,
 }
 
 impl CompiledRoutingPolicy {
@@ -1536,7 +1684,13 @@ impl CompiledRoutingPolicy {
         Self {
             default_action: policy.default_action,
             rules,
+            source: policy.clone(),
         }
+    }
+
+    /// Original ordered policy before compilation.
+    pub fn source(&self) -> &RoutingPolicy {
+        &self.source
     }
 
     /// True when no enabled rule can change the default tunnel path.
@@ -5987,6 +6141,80 @@ mod tests {
         settings.normalize();
         assert_eq!(settings.tun_mtu, MIN_TUN_MTU);
         assert!(!AppSettings::default().block_quic_udp);
+    }
+
+    #[test]
+    fn latency_mode_defaults_to_balanced_and_round_trips_low_latency() {
+        let settings: AppSettings =
+            serde_json::from_str("{}").expect("legacy settings must load");
+        assert_eq!(settings.latency_mode, LatencyMode::Balanced);
+        assert!(!settings.auto_failover_enabled);
+        let low: LatencyMode =
+            serde_json::from_str("\"low_latency\"").expect("low latency mode");
+        assert_eq!(low, LatencyMode::LowLatency);
+        assert_eq!(
+            NetworkOptions::from_settings(&AppSettings {
+                latency_mode: low,
+                ..AppSettings::default()
+            })
+            .latency_mode,
+            LatencyMode::LowLatency
+        );
+    }
+
+    #[test]
+    fn split_dns_rules_match_suffixes_and_drop_invalid_entries() {
+        let rule = SplitDnsRule {
+            enabled: true,
+            pattern: String::from("corp.example.com"),
+            server: String::from("203.0.113.53"),
+        };
+        assert!(rule.matches("corp.example.com"));
+        assert!(rule.matches("API.CORP.EXAMPLE.COM."));
+        assert!(!rule.matches("notcorp.example.com"));
+        assert_eq!(
+            rule.resolver(),
+            Some("203.0.113.53".parse().expect("valid IP"))
+        );
+        assert!(
+            !SplitDnsRule {
+                enabled: false,
+                ..rule.clone()
+            }
+            .matches("corp.example.com")
+        );
+
+        let mut settings = AppSettings {
+            split_dns_rules: vec![
+                SplitDnsRule {
+                    pattern: String::from("*.Corp.Example.Com."),
+                    server: String::from(" 203.0.113.53 "),
+                    ..SplitDnsRule::default()
+                },
+                SplitDnsRule {
+                    pattern: String::from("bad.example.com"),
+                    server: String::from("not-an-ip"),
+                    ..SplitDnsRule::default()
+                },
+            ],
+            ..AppSettings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.split_dns_rules.len(), 1);
+        assert_eq!(settings.split_dns_rules[0].pattern, "corp.example.com");
+        assert_eq!(settings.split_dns_rules[0].server, "203.0.113.53");
+    }
+
+    #[test]
+    fn auto_failover_candidates_are_deduplicated_and_capped() {
+        let mut settings = AppSettings {
+            auto_failover_enabled: true,
+            auto_failover_profile_ids: vec![3, 0, 3, 7, 7, 9],
+            ..AppSettings::default()
+        };
+        settings.normalize();
+        assert!(settings.auto_failover_enabled);
+        assert_eq!(settings.auto_failover_profile_ids, vec![3, 7, 9]);
     }
 
     #[test]

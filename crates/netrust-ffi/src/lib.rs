@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, Instant};
@@ -29,16 +29,18 @@ use netrust_core::core::xray_engine::{
 };
 use netrust_core::install_socket_protector;
 use netrust_core::models::{
-    CompiledRoutingPolicy, ConnectionMode, DEFAULT_TUN_DNS, DEFAULT_TUN_DNS_SECONDARY,
+    CompiledRoutingPolicy, ConnectionMode, DEFAULT_TUN_DNS, DEFAULT_TUN_DNS_SECONDARY, LatencyMode,
     LanCredentials, LogLevel, MAX_ROUTING_RULES, MIN_LOCAL_PORT, NetworkOptions, Profile,
     RouteAction, RoutingPolicy, RoutingRule, normalize_tun_mtu, validate_rule_pattern,
 };
 use netrust_core::parser;
-use tokio::runtime::Runtime;
 use tokio::sync::watch;
 use tokio::task::JoinHandle as TaskJoinHandle;
 
 uniffi::setup_scaffolding!();
+
+/// Android-selected HTTP/2 latency profile (`0` Balanced, `1` LowLatency).
+static FFI_LATENCY_MODE: AtomicU8 = AtomicU8::new(0);
 
 /// How long `start_vpn` waits for the engine to report `Connected`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -993,7 +995,6 @@ struct Session {
     /// a bound instead of joining unconditionally.
     pump_done: Option<std::sync::mpsc::Receiver<()>>,
     tun_task: Option<TaskJoinHandle<()>>,
-    runtime: Option<Runtime>,
 }
 
 impl Session {
@@ -1007,28 +1008,20 @@ impl Session {
     /// open. Dropping the runtime below then releases the remaining task.
     fn shut_down(&mut self) {
         self.signals.signal_stop();
-        if let Some(runtime) = self.runtime.take() {
-            runtime.block_on(async {
-                if let Some(task) = self.tun_task.take() {
-                    // `TunRuntime::stop` cancels and aborts tun2proxy itself;
-                    // wait for that bounded hand-off, never for the old
-                    // eight-second drain.
-                    let mut task = Box::pin(task);
-                    if tokio::time::timeout(TUN_STOP_TIMEOUT, task.as_mut())
-                        .await
-                        .is_err()
-                    {
-                        // The bridge is wedged past the Android service's
-                        // patience. Aborting the watcher drops its `TunRuntime`,
-                        // whose `Drop` cancels the bridge and aborts its task;
-                        // the runtime teardown right after drops the
-                        // `AsyncDevice`, closing the VpnService descriptor.
-                        task.as_mut().abort();
-                        let _ = task.as_mut().await;
-                    }
+        netrust_core::core::runtime::block_on(async {
+            if let Some(task) = self.tun_task.take() {
+                // `TunRuntime::stop` cancels and aborts the bridge itself; wait
+                // for that bounded hand-off, never for an unbounded drain.
+                let mut task = Box::pin(task);
+                if tokio::time::timeout(TUN_STOP_TIMEOUT, task.as_mut())
+                    .await
+                    .is_err()
+                {
+                    task.as_mut().abort();
+                    let _ = task.as_mut().await;
                 }
-            });
-        }
+            }
+        });
         // The pump was already signalled above. Wait for its completion
         // signal with a bound: a pump wedged in a host callback or in the
         // engine-thread join is detached instead of blocking teardown.
@@ -1338,14 +1331,32 @@ impl NetRustEngine {
         )
     }
 
+    /// Select the HTTP/2 flow-control profile used by new connections:
+    /// `balanced` (default) or `low_latency`.
+    pub fn set_latency_mode(&self, mode: String) -> Result<(), FfiError> {
+        let value = match mode.trim().to_ascii_lowercase().as_str() {
+            "balanced" => 0,
+            "low_latency" | "low-latency" | "lowlatency" => 1,
+            _ => {
+                return Err(FfiError::InvalidArgument {
+                    message: String::from(
+                        "latency mode must be balanced or low_latency",
+                    ),
+                });
+            }
+        };
+        FFI_LATENCY_MODE.store(value, Ordering::Relaxed);
+        Ok(())
+    }
+
+    // UniFFI exposes a flat argument list; keeping the Builder values explicit
+    // is worth the extra parameter at this single boundary.
     /// Same as [`Self::start_vpn`], with explicit primary/secondary resolvers
-    /// and a `VpnService.Builder` MTU (1280–1500) so the TUN buffer, tun2proxy,
-    /// and Android interface agree on the packet size.
+    /// and a `VpnService.Builder` MTU (1280–1500) so the TUN buffer and
+    /// Android interface agree on the packet size.
     ///
     /// LAN sharing is off; call [`Self::start_vpn_with_lan`] to bind
     /// `0.0.0.0:<lan_port>`.
-    // UniFFI exposes a flat argument list; keeping the Builder values explicit
-    // is worth the extra parameter at this single boundary.
     #[allow(clippy::too_many_arguments)]
     pub fn start_vpn_with_mtu(
         &self,
@@ -1673,16 +1684,7 @@ impl NetRustEngine {
     /// for Android latency checks.
     pub fn test_profile_ping(&self, profile_json: String) -> Result<u32, FfiError> {
         let profile = parse_profile(&profile_json)?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .max_blocking_threads(16)
-            .thread_stack_size(1024 * 1024)
-            .enable_all()
-            .build()
-            .map_err(|error| FfiError::Engine {
-                message: format!("failed to create the probe runtime: {error}"),
-            })?;
-        runtime.block_on(async {
+        netrust_core::core::runtime::block_on(async {
             match tokio::time::timeout(
                 PING_TIMEOUT,
                 probe_profile_latency_with_log(&profile, None, None),
@@ -1936,6 +1938,12 @@ impl NetRustEngine {
             block_ipv6_in_tun: ipv6_leak_block,
             block_quic: block_quic_udp,
             tun_mtu: normalize_tun_mtu(mtu),
+            latency_mode: if FFI_LATENCY_MODE.load(Ordering::Relaxed) == 1 {
+                LatencyMode::LowLatency
+            } else {
+                LatencyMode::Balanced
+            },
+            split_dns_rules: Vec::new(),
         };
         let routing_plan = Arc::new(CompiledRoutingPolicy::compile(&routing));
         if !engine.connect_on_network(
@@ -2025,33 +2033,13 @@ impl NetRustEngine {
                 message,
             );
         });
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .max_blocking_threads(16)
-            .thread_stack_size(1024 * 1024)
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                pump_stop.store(true, Ordering::Release);
-                let _ = pump.join();
-                self.status.set_state(
-                    "error",
-                    Some(format!("failed to create the TUN runtime: {error}")),
-                );
-                return Err(FfiError::Engine {
-                    message: format!("failed to create the TUN runtime: {error}"),
-                });
-            }
-        };
         let (tun_stop, tun_stop_rx) = watch::channel(false);
         // Hand the descriptor to the core exactly once. `start_with_fd`
         // wraps it in its own close-on-drop guard, so dropping the bridge
         // closes it; Kotlin must not close the raw fd it detached.
         #[cfg(target_os = "android")]
         let tun_fd = std::os::fd::IntoRawFd::into_raw_fd(tun_fd);
-        let tun_task = match runtime.block_on(attach_tun(
+        let tun_task = match netrust_core::core::runtime::block_on(attach_tun(
             tun_fd,
             mtu,
             options,
@@ -2079,7 +2067,6 @@ impl NetRustEngine {
             pump: Some(pump),
             pump_done: Some(pump_done_rx),
             tun_task: Some(tun_task),
-            runtime: Some(runtime),
         });
         let committed = {
             let _lifecycle = self
@@ -3005,12 +2992,7 @@ mod tests {
         // Android service and without leaking the `tun` fd.
         let (descriptor, mut peer) = UnixStream::pair().expect("a socket pair should be available");
         let descriptor = OwnedFd::from(descriptor);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("the teardown runtime should build");
-        let task = runtime.spawn(async move {
+        let task = netrust_core::core::runtime::spawn(async move {
             let _device = descriptor;
             std::future::pending::<()>().await;
         });
@@ -3028,7 +3010,6 @@ mod tests {
             pump: None,
             pump_done: Some(pump_done),
             tun_task: Some(task),
-            runtime: Some(runtime),
         };
 
         let started = Instant::now();

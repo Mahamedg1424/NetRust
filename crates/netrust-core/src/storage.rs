@@ -15,8 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    AppSettings, ConnectionMode, Profile, RouteAction, RoutingRule, SecondaryAppEntry,
-    clean_display_name,
+    AppSettings, ConnectionMode, LatencyMode, Profile, RouteAction, RoutingRule,
+    SecondaryAppEntry, SplitDnsRule, clean_display_name,
 };
 
 const SCHEMA_VERSION: u32 = 2;
@@ -65,6 +65,10 @@ struct SettingsDocument<'a> {
     block_ipv6_in_tun: bool,
     block_quic_udp: bool,
     tun_mtu: u16,
+    latency_mode: LatencyMode,
+    split_dns_rules: &'a [SplitDnsRule],
+    auto_failover_enabled: bool,
+    auto_failover_profile_ids: &'a [u64],
     minimize_to_tray_on_close: bool,
     connection_mode: ConnectionMode,
     auto_connect_on_startup: bool,
@@ -124,6 +128,14 @@ struct LoadedSettings {
     /// Additive schema 9 field; older files fall back to the existing 1380 MTU.
     #[serde(default = "default_tun_mtu")]
     tun_mtu: u16,
+    #[serde(default)]
+    latency_mode: LatencyMode,
+    #[serde(default)]
+    split_dns_rules: Vec<SplitDnsRule>,
+    #[serde(default)]
+    auto_failover_enabled: bool,
+    #[serde(default)]
+    auto_failover_profile_ids: Vec<u64>,
     #[serde(default = "default_minimize_to_tray")]
     minimize_to_tray_on_close: bool,
     #[serde(default)]
@@ -324,6 +336,10 @@ fn load_settings_from(path: &Path) -> Result<Option<AppSettings>, String> {
         block_ipv6_in_tun: loaded.block_ipv6_in_tun,
         block_quic_udp: loaded.block_quic_udp,
         tun_mtu: loaded.tun_mtu,
+        latency_mode: loaded.latency_mode,
+        split_dns_rules: loaded.split_dns_rules,
+        auto_failover_enabled: loaded.auto_failover_enabled,
+        auto_failover_profile_ids: loaded.auto_failover_profile_ids,
         minimize_to_tray_on_close: loaded.minimize_to_tray_on_close,
         connection_mode: loaded.connection_mode,
         auto_connect_on_startup: loaded.auto_connect_on_startup,
@@ -390,6 +406,10 @@ fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<(), String> {
         block_ipv6_in_tun: settings.block_ipv6_in_tun,
         block_quic_udp: settings.block_quic_udp,
         tun_mtu: settings.tun_mtu,
+        latency_mode: settings.latency_mode,
+        split_dns_rules: settings.split_dns_rules.as_slice(),
+        auto_failover_enabled: settings.auto_failover_enabled,
+        auto_failover_profile_ids: settings.auto_failover_profile_ids.as_slice(),
         minimize_to_tray_on_close: settings.minimize_to_tray_on_close,
         connection_mode: settings.connection_mode,
         auto_connect_on_startup: settings.auto_connect_on_startup,

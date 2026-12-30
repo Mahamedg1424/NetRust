@@ -8,7 +8,9 @@ use eframe::egui::{
     ScrollArea, Sense, Stroke, Ui, vec2,
 };
 
-use crate::models::{AppState, LogLevel, MIN_LOCAL_PORT, TUN_MTU_PRESETS, ToastKind};
+use crate::models::{
+    AppState, LatencyMode, LogLevel, MIN_LOCAL_PORT, TUN_MTU_PRESETS, ToastKind,
+};
 use crate::ui::{
     ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, BORDER, CARD, CHECK, COPY, CYAN, FAINT, GEAR, GLOBE,
     GREEN, MAGNIFYING_GLASS, MUTED, RED, SHIELD_CHECK, TEXT, TRASH, X, card, chip,
@@ -200,6 +202,100 @@ fn network_card(ui: &mut Ui, state: &mut AppState) {
                 .size(10.0)
                 .color(FAINT),
         );
+
+        ui.add_space(12.0);
+        ui.horizontal_wrapped(|ui| {
+            field_label(ui, "HTTP/2 LATENCY MODE");
+            ui.add_space(8.0);
+            for mode in LatencyMode::ALL {
+                let selected = state.settings.latency_mode == mode;
+                if ui.selectable_label(selected, mode.label()).on_hover_text(mode.detail()).clicked()
+                    && !selected
+                {
+                    state.settings.latency_mode = mode;
+                    persist_settings(state);
+                }
+            }
+        });
+        ui.label(
+            RichText::new("Balanced keeps proxy-sized H2 windows; Low latency uses smaller windows for games and calls.")
+                .size(10.0)
+                .color(FAINT),
+        );
+
+        ui.add_space(12.0);
+        let mut failover = state.settings.auto_failover_enabled;
+        if ui
+            .checkbox(&mut failover, "Ordered Auto-Failover")
+            .changed()
+        {
+            state.settings.auto_failover_enabled = failover;
+            persist_settings(state);
+        }
+        ui.label(
+            RichText::new("Rotates to the next selected profile after repeated health-probe failures or rebuild errors.")
+                .size(10.0)
+                .color(FAINT),
+        );
+        if state.settings.auto_failover_enabled {
+            let mut candidates = state.settings.auto_failover_profile_ids.clone();
+            let mut changed = false;
+            let names: std::collections::HashMap<u64, String> = state
+                .profiles
+                .iter()
+                .map(|profile| (profile.id, profile.name.clone()))
+                .collect();
+            let mut remove = None;
+            for (index, id) in candidates.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let label = names
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Profile {id}"));
+                    ui.label(RichText::new(format!("{}. {label}", index + 1)).size(10.5).color(MUTED));
+                    if index > 0 && ui.small_button("Up").clicked() {
+                        candidates.swap(index - 1, index);
+                        changed = true;
+                    }
+                    if index + 1 < candidates.len() && ui.small_button("Down").clicked() {
+                        candidates.swap(index, index + 1);
+                        changed = true;
+                    }
+                    if ui.small_button("Remove").clicked() {
+                        remove = Some(index);
+                    }
+                });
+                if changed {
+                    break;
+                }
+            }
+            if let Some(index) = remove {
+                candidates.remove(index);
+                changed = true;
+            }
+            if changed {
+                state.settings.auto_failover_profile_ids = candidates.clone();
+                persist_settings(state);
+            }
+            let available: Vec<(u64, String)> = state
+                .profiles
+                .iter()
+                .map(|profile| (profile.id, profile.name.clone()))
+                .collect();
+            ui.horizontal_wrapped(|ui| {
+                for (id, name) in available {
+                    if candidates.contains(&id) {
+                        continue;
+                    }
+                    if ui.small_button(format!("+ {name}")).clicked() {
+                        candidates.push(id);
+                        state.settings.auto_failover_profile_ids = candidates.clone();
+                        persist_settings(state);
+                        break;
+                    }
+                }
+            });
+        }
     });
 }
 

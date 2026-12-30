@@ -3385,7 +3385,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ActivityIo<T> {
 /// direction resets the deadline; EOF still half-closes the opposite write
 /// side through `copy_bidirectional_with_sizes`, while a stalled/half-open
 /// peer is aborted after `idle_timeout`.
-async fn copy_bidirectional_with_idle<A, B>(
+pub(crate) async fn copy_bidirectional_with_idle<A, B>(
     local: &mut A,
     remote: B,
     buffer_size: usize,
@@ -4891,6 +4891,7 @@ mod tests {
                 )),
                 cache: Arc::new(crate::core::dns_cache::DnsCache::new(8)),
                 upstream_pool: Arc::new(tun_dns::DnsUpstreamPool::new()),
+                split_dns: Vec::new(),
             }),
             sniff_domains: false,
             block_quic: true,

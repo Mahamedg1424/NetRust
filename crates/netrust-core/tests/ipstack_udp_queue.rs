@@ -22,7 +22,7 @@ fn ipv4_udp_packet(payload: &[u8]) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn bounded_udp_queue_drops_newest_and_preserves_oldest() {
+async fn bounded_udp_queue_evicts_oldest_and_preserves_newest() {
     let (sender, mut receiver) = bounded_udp_channel();
     let baseline = udp_dropped_datagrams();
     let mut expected = Vec::new();
@@ -34,7 +34,7 @@ async fn bounded_udp_queue_drops_newest_and_preserves_oldest() {
     }
     assert_eq!(sender.dropped_datagrams(), 5);
     assert!(udp_dropped_datagrams() >= baseline + 5);
-    for expected_packet in expected.iter().take(64) {
+    for expected_packet in expected.iter().skip(5) {
         let received = receiver.try_recv().expect("queued datagram");
         assert_eq!(
             received.to_bytes().expect("received bytes"),

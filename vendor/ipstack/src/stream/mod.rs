@@ -4,7 +4,7 @@ pub use self::tcp::IpStackTcpStream;
 pub use self::tcp::{TcpConfig, TcpOptions};
 pub use self::udp::IpStackUdpStream;
 pub use self::unknown::IpStackUnknownTransport;
-pub use self::udp::{UdpPacketSender, bounded_udp_channel};
+pub use self::udp::{UdpPacketReceiver, UdpPacketSender, bounded_udp_channel};
 
 mod seqnum;
 mod tcb;

@@ -32,12 +32,48 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::process::{Child, ChildStdin, ChildStdout, Command as TokioCommand};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tun2proxy::{ArgDns, Args, CancellationToken, LevelFilter, ProxyParameters};
+use crate::core::direct_bridge::{self, DirectBridgeContext};
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::NetworkManagement::IpHelper::GetBestInterface;
 
 use crate::models::{LogLevel, Profile, normalize_tun_mtu};
+
+/// Minimal cloneable cancellation token used by the TUN bridge and tests.
+#[derive(Clone)]
+pub(crate) struct CancellationToken {
+    sender: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl CancellationToken {
+    pub(crate) fn new() -> Self {
+        let (sender, _receiver) = tokio::sync::watch::channel(false);
+        Self {
+            sender: Arc::new(sender),
+        }
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.sender.send_replace(true);
+    }
+
+    pub(crate) async fn cancelled(&self) {
+        let mut receiver = self.sender.subscribe();
+        if *receiver.borrow() {
+            return;
+        }
+        while receiver.changed().await.is_ok() {
+            if *receiver.borrow() {
+                return;
+            }
+        }
+        std::future::pending::<()>().await;
+    }
+
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.sender.subscribe()
+    }
+}
 
 /// MTU used by the TUN interface and tun2proxy's userspace IP stack.
 ///
@@ -46,10 +82,6 @@ use crate::models::{LogLevel, Profile, normalize_tun_mtu};
 /// in [`tcp_mss_for`] keeps the inner TCP segments below the physical MTU even
 /// when the link is narrower than a full 1500-byte Ethernet frame.
 pub const TUN_MTU: u16 = 1380;
-/// Idle lifetime tun2proxy keeps for one intercepted UDP flow. NetRust's
-/// upstream UDP association must outlive this window so a live game flow is
-/// not evicted while tun2proxy still considers it open.
-pub(crate) const TUN2PROXY_UDP_TIMEOUT_SECS: u64 = 60;
 /// Hard ceiling for route/DNS restoration after Disconnect. Route deletions run
 /// concurrently, so this only trips on a wedged platform command.
 const TUN_ROUTE_STOP_TIMEOUT: Duration = Duration::from_millis(1_500);
@@ -839,12 +871,28 @@ pub async fn run_worker(options: WorkerOptions) -> Result<(), String> {
         &logs,
         LogLevel::Info,
         format!(
-            "Privileged TUN worker starting for SOCKS5 127.0.0.1:{}.",
+            "Privileged TUN worker starting Direct L3 Bridge (legacy port hint {}).",
             options.socks_port
         ),
     );
+    let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
+    let config_line = stdin_lines
+        .next_line()
+        .await
+        .map_err(|error| format!("cannot read TUN worker bridge config: {error}"))?
+        .ok_or_else(|| String::from("TUN worker stdin closed before bridge config"))?;
+    let config: direct_bridge::DirectBridgeConfig = serde_json::from_str(&config_line)
+        .map_err(|error| format!("invalid TUN worker bridge config: {error}"))?;
+    let (events_tx, _events_rx) = tokio::sync::mpsc::channel(64);
+    let events = crate::core::xray_engine::EventSender::new(events_tx);
+    let traffic = Arc::new(crate::core::xray_engine::TrafficCounters::default());
+    let bridge = crate::core::xray_engine::build_bridge_context_from_config(
+        &config,
+        events,
+        Arc::clone(&traffic),
+    )?;
     let server_ip = resolve_host_ipv4(options.server_host.trim(), 443).await?;
-    let runtime = start(
+    let runtime = start_inner(
         server_ip,
         &options.bypass_ips,
         TunOptions {
@@ -856,6 +904,7 @@ pub async fn run_worker(options: WorkerOptions) -> Result<(), String> {
             mtu: options.mtu,
         },
         logs.clone(),
+        Some(bridge),
     )
     .await?;
 
@@ -872,7 +921,7 @@ pub async fn run_worker(options: WorkerOptions) -> Result<(), String> {
     );
 
     let wait_result = tokio::select! {
-        result = wait_for_worker_stop() => result,
+        result = wait_for_worker_stop(&mut stdin_lines) => result,
         _ = worker_signal_wait() => Ok::<(), String>(()),
     };
     runtime.stop().await;
@@ -1048,8 +1097,9 @@ fn cleanup_own_staged_dir() {
 #[cfg(not(target_os = "linux"))]
 fn cleanup_own_staged_dir() {}
 
-async fn wait_for_worker_stop() -> Result<(), String> {
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+async fn wait_for_worker_stop(
+    lines: &mut tokio::io::Lines<BufReader<tokio::io::Stdin>>,
+) -> Result<(), String> {
     while let Some(line) = lines
         .next_line()
         .await
@@ -1270,6 +1320,7 @@ pub async fn start_privileged_worker(
     server_ip: Ipv4Addr,
     bypass_ips: &[Ipv4Addr],
     options: TunOptions,
+    bridge_config: &direct_bridge::DirectBridgeConfig,
     password: &str,
     logs: LogSink,
 ) -> Result<SudoTunRuntime, TunWorkerError> {
@@ -1374,6 +1425,22 @@ pub async fn start_privileged_worker(
     }
     if write_result.is_ok() {
         write_result = stdin.flush().await;
+    }
+    if write_result.is_ok() {
+        match serde_json::to_string(bridge_config) {
+            Ok(json) => {
+                write_result = stdin.write_all(json.as_bytes()).await;
+                if write_result.is_ok() {
+                    write_result = stdin.write_all(b"\n").await;
+                }
+                if write_result.is_ok() {
+                    write_result = stdin.flush().await;
+                }
+            }
+            Err(error) => {
+                write_result = Err(std::io::Error::other(error));
+            }
+        }
     }
     if let Err(error) = write_result {
         terminate_child(&mut child).await;
@@ -2987,8 +3054,19 @@ fn select_layout_with(probe: impl Fn(&str) -> Result<bool, String>, logs: &LogSi
 pub async fn start(
     server_ip: Ipv4Addr,
     bypass_ips: &[Ipv4Addr],
+    options: TunOptions,
+    logs: LogSink,
+) -> Result<TunRuntime, String> {
+    let bridge = direct_bridge::active_context();
+    start_inner(server_ip, bypass_ips, options, logs, bridge).await
+}
+
+async fn start_inner(
+    server_ip: Ipv4Addr,
+    bypass_ips: &[Ipv4Addr],
     mut options: TunOptions,
     logs: LogSink,
+    bridge: Option<Arc<DirectBridgeContext>>,
 ) -> Result<TunRuntime, String> {
     options.mtu = normalize_tun_mtu(options.mtu);
     let mtu = options.mtu;
@@ -3077,7 +3155,7 @@ pub async fn start(
         ),
     );
     let epoch = begin_session();
-    match run_bridge(device, mtu, options, Some(routes), logs, None, epoch).await {
+    match run_bridge(device, mtu, options, Some(routes), logs, None, epoch, bridge).await {
         Ok(runtime) => Ok(runtime),
         Err(error) => {
             end_session(epoch);
@@ -3091,70 +3169,28 @@ pub async fn start(
 /// Split from [`start`] so a mobile host can attach the engine to a device it
 /// created itself (Android `VpnService.establish()`) without the desktop route
 /// lease.
-/// Build the tun2proxy configuration for the current leak-block setting.
-///
-/// IPv6 forwarding and the AAAA records the engine's resolver passes through
-/// share one switch: blocking IPv6 runs tun2proxy with IPv6 disabled (the split
-/// routes then act as a blackhole), while disabling the block keeps tun2proxy
-/// dual-stack so IPv6 flows reach the local listener.
-fn bridge_args(options: &TunOptions, mtu: u16) -> Result<Args, String> {
-    // Always use the loopback listener, even when the public listener is bound
-    // to 0.0.0.0 with LAN credentials. The mixed proxy exempts loopback from
-    // authentication, so tun2proxy never needs the LAN username/password.
-    let proxy_url = format!("socks5://127.0.0.1:{}", options.socks_port);
-    let proxy = ProxyParameters::try_from(proxy_url.as_str())
-        .map_err(|error| format!("invalid local SOCKS5 endpoint {proxy_url}: {error}"))?;
-    // Bound dead TCP and UDP flows instead of retaining them for the
-    // tun2proxy defaults (600 s TCP / 10 s UDP): 180 s for idle TCP and 60 s
-    // for UDP keep normal QUIC/WebRTC gaps alive without leaking stale flow
-    // state or memory after an upstream reset. tun2proxy issues SOCKS5 UDP
-    // ASSOCIATE for every intercepted UDP flow.
-    let mut args = Args {
-        tcp_timeout: 180,
-        udp_timeout: TUN2PROXY_UDP_TIMEOUT_SECS,
-        ..Args::default()
-    };
-    // Advertise an MSS that leaves room for the IP/TCP headers on the inner
-    // stack. IPv6 needs 60 bytes, IPv4 40; use the larger allowance whenever
-    // dual-stack TUN is enabled so neither family can fragment.
-    args.tcp_mss = Some(tcp_mss_for(mtu, options.block_ipv6));
-    // Port-53 UDP that reaches the TUN is converted into one TCP stream to
-    // `DNS_ADDRESS:53`, which is exactly the local SOCKS5 listener. The engine
-    // answers those queries itself (`tun_dns`), so policy-based A/AAAA
-    // filtering and the real upstream resolver happen in one place. Virtual
-    // (fake-IP) DNS is gone: it mapped every answer to `198.18.0.0/15`, so a
-    // domain rule that resolved its target locally dialed a fake address and
-    // the browser reported ERR_CONNECTION_CLOSED.
-    args.proxy(proxy)
-        .tun(TUN_NAME.to_owned())
-        .setup(false)
-        .dns(ArgDns::OverTcp)
-        .dns_addr(IpAddr::V4(DNS_ADDRESS))
-        .ipv6_enabled(!options.block_ipv6)
-        .verbosity(LevelFilter::Warn);
-    Ok(args)
-}
-
 /// MSS advertised to the kernel-side TCP stack for one TUN MTU.
 ///
 /// IPv4 uses a 40-byte IP+TCP header allowance. When IPv6 is enabled the
 /// 60-byte IPv6+TCP allowance wins, because the same SYN-ACK value is used for
 /// both families and the smaller segment is safe for either.
-fn tcp_mss_for(mtu: u16, block_ipv6: bool) -> u16 {
+pub(crate) fn tcp_mss_for(mtu: u16, block_ipv6: bool) -> u16 {
     mtu.saturating_sub(if block_ipv6 { 40 } else { 60 })
 }
 
 async fn run_bridge(
     device: tun::AsyncDevice,
     mtu: u16,
-    options: TunOptions,
+    _options: TunOptions,
     routes: Option<RouteGuard>,
     logs: LogSink,
     device_fd: Option<std::fs::File>,
     epoch: u64,
+    bridge: Option<Arc<DirectBridgeContext>>,
 ) -> Result<TunRuntime, String> {
-    let proxy_url = format!("socks5://127.0.0.1:{}", options.socks_port);
-    let args = bridge_args(&options, mtu)?;
+    let bridge = bridge.ok_or_else(|| {
+        String::from("Direct L3 Bridge context is unavailable for this TUN session")
+    })?;
     emit(
         &logs,
         LogLevel::Info,
@@ -3162,15 +3198,25 @@ async fn run_bridge(
     );
 
     let cancel = CancellationToken::new();
-    let task_cancel = cancel.clone();
+    let task_cancel = cancel.subscribe();
     let (ready_tx, ready_rx) = oneshot::channel();
     let (failure_tx, failure) = tokio::sync::watch::channel(None);
     let task_failure = failure_tx.clone();
+    let task_logs = logs.clone();
+    let bridge_mtu = mtu;
     let task = tokio::spawn(async move {
         let device = ReadyDevice::new(device, ready_tx);
-        let message = match tun2proxy::run(device, mtu, args, task_cancel).await {
-            Ok(_) => String::from("tun2proxy TUN bridge stopped unexpectedly."),
-            Err(error) => format!("tun2proxy TUN bridge stopped with an error: {error}"),
+        let message = match direct_bridge::run(
+            device,
+            bridge_mtu,
+            Arc::clone(&bridge),
+            task_logs,
+            task_cancel,
+        )
+        .await
+        {
+            Ok(()) => String::from("Direct L3 Bridge stopped unexpectedly."),
+            Err(error) => format!("Direct L3 Bridge stopped with an error: {error}"),
         };
         let _ = task_failure.send(Some(message.clone()));
         Err(message)
@@ -3201,7 +3247,7 @@ async fn run_bridge(
         &logs,
         LogLevel::Success,
         format!(
-            "tun2proxy L3 bridge started: {TUN_NAME} -> {proxy_url} (TCP, UDP, DNS-over-TCP interception)."
+            "Direct L3 Bridge started: {TUN_NAME} -> netrust-core (TCP, UDP, DNS interception, no loopback SOCKS5 hop)."
         ),
     );
     let (cancel, task) = startup.disarm()?;
@@ -3274,7 +3320,19 @@ pub async fn start_with_fd(
         format!("VpnService TUN descriptor is ready ({mtu} MTU)."),
     );
     let epoch = begin_session();
-    match run_bridge(device, mtu, options, None, logs, Some(device_fd), epoch).await {
+    let bridge = direct_bridge::active_context();
+    match run_bridge(
+        device,
+        mtu,
+        options,
+        None,
+        logs,
+        Some(device_fd),
+        epoch,
+        bridge,
+    )
+    .await
+    {
         Ok(runtime) => Ok(runtime),
         Err(error) => {
             end_session(epoch);
@@ -4960,33 +5018,6 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
             plan.routes,
             [IPV6_SPLIT_LOW, IPV6_SPLIT_HIGH],
             "the split routes still attract IPv6 into the TUN so nothing leaks"
-        );
-    }
-
-    #[test]
-    fn bridge_args_follow_the_leak_block_switch() {
-        let forwarding = TunOptions {
-            socks_port: 10808,
-            block_ipv6: false,
-            ..TunOptions::default()
-        };
-        let args = bridge_args(&forwarding, TUN_MTU).expect("forwarding bridge args");
-        assert!(args.ipv6_enabled, "tun2proxy must keep IPv6 flows");
-        assert_eq!(args.tcp_mss, Some(1320));
-        assert_eq!(args.dns_addr, IpAddr::V4(DNS_ADDRESS));
-        assert_eq!(args.tun.as_deref(), Some(TUN_NAME));
-        assert!(!args.setup, "netrust owns every route edit");
-
-        let blocking = TunOptions {
-            socks_port: 10808,
-            block_ipv6: true,
-            ..TunOptions::default()
-        };
-        let args = bridge_args(&blocking, TUN_MTU).expect("blocking bridge args");
-        assert_eq!(args.tcp_mss, Some(1340));
-        assert!(
-            !args.ipv6_enabled,
-            "leak blocking relies on tun2proxy dropping IPv6 and AAAA answers"
         );
     }
 

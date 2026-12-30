@@ -58,7 +58,6 @@ sha1 = "0.10"
 sha2 = "0.10"
 socket2 = { version = "0.6", features = ["all"] }
 tun = { version = "0.8.14", default-features = false, features = ["async"] }
-tun2proxy = { version = "0.8.7", default-features = false }
 tokio = { workspace = true }
 url = "2.5"
 zeroize = "1.8"

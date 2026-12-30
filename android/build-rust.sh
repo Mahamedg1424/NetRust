@@ -74,6 +74,50 @@ if [[ "$SKIP_BINDGEN" != "1" ]]; then
     mkdir -p "$BINDINGS_DIR"
     cargo run -p netrust-ffi --features cli --bin uniffi-bindgen -- \
         generate --library "$HOST_LIB" --language kotlin --no-format --out-dir "$BINDINGS_DIR"
+
+    # UniFFI emits java.lang.ref.Reference.reachabilityFence(this) in every
+    # generated object's uniffiCloneHandle(). That method only exists on
+    # Android API 28+; route it through the API-guarded helper instead.
+    python3 - "$BINDINGS_DIR/uniffi" <<'PY'
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1])
+if not root.is_dir():
+    raise SystemExit(f"error: generated UniFFI directory not found: {root}")
+files = sorted(root.rglob("*.kt"))
+if not files:
+    raise SystemExit(f"error: no generated UniFFI Kotlin files under {root}")
+
+pattern = re.compile(r"(?:java\.lang\.ref\.)?Reference\.reachabilityFence\(")
+replacement = "com.netrust.app.ReachabilityCompat.keepAlive("
+total = 0
+for path in files:
+    text = path.read_text(encoding="utf-8")
+    updated, count = pattern.subn(replacement, text)
+    if count:
+        path.write_text(updated, encoding="utf-8")
+        total += count
+        print(f"Patched {count} reachabilityFence call(s) in {path}")
+
+if total == 0:
+    raise SystemExit(
+        "error: generated UniFFI bindings contained no reachabilityFence call; "
+        "update the compatibility patch in android/build-rust.sh for this UniFFI version"
+    )
+
+unpatched = []
+for path in files:
+    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if "reachabilityFence" in line and replacement not in line:
+            unpatched.append(f"{path}:{lineno}:{line.strip()}")
+if unpatched:
+    raise SystemExit(
+        "error: unpatched reachabilityFence reference(s) remain:\n" + "\n".join(unpatched)
+    )
+print(f"UNIFFI_REACHABILITY_PATCH_OK calls={total} files={len(files)}")
+PY
 fi
 
 if [[ "$SKIP_ABIS" == "1" ]]; then

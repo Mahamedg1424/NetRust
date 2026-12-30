@@ -789,8 +789,26 @@ impl NetrustApp {
         }
         if let Some(request) = self.state.take_pending_connection() {
             let recorded = request.clone();
-            if self.engine.connect(
+            let failover_profiles = if self.state.settings.auto_failover_enabled {
+                self.state
+                    .settings
+                    .auto_failover_profile_ids
+                    .iter()
+                    .filter(|id| **id != request.profile.id)
+                    .filter_map(|id| {
+                        self.state
+                            .profiles
+                            .iter()
+                            .find(|profile| profile.id == *id)
+                            .cloned()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if self.engine.connect_with_failover(
                 request.profile,
+                failover_profiles,
                 request.mode,
                 request.network,
                 request.routing_plan,

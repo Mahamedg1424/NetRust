@@ -42,6 +42,7 @@ use tokio::time::timeout;
 
 use crate::core::dns;
 use crate::core::dns_cache::{DNS_CACHE_CAPACITY, DnsCache};
+use crate::core::direct_bridge::{self, DirectBridgeConfig, DirectBridgeContext};
 use crate::core::host_checker;
 use crate::core::lifecycle::LifecycleReason;
 use crate::core::outbound_iface;
@@ -51,6 +52,7 @@ use crate::core::socket_protect;
 use crate::core::ssh_tunnel;
 use crate::core::tls_fragment::ClientHelloFragmentStream;
 use crate::core::tun_mode;
+use crate::core::tun_dns;
 use crate::models::{
     CompiledRoutingPolicy, ConnectionMode, HostCheckResult, LogLevel, NetworkOptions,
     PROBE_CONCURRENCY, ProbeKind, ProbeOutcome, ProbeRequest, Profile, Protocol, RouteAction,
@@ -1430,6 +1432,7 @@ impl EventSender {
 enum EngineCommand {
     Connect {
         profile: Box<Profile>,
+        failover_profiles: Vec<Profile>,
         mode: ConnectionMode,
         network: NetworkOptions,
         routing_plan: Arc<CompiledRoutingPolicy>,
@@ -1507,25 +1510,11 @@ impl EngineHandle {
         let thread = std::thread::Builder::new()
             .name(String::from("netrust-engine"))
             .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    // The engine is I/O-bound; two workers plus a small blocking
-                    // pool cover DNS, file, and TLS setup without reserving a
-                    // 2 MiB stack per default Tokio thread.
-                    .max_blocking_threads(16)
-                    .thread_stack_size(1024 * 1024)
-                    .enable_all()
-                    .build();
-                match runtime {
-                    Ok(runtime) => {
-                        runtime.block_on(run_engine(command_rx, stop_rx, thread_event_tx))
-                    }
-                    Err(error) => {
-                        let _ = thread_event_tx.send(EngineEvent::Failed(format!(
-                            "engine runtime failed: {error}"
-                        )));
-                    }
-                }
+                crate::core::runtime::block_on(run_engine(
+                    command_rx,
+                    stop_rx,
+                    thread_event_tx,
+                ))
             });
         let thread = match thread {
             Ok(thread) => Some(thread),
@@ -1590,10 +1579,37 @@ impl EngineHandle {
         network_handle: u64,
         reason: LifecycleReason,
     ) -> bool {
+        self.connect_with_failover(
+            profile,
+            Vec::new(),
+            mode,
+            network,
+            routing_plan,
+            sudo_password,
+            network_handle,
+            reason,
+        )
+    }
+
+    /// Connect with an ordered Auto-Failover candidate list. Candidates are
+    /// tried in order after repeated health-probe failures or rebuild errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_failover(
+        &self,
+        profile: Profile,
+        failover_profiles: Vec<Profile>,
+        mode: ConnectionMode,
+        network: NetworkOptions,
+        routing_plan: Arc<CompiledRoutingPolicy>,
+        sudo_password: Option<String>,
+        network_handle: u64,
+        reason: LifecycleReason,
+    ) -> bool {
         self.commands.as_ref().is_some_and(|commands| {
             commands
                 .try_send(EngineCommand::Connect {
                     profile: Box::new(profile),
+                    failover_profiles,
                     mode,
                     network,
                     routing_plan,
@@ -1748,6 +1764,7 @@ struct PreparedRoute {
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     tun: Option<tun_mode::TunSession>,
     tun_failure: Option<tokio::sync::watch::Receiver<Option<String>>>,
+    bridge_context: Arc<DirectBridgeContext>,
 }
 
 enum PrepareError {
@@ -1781,6 +1798,7 @@ struct ActiveRoute {
     health_target: Result<Target, String>,
     tun: Option<tun_mode::TunSession>,
     dns_cache: Arc<DnsCache>,
+    bridge_context: Option<Arc<DirectBridgeContext>>,
 }
 
 impl ActiveRoute {
@@ -1791,6 +1809,9 @@ impl ActiveRoute {
         // physical interface.
         let _ = self.shutdown.send(true);
         outbound_iface::clear_pin();
+        if let Some(context) = &self.bridge_context {
+            direct_bridge::clear_active_context(context);
+        }
         let tun = self.tun.take();
         let probe = self.probe_task.take();
         let health_probe = self.health_probe.take();
@@ -1836,6 +1857,9 @@ impl Drop for ActiveRoute {
         }
         self.tun.take();
         outbound_iface::clear_pin();
+        if let Some(context) = &self.bridge_context {
+            direct_bridge::clear_active_context(context);
+        }
         self.dns_cache.clear();
         dns::clear_resolution_cache();
     }
@@ -1849,12 +1873,36 @@ impl Drop for ActiveRoute {
 #[derive(Clone)]
 struct SessionSpec {
     profile: Profile,
+    failover_profiles: Vec<Profile>,
+    failover_index: usize,
     mode: ConnectionMode,
     network: NetworkOptions,
     routing: RoutingPolicyHandle,
     sudo_password: Option<String>,
     dns_cache: Arc<DnsCache>,
     traffic: Arc<TrafficCounters>,
+}
+
+/// Advance an Auto-Failover session to the next ordered candidate. Returns
+/// true when a candidate was selected.
+fn rotate_failover_profile(spec: &mut SessionSpec, events: &EventSender) -> bool {
+    if spec.failover_profiles.is_empty() {
+        return false;
+    }
+    spec.failover_index = (spec.failover_index + 1) % spec.failover_profiles.len();
+    spec.profile = spec.failover_profiles[spec.failover_index].clone();
+    let candidate = spec.failover_index + 1;
+    let total = spec.failover_profiles.len();
+    log(
+        events,
+        LogLevel::Warn,
+        "FAILOVER",
+        format!(
+            "Auto-Failover switched to candidate {candidate}/{total} ({}).",
+            spec.profile.name
+        ),
+    );
+    true
 }
 
 struct ReconnectState {
@@ -2844,6 +2892,7 @@ async fn run_engine(
                 match command {
                     Some(EngineCommand::Connect {
                         profile,
+                        failover_profiles,
                         mode,
                         network,
                         routing_plan,
@@ -2875,6 +2924,8 @@ async fn run_engine(
                         let current = generation;
                         let spec = SessionSpec {
                             profile: *profile,
+                            failover_profiles,
+                            failover_index: 0,
                             mode,
                             network,
                             routing: RoutingPolicyHandle::new(routing_plan),
@@ -3174,6 +3225,9 @@ async fn run_engine(
                 if let Some(confirmed) = confirmed {
                     tun_failure = None;
                     probes.cancel_all().await;
+                    if let Some(spec) = active_spec.as_mut() {
+                        rotate_failover_profile(spec, &events);
+                    }
                     retire_active_route(
                         &mut active,
                         &mut startup,
@@ -3245,6 +3299,7 @@ async fn run_engine(
                             shutdown_rx,
                             tun,
                             tun_failure: failure,
+                            bridge_context: Some(bridge_context),
                         } = prepared;
                         tun_failure = failure;
                         let task_events = events.clone();
@@ -3272,6 +3327,7 @@ async fn run_engine(
                                 .map_err(|error| error.to_string()),
                             tun,
                             dns_cache,
+                            bridge_context,
                         });
                         reconnect = None;
                         if let Some(spec) = active_spec.as_mut() {
@@ -3314,6 +3370,9 @@ async fn run_engine(
                     }
                     Err(PrepareError::Failed(message)) => {
                         if was_reconnect {
+                            if let Some(spec) = active_spec.as_mut() {
+                                rotate_failover_profile(spec, &events);
+                            }
                             if let Some(state) = reconnect.as_mut() {
                                 state.startup_in_flight = false;
                                 state.attempt = state.attempt.saturating_add(1);
@@ -3336,8 +3395,27 @@ async fn run_engine(
                                 active_spec = None;
                             }
                         } else {
-                            active_spec = None;
-                            let _ = events.send(EngineEvent::Failed(message));
+                            let rotated = active_spec
+                                .as_mut()
+                                .is_some_and(|spec| rotate_failover_profile(spec, &events));
+                            if rotated {
+                                reconnect = Some(ReconnectState {
+                                    attempt: 0,
+                                    next_at: tokio::time::Instant::now(),
+                                    startup_in_flight: false,
+                                });
+                                log(
+                                    &events,
+                                    LogLevel::Warn,
+                                    "FAILOVER",
+                                    format!(
+                                        "Initial route failed ({message}); trying the next Auto-Failover candidate."
+                                    ),
+                                );
+                            } else {
+                                active_spec = None;
+                                let _ = events.send(EngineEvent::Failed(message));
+                            }
                         }
                     }
                 }
@@ -3548,11 +3626,18 @@ async fn prepare_route(
     let startup_started = Instant::now();
     let original_summary = profile.summary();
     let mut network = network;
+    meow_transport::h2_common::set_low_latency(
+        network.latency_mode == crate::models::LatencyMode::LowLatency,
+    );
     // A previous TUN session may have pinned upstream sockets to a NIC that is
     // no longer correct. Only the TUN branch below installs a new index.
     outbound_iface::clear_pin();
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     let mut interface_pin: Option<outbound_iface::PinGuard> = None;
+    #[cfg(target_os = "linux")]
+    let mut bridge_interface_name: Option<String> = None;
+    #[cfg(not(target_os = "linux"))]
+    let bridge_interface_name: Option<String> = None;
     log(
         events,
         LogLevel::Info,
@@ -3763,6 +3848,7 @@ async fn prepare_route(
             }
         };
         let local_ipv4 = outbound_bind;
+        bridge_interface_name = interface.clone();
         let pinned = match interface {
             Some(interface) => match outbound_iface::set_interface_name(&interface) {
                 Ok(()) => {
@@ -3981,15 +4067,17 @@ async fn prepare_route(
     // sniffing so domain rules match raw IP destinations, and QUIC blocking
     // for TCP-only outbounds. LAN sharing adds non-loopback authentication to
     // the same listener.
+    let dns_intercept = tun_dns::DnsIntercept {
+        address: tun_mode::DNS_ADDRESS,
+        upstream: network.tun_dns,
+        upstream_secondary: network.tun_dns_secondary,
+        policy: routing.clone(),
+        cache: Arc::clone(&dns_cache),
+        upstream_pool: Arc::new(tun_dns::DnsUpstreamPool::new()),
+        split_dns: network.split_dns_rules.clone(),
+    };
     let relay = proxy_server::RelayPolicy {
-        dns: tun_server.map(|_| crate::core::tun_dns::DnsIntercept {
-            address: crate::core::tun_mode::DNS_ADDRESS,
-            upstream: network.tun_dns,
-            upstream_secondary: network.tun_dns_secondary,
-            policy: routing.clone(),
-            cache: Arc::clone(&dns_cache),
-            upstream_pool: Arc::new(crate::core::tun_dns::DnsUpstreamPool::new()),
-        }),
+        dns: tun_server.map(|_| dns_intercept.clone()),
         sniff_domains: tun_server.is_some(),
         block_quic: tun_server.is_some() && network.block_quic,
         auth: network
@@ -4000,7 +4088,16 @@ async fn prepare_route(
                 password: auth.password,
             }),
     };
-    let connector = wrap_with_routing(connector, routing, outbound_bind, events.clone());
+    let connector = wrap_with_routing(connector, routing.clone(), outbound_bind, events.clone());
+    let bridge_context = Arc::new(DirectBridgeContext::new(
+        Arc::clone(&connector),
+        dns_intercept,
+        events.clone(),
+        Arc::clone(&traffic),
+        network.block_quic,
+        network.block_ipv6_in_tun,
+    ));
+    direct_bridge::set_active_context(Arc::clone(&bridge_context));
 
     let (tun, tun_failure) = if let Some(server_ip) = tun_server {
         let sink: tun_mode::LogSink = {
@@ -4011,12 +4108,26 @@ async fn prepare_route(
             let Some(password) = sudo_password.as_deref() else {
                 let message = String::from("sudo password is required to start TUN mode");
                 log(events, LogLevel::Error, "TUN", message.clone());
+                direct_bridge::clear_active_context(&bridge_context);
                 return Err(PrepareError::Failed(message));
+            };
+            let bridge_config = DirectBridgeConfig {
+                profile: profile.clone(),
+                routing: routing.current().source().clone(),
+                dns_server: network.tun_dns,
+                dns_server_secondary: network.tun_dns_secondary,
+                block_quic: network.block_quic,
+                block_ipv6: network.block_ipv6_in_tun,
+                mtu: network.tun_mtu,
+                outbound_bind,
+                interface_name: bridge_interface_name.clone(),
+                split_dns_rules: network.split_dns_rules.clone(),
             };
             tun_mode::start_privileged_worker(
                 server_ip,
                 &tun_bypass_ips,
                 tun_options(&network),
+                &bridge_config,
                 password,
                 sink,
             )
@@ -4040,10 +4151,12 @@ async fn prepare_route(
                     "SUDO",
                     "sudo rejected the password; the TUN worker was not started.",
                 );
+                direct_bridge::clear_active_context(&bridge_context);
                 return Err(PrepareError::SudoAuth);
             }
             Err(tun_mode::TunWorkerError::Failed(message)) => {
                 log(events, LogLevel::Error, "TUN", message.clone());
+                direct_bridge::clear_active_context(&bridge_context);
                 return Err(PrepareError::Failed(message));
             }
         }
@@ -4079,6 +4192,7 @@ async fn prepare_route(
         shutdown_rx,
         tun,
         tun_failure,
+        bridge_context,
     })
 }
 
@@ -4393,6 +4507,49 @@ fn build_connector_with(
         Protocol::Shadowsocks => build_shadowsocks_connector(profile, bind_ip)
             .map(|route| Arc::new(route) as Arc<dyn OutboundConnector>),
     }
+}
+
+/// Build the routed connector and DNS interceptor for the privileged worker
+/// from the stdin JSON handshake.
+pub(crate) fn build_bridge_context_from_config(
+    config: &DirectBridgeConfig,
+    events: EventSender,
+    traffic: Arc<TrafficCounters>,
+) -> Result<Arc<DirectBridgeContext>, String> {
+    #[cfg(target_os = "linux")]
+    if let Some(interface) = config.interface_name.as_deref() {
+        outbound_iface::set_interface_name(interface)
+            .map_err(|error| format!("cannot pin worker sockets to {interface}: {error}"))?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = config.interface_name.as_deref();
+    let connector = build_connector_with(
+        &config.profile,
+        config.outbound_bind,
+        Arc::clone(&traffic),
+        None,
+    )?;
+    let policy = RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(
+        &config.routing,
+    )));
+    let routed = wrap_with_routing(connector, policy.clone(), config.outbound_bind, events.clone());
+    let dns = tun_dns::DnsIntercept {
+        address: tun_mode::DNS_ADDRESS,
+        upstream: config.dns_server,
+        upstream_secondary: config.dns_server_secondary,
+        policy,
+        cache: Arc::new(DnsCache::new(1024)),
+        upstream_pool: Arc::new(tun_dns::DnsUpstreamPool::new()),
+        split_dns: config.split_dns_rules.clone(),
+    };
+    Ok(Arc::new(DirectBridgeContext::new(
+        routed,
+        dns,
+        events,
+        traffic,
+        config.block_quic,
+        config.block_ipv6,
+    )))
 }
 
 /// Probe a node through its actual proxy transport using the same two-phase
@@ -9503,6 +9660,7 @@ mod tests {
             health_target: Err(String::from("unused in this test")),
             tun: None,
             dns_cache: Arc::clone(&cache),
+            bridge_context: None,
         };
         route.stop().await;
         assert!(

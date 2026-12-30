@@ -1,16 +1,11 @@
-//! Secondary tun2proxy bridge for Android's Shizuku-created test network.
+//! Secondary Direct L3 Bridge for Android's Shizuku-created test network.
 //!
-//! The main VPN owns the VpnService `tun0` descriptor. A Shizuku hotspot
-//! session asks `ITestNetworkManager` for a separate `testtun0` device and
-//! registers it as a test upstream for the tethering stack. This module attaches
-//! tun2proxy to that second descriptor without touching the primary session or
-//! any route table.
-//!
-//! The host detaches the `ParcelFileDescriptor` immediately before calling
-//! `start`; ownership of the raw descriptor transfers here. Every error path
-//! before the `tun` device claims the descriptor closes it, and stopping the
-//! returned runtime aborts the bridge so the kernel device is released without
-//! leaking an fd.
+//! The primary VPN owns the VpnService `tun0` descriptor and the active
+//! `DirectBridgeContext`. A Shizuku hotspot session asks `ITestNetworkManager`
+//! for a separate `testtun0` device and registers it as a test upstream for
+//! the tethering stack. This module attaches the Direct In-Core L3 Bridge to
+//! that second descriptor without touching the primary session or any route
+//! table, and without a loopback SOCKS5 hop.
 
 use std::net::IpAddr;
 
@@ -22,31 +17,24 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(unix)]
-use tokio::runtime::Runtime;
-#[cfg(unix)]
 use tokio::task::JoinHandle;
-#[cfg(unix)]
-use tun2proxy::{ArgDns, Args, CancellationToken, LevelFilter, ProxyParameters};
 
+#[cfg(unix)]
+use crate::core::direct_bridge;
 use crate::core::tun_mode::LogSink;
 #[cfg(unix)]
-use crate::core::tun_mode::ReadyDevice;
+use crate::core::tun_mode::{CancellationToken, ReadyDevice};
 #[cfg(unix)]
-use crate::models::{LogLevel, MIN_LOCAL_PORT};
+use crate::models::LogLevel;
 
 /// Name Android gives the test TUN created through `ITestNetworkManager`.
 pub const HOTSPOT_TUN_NAME: &str = "testtun0";
 /// MTU used by the test network and its userspace bridge.
 pub const HOTSPOT_MTU: u16 = 1500;
 
-/// A running secondary tun2proxy task and the runtime that owns it.
-///
-/// The struct is deliberately synchronous at its edges: the FFI layer calls
-/// `start` and `stop` from a blocking coroutine, and both operations bound the
-/// amount of time they can spend waiting for the bridge.
+/// A running secondary bridge task on the shared core runtime.
 #[cfg(unix)]
 pub struct HotspotTunRuntime {
-    runtime: Runtime,
     cancel: CancellationToken,
     task: Option<JoinHandle<Result<(), String>>>,
     logs: LogSink,
@@ -54,21 +42,20 @@ pub struct HotspotTunRuntime {
 
 #[cfg(unix)]
 impl HotspotTunRuntime {
-    /// Abort the bridge and release the test-network descriptor.
+    /// Cancel the bridge and release the test-network descriptor.
     pub fn stop(mut self) {
         self.cancel.cancel();
         if let Some(task) = self.task.take() {
             task.abort();
-            let _ = self
-                .runtime
-                .block_on(tokio::time::timeout(Duration::from_millis(500), task));
+            let _ = crate::core::runtime::block_on(tokio::time::timeout(
+                Duration::from_millis(500),
+                task,
+            ));
         }
         (self.logs)(
             LogLevel::Info,
-            String::from("Shizuku hotspot TUN bridge stopped."),
+            String::from("Shizuku hotspot Direct L3 Bridge stopped."),
         );
-        // Dropping the runtime after the abort drops any task that missed the
-        // 500 ms window, which closes its `AsyncDevice` and the raw fd.
     }
 
     /// True while the bridge task is still alive.
@@ -87,13 +74,13 @@ impl Drop for HotspotTunRuntime {
     }
 }
 
-/// Start an independent tun2proxy bridge on an externally created test TUN.
+/// Start an independent Direct L3 Bridge on an externally created test TUN.
 ///
 /// `tun_fd` is the detached descriptor from Shizuku's
-/// `TestNetworkInterface.getFileDescriptor()`. `local_socks_port` is NetRust's
-/// live mixed listener; `primary_dns` is the resolver tun2proxy sends
-/// intercepted port-53 traffic to over TCP. `secondary_dns` is validated and
-/// logged by the FFI layer; tun2proxy has a single DNS destination.
+/// `TestNetworkInterface.getFileDescriptor()`. `local_socks_port` remains in
+/// the signature for compatibility but is no longer used for forwarding;
+/// traffic goes directly through the active engine connector. `primary_dns`
+/// and `secondary_dns` override the active session's resolvers for this TUN.
 #[cfg(unix)]
 pub fn start(
     tun_fd: std::os::fd::OwnedFd,
@@ -102,31 +89,12 @@ pub fn start(
     secondary_dns: IpAddr,
     logs: LogSink,
 ) -> Result<HotspotTunRuntime, String> {
-    if !(MIN_LOCAL_PORT..=u16::MAX).contains(&local_socks_port) {
-        return Err(format!(
-            "hotspot proxy port must be between {MIN_LOCAL_PORT} and 65535, got {local_socks_port}"
-        ));
-    }
+    let _ = local_socks_port;
+    let active = direct_bridge::active_context().ok_or_else(|| {
+        String::from("the primary Direct L3 Bridge is not ready yet")
+    })?;
+    let context = Arc::new(active.with_dns(primary_dns, secondary_dns));
 
-    let proxy_url = format!("socks5://127.0.0.1:{local_socks_port}");
-    let proxy = ProxyParameters::try_from(proxy_url.as_str())
-        .map_err(|error| format!("invalid hotspot SOCKS5 endpoint {proxy_url}: {error}"))?;
-    let mut args = Args {
-        udp_timeout: 120,
-        ..Args::default()
-    };
-    args.proxy(proxy)
-        .tun(String::from(HOTSPOT_TUN_NAME))
-        .setup(false)
-        .dns(ArgDns::OverTcp)
-        .dns_addr(primary_dns)
-        .ipv6_enabled(false)
-        .verbosity(LevelFilter::Warn);
-
-    // Hand the descriptor to the `tun` crate before its fallible call. Its
-    // raw-fd path wraps the value in `Fd::new(fd, true)` first and closes it
-    // on every later failure, so releasing our owner here cannot leak it and
-    // cannot produce a second close either.
     let raw_fd = tun_fd.into_raw_fd();
     let mut configuration = tun::Configuration::default();
     configuration
@@ -140,41 +108,40 @@ pub fn start(
     logs(
         LogLevel::Info,
         format!(
-            "Shizuku hotspot TUN descriptor is ready ({HOTSPOT_MTU} MTU); bridging TCP/UDP/DNS to {proxy_url} (DNS {primary_dns}, secondary {secondary_dns})."
+            "Shizuku hotspot TUN descriptor is ready ({HOTSPOT_MTU} MTU); bridging directly into netrust-core (DNS {primary_dns}, secondary {secondary_dns})."
         ),
     );
 
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .thread_name("netrust-hotspot")
-        .max_blocking_threads(16)
-        .thread_stack_size(1024 * 1024)
-        .enable_all()
-        .build()
-        .map_err(|error| format!("failed to create the hotspot runtime: {error}"))?;
     let cancel = CancellationToken::new();
-    let task_cancel = cancel.clone();
+    let task_cancel = cancel.subscribe();
     let task_logs = Arc::clone(&logs);
+    let failure_logs = Arc::clone(&logs);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
-    let mut task = runtime.spawn(async move {
+    let mut task = crate::core::runtime::spawn(async move {
         let device = ReadyDevice::new(device, ready_tx);
-        let message = match tun2proxy::run(device, HOTSPOT_MTU, args, task_cancel).await {
-            Ok(_) => String::from("Shizuku hotspot TUN bridge stopped unexpectedly."),
-            Err(error) => format!("Shizuku hotspot TUN bridge stopped with an error: {error}"),
+        let result = direct_bridge::run(
+            device,
+            HOTSPOT_MTU,
+            context,
+            task_logs,
+            task_cancel,
+        )
+        .await;
+        let message = match result {
+            Ok(()) => String::from("Shizuku hotspot Direct L3 Bridge stopped unexpectedly."),
+            Err(error) => format!("Shizuku hotspot Direct L3 Bridge stopped with an error: {error}"),
         };
-        task_logs(LogLevel::Warn, message.clone());
+        (failure_logs)(LogLevel::Warn, message.clone());
         Err(message)
     });
 
-    // The first device poll is the readiness edge. A bad descriptor or proxy
-    // URL still fails immediately because the task exits before that poll.
-    let startup = runtime.block_on(async {
+    let startup = crate::core::runtime::block_on(async {
         tokio::select! {
             biased;
             outcome = &mut task => Err(match outcome {
                 Ok(Err(message)) => message,
-                Ok(Ok(())) => String::from("Shizuku hotspot TUN bridge exited during startup."),
-                Err(error) => format!("Shizuku hotspot TUN bridge task failed during startup: {error}"),
+                Ok(Ok(())) => String::from("Shizuku hotspot Direct L3 Bridge exited during startup."),
+                Err(error) => format!("Shizuku hotspot Direct L3 Bridge task failed during startup: {error}"),
             }),
             signal = ready_rx => match signal {
                 Ok(()) => Ok(()),
@@ -194,7 +161,6 @@ pub fn start(
     }
 
     Ok(HotspotTunRuntime {
-        runtime,
         cancel,
         task: Some(task),
         logs,

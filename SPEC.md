@@ -392,7 +392,8 @@ netrust/                       Cargo workspace, resolver = "2"
 |   |           |-- xray_engine.rs   OutboundConnector, VLESS/VMess/SOCKS5/HTTP engine
 |   |           |-- system_proxy.rs  desktop system-proxy integration
 |   |           |-- tun_mode.rs      TUN adapter, route lifecycle, sudo worker, Android fd attach
-|   |           |-- hotspot.rs       secondary tun2proxy bridge for the Shizuku test network
+|   |           |-- hotspot.rs       secondary Direct L3 bridge for the Shizuku test network
+|   |           |-- direct_bridge.rs Direct In-Core L3 Bridge (TUN -> ipstack -> netrust-core)
 |   |           |-- tun_dns.rs       TUN DNS-over-TCP interceptor and A/AAAA policy filter
 |   |           |-- dns_cache.rs     bounded TTL cache for intercepted DNS answers
 |   |           |-- tun_sniff.rs     TLS SNI / HTTP Host sniffing for raw TUN destinations
@@ -458,8 +459,9 @@ tree for prototypes; the layout above is canonical.
   protected sockets on an interface with no route; bind failure is telemetry only. The SSH outbound is the one exception: `russh-extra`
   opens its own TCP stream and exposes no connector hook (see the bridge section below).
 - `tun_mode::start_with_fd(fd, options, logs)` (compiled only for `target_os = "android"`)
-  attaches tun2proxy to the descriptor from `VpnService.establish()` with no `sudo`, `wintun`,
-  or route-table edits. The descriptor is owned by the bridge and closed when it stops.
+  attaches the Direct In-Core L3 Bridge to the descriptor from `VpnService.establish()` with
+  no `sudo`, `wintun`, or route-table edits. The descriptor is owned by the bridge and closed
+  when it stops.
 
 ### 3.1 Android bridge (`crates/netrust-ffi`)
 
@@ -532,7 +534,7 @@ protector installation, idempotent stop, and argument rejection without a real `
 The TUN descriptor is passed to `tun_mode::start_with_fd(fd, mtu, options, logs)`, which takes
 ownership and closes it on stop; hosts must pass `ParcelFileDescriptor.detachFd()` and must not
 close the descriptor themselves. The MTU must match `VpnService.Builder.setMtu`, so the
-Android interface, `tun` device buffer, and tun2proxy all agree (1280–1500). `start_with_fd`
+Android interface, `tun` device buffer, and Direct L3 Bridge all agree (1280–1500). `start_with_fd`
 wraps the raw fd in a `std::fs::File` guard before `create_as_async` can fail and configures
 the `tun` crate with `close_fd_on_drop(false)`. `TunRuntime::stop` and `Drop` close that
 guard first, before cancelling or waiting for tun2proxy; a wedged or aborted bridge task can no
@@ -572,7 +574,38 @@ VpnService descriptor. Bindings are generated from the compiled cdylib with the 
 `cargo run -p netrust-ffi --features cli --bin uniffi-bindgen -- generate --library <lib.so>
 --language kotlin --no-format --out-dir <dir>`. `xray_engine::probe_profile_latency` is the host-facing wrapper over the engine's own RTT probe.
 
-### 3.2 Android app (`android/`)
+### 3.2 Direct In-Core L3 Bridge (v0.50.0)
+
+v0.50.0 removes `tun2proxy` and the loopback SOCKS5 forwarding hop completely. TUN packets
+flow `TUN -> vendor/ipstack -> core::direct_bridge -> OutboundConnector`; the bridge is the
+only consumer of `IpStack::accept()` and never dials `127.0.0.1`. Desktop, Android
+`VpnService`, and the Shizuku hotspot share one process-wide Tokio runtime (`core::runtime`);
+the privileged Linux sudo worker remains a separate elevated process with its own isolated
+runtime, receiving a redacted profile/routing JSON handshake on stdin (never argv).
+
+- `vendor/ipstack` per-flow UDP queues are bounded to 64 datagrams with drop-oldest
+  semantics, a per-flow drop counter, and process-wide caps of 4096 datagrams / 8 MiB.
+  The accept queue is bounded to 256 streams; excess streams are dropped and counted rather
+  than growing memory without bound. TCP streams support non-blocking half-close
+  (`poll_shutdown` sends FIN after in-flight data is acknowledged; the peer's FIN enters
+  CLOSE_WAIT until the application closes its write half or the bounded timeout fires).
+- `direct_bridge` routes TCP through `OutboundConnector::connect`, UDP through
+  `OutboundConnector::connect_udp` with one bounded flow per 5-tuple and a global active-flow
+  cap, and DNS (`:53`) through `tun_dns` policy resolution. Optional `block_quic_udp` drops
+  outbound UDP:443 immediately without touching TCP:443 or other UDP ports. Optional Split
+  DNS rules override the resolver for matching domains while keeping the existing resolver
+  race and policy-filtered A/AAAA answers.
+- `IpStackConfig` MTU is clamped to `1280..=1500` (default 1380) across Desktop and Android.
+  `AppSettings` adds `#[serde(default)]` fields for QUIC blocking, per-profile WS early
+  data, MTU preset, latency mode, Split DNS rules, and ordered auto-failover profiles;
+  persisted schema 9 remains backward compatible.
+- `core::runtime` provides a shared multi-thread Tokio runtime for engine and bridge tasks;
+  stopping a route cancels its `watch` channel and waits for `IpStack::shutdown()` so device
+  loops, sessions, and queue counters are released deterministically.
+- Android UniFFI bindings keep API 26/27 safe via the `ReachabilityCompat` keep-alive shim
+  (`android_cleaner = true`) applied by `android/build-rust.sh`.
+
+### 3.3 Android app (`android/`)
 
 A Gradle Kotlin DSL project with `minSdk = 26`, `targetSdk = 35`, Compose and Material 3 (no
 networking, DI, image, or analytics libraries). Package `com.netrust.app`. The checked-in Gradle

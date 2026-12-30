@@ -76,6 +76,44 @@ pub const INITIAL_CONNECTION_WINDOW: u32 = 16 * 1024 * 1024;
 /// and WINDOW_UPDATE frames at a reverse proxy.
 pub const MAX_FRAME_SIZE: u32 = 65_536;
 
+/// Low-latency receive windows: still far above h2's 64 KiB default, but small
+/// enough that an interactive stream is not queued behind megabytes of bulk
+/// download on a shared h2mux connection.
+pub const LOW_LATENCY_STREAM_WINDOW: u32 = 512 * 1024;
+/// Low-latency connection window paired with [`LOW_LATENCY_STREAM_WINDOW`].
+pub const LOW_LATENCY_CONNECTION_WINDOW: u32 = 2 * 1024 * 1024;
+
+static LOW_LATENCY_WINDOWS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Select the HTTP/2 flow-control profile for subsequently opened clients.
+pub fn set_low_latency(enabled: bool) {
+    LOW_LATENCY_WINDOWS.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the low-latency HTTP/2 window profile is active.
+pub fn low_latency() -> bool {
+    LOW_LATENCY_WINDOWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Effective per-stream receive window for new h2 clients.
+pub fn initial_stream_window() -> u32 {
+    if low_latency() {
+        LOW_LATENCY_STREAM_WINDOW
+    } else {
+        INITIAL_STREAM_WINDOW
+    }
+}
+
+/// Effective connection receive window for new h2 clients.
+pub fn initial_connection_window() -> u32 {
+    if low_latency() {
+        LOW_LATENCY_CONNECTION_WINDOW
+    } else {
+        INITIAL_CONNECTION_WINDOW
+    }
+}
+
 /// Xray `grpc-go` keep-alive interval. While any tunnel stream is open the
 /// connection sends an opaque PING this often, so Cloudflare and the
 /// origin's proxy see traffic during long inference pauses instead of
@@ -99,8 +137,8 @@ pub fn client_builder() -> h2::client::Builder {
     let mut builder = h2::client::Builder::new();
     builder
         .enable_push(false)
-        .initial_window_size(INITIAL_STREAM_WINDOW)
-        .initial_connection_window_size(INITIAL_CONNECTION_WINDOW)
+        .initial_window_size(initial_stream_window())
+        .initial_connection_window_size(initial_connection_window())
         .max_frame_size(MAX_FRAME_SIZE);
     builder
 }
