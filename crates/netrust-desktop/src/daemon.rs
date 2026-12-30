@@ -1086,6 +1086,50 @@ fn encode_frame<T: serde::Serialize>(event: &T) -> std::io::Result<Vec<u8>> {
     Ok(buffer)
 }
 
+/// Linux `struct ucred` returned by `SO_PEERCRED`.
+#[repr(C)]
+struct PeerUcred {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+}
+
+unsafe extern "C" {
+    fn getsockopt(
+        fd: i32,
+        level: i32,
+        option: i32,
+        value: *mut std::ffi::c_void,
+        length: *mut u32,
+    ) -> i32;
+}
+
+/// Peer user id of a connected Unix socket. Uses `SO_PEERCRED` directly so
+/// the daemon does not depend on the unstable `peer_cred` std API.
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+    const SOL_SOCKET: i32 = 1;
+    const SO_PEERCRED: i32 = 17;
+    let mut cred = PeerUcred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut length = std::mem::size_of::<PeerUcred>() as u32;
+    // SAFETY: `stream` owns a live Unix socket descriptor, `cred` is a valid
+    // writable `struct ucred`, and `length` is initialized to its exact size.
+    let result = unsafe {
+        getsockopt(
+            stream.as_raw_fd(),
+            SOL_SOCKET,
+            SO_PEERCRED,
+            (&mut cred as *mut PeerUcred).cast(),
+            &mut length,
+        )
+    };
+    (result == 0 && length as usize == std::mem::size_of::<PeerUcred>()).then_some(cred.uid)
+}
+
 fn accept_client(
     stream: UnixStream,
     runtime_dir: &Path,
@@ -1093,7 +1137,7 @@ fn accept_client(
     next_id: &mut u64,
 ) -> Option<(u64, Client)> {
     let owner_uid = std::fs::metadata(runtime_dir).ok()?.uid();
-    let peer_uid = stream.peer_cred().ok()?.uid();
+    let peer_uid = peer_uid(&stream)?;
     if peer_uid != owner_uid {
         return None;
     }
@@ -1319,6 +1363,17 @@ mod tests {
             result
         });
         (stop, handle)
+    }
+
+    #[test]
+    fn peer_uid_reads_the_connected_socket_owner() {
+        use std::os::unix::fs::MetadataExt;
+        let (runtime_dir, _socket) = test_socket_path("peer");
+        let (first, second) = UnixStream::pair().expect("socketpair");
+        let owner = std::fs::metadata(&runtime_dir).expect("metadata").uid();
+        assert_eq!(peer_uid(&first), Some(owner));
+        assert_eq!(peer_uid(&second), Some(owner));
+        let _ = std::fs::remove_dir_all(runtime_dir.parent().expect("base"));
     }
 
     #[test]

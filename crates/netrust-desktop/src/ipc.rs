@@ -723,8 +723,7 @@ mod remote {
     use std::time::Duration;
 
     use super::{
-        read_frame, socket_path, write_frame, DaemonCommand, DaemonEvent, RemoteEngineEvent,
-        RemoteSnapshot,
+        read_frame, socket_path, write_frame, DaemonCommand, DaemonEvent, RemoteSnapshot,
     };
     use crate::core::lifecycle::LifecycleReason;
     use crate::core::xray_engine::{EngineEvent, StabilitySnapshot};

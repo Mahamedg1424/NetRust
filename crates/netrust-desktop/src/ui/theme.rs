@@ -9,10 +9,7 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, Response, RichText, Stroke, Ui, vec2,
 };
 
-pub use super::{
-    ACCENT, ACCENT_BRIGHT, AMBER, BG, BORDER, BORDER_SOFT, CARD, CARD_ALT, CARD_PADDING, CARD_RADIUS,
-    CYAN, FAINT, GREEN, INPUT, MUTED, NAV, PURPLE, RED, TERMINAL, TEXT,
-};
+use super::{BORDER, BORDER_SOFT, CARD, CARD_ALT, CARD_PADDING, FAINT, MUTED, TEXT};
 
 /// 4 px spacing scale shared with Android Compose layouts.
 pub const SPACE_1: f32 = 4.0;
