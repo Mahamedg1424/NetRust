@@ -4,6 +4,7 @@ import android.net.wifi.WifiManager
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
+@Suppress("DEPRECATION")
 class WifiLockModePolicyTest {
     @Test fun lowLatencyModeIsSelectedOnApi29AndNewer() {
         assertEquals(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, wifiLockModeForSdk(29))

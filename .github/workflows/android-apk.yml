@@ -224,15 +224,6 @@ jobs:
           chmod +x gradlew
           ./gradlew testDebugUnitTest assembleDebug
 
-      - name: Lint debug APK (temporary)
-        continue-on-error: true
-        working-directory: android
-        run: |
-          export ANDROID_HOME=/usr/local/lib/android/sdk
-          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018
-          ./gradlew lintDebug || true
-          cat app/build/intermediates/lint_intermediate_text_report/debug/lintReportDebug/lint-results-debug.txt || true
-
       - name: Report Android unit test counts
         run: |
           set -euo pipefail
