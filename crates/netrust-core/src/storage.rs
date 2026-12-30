@@ -15,8 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    AppSettings, ConnectionMode, LatencyMode, Profile, RouteAction, RoutingRule,
-    SecondaryAppEntry, SplitDnsRule, clean_display_name,
+    AppSettings, ConnectionMode, LatencyMode, Profile, RouteAction, RoutingRule, SecondaryAppEntry,
+    SplitDnsRule, clean_display_name,
 };
 
 const SCHEMA_VERSION: u32 = 2;

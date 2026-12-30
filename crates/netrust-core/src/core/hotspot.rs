@@ -90,9 +90,8 @@ pub fn start(
     logs: LogSink,
 ) -> Result<HotspotTunRuntime, String> {
     let _ = local_socks_port;
-    let active = direct_bridge::active_context().ok_or_else(|| {
-        String::from("the primary Direct L3 Bridge is not ready yet")
-    })?;
+    let active = direct_bridge::active_context()
+        .ok_or_else(|| String::from("the primary Direct L3 Bridge is not ready yet"))?;
     let context = Arc::new(active.with_dns(primary_dns, secondary_dns));
 
     let raw_fd = tun_fd.into_raw_fd();
@@ -119,17 +118,12 @@ pub fn start(
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let mut task = crate::core::runtime::spawn(async move {
         let device = ReadyDevice::new(device, ready_tx);
-        let result = direct_bridge::run(
-            device,
-            HOTSPOT_MTU,
-            context,
-            task_logs,
-            task_cancel,
-        )
-        .await;
+        let result = direct_bridge::run(device, HOTSPOT_MTU, context, task_logs, task_cancel).await;
         let message = match result {
             Ok(()) => String::from("Shizuku hotspot Direct L3 Bridge stopped unexpectedly."),
-            Err(error) => format!("Shizuku hotspot Direct L3 Bridge stopped with an error: {error}"),
+            Err(error) => {
+                format!("Shizuku hotspot Direct L3 Bridge stopped with an error: {error}")
+            }
         };
         (failure_logs)(LogLevel::Warn, message.clone());
         Err(message)

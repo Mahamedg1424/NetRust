@@ -1232,7 +1232,10 @@ mod tests {
             intercept.split_server_for("api.corp.example.com"),
             Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 53)))
         );
-        assert_eq!(intercept.split_server_for("corp.example.com.evil.example.com"), None);
+        assert_eq!(
+            intercept.split_server_for("corp.example.com.evil.example.com"),
+            None
+        );
         assert_eq!(intercept.split_server_for("example.com"), None);
     }
 

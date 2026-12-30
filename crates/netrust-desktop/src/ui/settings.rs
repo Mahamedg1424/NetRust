@@ -8,9 +8,7 @@ use eframe::egui::{
     ScrollArea, Sense, Stroke, Ui, vec2,
 };
 
-use crate::models::{
-    AppState, LatencyMode, LogLevel, MIN_LOCAL_PORT, TUN_MTU_PRESETS, ToastKind,
-};
+use crate::models::{AppState, LatencyMode, LogLevel, MIN_LOCAL_PORT, TUN_MTU_PRESETS, ToastKind};
 use crate::ui::{
     ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, BORDER, CARD, CHECK, COPY, CYAN, FAINT, GEAR, GLOBE,
     GREEN, MAGNIFYING_GLASS, MUTED, RED, SHIELD_CHECK, TEXT, TRASH, X, card, chip,
@@ -209,7 +207,10 @@ fn network_card(ui: &mut Ui, state: &mut AppState) {
             ui.add_space(8.0);
             for mode in LatencyMode::ALL {
                 let selected = state.settings.latency_mode == mode;
-                if ui.selectable_label(selected, mode.label()).on_hover_text(mode.detail()).clicked()
+                if ui
+                    .selectable_label(selected, mode.label())
+                    .on_hover_text(mode.detail())
+                    .clicked()
                     && !selected
                 {
                     state.settings.latency_mode = mode;
@@ -256,7 +257,11 @@ fn network_card(ui: &mut Ui, state: &mut AppState) {
                         .get(&id)
                         .cloned()
                         .unwrap_or_else(|| format!("Profile {id}"));
-                    ui.label(RichText::new(format!("{}. {label}", index + 1)).size(10.5).color(MUTED));
+                    ui.label(
+                        RichText::new(format!("{}. {label}", index + 1))
+                            .size(10.5)
+                            .color(MUTED),
+                    );
                     if index > 0 && ui.small_button("Up").clicked() {
                         move_up = Some(index);
                     }

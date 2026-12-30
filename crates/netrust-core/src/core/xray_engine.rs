@@ -40,9 +40,9 @@ use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::timeout;
 
+use crate::core::direct_bridge::{self, DirectBridgeConfig, DirectBridgeContext};
 use crate::core::dns;
 use crate::core::dns_cache::{DNS_CACHE_CAPACITY, DnsCache};
-use crate::core::direct_bridge::{self, DirectBridgeConfig, DirectBridgeContext};
 use crate::core::host_checker;
 use crate::core::lifecycle::LifecycleReason;
 use crate::core::outbound_iface;
@@ -51,8 +51,8 @@ use crate::core::socket_config;
 use crate::core::socket_protect;
 use crate::core::ssh_tunnel;
 use crate::core::tls_fragment::ClientHelloFragmentStream;
-use crate::core::tun_mode;
 use crate::core::tun_dns;
+use crate::core::tun_mode;
 use crate::models::{
     CompiledRoutingPolicy, ConnectionMode, HostCheckResult, LogLevel, NetworkOptions,
     PROBE_CONCURRENCY, ProbeKind, ProbeOutcome, ProbeRequest, Profile, Protocol, RouteAction,
@@ -1510,11 +1510,7 @@ impl EngineHandle {
         let thread = std::thread::Builder::new()
             .name(String::from("netrust-engine"))
             .spawn(move || {
-                crate::core::runtime::block_on(run_engine(
-                    command_rx,
-                    stop_rx,
-                    thread_event_tx,
-                ))
+                crate::core::runtime::block_on(run_engine(command_rx, stop_rx, thread_event_tx))
             });
         let thread = match thread {
             Ok(thread) => Some(thread),
@@ -4529,10 +4525,14 @@ pub(crate) fn build_bridge_context_from_config(
         Arc::clone(&traffic),
         None,
     )?;
-    let policy = RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(
-        &config.routing,
-    )));
-    let routed = wrap_with_routing(connector, policy.clone(), config.outbound_bind, events.clone());
+    let policy =
+        RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(&config.routing)));
+    let routed = wrap_with_routing(
+        connector,
+        policy.clone(),
+        config.outbound_bind,
+        events.clone(),
+    );
     let dns = tun_dns::DnsIntercept {
         address: tun_mode::DNS_ADDRESS,
         upstream: config.dns_server,

@@ -6,9 +6,9 @@
 
 pub mod bulk_tester;
 pub mod config_fingerprint;
+pub mod direct_bridge;
 pub mod dns;
 pub mod dns_cache;
-pub mod direct_bridge;
 pub mod host_checker;
 pub mod host_resolver;
 pub mod hotspot;

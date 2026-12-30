@@ -13,8 +13,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use ipstack::{IpStack, IpStackConfig, IpStackStream, IpStackTcpStream, IpStackUdpStream, TcpConfig, TcpOptions};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, ReadBuf};
+use ipstack::{
+    IpStack, IpStackConfig, IpStackStream, IpStackTcpStream, IpStackUdpStream, TcpConfig,
+    TcpOptions,
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -123,7 +126,10 @@ pub(crate) fn clear_active_context(context: &Arc<DirectBridgeContext>) {
     let mut slot = active_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if slot.as_ref().is_some_and(|current| current.id == context.id) {
+    if slot
+        .as_ref()
+        .is_some_and(|current| current.id == context.id)
+    {
         *slot = None;
     }
 }
@@ -248,7 +254,11 @@ async fn handle_tcp(mut stream: IpStackTcpStream, ctx: Arc<DirectBridgeContext>)
             log(
                 &ctx.events,
                 LogLevel::Debug,
-                format!("Direct bridge TCP {} failed: {}", target.authority(), error.message),
+                format!(
+                    "Direct bridge TCP {} failed: {}",
+                    target.authority(),
+                    error.message
+                ),
             );
             return;
         }
@@ -327,7 +337,11 @@ async fn handle_udp(
             log(
                 &ctx.events,
                 LogLevel::Debug,
-                format!("Direct bridge UDP {} failed: {}", target.authority(), error.message),
+                format!(
+                    "Direct bridge UDP {} failed: {}",
+                    target.authority(),
+                    error.message
+                ),
             );
             return;
         }
@@ -481,10 +495,7 @@ mod tests {
     #[tokio::test]
     async fn prefixed_stream_replays_sniffed_bytes_before_inner_stream() {
         let (client, mut server) = tokio::io::duplex(64);
-        server
-            .write_all(b"rest")
-            .await
-            .expect("write inner bytes");
+        server.write_all(b"rest").await.expect("write inner bytes");
         drop(server);
         let mut stream = PrefixedStream::new(b"hello ".to_vec(), client);
         let mut output = Vec::new();

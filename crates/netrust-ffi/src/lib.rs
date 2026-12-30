@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 use std::net::{IpAddr, TcpListener};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, Instant};
@@ -29,9 +29,9 @@ use netrust_core::core::xray_engine::{
 };
 use netrust_core::install_socket_protector;
 use netrust_core::models::{
-    CompiledRoutingPolicy, ConnectionMode, DEFAULT_TUN_DNS, DEFAULT_TUN_DNS_SECONDARY, LatencyMode,
-    LanCredentials, LogLevel, MAX_ROUTING_RULES, MIN_LOCAL_PORT, NetworkOptions, Profile,
-    RouteAction, RoutingPolicy, RoutingRule, normalize_tun_mtu, validate_rule_pattern,
+    CompiledRoutingPolicy, ConnectionMode, DEFAULT_TUN_DNS, DEFAULT_TUN_DNS_SECONDARY,
+    LanCredentials, LatencyMode, LogLevel, MAX_ROUTING_RULES, MIN_LOCAL_PORT, NetworkOptions,
+    Profile, RouteAction, RoutingPolicy, RoutingRule, normalize_tun_mtu, validate_rule_pattern,
 };
 use netrust_core::parser;
 use tokio::sync::watch;
@@ -1339,9 +1339,7 @@ impl NetRustEngine {
             "low_latency" | "low-latency" | "lowlatency" => 1,
             _ => {
                 return Err(FfiError::InvalidArgument {
-                    message: String::from(
-                        "latency mode must be balanced or low_latency",
-                    ),
+                    message: String::from("latency mode must be balanced or low_latency"),
                 });
             }
         };

@@ -28,11 +28,11 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use crate::core::direct_bridge::{self, DirectBridgeContext};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command as TokioCommand};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use crate::core::direct_bridge::{self, DirectBridgeContext};
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::NetworkManagement::IpHelper::GetBestInterface;
@@ -3156,7 +3156,18 @@ async fn start_inner(
         ),
     );
     let epoch = begin_session();
-    match run_bridge(device, mtu, options, Some(routes), logs, None, epoch, bridge).await {
+    match run_bridge(
+        device,
+        mtu,
+        options,
+        Some(routes),
+        logs,
+        None,
+        epoch,
+        bridge,
+    )
+    .await
+    {
         Ok(runtime) => Ok(runtime),
         Err(error) => {
             end_session(epoch);

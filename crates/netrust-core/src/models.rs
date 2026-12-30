@@ -54,7 +54,9 @@ pub const DEFAULT_TUN_MTU: u16 = 1380;
 pub const MAX_WS_EARLY_DATA_BYTES: u16 = 4096;
 
 /// Adaptive HTTP/2 flow-control profile selected in Settings.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum LatencyMode {
     /// Proxy-sized 4 MiB stream / 16 MiB connection receive windows.
@@ -78,7 +80,9 @@ impl LatencyMode {
     pub const fn detail(self) -> &'static str {
         match self {
             Self::Balanced => "Large HTTP/2 receive windows for maximum bulk throughput.",
-            Self::LowLatency => "Smaller HTTP/2 windows reduce head-of-line buffering for games and calls.",
+            Self::LowLatency => {
+                "Smaller HTTP/2 windows reduce head-of-line buffering for games and calls."
+            }
         }
     }
 }
@@ -111,7 +115,11 @@ impl SplitDnsRule {
         if !self.enabled {
             return false;
         }
-        let pattern = self.pattern.trim().trim_start_matches("*.").trim_end_matches('.');
+        let pattern = self
+            .pattern
+            .trim()
+            .trim_start_matches("*.")
+            .trim_end_matches('.');
         if pattern.is_empty() {
             return false;
         }
@@ -656,7 +664,8 @@ impl AppSettings {
 
     fn normalize_auto_failover_profiles(&mut self) {
         let mut seen = std::collections::HashSet::new();
-        self.auto_failover_profile_ids.retain(|id| *id != 0 && seen.insert(*id));
+        self.auto_failover_profile_ids
+            .retain(|id| *id != 0 && seen.insert(*id));
         self.auto_failover_profile_ids.truncate(16);
     }
 
@@ -1588,9 +1597,7 @@ pub fn normalize_rule_pattern(match_type: RuleMatchType, pattern: &str) -> Resul
 
 /// The ordered rule list plus the fallback action, compiled into the plan
 /// shared with a running route through [`RoutingPolicyHandle`].
-#[derive(
-    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RoutingPolicy {
     pub default_action: RouteAction,
     pub rules: Vec<RoutingRule>,
@@ -6145,12 +6152,10 @@ mod tests {
 
     #[test]
     fn latency_mode_defaults_to_balanced_and_round_trips_low_latency() {
-        let settings: AppSettings =
-            serde_json::from_str("{}").expect("legacy settings must load");
+        let settings: AppSettings = serde_json::from_str("{}").expect("legacy settings must load");
         assert_eq!(settings.latency_mode, LatencyMode::Balanced);
         assert!(!settings.auto_failover_enabled);
-        let low: LatencyMode =
-            serde_json::from_str("\"low_latency\"").expect("low latency mode");
+        let low: LatencyMode = serde_json::from_str("\"low_latency\"").expect("low latency mode");
         assert_eq!(low, LatencyMode::LowLatency);
         assert_eq!(
             NetworkOptions::from_settings(&AppSettings {
