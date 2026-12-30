@@ -4805,9 +4805,10 @@ mod tests {
         .expect("write worker stdin");
         drop(writer);
         let mut lines = tokio::io::AsyncBufReadExt::lines(BufReader::new(reader));
-        let error = read_worker_bridge_config(&mut lines)
-            .await
-            .expect_err("missing marked config must fail");
+        let error = match read_worker_bridge_config(&mut lines).await {
+            Ok(_) => panic!("missing marked config must fail"),
+            Err(error) => error,
+        };
         assert!(error.contains("missing protocol marker"));
         assert!(!error.contains("example-sudo-password"));
     }
