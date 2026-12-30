@@ -3327,14 +3327,14 @@ async fn run_engine(
                                 .map_err(|error| error.to_string()),
                             tun,
                             dns_cache,
-                            bridge_context,
+                            bridge_context: Some(bridge_context),
                         });
                         reconnect = None;
                         if let Some(spec) = active_spec.as_mut() {
                             // Keep the supervisor's session description in sync
                             // with the port the listener actually bound. Android's
-                            // tun2proxy targets this fixed port, so every rebuilt
-                            // listener must reuse it exactly.
+                            // Direct L3 Bridge targets this fixed port, so every
+                            // rebuilt listener must reuse it exactly.
                             spec.network.local_port = local_port;
                             let (tx, rx, _last_tx, _last_rx, failures) =
                                 spec.traffic.activity_snapshot();

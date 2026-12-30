@@ -19,7 +19,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::mpsc,
     sync::mpsc::error::TryRecvError,
     time::Sleep,
 };
@@ -470,6 +469,7 @@ impl Drop for IpStackUdpStream {
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+    use tokio::sync::mpsc;
 
     fn stream(first_payload: Vec<u8>) -> IpStackUdpStream {
         let (up_tx, _up_rx) = mpsc::unbounded_channel();
