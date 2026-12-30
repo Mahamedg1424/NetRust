@@ -490,8 +490,11 @@ impl NetrustApp {
         // Publish the visible state first: a frame that arrives while the
         // window is waking must render the page instead of taking the
         // hidden-in-tray early return.
-        self.hidden_in_tray = false;
-        self.hidden_trim_at = None;
+        apply_restore_from_tray_state(
+            &mut self.hidden_in_tray,
+            &mut self.hidden_trim_at,
+            &mut self.restore_nudge_frames,
+        );
         Self::send_restore_commands(ctx);
         ctx.request_repaint();
         // Windows restores the native window synchronously from the tray
@@ -504,7 +507,6 @@ impl NetrustApp {
         // repaint may have been queued before ShowWindow/SetForegroundWindow
         // ran, and eframe can coalesce viewport commands into that frame.
         ctx.request_repaint();
-        self.restore_nudge_frames = RESTORE_NUDGE_FRAMES;
     }
 
     fn send_restore_commands(ctx: &egui::Context) {
@@ -545,16 +547,24 @@ impl NetrustApp {
     /// window would stay on screen after clicking `X`; minimizing is the
     /// supported primitive there. Windows hides it from the taskbar instead.
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
-        #[cfg(target_os = "linux")]
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-        #[cfg(not(target_os = "linux"))]
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        self.hidden_in_tray = true;
+        match current_tray_hide_strategy() {
+            TrayHideStrategy::Unmap => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+            TrayHideStrategy::MinimizeWayland => {
+                // xdg_toplevel cannot be unmapped through winit's
+                // `set_visible(false)`. Minimize is the supported primitive;
+                // the suspended frame below still paints an opaque surface in
+                // case the compositor keeps showing a mapped thumbnail.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+        }
+        apply_close_to_tray_state(
+            &mut self.hidden_in_tray,
+            &mut self.hidden_trim_at,
+            &mut self.restore_nudge_frames,
+        );
         self.connected_trim_at = None;
-        // Defer the working-set trim instead of paying it on the click that
-        // hides the window. A restore within five seconds then touches only
-        // warm pages, and the hidden timer still reclaims memory afterwards.
-        self.hidden_trim_at = Some(Instant::now() + HIDDEN_FIRST_TRIM_DELAY);
         // Keep the GPU-side textures resident. Re-decoding the embedded icon
         // and uploading the brand texture was the visible stall on restore.
         // Release capacities in the log ring, search boxes, bulk tester, and
@@ -1223,6 +1233,12 @@ impl eframe::App for NetrustApp {
             if self.state.is_busy() {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
+            // Never return before committing a frame: on native Wayland a
+            // mapped window that skips painting can leave COSMIC showing an
+            // unpainted/transparent grey checkerboard surface. One opaque
+            // background frame keeps the surface valid while the periodic
+            // hidden wake remains the only repaint source.
+            paint_suspended_frame(ui);
             return;
         }
         self.sync_tray(&ctx);
@@ -1351,13 +1367,79 @@ impl eframe::App for NetrustApp {
     }
 }
 
+/// How close-to-tray removes the window on the current platform/session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrayHideStrategy {
+    /// Unmap the window from the taskbar (Windows, macOS, Linux X11/XWayland).
+    Unmap,
+    /// Native Wayland cannot unmap a mapped xdg_toplevel through winit's
+    /// `set_visible(false)`; minimize instead and keep committing a valid
+    /// opaque frame.
+    MinimizeWayland,
+}
+
 /// Whether the session is native Wayland (and the backend was not forced to
 /// X11). Kept pure so the detection rules are testable without a compositor.
-#[cfg(any(target_os = "linux", test))]
 pub(crate) fn is_wayland_session(wayland_display: Option<&str>, backend: Option<&str>) -> bool {
     let has_display = wayland_display.is_some_and(|value| !value.trim().is_empty());
     let backend_is_wayland = backend.is_none_or(|value| !value.eq_ignore_ascii_case("x11"));
     has_display && backend_is_wayland
+}
+
+/// Choose the close-to-tray primitive from the compiled OS and session
+/// environment. XWayland (`WINIT_UNIX_BACKEND=x11`) keeps the real unmap path.
+pub(crate) fn tray_hide_strategy(
+    os: &str,
+    wayland_display: Option<&str>,
+    backend: Option<&str>,
+) -> TrayHideStrategy {
+    if os.eq_ignore_ascii_case("linux") && is_wayland_session(wayland_display, backend) {
+        TrayHideStrategy::MinimizeWayland
+    } else {
+        TrayHideStrategy::Unmap
+    }
+}
+
+fn current_tray_hide_strategy() -> TrayHideStrategy {
+    tray_hide_strategy(
+        std::env::consts::OS,
+        std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+        std::env::var("WINIT_UNIX_BACKEND").ok().as_deref(),
+    )
+}
+
+/// Apply the logical close-to-tray state transition. Any pending restore nudge
+/// is cancelled so a fast close after show cannot re-unminimize the window.
+pub(crate) fn apply_close_to_tray_state(
+    hidden_in_tray: &mut bool,
+    hidden_trim_at: &mut Option<Instant>,
+    restore_nudge_frames: &mut u8,
+) {
+    *hidden_in_tray = true;
+    *hidden_trim_at = Some(Instant::now() + HIDDEN_FIRST_TRIM_DELAY);
+    *restore_nudge_frames = 0;
+}
+
+/// Apply the logical restore transition before any viewport command is sent.
+/// Clearing the hidden flag first guarantees the next frame paints the full UI
+/// instead of taking the suspended-frame branch.
+pub(crate) fn apply_restore_from_tray_state(
+    hidden_in_tray: &mut bool,
+    hidden_trim_at: &mut Option<Instant>,
+    restore_nudge_frames: &mut u8,
+) {
+    *hidden_in_tray = false;
+    *hidden_trim_at = None;
+    *restore_nudge_frames = RESTORE_NUDGE_FRAMES;
+}
+
+/// Fill the root view with the app's opaque background while rendering is
+/// suspended, so a mapped or thumbnail surface never shows an unpainted
+/// transparent compositor checkerboard.
+fn paint_suspended_frame(ui: &mut egui::Ui) {
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(BG))
+        .show(ui, |_ui| {});
 }
 
 #[cfg(target_os = "linux")]
@@ -2079,6 +2161,44 @@ mod tests {
         assert!(!is_wayland_session(Some("wayland-0"), Some("x11")));
         assert!(!is_wayland_session(None, None));
         assert!(!is_wayland_session(Some("   "), None));
+    }
+
+    #[test]
+    fn tray_hide_strategy_keeps_unmap_for_windows_macos_x11_and_xwayland() {
+        assert_eq!(tray_hide_strategy("windows", None, None), TrayHideStrategy::Unmap);
+        assert_eq!(tray_hide_strategy("macos", None, None), TrayHideStrategy::Unmap);
+        assert_eq!(tray_hide_strategy("linux", None, None), TrayHideStrategy::Unmap);
+        assert_eq!(
+            tray_hide_strategy("linux", Some("wayland-0"), Some("x11")),
+            TrayHideStrategy::Unmap
+        );
+        assert_eq!(
+            tray_hide_strategy("linux", Some("wayland-0"), None),
+            TrayHideStrategy::MinimizeWayland
+        );
+        assert_eq!(
+            tray_hide_strategy("linux", Some("wayland-0"), Some("wayland")),
+            TrayHideStrategy::MinimizeWayland
+        );
+    }
+
+    #[test]
+    fn close_to_tray_then_restore_clears_hidden_state_and_pending_nudges() {
+        let mut hidden = false;
+        let mut trim_at = None;
+        let mut nudge_frames = 2;
+
+        apply_close_to_tray_state(&mut hidden, &mut trim_at, &mut nudge_frames);
+        assert!(hidden);
+        assert!(trim_at.is_some());
+        assert_eq!(nudge_frames, 0);
+        assert!(should_suspend_ui_rendering(hidden, false));
+
+        apply_restore_from_tray_state(&mut hidden, &mut trim_at, &mut nudge_frames);
+        assert!(!hidden);
+        assert!(trim_at.is_none());
+        assert_eq!(nudge_frames, RESTORE_NUDGE_FRAMES);
+        assert!(!should_suspend_ui_rendering(hidden, false));
     }
 
     #[test]
