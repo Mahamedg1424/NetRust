@@ -28,14 +28,6 @@ fi
 
 cd "$ROOT"
 
-if [[ "${NETRUST_LOCK_DIAG:-1}" == "1" ]]; then
-    cargo metadata --format-version 1 >/dev/null 2>&1 || true
-    echo "=== LOCK DIFF ==="
-    git diff -- Cargo.lock || true
-    echo "=== END LOCK DIFF ==="
-    exit 0
-fi
-
 # 1. Build Android native libraries (release by default, or a CI profile).
 #
 # BoringSSL (pulled in by meow-transport's reality TLS) is built against the
