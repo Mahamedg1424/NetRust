@@ -59,6 +59,8 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicLong
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Wi-Fi lock mode for the connected tunnel. API 29+ uses the low-latency lock
@@ -1706,6 +1708,25 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 var descriptorDetached = false
                 var descriptorClosed = false
                 var startedHere = false
+                val failoverProfiles = if (settings.autoFailover) {
+                    withContext(Dispatchers.IO) {
+                        ProfileStore.all(this@NetRustVpnService)
+                    }.filter { it.id in settings.autoFailoverIds }
+                        .sortedBy { settings.autoFailoverIds.indexOf(it.id) }
+                        .map { it.json }
+                } else {
+                    emptyList()
+                }
+                val splitDnsJson = JSONArray().apply {
+                    settings.splitDnsRules.forEach { rule ->
+                        put(
+                            JSONObject()
+                                .put("enabled", rule.enabled)
+                                .put("pattern", rule.pattern.trim())
+                                .put("server", rule.server.trim()),
+                        )
+                    }
+                }.toString()
                 try {
                     engineMutex.withLock {
                         // A stop or newer start may have landed while the interface
@@ -1753,6 +1774,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                             engine.setPhysicalIpv6Available(
                                 networkTracker.currentIdentity()?.hasIpv6 ?: true,
                             )
+                            engine.setLatencyMode(settings.latencyMode)
+                            engine.setSplitDnsRules(splitDnsJson)
+                            engine.setAutoFailoverProfiles(failoverProfiles)
                             engine.startVpnWithLifecycle(
                                 profileJson,
                                 routingJson,
@@ -1975,6 +1999,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 if (now - lastStabilityLogAt >= STABILITY_LOG_INTERVAL_MS) {
                     lastStabilityLogAt = now
                     runEngineIo { it.stabilitySnapshot() }?.getOrNull()?.let { health ->
+                        NetRustState.stability(
+                            health.activeUdp.toLong(),
+                            health.udpQueueDrops + health.droppedFlowsFull,
+                        )
                         LifecycleDiag.record(
                             this@NetRustVpnService,
                             "stability",

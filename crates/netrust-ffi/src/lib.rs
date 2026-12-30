@@ -14,7 +14,7 @@
 use std::collections::VecDeque;
 use std::net::{IpAddr, TcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle as ThreadJoinHandle;
 use std::time::{Duration, Instant};
 
@@ -31,7 +31,8 @@ use netrust_core::install_socket_protector;
 use netrust_core::models::{
     CompiledRoutingPolicy, ConnectionMode, DEFAULT_TUN_DNS, DEFAULT_TUN_DNS_SECONDARY,
     LanCredentials, LatencyMode, LogLevel, MAX_ROUTING_RULES, MIN_LOCAL_PORT, NetworkOptions,
-    Profile, RouteAction, RoutingPolicy, RoutingRule, normalize_tun_mtu, validate_rule_pattern,
+    Profile, RouteAction, RoutingPolicy, RoutingRule, SplitDnsRule, normalize_tun_mtu,
+    validate_rule_pattern,
 };
 use netrust_core::parser;
 use tokio::sync::watch;
@@ -41,6 +42,10 @@ uniffi::setup_scaffolding!();
 
 /// Android-selected HTTP/2 latency profile (`0` Balanced, `1` LowLatency).
 static FFI_LATENCY_MODE: AtomicU8 = AtomicU8::new(0);
+/// Split DNS rules configured by the Android Settings tab for the next start.
+static FFI_SPLIT_DNS_RULES: OnceLock<Mutex<Vec<SplitDnsRule>>> = OnceLock::new();
+/// Ordered Auto-Failover candidate profiles configured by the Android host.
+static FFI_FAILOVER_PROFILES: OnceLock<Mutex<Vec<Profile>>> = OnceLock::new();
 
 /// How long `start_vpn` waits for the engine to report `Connected`.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -1359,6 +1364,34 @@ impl NetRustEngine {
         Ok(())
     }
 
+    /// Replace the Split DNS suffix rules applied to the next Android start.
+    pub fn set_split_dns_rules(&self, rules_json: String) -> Result<(), FfiError> {
+        let mut rules: Vec<SplitDnsRule> = serde_json::from_str(&rules_json).map_err(|error| {
+            FfiError::InvalidArgument {
+                message: format!("split DNS rules JSON is invalid: {error}"),
+            }
+        })?;
+        rules.retain(|rule| {
+            !rule.pattern.trim().is_empty()
+                && (rule.resolver().is_some() || rule.server.trim().is_empty())
+        });
+        rules.truncate(64);
+        let store = FFI_SPLIT_DNS_RULES.get_or_init(|| Mutex::new(Vec::new()));
+        *store.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = rules;
+        Ok(())
+    }
+
+    /// Replace the ordered Auto-Failover candidates for the next Android start.
+    pub fn set_auto_failover_profiles(&self, profiles_json: Vec<String>) -> Result<(), FfiError> {
+        let mut parsed = Vec::with_capacity(profiles_json.len().min(16));
+        for raw in profiles_json.into_iter().take(16) {
+            parsed.push(parse_profile(&raw)?);
+        }
+        let store = FFI_FAILOVER_PROFILES.get_or_init(|| Mutex::new(Vec::new()));
+        *store.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = parsed;
+        Ok(())
+    }
+
     // UniFFI exposes a flat argument list; keeping the Builder values explicit
     // is worth the extra parameter at this single boundary.
     /// Same as [`Self::start_vpn`], with explicit primary/secondary resolvers
@@ -1953,11 +1986,19 @@ impl NetRustEngine {
             } else {
                 LatencyMode::Balanced
             },
-            split_dns_rules: Vec::new(),
+            split_dns_rules: FFI_SPLIT_DNS_RULES
+                .get()
+                .and_then(|rules| rules.lock().ok().map(|guard| guard.clone()))
+                .unwrap_or_default(),
         };
+        let failover_profiles = FFI_FAILOVER_PROFILES
+            .get()
+            .and_then(|profiles| profiles.lock().ok().map(|guard| guard.clone()))
+            .unwrap_or_default();
         let routing_plan = Arc::new(CompiledRoutingPolicy::compile(&routing));
-        if !engine.connect_on_network(
+        if !engine.connect_with_failover(
             profile,
+            failover_profiles,
             ConnectionMode::Proxy,
             network,
             routing_plan,

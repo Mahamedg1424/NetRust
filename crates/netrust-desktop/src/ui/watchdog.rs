@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use crate::core::xray_engine::EngineHandle;
+use crate::ipc::EngineClient;
 use crate::models::{AppState, ConnectionRequest, LogLevel, ToastKind};
 
 /// Monotonic session identity shared by every watchdog decision.
@@ -199,8 +199,8 @@ impl SessionWatchdog {
     }
 
     /// An armed session received `Disconnected` without a user stop.
-    pub fn on_disconnected(&mut self, state: &mut AppState, engine: &mut EngineHandle) -> bool {
-        if !self.armed || self.request.is_none() || !state.session_recovery_allowed() {
+    pub fn on_disconnected(&mut self, state: &mut AppState, engine: &mut EngineClient) -> bool {
+        if engine.is_remote() || !self.armed || self.request.is_none() || !state.session_recovery_allowed() {
             return false;
         }
         self.begin_recovery(
@@ -212,8 +212,8 @@ impl SessionWatchdog {
     }
 
     /// The engine reported that a live route died (listener task or TUN).
-    pub fn on_route_failed(&mut self, state: &mut AppState, engine: &mut EngineHandle) {
-        if self.request.is_none() || !state.session_recovery_allowed() {
+    pub fn on_route_failed(&mut self, state: &mut AppState, engine: &mut EngineClient) {
+        if engine.is_remote() || self.request.is_none() || !state.session_recovery_allowed() {
             return;
         }
         if self.recovering {
@@ -234,8 +234,8 @@ impl SessionWatchdog {
     }
 
     /// Advance one UI frame.
-    pub fn tick(&mut self, state: &mut AppState, engine: &mut EngineHandle) {
-        if self.epoch == 0 {
+    pub fn tick(&mut self, state: &mut AppState, engine: &mut EngineClient) {
+        if engine.is_remote() || self.epoch == 0 {
             return;
         }
         let now = Instant::now();
@@ -342,7 +342,7 @@ impl SessionWatchdog {
         state.interrupt_connection_for_recovery();
     }
 
-    fn service_recovery(&mut self, state: &mut AppState, engine: &mut EngineHandle, now: Instant) {
+    fn service_recovery(&mut self, state: &mut AppState, engine: &mut EngineClient, now: Instant) {
         self.ensure_engine(engine);
 
         match state.status {
@@ -455,9 +455,9 @@ impl SessionWatchdog {
         state.notify(ToastKind::Error, "Session recovery failed");
     }
 
-    fn ensure_engine(&self, engine: &mut EngineHandle) {
+    fn ensure_engine(&self, engine: &mut EngineClient) {
         if !engine.is_running() {
-            *engine = EngineHandle::spawn();
+            engine.replace_local_engine();
         }
     }
 }

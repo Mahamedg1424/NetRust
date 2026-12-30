@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -70,11 +71,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.util.Locale
 
 /** Home tab: glowing tunnel switch, live counters, active profile, ping test. */
 @Composable
-fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
+fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit, onOpenProfiles: () -> Unit = {}) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
@@ -87,6 +89,8 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
     var pinging by remember { mutableStateOf(false) }
     var pingResult by remember { mutableStateOf<String?>(null) }
     var lanEndpoint by remember { mutableStateOf<String?>(null) }
+    var settings by remember { mutableStateOf(AppSettings()) }
+    var routing by remember { mutableStateOf(RoutingSettings()) }
 
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) {
@@ -94,6 +98,26 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
         }
         profiles = loaded.first
         selected = loaded.second
+        settings = withContext(Dispatchers.IO) { SettingsStore.load(context) }
+        routing = withContext(Dispatchers.IO) { RoutingStore.load(context) }
+    }
+
+    fun toggleProfileFlag(field: String) {
+        val current = selected ?: return
+        scope.launch {
+            val nextJson = withContext(Dispatchers.IO) {
+                val root = runCatching { JSONObject(current.json) }.getOrNull() ?: return@withContext null
+                root.put(field, !root.optBoolean(field, false))
+                val json = root.toString()
+                ProfileStore.update(context, current.id, current.name, json)
+                json
+            } ?: return@launch
+            val refreshed = withContext(Dispatchers.IO) {
+                ProfileStore.all(context) to ProfileStore.selected(context)
+            }
+            profiles = refreshed.first
+            selected = refreshed.second
+        }
     }
 
     LaunchedEffect(snapshot.state) {
@@ -122,42 +146,160 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
     ) {
         Spacer(Modifier.height(16.dp))
         Header(snapshot)
-        Spacer(Modifier.height(20.dp))
-        GlowPower(snapshot = snapshot, onToggle = onToggle)
-        Spacer(Modifier.height(10.dp))
-        Crossfade(
-            targetState = Triple(
-                statusTitle(snapshot),
-                ltr(statusHint(snapshot)),
-                statusColor(snapshot),
-            ),
-            animationSpec = tween(
-                durationMillis = motionDurationMs(context, 220),
-                easing = FastOutSlowInEasing,
-            ),
-            label = "homeStatus",
-        ) { (title, hint, color) ->
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(
-                    text = title,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = color,
-                )
-                Text(
-                    text = hint,
-                    fontSize = 12.sp,
-                    color = NetRustMuted,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(top = 4.dp),
-                )
+        Spacer(Modifier.height(14.dp))
+        NetRustCard(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StatusPill(text = ltr(statusTitle(snapshot)), color = statusColor(snapshot))
+                Spacer(Modifier.weight(1f))
+                StatusPill(text = "DIRECT L3 · IPSTACK", color = NetRustCyan)
+            }
+            Spacer(Modifier.height(10.dp))
+            Text(
+                text = selected?.let { sanitizeDisplayName(it.name) } ?: "No server selected",
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (selected == null) NetRustMuted else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Row(
+                modifier = Modifier.padding(top = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                profileBadges(selected).forEach { (label, color) ->
+                    StatusPill(text = label, color = color)
+                }
+            }
+            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                GlowPower(snapshot = snapshot, onToggle = onToggle)
+            }
+            Crossfade(
+                targetState = Triple(
+                    statusTitle(snapshot),
+                    ltr(statusHint(snapshot)),
+                    statusColor(snapshot),
+                ),
+                animationSpec = tween(
+                    durationMillis = motionDurationMs(context, 220),
+                    easing = FastOutSlowInEasing,
+                ),
+                label = "homeStatus",
+            ) { (title, hint, color) ->
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = title,
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = color,
+                    )
+                    Text(
+                        text = hint,
+                        fontSize = 12.sp,
+                        color = NetRustMuted,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
             }
         }
-        Spacer(Modifier.height(24.dp))
-        StatsRow(snapshot)
-        if (snapshot.connected) {
-            Spacer(Modifier.height(10.dp))
-            SessionUptime(snapshot)
+        Spacer(Modifier.height(12.dp))
+        TelemetryGrid(snapshot = snapshot, selected = selected)
+        Spacer(Modifier.height(12.dp))
+        if (selected == null) {
+            NetRustCard(modifier = Modifier.fillMaxWidth(), padding = 14.dp) {
+                SectionHeader("GET STARTED")
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "No profile yet",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "Add a VLESS, VMess, Trojan, Shadowsocks, SSH, or WireGuard profile, or import a share link or .nr archive.",
+                    fontSize = 12.sp,
+                    color = NetRustMuted,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+                Spacer(Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = onOpenProfiles,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("Add Profile", fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+        if (selected != null) {
+        NetRustCard(modifier = Modifier.fillMaxWidth(), padding = 12.dp) {
+            SectionHeader("QUICK CONTROLS")
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                QuickPill(
+                    text = if (settings.latencyMode == "low_latency") "Low latency" else "Balanced",
+                    selected = settings.latencyMode == "low_latency",
+                    color = NetRustBlueBright,
+                ) {
+                    val next = settings.copy(
+                        latencyMode = if (settings.latencyMode == "low_latency") "balanced" else "low_latency",
+                    )
+                    settings = next
+                    scope.launch {
+                        withContext(Dispatchers.IO) { SettingsStore.save(context, next) }
+                    }
+                }
+                QuickPill(
+                    text = if (settings.autoFailover) "Auto-Failover ON" else "Auto-Failover OFF",
+                    selected = settings.autoFailover,
+                    color = NetRustGreen,
+                ) {
+                    val next = settings.copy(autoFailover = !settings.autoFailover)
+                    settings = next
+                    scope.launch {
+                        withContext(Dispatchers.IO) { SettingsStore.save(context, next) }
+                    }
+                }
+                QuickPill(
+                    text = if (routing.blockQuic) "Block QUIC ON" else "Block QUIC OFF",
+                    selected = routing.blockQuic,
+                    color = NetRustAmber,
+                ) {
+                    val next = routing.copy(blockQuic = !routing.blockQuic)
+                    routing = next
+                    scope.launch {
+                        withContext(Dispatchers.IO) { RoutingStore.save(context, next) }
+                    }
+                }
+                if (selected != null) {
+                    val mux = runCatching { JSONObject(selected?.json ?: "{}").optBoolean("mux_enabled", false) }
+                        .getOrDefault(false)
+                    QuickPill(
+                        text = if (mux) "Mux ON" else "Mux OFF",
+                        selected = mux,
+                        color = NetRustCyan,
+                    ) { toggleProfileFlag("mux_enabled") }
+                    val fragment = runCatching {
+                        JSONObject(selected?.json ?: "{}").optBoolean("tls_client_hello_fragment", false)
+                    }.getOrDefault(false)
+                    QuickPill(
+                        text = if (fragment) "TLS Fragment ON" else "TLS Fragment OFF",
+                        selected = fragment,
+                        color = NetRustPurple,
+                    ) { toggleProfileFlag("tls_client_hello_fragment") }
+                }
+            }
+        }
         }
         lanEndpoint?.let { endpoint ->
             Spacer(Modifier.height(14.dp))
@@ -302,8 +444,10 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
                             selected = withContext(Dispatchers.IO) {
                                 ProfileStore.selected(context)
                             }
+                            NetRustState.recordProbeSample(latency.toInt())
                             pingResult = "Latency: $latency ms"
                         } catch (error: Throwable) {
+                            NetRustState.recordProbeSample(null)
                             pingResult = friendlyPingError(error)
                         } finally {
                             pinging = false
@@ -334,6 +478,100 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit) {
         }
         Spacer(Modifier.height(24.dp))
     }
+}
+
+@Composable
+private fun QuickPill(
+    text: String,
+    selected: Boolean,
+    color: Color,
+    onClick: () -> Unit,
+) {
+    Surface(
+        color = if (selected) color.copy(alpha = 0.18f) else NetRustSurfaceHigh,
+        shape = RoundedCornerShape(50),
+        border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            if (selected) color.copy(alpha = 0.6f) else NetRustBorder,
+        ),
+        modifier = Modifier.clickable(onClick = onClick),
+    ) {
+        Text(
+            text = ltr(text),
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = if (selected) color else NetRustMuted,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+        )
+    }
+}
+
+@Composable
+private fun TelemetryGrid(snapshot: VpnSnapshot, selected: SavedProfile?) {
+    val ping = selected?.latencyMs?.let { "$it ms" } ?: "—"
+    val pingMs = selected?.latencyMs
+    val pingColor = if (pingMs == null) {
+        NetRustMuted
+    } else if (pingMs < 120) {
+        NetRustGreen
+    } else if (pingMs <= 300) {
+        NetRustAmber
+    } else {
+        NetRustRed
+    }
+    val jitter = snapshot.jitterMs?.let { "$it ms" } ?: "—"
+    val loss = snapshot.lossPct?.let { "$it%" } ?: "—"
+    val speed = humanRate(snapshot.downloadBytesPerSecond)
+    val uptime = if (snapshot.connected) {
+        formatSessionDuration(snapshot.sessionUptimeSeconds())
+    } else {
+        "—"
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            StatTile("PING", ping, "selected profile", pingColor, Modifier.weight(1f))
+            StatTile("JITTER", jitter, "recent samples", NetRustCyan, Modifier.weight(1f))
+            StatTile("LOSS", loss, "probe failures", NetRustAmber, Modifier.weight(1f))
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            StatTile(
+                "SPEED",
+                speed,
+                "↑ ${humanRate(snapshot.uploadBytesPerSecond)}",
+                NetRustBlueBright,
+                Modifier.weight(1f),
+            )
+            StatTile("UPTIME", uptime, "this session", MaterialTheme.colorScheme.onSurface, Modifier.weight(1f))
+            StatTile(
+                "TUN BACKEND",
+                "Direct L3",
+                "ipstack · UDP ${snapshot.activeUdpFlows} · drops ${snapshot.udpDrops}",
+                NetRustGreen,
+                Modifier.weight(1f),
+            )
+        }
+    }
+}
+
+private fun profileBadges(profile: SavedProfile?): List<Pair<String, Color>> {
+    if (profile == null) return listOf("NO PROFILE" to NetRustMuted)
+    val root = runCatching { JSONObject(profile.json) }.getOrNull() ?: return listOf("PROFILE" to NetRustMuted)
+    val badges = ArrayList<Pair<String, Color>>()
+    val protocol = root.optString("protocol", "vless").uppercase(Locale.US)
+    badges.add(protocol to NetRustBlueBright)
+    val transport = root.optString("transport", "tcp").uppercase(Locale.US)
+    badges.add(transport to NetRustCyan)
+    val security = root.optString("security", "none").uppercase(Locale.US)
+    if (security != "NONE") badges.add(security to NetRustPurple)
+    if (root.optBoolean("mux_enabled", false)) badges.add("MUX" to NetRustCyan)
+    if (root.optBoolean("tls_client_hello_fragment", false)) badges.add("TLS FRAG" to NetRustPurple)
+    return badges
 }
 
 @Composable

@@ -6,7 +6,7 @@
 //! contain a credential, profile URI, or UUID.
 
 /// Why a tunnel, route, or diagnostic lifecycle transition occurred.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LifecycleReason {
     /// An explicit user/service start request.
     UserStart,

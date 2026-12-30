@@ -8,7 +8,9 @@ use eframe::egui::{
     ScrollArea, Sense, Stroke, Ui, vec2,
 };
 
-use crate::models::{AppState, LatencyMode, LogLevel, MIN_LOCAL_PORT, TUN_MTU_PRESETS, ToastKind};
+use crate::models::{
+    AppState, LatencyMode, LogLevel, MIN_LOCAL_PORT, SplitDnsRule, TUN_MTU_PRESETS, ToastKind,
+};
 use crate::ui::{
     ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, BORDER, CARD, CHECK, COPY, CYAN, FAINT, GEAR, GLOBE,
     GREEN, MAGNIFYING_GLASS, MUTED, RED, SHIELD_CHECK, TEXT, TRASH, X, card, chip,
@@ -45,6 +47,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState, update: &mut crate::updater::Upda
             // session, while LAN sharing only changes who may reach the
             // listener.
             dns_card(ui, state);
+            ui.add_space(14.0);
+            split_dns_card(ui, state);
             ui.add_space(14.0);
             lan_card(ui, state);
             ui.add_space(14.0);
@@ -653,6 +657,79 @@ fn dns_card(ui: &mut Ui, state: &mut AppState) {
             .size(10.0)
             .color(CYAN),
         );
+    });
+}
+
+fn split_dns_card(ui: &mut Ui, state: &mut AppState) {
+    card(ui, |ui| {
+        card_header(
+            ui,
+            SHIELD_CHECK,
+            "SPLIT DNS RULES",
+            Some(("MATCHED BEFORE DEFAULT RESOLVER", ACCENT_BRIGHT)),
+        );
+        ui.label(
+            RichText::new("Route specific domain suffixes to a dedicated resolver")
+                .size(15.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.label(
+            RichText::new(
+                "Suffix rules (corp.example.com also matches subdomains) are evaluated top to bottom before the TUN DNS pair. IPv4 or IPv6 resolver addresses only; up to 64 rules.",
+            )
+            .size(10.5)
+            .color(MUTED),
+        );
+        ui.add_space(8.0);
+        let mut changed = false;
+        let mut remove_index = None;
+        for (index, rule) in state.settings.split_dns_rules.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut rule.enabled, "").changed() {
+                    changed = true;
+                }
+                let pattern = ui.add(
+                    egui::TextEdit::singleline(&mut rule.pattern)
+                        .hint_text("corp.example.com")
+                        .desired_width(190.0),
+                );
+                if pattern.changed() {
+                    changed = true;
+                }
+                ui.label(RichText::new("→").color(FAINT));
+                let server = ui.add(
+                    egui::TextEdit::singleline(&mut rule.server)
+                        .hint_text("203.0.113.53")
+                        .desired_width(150.0),
+                );
+                if server.changed() {
+                    changed = true;
+                }
+                if ui
+                    .add(egui::Button::new(RichText::new(X).color(RED)).frame(false))
+                    .on_hover_text("Remove this Split DNS rule")
+                    .clicked()
+                {
+                    remove_index = Some(index);
+                }
+            });
+        }
+        if let Some(index) = remove_index {
+            state.settings.split_dns_rules.remove(index);
+            changed = true;
+        }
+        if state.settings.split_dns_rules.len() < 64
+            && ui
+                .button(icon_text(crate::ui::PLUS, "Add Split DNS Rule"))
+                .clicked()
+        {
+            state.settings.split_dns_rules.push(SplitDnsRule::default());
+            changed = true;
+        }
+        if changed {
+            persist_settings(state);
+        }
     });
 }
 

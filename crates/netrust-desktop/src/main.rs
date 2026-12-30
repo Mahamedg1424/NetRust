@@ -19,6 +19,9 @@
 
 mod autostart;
 mod crash;
+#[cfg(target_os = "linux")]
+mod daemon;
+mod ipc;
 mod lifecycle_diag;
 mod memory;
 mod ui;
@@ -124,8 +127,59 @@ fn main() -> eframe::Result<()> {
     // process starts. Remove it before the window opens.
     let _ = updater::cleanup_previous_update();
 
-    // Claim the single-instance endpoint before any engine or listener exists.
-    // A second launch only asks the running window to come forward.
+    // On Linux the long-lived daemon owns the engine, tray, and system proxy;
+    // the window is an attachable `--ui` process. Windows and macOS keep the
+    // single-process model below.
+    #[cfg(target_os = "linux")]
+    let remote = {
+        enum Launch {
+            Daemon,
+            Hidden,
+            Ui,
+        }
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let launch = if args.iter().any(|argument| argument == "--daemon") {
+            Launch::Daemon
+        } else if args
+            .iter()
+            .any(|argument| argument == "--start-hidden" || argument == "--minimized")
+            && !args.iter().any(|argument| argument == "--ui")
+        {
+            Launch::Hidden
+        } else {
+            Launch::Ui
+        };
+        match launch {
+            Launch::Daemon => {
+                if let Err(error) = daemon::run_daemon() {
+                    eprintln!("netrust: {error}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            Launch::Hidden => {
+                if let Err(error) = daemon::ensure_daemon_running() {
+                    eprintln!("netrust: {error}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            Launch::Ui => {
+                if let Err(error) = daemon::ensure_daemon_running() {
+                    eprintln!("netrust: {error}");
+                    std::process::exit(1);
+                }
+                if ipc::request_show_ui() {
+                    println!("netrust: already running; asked the existing window to show");
+                    return Ok(());
+                }
+                true
+            }
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let remote = false;
+
     // `.nr` archives and QR PNGs supplied as arguments are forwarded to the
     // live window instead of spawning a second engine.
     let open_file = std::env::args_os().skip(1).find_map(|argument| {
@@ -138,21 +192,29 @@ fn main() -> eframe::Result<()> {
             });
         (supported && path.is_file()).then(|| std::fs::canonicalize(&path).unwrap_or(path))
     });
-    let instance = match crate::storage::config_dir() {
-        Ok(dir) => match crate::core::instance::claim_in_with_file(&dir, open_file.as_deref()) {
-            crate::core::instance::Claim::Primary(guard) => Some(guard),
-            crate::core::instance::Claim::Secondary => {
-                println!("netrust: already running; asked the existing window to show");
-                return Ok(());
-            }
-            crate::core::instance::Claim::Unavailable(error) => {
-                eprintln!("netrust: single-instance guard unavailable: {error}");
+    // Claim the single-instance endpoint before any engine or listener exists
+    // for the in-process desktop builds. The Linux daemon socket already
+    // provides single-instance arbitration for `--ui` attachments.
+    let instance = if remote {
+        None
+    } else {
+        match crate::storage::config_dir() {
+            Ok(dir) => match crate::core::instance::claim_in_with_file(&dir, open_file.as_deref())
+            {
+                crate::core::instance::Claim::Primary(guard) => Some(guard),
+                crate::core::instance::Claim::Secondary => {
+                    println!("netrust: already running; asked the existing window to show");
+                    return Ok(());
+                }
+                crate::core::instance::Claim::Unavailable(error) => {
+                    eprintln!("netrust: single-instance guard unavailable: {error}");
+                    None
+                }
+            },
+            Err(error) => {
+                eprintln!("netrust: {error}");
                 None
             }
-        },
-        Err(error) => {
-            eprintln!("netrust: {error}");
-            None
         }
     };
 
@@ -173,7 +235,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
-            Ok(Box::new(ui::NetrustApp::new(cc, instance, open_file)))
+            Ok(Box::new(ui::NetrustApp::new(cc, instance, open_file, remote)))
         }),
     );
     if let Err(error) = &result {

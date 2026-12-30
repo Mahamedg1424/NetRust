@@ -85,9 +85,8 @@ impl TrayService {
         }
     }
 
-    /// An inert service: no platform icon, no daemon, no threads. Test-only:
-    /// the app's `start()` already degrades to this shape when no tray exists.
-    #[cfg(test)]
+    /// An inert service: no platform icon, no daemon, no threads. Used by the
+    /// Linux remote UI (the daemon owns the tray) and by tests.
     pub fn disabled() -> Self {
         let (_sender, actions) = mpsc::channel();
         Self {
@@ -295,7 +294,7 @@ impl ksni::Tray for LinuxTray {
 }
 
 /// Prefix the active mode with a check mark so the submenu shows the state.
-fn mode_entry(mode: &str, active: &str) -> String {
+pub(crate) fn mode_entry(mode: &str, active: &str) -> String {
     if mode == active {
         format!("{mode} ✓")
     } else {

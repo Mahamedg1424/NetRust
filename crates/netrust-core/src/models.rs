@@ -851,7 +851,7 @@ impl std::fmt::Debug for AppSettings {
 }
 
 /// Optional username/password applied to non-loopback proxy clients.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LanCredentials {
     pub username: String,
     pub password: String,
@@ -888,7 +888,7 @@ impl LanInterfaceInfo {
 
 /// Network choices snapshotted for one connection attempt. The engine never
 /// reads settings itself, so a running route keeps the values it started with.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NetworkOptions {
     /// Effective mixed-listener port. When `allow_lan` is set this is the
     /// validated LAN port; otherwise it is the loopback listener port.
@@ -1668,6 +1668,11 @@ pub struct CompiledRoutingPolicy {
 }
 
 impl CompiledRoutingPolicy {
+    /// Original serializable policy, used by the Linux daemon IPC bridge.
+    pub fn source(&self) -> &RoutingPolicy {
+        &self.source
+    }
+
     /// Compile every rule. Disabled or invalid rules stay in place so the
     /// index returned by [`Self::action_for`] still identifies the saved rule.
     pub fn compile(policy: &RoutingPolicy) -> Self {
@@ -1895,7 +1900,7 @@ fn ip_in_prefix(network: std::net::IpAddr, bits: u8, address: std::net::IpAddr) 
 }
 
 /// Route used by the Host Checker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HostCheckMode {
     #[default]
     Direct,
@@ -1912,7 +1917,8 @@ impl HostCheckMode {
 }
 
 /// Severity used by the terminal log view.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LogLevel {
     #[default]
     Info,
@@ -2340,7 +2346,7 @@ impl ProfileEditor {
 /// travels with the request because a disconnected profile needs its real
 /// outbound connector; a profile that is already the active route instead
 /// carries its loopback listener port so the engine reuses that tunnel.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProbeTarget {
     pub profile_id: u64,
     pub profile: Profile,
@@ -2350,14 +2356,14 @@ pub struct ProbeTarget {
 }
 
 /// Which latency action produced a result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProbeKind {
     Single,
     All,
 }
 
 /// Probe work queued from the UI to the engine.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ProbeRequest {
     Profiles {
         batch: u64,
@@ -2376,7 +2382,7 @@ pub enum ProbeRequest {
 }
 
 /// Steady-state tunnel RTT result returned by the engine.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProbeOutcome {
     Latency(u32),
     Timeout,
@@ -2421,7 +2427,7 @@ pub struct PingAllState {
 }
 
 /// Result rendered by the Host Checker.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct HostCheckResult {
     pub target: String,
     pub mode: HostCheckMode,
@@ -2562,22 +2568,40 @@ impl LogFilters {
     }
 }
 
-/// One line in the terminal log.
+/// One structured line in the bounded terminal log ring.
+///
+/// Time and target formatting are deferred until a row is painted or exported,
+/// so appending a log entry never allocates timestamp or `[TARGET]` strings.
 #[derive(Clone, Debug)]
 pub struct LogEntry {
-    pub time: String,
+    /// Seconds since the Unix epoch; formatted as `HH:MM:SS` lazily.
+    pub time_secs: u64,
     pub level: LogLevel,
-    /// Already bracketed for display, e.g. `[CORE]`.
-    pub target: String,
+    /// Raw module label such as `CORE`; bracketed lazily for display/export.
+    pub target: &'static str,
     pub message: String,
 }
 
 impl LogEntry {
+    /// `HH:MM:SS` timestamp formatted on demand for visible rows or export.
+    pub fn time_label(&self) -> String {
+        let seconds = self.time_secs;
+        let hours = (seconds / 3_600) % 24;
+        let minutes = (seconds / 60) % 60;
+        let seconds = seconds % 60;
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    }
+
+    /// Bracketed module label formatted on demand for visible rows or export.
+    pub fn target_label(&self) -> String {
+        format!("[{}]", self.target)
+    }
+
     pub fn write_formatted(&self, out: &mut String) {
         let _ = write!(
             out,
-            "{} {:<5} {} {}",
-            self.time,
+            "{} {:<5} [{}] {}",
+            self.time_label(),
             self.level.label(),
             self.target,
             self.message
@@ -2647,6 +2671,11 @@ pub struct AppState {
     pub qr_request: Option<QrRequest>,
     pub ping: PingState,
     pub ping_all: PingAllState,
+    /// Rolling window of successful single-profile probe RTTs for jitter.
+    pub recent_latency_ms: VecDeque<u32>,
+    /// Single-profile probe attempts and failures for the loss tile.
+    pub probe_attempts: u32,
+    pub probe_failures: u32,
     pub profile_search: String,
     /// Optional protocol filter applied to the Profiles list.
     pub profile_protocol_filter: Option<Protocol>,
@@ -2766,6 +2795,9 @@ impl AppState {
             qr_request: None,
             ping: PingState::default(),
             ping_all: PingAllState::default(),
+            recent_latency_ms: VecDeque::with_capacity(8),
+            probe_attempts: 0,
+            probe_failures: 0,
             profile_search: String::new(),
             profile_protocol_filter: None,
             import: BulkImportForm::default(),
@@ -2870,7 +2902,7 @@ impl AppState {
             return true;
         }
         contains_ascii_case_insensitive(&entry.message, needle)
-            || contains_ascii_case_insensitive(&entry.target, needle)
+            || contains_ascii_case_insensitive(entry.target, needle)
             || contains_ascii_case_insensitive(entry.level.label(), needle)
     }
 
@@ -2994,8 +3026,6 @@ impl AppState {
     pub fn shrink_log_buffers(&mut self) {
         self.logs.shrink_to_fit();
         for entry in &mut self.logs {
-            entry.time.shrink_to_fit();
-            entry.target.shrink_to_fit();
             entry.message.shrink_to_fit();
         }
     }
@@ -4274,6 +4304,39 @@ impl AppState {
         }
     }
 
+    /// Latest single-profile RTT in milliseconds, if a probe succeeded.
+    pub fn latest_probe_latency_ms(&self) -> Option<u32> {
+        self.ping.result.as_ref().and_then(ProbeOutcome::latency)
+    }
+
+    /// Mean absolute difference between consecutive recent probe samples.
+    pub fn probe_jitter_ms(&self) -> Option<u32> {
+        if self.recent_latency_ms.len() < 2 {
+            return None;
+        }
+        let mut total = 0u64;
+        let mut count = 0u64;
+        let mut previous = None;
+        for sample in &self.recent_latency_ms {
+            if let Some(last) = previous {
+                total += u64::from(sample.abs_diff(last));
+                count += 1;
+            }
+            previous = Some(*sample);
+        }
+        (count > 0).then(|| (total / count) as u32)
+    }
+
+    /// Failed single-profile probes as a whole percentage, if any ran.
+    pub fn probe_loss_pct(&self) -> Option<u8> {
+        if self.probe_attempts == 0 {
+            return None;
+        }
+        let pct = (u64::from(self.probe_failures) * 100 + u64::from(self.probe_attempts) / 2)
+            / u64::from(self.probe_attempts);
+        Some(pct.min(100) as u8)
+    }
+
     pub fn apply_probe_result(&mut self, batch: u64, profile_id: u64, outcome: ProbeOutcome) {
         if self.ping_batch == Some(batch) && self.ping.profile_id == Some(profile_id) {
             let level = if outcome.latency().is_some() {
@@ -4281,6 +4344,15 @@ impl AppState {
             } else {
                 LogLevel::Warn
             };
+            self.probe_attempts = self.probe_attempts.saturating_add(1);
+            if let Some(latency) = outcome.latency() {
+                if self.recent_latency_ms.len() >= 8 {
+                    self.recent_latency_ms.pop_front();
+                }
+                self.recent_latency_ms.push_back(latency);
+            } else {
+                self.probe_failures = self.probe_failures.saturating_add(1);
+            }
             self.ping.result = Some(outcome.clone());
             self.ping.in_progress = false;
             self.ping_batch = None;
@@ -4398,9 +4470,9 @@ impl AppState {
             self.logs.pop_front();
         }
         self.logs.push_back(LogEntry {
-            time: clock_now(),
+            time_secs: clock_now_secs(),
             level,
-            target: format!("[{target}]"),
+            target,
             message: bounded_log_message(message.into()),
         });
         self.log_revision = self.log_revision.wrapping_add(1);
@@ -4676,15 +4748,11 @@ fn bounded_log_message(mut message: String) -> String {
     message
 }
 
-fn clock_now() -> String {
-    let seconds = SystemTime::now()
+fn clock_now_secs() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    let hours = (seconds / 3_600) % 24;
-    let minutes = (seconds / 60) % 60;
-    let seconds = seconds % 60;
-    format!("{hours:02}:{minutes:02}:{seconds:02}")
+        .as_secs()
 }
 
 /// Drop chart values toward zero after the tunnel stops, without snapping the

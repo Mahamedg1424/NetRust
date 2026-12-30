@@ -14,7 +14,8 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::core::xray_engine::{EngineHandle, StabilitySnapshot};
+use crate::core::xray_engine::StabilitySnapshot;
+use crate::ipc::EngineClient;
 use crate::models::AppState;
 
 const DIAG_FILE: &str = "lifecycle_diag.log";
@@ -236,7 +237,7 @@ impl LifecycleDiag {
 
     /// Emit at most one periodic health sample per minute while connected.
     /// Reads only lock-free atomics and never touches the network or disk.
-    pub(crate) fn periodic_health(&mut self, state: &AppState, engine: &EngineHandle) {
+    pub(crate) fn periodic_health(&mut self, state: &AppState, engine: &EngineClient) {
         if state.status != crate::models::ConnectionStatus::Connected {
             return;
         }
@@ -265,7 +266,7 @@ impl LifecycleDiag {
 
     /// Compact, lock-free snapshot embedded in Logs → Copy diag. Contains only
     /// counters and the local session ordinal, never profile or network data.
-    pub(crate) fn copy_summary(&self, state: &AppState, engine: &EngineHandle) -> String {
+    pub(crate) fn copy_summary(&self, state: &AppState, engine: &EngineClient) -> String {
         let snapshot = engine.stability_snapshot();
         let session = self
             .active_session_id

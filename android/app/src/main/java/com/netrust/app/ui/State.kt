@@ -135,6 +135,14 @@ data class VpnSnapshot(
     val connectedSinceEpochMs: Long? = null,
     /** Monotonic start of the current tunnel for rotation-safe uptime. */
     val connectedSinceElapsedMs: Long? = null,
+    /** Mean absolute consecutive probe RTT difference, when enough samples exist. */
+    val jitterMs: Int? = null,
+    /** Failed probe attempts as a whole percentage, when probes have run. */
+    val lossPct: Int? = null,
+    /** Active Direct L3 UDP flows reported by the lock-free health snapshot. */
+    val activeUdpFlows: Long = 0L,
+    /** Cumulative ipstack UDP queue drops + bridge flow-cap drops. */
+    val udpDrops: Long = 0L,
 ) {
     val connected: Boolean get() = state == "connected"
     val reconnecting: Boolean get() = state == "reconnecting"
@@ -204,6 +212,38 @@ object NetRustState {
 
     private val disconnectScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var disconnectWatchdog: Job? = null
+    private val probeSamples = ArrayDeque<Int>()
+    private var probeAttempts = 0
+    private var probeFailures = 0
+
+    /** Record a single-profile ping result for the Home jitter/loss tiles. */
+    fun recordProbeSample(latencyMs: Int?) {
+        probeAttempts += 1
+        if (latencyMs != null) {
+            if (probeSamples.size >= 8) probeSamples.removeFirst()
+            probeSamples.addLast(latencyMs)
+        } else {
+            probeFailures += 1
+        }
+        var jitter: Int? = null
+        if (probeSamples.size >= 2) {
+            var total = 0
+            var count = 0
+            var previous: Int? = null
+            for (sample in probeSamples) {
+                previous?.let { last ->
+                    total += kotlin.math.abs(sample - last)
+                    count += 1
+                }
+                previous = sample
+            }
+            if (count > 0) jitter = total / count
+        }
+        val loss = if (probeAttempts == 0) null else {
+            ((probeFailures * 100 + probeAttempts / 2) / probeAttempts).coerceIn(0, 100)
+        }
+        _snapshot.update { it.copy(jitterMs = jitter, lossPct = loss) }
+    }
 
     /** Apply the Settings tab's minimum level to the in-memory log stream. */
     fun setLogLevel(level: String) {
@@ -294,6 +334,16 @@ object NetRustState {
             state = state,
             uptimeSeconds = status.uptimeSecs.toLong(),
         )
+    }
+
+    /** Publish Direct L3 UDP flow/drop diagnostics from the engine health meter. */
+    fun stability(activeUdpFlows: Long, udpDrops: Long) {
+        _snapshot.update { previous ->
+            previous.copy(
+                activeUdpFlows = activeUdpFlows.coerceAtLeast(0L),
+                udpDrops = udpDrops.coerceAtLeast(0L),
+            )
+        }
     }
 
     /** Publish the service meter's cumulative totals and smoothed rates. */
@@ -1123,6 +1173,20 @@ data class AppSettings(
     val lanPort: Int = SettingsStore.DEFAULT_LAN_PORT,
     val lanUsername: String = "",
     val lanPassword: String = "",
+    /** "balanced" or "low_latency" HTTP/2 flow-control profile. */
+    val latencyMode: String = "balanced",
+    /** Ordered Auto-Failover toggle and candidate profile ids. */
+    val autoFailover: Boolean = false,
+    val autoFailoverIds: List<Long> = emptyList(),
+    /** Split DNS suffix rules evaluated before the default resolver pair. */
+    val splitDnsRules: List<SplitDnsRule> = emptyList(),
+)
+
+/** One Split DNS suffix rule persisted with the app settings. */
+data class SplitDnsRule(
+    val enabled: Boolean = true,
+    val pattern: String = "",
+    val server: String = "",
 )
 
 /** One quick-pick resolver pair shown in the Settings tab. */
@@ -1171,6 +1235,10 @@ object SettingsStore {
     private const val KEY_LAN_PORT = "lan_port"
     private const val KEY_LAN_USERNAME = "lan_username"
     private const val KEY_LAN_PASSWORD = "lan_password"
+    private const val KEY_LATENCY_MODE = "latency_mode"
+    private const val KEY_AUTO_FAILOVER = "auto_failover"
+    private const val KEY_AUTO_FAILOVER_IDS = "auto_failover_ids"
+    private const val KEY_SPLIT_DNS = "split_dns_rules"
     const val DEFAULT_DNS = "1.1.1.1"
     const val DEFAULT_DNS_SECONDARY = "1.0.0.1"
     const val DEFAULT_MTU = 1380
@@ -1205,6 +1273,11 @@ object SettingsStore {
                 .coerceIn(MIN_LAN_PORT, MAX_LAN_PORT),
             lanUsername = prefs.getString(KEY_LAN_USERNAME, null)?.trim().orEmpty(),
             lanPassword = prefs.getString(KEY_LAN_PASSWORD, null).orEmpty(),
+            latencyMode = prefs.getString(KEY_LATENCY_MODE, "balanced")
+                ?.takeIf { it == "low_latency" || it == "balanced" } ?: "balanced",
+            autoFailover = prefs.getBoolean(KEY_AUTO_FAILOVER, false),
+            autoFailoverIds = decodeIdList(prefs.getString(KEY_AUTO_FAILOVER_IDS, null)),
+            splitDnsRules = decodeSplitDns(prefs.getString(KEY_SPLIT_DNS, null)),
         ).also { NetRustState.setLogLevel(it.logLevel) }
     }
 
@@ -1224,9 +1297,51 @@ object SettingsStore {
             .putInt(KEY_LAN_PORT, settings.lanPort.coerceIn(MIN_LAN_PORT, MAX_LAN_PORT))
             .putString(KEY_LAN_USERNAME, settings.lanUsername.trim())
             .putString(KEY_LAN_PASSWORD, settings.lanPassword)
+            .putString(KEY_LATENCY_MODE, if (settings.latencyMode == "low_latency") "low_latency" else "balanced")
+            .putBoolean(KEY_AUTO_FAILOVER, settings.autoFailover)
+            .putString(KEY_AUTO_FAILOVER_IDS, encodeIdList(settings.autoFailoverIds))
+            .putString(KEY_SPLIT_DNS, encodeSplitDns(settings.splitDnsRules))
             .apply()
         NetRustState.setLogLevel(settings.logLevel)
     }
+
+    private fun encodeIdList(ids: List<Long>): String = runCatching {
+        val array = JSONArray()
+        ids.distinct().take(16).forEach { array.put(it) }
+        array.toString()
+    }.getOrDefault("[]")
+
+    private fun decodeIdList(raw: String?): List<Long> = runCatching {
+        val array = JSONArray(raw ?: "[]")
+        (0 until array.length()).mapNotNull { index ->
+            array.optLong(index, -1L).takeIf { it > 0L }
+        }.distinct().take(16)
+    }.getOrDefault(emptyList())
+
+    private fun encodeSplitDns(rules: List<SplitDnsRule>): String = runCatching {
+        val array = JSONArray()
+        rules.take(64).forEach { rule ->
+            array.put(
+                JSONObject()
+                    .put("enabled", rule.enabled)
+                    .put("pattern", rule.pattern.trim())
+                    .put("server", rule.server.trim()),
+            )
+        }
+        array.toString()
+    }.getOrDefault("[]")
+
+    private fun decodeSplitDns(raw: String?): List<SplitDnsRule> = runCatching {
+        val array = JSONArray(raw ?: "[]")
+        (0 until array.length()).mapNotNull { index ->
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            SplitDnsRule(
+                enabled = item.optBoolean("enabled", true),
+                pattern = item.optString("pattern", "").trim(),
+                server = item.optString("server", "").trim(),
+            )
+        }.take(64)
+    }.getOrDefault(emptyList())
 }
 
 /** Clamp a user-entered MTU into the safe 1280-1500 range. */

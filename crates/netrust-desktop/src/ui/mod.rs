@@ -33,6 +33,7 @@ use raw_window_handle::HasWindowHandle as _;
 use crate::core::lifecycle::LifecycleReason;
 use crate::core::system_proxy::{SystemProxyAction, SystemProxyController, SystemProxyEvent};
 use crate::core::xray_engine::{EngineEvent, EngineHandle};
+use crate::ipc::EngineClient;
 use crate::models::{AppState, ConnectionStatus, LogLevel, Page, Protocol, ToastKind};
 
 pub mod app_picker;
@@ -47,6 +48,7 @@ pub mod native_dialog;
 pub mod profiles;
 pub mod routing;
 pub mod settings;
+pub mod theme;
 pub mod tools;
 pub mod tray;
 pub mod watchdog;
@@ -122,8 +124,9 @@ struct StartupAutoConnect {
 /// The eframe application. All durable widget state lives in [`AppState`].
 pub struct NetrustApp {
     state: AppState,
-    engine: EngineHandle,
+    engine: EngineClient,
     system_proxy: Option<SystemProxyController>,
+    remote_system_proxy_key: Option<(bool, u16)>,
     system_proxy_applied: bool,
     system_proxy_pending: Option<(u64, SystemProxyAction)>,
     system_proxy_retry_at: Option<Instant>,
@@ -195,6 +198,7 @@ impl NetrustApp {
         cc: &eframe::CreationContext<'_>,
         instance: Option<crate::core::instance::InstanceGuard>,
         initial_open: Option<PathBuf>,
+        remote: bool,
     ) -> Self {
         configure_style(&cc.egui_ctx);
         let mut state = AppState::new();
@@ -275,7 +279,7 @@ impl NetrustApp {
         // setup. Give the network a short grace period and retry a failed
         // startup dial with bounded delays instead of burning an immediate
         // doomed preflight.
-        let startup_auto_connect = if state.settings.auto_connect_on_startup {
+        let startup_auto_connect = if state.settings.auto_connect_on_startup && !remote {
             Some(StartupAutoConnect {
                 attempts: 0,
                 next_at: Instant::now() + STARTUP_CONNECT_GRACE,
@@ -285,38 +289,77 @@ impl NetrustApp {
         } else {
             None
         };
-        let engine = EngineHandle::spawn();
-        state.push_log(
-            LogLevel::Debug,
-            "CORE",
-            "Background engine thread initializing",
-        );
-        let system_proxy = match SystemProxyController::new() {
-            Ok(controller) => Some(controller),
-            Err(error) => {
-                state.push_log(
-                    LogLevel::Error,
-                    "SYSTEM",
-                    format!("Could not start system proxy worker: {error}"),
-                );
-                None
+        let engine = if remote {
+            match crate::ipc::connect_remote() {
+                Ok(remote_engine) => {
+                    state.push_log(
+                        LogLevel::Info,
+                        "DAEMON",
+                        "Attached to the NetRust background daemon",
+                    );
+                    remote_engine
+                }
+                Err(error) => {
+                    state.push_log(
+                        LogLevel::Error,
+                        "DAEMON",
+                        format!(
+                            "Could not attach to the NetRust daemon ({error}); starting an in-process engine"
+                        ),
+                    );
+                    EngineClient::local(EngineHandle::spawn())
+                }
+            }
+        } else {
+            state.push_log(
+                LogLevel::Debug,
+                "CORE",
+                "Background engine thread initializing",
+            );
+            EngineClient::local(EngineHandle::spawn())
+        };
+        let system_proxy = if remote {
+            None
+        } else {
+            match SystemProxyController::new() {
+                Ok(controller) => Some(controller),
+                Err(error) => {
+                    state.push_log(
+                        LogLevel::Error,
+                        "SYSTEM",
+                        format!("Could not start system proxy worker: {error}"),
+                    );
+                    None
+                }
             }
         };
-        let mut tray = tray::TrayService::start();
+        let mut tray = if remote {
+            tray::TrayService::disabled()
+        } else {
+            tray::TrayService::start()
+        };
         state.tray_available = tray.available();
-        state.push_log(
-            if tray.available() {
-                LogLevel::Info
-            } else {
-                LogLevel::Debug
-            },
-            "TRAY",
-            if tray.available() {
-                "System tray icon is available"
-            } else {
-                "No system tray host detected; the window keeps its normal close behaviour"
-            },
-        );
+        if remote {
+            state.push_log(
+                LogLevel::Debug,
+                "TRAY",
+                "Tray icon is owned by the NetRust background daemon",
+            );
+        } else {
+            state.push_log(
+                if tray.available() {
+                    LogLevel::Info
+                } else {
+                    LogLevel::Debug
+                },
+                "TRAY",
+                if tray.available() {
+                    "System tray icon is available"
+                } else {
+                    "No system tray host detected; the window keeps its normal close behaviour"
+                },
+            );
+        }
         tray.update(
             tray::TraySnapshot {
                 state: state.status.label().to_owned(),
@@ -335,6 +378,7 @@ impl NetrustApp {
             state,
             engine,
             system_proxy,
+            remote_system_proxy_key: None,
             system_proxy_applied: false,
             system_proxy_pending: None,
             system_proxy_retry_at: None,
@@ -390,6 +434,16 @@ impl NetrustApp {
         // otherwise the new process sees the old port file, signals this
         // window, and exits as a secondary instance.
         self.instance.take();
+        if self.engine.is_remote() {
+            // The daemon runs the old image too; stop it and wait for the
+            // owner-only socket to disappear so the updated launch starts a
+            // fresh daemon from the replacement binary.
+            self.engine.quit_daemon();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && crate::ipc::ping_daemon() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
         match crate::updater::install_update(&path) {
             Ok(()) => {
                 self.quit_requested = true;
@@ -467,6 +521,13 @@ impl NetrustApp {
     /// Hide instead of quitting when the tray owns the app lifecycle.
     fn handle_close_request(&mut self, ctx: &egui::Context) {
         let close_requested = ctx.input(|input| input.viewport().close_requested());
+        if self.engine.is_remote() && close_requested {
+            // The daemon and tray own the long-lived session. Closing the
+            // window exits this UI process completely (no ghost Wayland
+            // surface, no dock entry); the tunnel keeps running in the daemon.
+            self.quit_requested = true;
+            return;
+        }
         let action = close_decision(
             self.quit_requested,
             close_requested,
@@ -842,6 +903,18 @@ impl NetrustApp {
     }
 
     fn sync_system_proxy(&mut self) {
+        if self.engine.is_remote() {
+            let should_enable = self.state.mode == crate::models::ConnectionMode::Proxy
+                && self.state.status == ConnectionStatus::Connected
+                && self.state.system_proxy;
+            let port = self.state.active_listener_port();
+            let key = (should_enable, port);
+            if self.remote_system_proxy_key != Some(key) {
+                self.remote_system_proxy_key = Some(key);
+                self.engine.set_system_proxy(should_enable, port);
+            }
+            return;
+        }
         self.drain_system_proxy_events();
 
         if self.system_proxy.is_none() {
@@ -1128,6 +1201,21 @@ pub(crate) fn persist_profiles(state: &mut AppState) {
 impl eframe::App for NetrustApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.engine.take_already_running() {
+            // Another UI is already attached to the daemon; it was asked to
+            // show itself, so this process exits without creating a second
+            // window or dock entry.
+            self.quit_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if self.engine.take_show_request() {
+            self.show_window(&ctx);
+        }
+        if self.engine.take_shutdown_request() {
+            self.quit_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         self.watchdog.tick(&mut self.state, &mut self.engine);
         let recovering = self.watchdog.is_recovering();
         if recovering && !self.diag_watchdog_recovering {
@@ -1282,7 +1370,15 @@ impl eframe::App for NetrustApp {
                     .show(ui, |ui| {
                         crate::updater::show_banner(ui, &mut self.update);
                         match self.state.page {
-                            Page::Home => dashboard::show(ui, &mut self.state, &mut self.secondary),
+                            Page::Home => {
+                                let health = self.engine.stability_snapshot();
+                                dashboard::show_with_health(
+                                    ui,
+                                    &mut self.state,
+                                    &mut self.secondary,
+                                    Some(&health),
+                                );
+                            }
                             Page::Profiles => profiles::show(
                                 ui,
                                 &mut self.state,

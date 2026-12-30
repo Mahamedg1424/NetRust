@@ -293,9 +293,11 @@ fun ProfilesScreen(
                 withContext(Dispatchers.IO) {
                     ProfileStore.setLatency(context, profile.id, latency.toInt())
                 }
+                NetRustState.recordProbeSample(latency.toInt())
                 refresh()
                 report("$displayName: $latency ms.", false)
             } catch (error: Throwable) {
+                NetRustState.recordProbeSample(null)
                 report(describeThrowable(error), true)
             } finally {
                 busy = false
@@ -1748,6 +1750,8 @@ private class ProfileFormState(
     var path by mutableStateOf("")
     var wsEarlyData by mutableStateOf("0")
     var tlsClientHelloFragment by mutableStateOf(false)
+    var muxEnabled by mutableStateOf(false)
+    var muxConcurrency by mutableStateOf("8")
     var xhttpMode by mutableStateOf("auto")
     var xhttpExtra by mutableStateOf("")
     var allowInsecure by mutableStateOf(true)
@@ -1810,6 +1814,8 @@ private class ProfileFormState(
         path = root.stringValue("path")
         wsEarlyData = root.optInt("ws_early_data", 0).coerceIn(0, 4096).toString()
         tlsClientHelloFragment = root.optBoolean("tls_client_hello_fragment", false)
+        muxEnabled = root.optBoolean("mux_enabled", false)
+        muxConcurrency = root.optInt("mux_concurrency", 8).coerceIn(1, 128).toString()
         xhttpMode = normalizeXhttpMode(root.stringValue("xhttp_mode"))
         xhttpExtra = root.stringValue("xhttp_extra")
         allowInsecure = ProfileSecurityDefaults.resolveAllowInsecure(
@@ -1849,6 +1855,8 @@ private class ProfileFormState(
         path = ""
         wsEarlyData = "0"
         tlsClientHelloFragment = false
+        muxEnabled = false
+        muxConcurrency = "8"
         xhttpMode = "auto"
         xhttpExtra = ""
         allowInsecure = true
@@ -2070,6 +2078,8 @@ private class ProfileFormState(
             root.put("tls_client_hello_fragment", false)
             root.remove("allow_insecure")
         }
+        root.put("mux_enabled", muxEnabled)
+        root.put("mux_concurrency", muxConcurrency.toIntOrNull()?.coerceIn(1, 128) ?: 8)
         if (effectiveTransport == "Xhttp") {
             root.put("xhttp_mode", normalizeXhttpMode(xhttpMode))
             root.put("xhttp_extra", xhttpExtra.trim())
@@ -2413,6 +2423,23 @@ private fun ProfileFormFields(
             detail = "Opt-in anti-DPI: split only the first TLS handshake write; certificate checks stay unchanged",
             checked = form.tlsClientHelloFragment,
             onCheckedChange = { form.tlsClientHelloFragment = it },
+        )
+    }
+    ToggleRow(
+        title = "Enable Mux (sing-mux / h2mux)",
+        detail = "Opt-in. VLESS, VMess, Trojan, and Shadowsocks over TCP/WS share one mux session that can also carry UDP flows, lowering game-flow setup latency when the server supports Mux. gRPC/HTTP2/XHTTP already multiplex and skip this layer.",
+        checked = form.muxEnabled,
+        onCheckedChange = { form.muxEnabled = it },
+    )
+    if (form.muxEnabled) {
+        OutlinedTextField(
+            value = form.muxConcurrency,
+            onValueChange = { form.muxConcurrency = it.filter(Char::isDigit).take(3) },
+            label = { Text("Mux max concurrent streams (1–128)") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+            modifier = Modifier.fillMaxWidth(),
         )
     }
     form.error?.let {

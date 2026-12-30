@@ -62,6 +62,7 @@ import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.netrust.app.BuildConfig
+import com.netrust.app.sanitizeDisplayName
 import com.netrust.app.BootMode
 import com.netrust.app.BootNotifications
 import com.netrust.app.BootPreferences
@@ -100,6 +101,12 @@ fun SettingsScreen() {
     var lanPort by remember { mutableStateOf(SettingsStore.DEFAULT_LAN_PORT.toString()) }
     var lanUsername by remember { mutableStateOf("") }
     var lanPassword by remember { mutableStateOf("") }
+    var latencyMode by remember { mutableStateOf("balanced") }
+    var autoFailover by remember { mutableStateOf(false) }
+    var autoFailoverIds by remember { mutableStateOf<List<Long>>(emptyList()) }
+    var splitDnsRules by remember { mutableStateOf<List<SplitDnsRule>>(emptyList()) }
+    var blockQuic by remember { mutableStateOf(false) }
+    var allProfiles by remember { mutableStateOf<List<SavedProfile>>(emptyList()) }
     var lanAddresses by remember { mutableStateOf<List<LanAddress>>(emptyList()) }
     var lanRefresh by remember { mutableStateOf(0) }
     var lanSyncJob by remember { mutableStateOf<Job?>(null) }
@@ -130,6 +137,12 @@ fun SettingsScreen() {
         lanPort = initial.lanPort.toString()
         lanUsername = initial.lanUsername
         lanPassword = initial.lanPassword
+        latencyMode = initial.latencyMode
+        autoFailover = initial.autoFailover
+        autoFailoverIds = initial.autoFailoverIds
+        splitDnsRules = initial.splitDnsRules
+        blockQuic = withContext(Dispatchers.IO) { RoutingStore.load(context).blockQuic }
+        allProfiles = withContext(Dispatchers.IO) { ProfileStore.all(context) }
         val hotspot = withContext(Dispatchers.IO) {
             val availability = detectShizukuHotspotAvailability(context)
             Triple(
@@ -380,9 +393,17 @@ fun SettingsScreen() {
             lanPort = portValue,
             lanUsername = lanUser,
             lanPassword = lanPassword,
+            latencyMode = latencyMode,
+            autoFailover = autoFailover,
+            autoFailoverIds = autoFailoverIds,
+            splitDnsRules = splitDnsRules,
         )
         scope.launch {
-            withContext(Dispatchers.IO) { SettingsStore.save(context, snapshot) }
+            withContext(Dispatchers.IO) {
+                SettingsStore.save(context, snapshot)
+                val routing = RoutingStore.load(context)
+                RoutingStore.save(context, routing.copy(blockQuic = blockQuic))
+            }
             message = "Saved. Restart the tunnel to apply MTU, DNS, bypass apps, and LAN sharing."
         }
     }
@@ -472,6 +493,68 @@ fun SettingsScreen() {
                     }
                 }
                 OutlinedButton(onClick = { saveDns() }) { Text("Apply DNS now") }
+                SectionHeader("SPLIT DNS RULES")
+                Text(
+                    "Suffix rules are evaluated top to bottom before the default resolver pair. Up to 64 rules.",
+                    fontSize = 10.sp,
+                    color = NetRustMuted,
+                )
+                splitDnsRules.forEachIndexed { index, rule ->
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = rule.enabled,
+                                onCheckedChange = { enabled ->
+                                    splitDnsRules = splitDnsRules.mapIndexed { i, item ->
+                                        if (i == index) item.copy(enabled = enabled) else item
+                                    }
+                                },
+                            )
+                            Text(
+                                "Rule ${index + 1}",
+                                fontSize = 12.sp,
+                                color = NetRustMuted,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = {
+                                    splitDnsRules = splitDnsRules.filterIndexed { i, _ -> i != index }
+                                },
+                            ) { Text("Remove") }
+                        }
+                        OutlinedTextField(
+                            value = rule.pattern,
+                            onValueChange = { value ->
+                                splitDnsRules = splitDnsRules.mapIndexed { i, item ->
+                                    if (i == index) item.copy(pattern = value) else item
+                                }
+                            },
+                            label = { Text("Domain suffix") },
+                            placeholder = { Text("corp.example.com") },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            value = rule.server,
+                            onValueChange = { value ->
+                                splitDnsRules = splitDnsRules.mapIndexed { i, item ->
+                                    if (i == index) item.copy(server = value) else item
+                                }
+                            },
+                            label = { Text("Resolver IPv4 / IPv6") },
+                            placeholder = { Text("203.0.113.53") },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                if (splitDnsRules.size < 64) {
+                    OutlinedButton(
+                        onClick = { splitDnsRules = splitDnsRules + SplitDnsRule() },
+                    ) { Text("Add Split DNS Rule") }
+                }
                 OutlinedTextField(
                     value = mtu,
                     onValueChange = { mtu = it.filter(Char::isDigit).take(4) },
@@ -499,6 +582,109 @@ fun SettingsScreen() {
                     }
                 }
             }
+        }
+
+        NetRustCard {
+            SectionHeader("ROUTING & ANTI-DPI")
+            Text(
+                "Latency mode, ordered Auto-Failover, and QUIC policy apply to the next tunnel start.",
+                fontSize = 11.sp,
+                color = NetRustMuted,
+            )
+            Text("HTTP/2 LATENCY MODE", fontSize = 10.sp, color = NetRustMuted)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("balanced" to "Balanced", "low_latency" to "Low latency").forEach { (value, label) ->
+                    val selected = latencyMode == value
+                    AssistChip(
+                        onClick = { latencyMode = value },
+                        label = {
+                            Text(
+                                if (selected) "● $label" else label,
+                                fontSize = 11.sp,
+                                color = if (selected) NetRustBlueBright else NetRustMuted,
+                            )
+                        },
+                    )
+                }
+            }
+            Text(
+                "Balanced keeps proxy-sized H2 windows; Low latency uses smaller windows for games and calls.",
+                fontSize = 10.sp,
+                color = NetRustMuted,
+            )
+            SettingToggleRow(
+                title = "Ordered Auto-Failover",
+                detail = "Rotate to the next selected profile after repeated health-probe failures or rebuild errors.",
+                checked = autoFailover,
+                onCheckedChange = { autoFailover = it },
+            )
+            if (autoFailover) {
+                autoFailoverIds.forEachIndexed { index, id ->
+                    val name = allProfiles.firstOrNull { it.id == id }?.let { sanitizeDisplayName(it.name) }
+                        ?: "Profile $id"
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "${index + 1}. $name",
+                            fontSize = 11.sp,
+                            color = NetRustMuted,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (index > 0) {
+                            TextButton(onClick = {
+                                val next = autoFailoverIds.toMutableList()
+                                val previous = next[index - 1]
+                                next[index - 1] = next[index]
+                                next[index] = previous
+                                autoFailoverIds = next
+                            }) { Text("Up") }
+                        }
+                        if (index + 1 < autoFailoverIds.size) {
+                            TextButton(onClick = {
+                                val next = autoFailoverIds.toMutableList()
+                                val following = next[index + 1]
+                                next[index + 1] = next[index]
+                                next[index] = following
+                                autoFailoverIds = next
+                            }) { Text("Down") }
+                        }
+                        TextButton(onClick = {
+                            autoFailoverIds = autoFailoverIds.filterIndexed { i, _ -> i != index }
+                        }) { Text("Remove") }
+                    }
+                }
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    allProfiles.filter { it.id !in autoFailoverIds }.forEach { profile ->
+                        if (autoFailoverIds.size < 16) {
+                            AssistChip(
+                                onClick = { autoFailoverIds = autoFailoverIds + profile.id },
+                                label = { Text("+ ${sanitizeDisplayName(profile.name)}", fontSize = 11.sp) },
+                            )
+                        }
+                    }
+                }
+            }
+            SettingToggleRow(
+                title = "Block QUIC (UDP 443)",
+                detail = "Force browsers onto TLS/TCP when the outbound cannot carry QUIC. Leave off for WebRTC and cloud-gaming UDP 443.",
+                checked = blockQuic,
+                onCheckedChange = { enabled ->
+                    blockQuic = enabled
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            val routing = RoutingStore.load(context)
+                            RoutingStore.save(context, routing.copy(blockQuic = enabled))
+                        }
+                    }
+                },
+            )
+            Text(
+                "TLS Fragment, WS Early Data, and Mux are per-profile controls on Profiles → Edit → Advanced.",
+                fontSize = 10.sp,
+                color = NetRustMuted,
+            )
         }
 
         Surface(color = NetRustSurface, shape = RoundedCornerShape(18.dp)) {

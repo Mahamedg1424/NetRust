@@ -351,6 +351,9 @@ models ---> std, serde, serde_json
   lock the user out.
 - The primary drains the wake-up signal on the UI thread and raises the window (visible, not
   minimized, focused).
+- On Linux, single-instance arbitration for `--ui` attachments is provided by the owner-only
+  daemon socket described in section 3.2.1; a second UI receives `UiAlreadyRunning`, asks the
+  existing window to show itself, and exits without binding a listener.
 
 ### 2.11 Error policy
 
@@ -604,6 +607,36 @@ runtime, receiving a redacted profile/routing JSON handshake on stdin (never arg
   loops, sessions, and queue counters are released deterministically.
 - Android UniFFI bindings keep API 26/27 safe via the `ReachabilityCompat` keep-alive shim
   (`android_cleaner = true`) applied by `android/build-rust.sh`.
+
+### 3.2.1 Linux daemon and `--ui` split (v0.50.0 Phase 3)
+
+- `netrust --daemon` runs the headless long-lived process: it owns the single `EngineHandle`,
+  the StatusNotifierItem tray (`ksni`), the system-proxy controller, daemon-side startup
+  auto-connect, and a bounded reconnect watchdog (2 s / 5 s / 15 s delays, three attempts per
+  disconnect episode, reset on `Connected`). It never creates an eframe window or OpenGL
+  context.
+- `netrust` (no flag) and `netrust --ui` ensure a daemon is running (spawning a detached
+  `--daemon` process if needed) and attach an eframe window over a local Unix socket at
+  `$XDG_RUNTIME_DIR/netrust/daemon.sock` (fallback per-user temp directory). The runtime
+  directory is mode `0700`, the socket is mode `0600`, and the daemon verifies the peer UID
+  matches the directory owner before accepting a connection.
+- IPC uses length-prefixed JSON frames capped at 8 MiB. `Hello { role }` distinguishes a UI
+  attachment from a liveness ping; the daemon admits one UI at a time. Closing the UI window
+  exits the UI process completely (no hide-to-tray, no ghost Wayland surface, no dock entry);
+  the daemon and tunnel continue. A second launch asks the attached UI to show itself.
+- The UI never opens sockets, TUN devices, or privileged resources in remote mode. It sends
+  `Connect`, `Disconnect`, `UpdateRouting`, `Probe`, and `SetSystemProxy` commands; the daemon
+  streams `Engine` events, periodic `Snapshot` frames (stability counters + traffic), log ring
+  replay, and lifecycle state replay to a newly attached UI. A one-time sudo password may
+  accompany a TUN `Connect` over the owner-only socket and is never logged, persisted, or
+  broadcast; when omitted the daemon uses the saved password from `settings.json`.
+- The UI-side client reconnects with bounded backoff if the daemon restarts, keeping a bounded
+  64-command queue and clearing the cached `running` flag while disconnected. Daemon `Quit`
+  (tray or command) stops the engine, restores the desktop proxy, broadcasts `Shutdown`, and
+  removes the socket.
+- `--start-hidden` / `--minimized` ensure the daemon is running and exit without a window;
+  `--daemon` on a live daemon exits cleanly. Windows and macOS keep the single-process
+  in-process engine model.
 
 ### 3.3 Android app (`android/`)
 
@@ -1694,6 +1727,9 @@ of trapping the UI.
   tooltip is live and reads NetRust — <state> plus the routing mode.
 - Menu actions: **Show Window**, **Connect** / **Disconnect**, **Switch Mode (Proxy / TUN)**,
   and **Quit**. Quit stops an active route, restores the desktop proxy, and exits with status 0.
+- On Linux the tray is owned by the `--daemon` process; the UI does not create a tray icon or
+  depend on a compositor tray. Menu **Show Window** asks the attached UI to show itself or
+  spawns `--ui` when none is attached; **Quit** shuts the daemon down cleanly.
 - Activating the icon (left click) shows and focuses the window, exactly like the single-instance
   SHOW_WINDOW signal. Windows installs TrayIconEvent::set_event_handler and
   MenuEvent::set_event_handler at tray creation; each callback queues the action, clones the
@@ -1827,6 +1863,25 @@ the built-in V2Nodes entry, the 563 curated feeds, and every custom entry, with 
 multi-URL add, remove, reset, and Save;
 multiple newline-separated HTTPS URLs are accepted, and labels are generated from GitHub
 owner/repo paths unless a custom name is supplied for a single URL.
+
+### 5.10 Unified v0.50.0 UI primitives, dashboard, and lazy logs
+
+- Desktop and Android share the same dark slate palette and card/badge/row grammar:
+  `ui/theme.rs` exposes `card`, `status_badge`, `stat_tile`, `setting_row`, `toggle_row`, and
+  `pill_button` primitives with fixed spacing/radii instead of per-widget manual geometry;
+  Android `Components.kt` provides matching `NetRustCard`, `StatusPill`, `StatTile`,
+  `SettingToggleRow`, and `SectionHeader`.
+- Home exposes live Ping, Jitter, Loss %, Speed, Uptime, and TUN backend (`Direct L3
+  (ipstack)` with active UDP flows/cap and drop counters) plus quick controls for latency mode,
+  Auto-Failover, Block QUIC, and selected-profile Mux/TLS ClientHello Fragment. With no saved
+  profile, Android Home shows a GET STARTED card with an **Add Profile** action that opens
+  the Profiles tab.
+- Desktop log entries store structured `time_secs`, `target`, and `message` fields; timestamp
+  and target formatting is lazy and the Logs page wraps only visible rows instead of caching
+  every wrapped row. `app_picker` keeps a 64-entry LRU cache for decoded app-icon textures.
+- Settings on both hosts expose Split DNS rules, ordered Auto-Failover candidates, latency
+  mode, Block QUIC, MTU presets (1280/1350/1380/1420/1500, clamped to 1280..=1500), and
+  per-profile Mux, WS Early Data, and TLS ClientHello Fragment options with safe defaults.
 
 ## 6. URI Parser (`crates/netrust-core/src/parser.rs`)
 

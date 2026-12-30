@@ -123,7 +123,11 @@ fun NetRustApp(snapshot: VpnSnapshot, onToggle: () -> Unit, onConnectFreeNode: (
                         label = "tabTransition",
                     ) { tab ->
                         when (tab) {
-                            0 -> HomeScreen(snapshot = snapshot, onToggle = onToggle)
+                            0 -> HomeScreen(
+                                snapshot = snapshot,
+                                onToggle = onToggle,
+                                onOpenProfiles = { selectedTab = 1 },
+                            )
                             1 -> ProfilesScreen(
                                 pendingFile = incomingFile,
                                 onFileConsumed = { NetRustState.consumeProfileFile() },

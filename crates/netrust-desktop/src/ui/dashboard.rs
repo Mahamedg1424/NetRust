@@ -16,13 +16,17 @@ use eframe::egui::{
 };
 use egui_phosphor::regular::{GAUGE, WIFI_HIGH, WIFI_LOW, WIFI_MEDIUM, WIFI_SLASH};
 
-use crate::models::{AppState, ConnectionMode, ConnectionStatus, ProbeOutcome, ToastKind};
+use crate::core::xray_engine::StabilitySnapshot;
+use crate::models::{
+    AppState, ConnectionMode, ConnectionStatus, LatencyMode, Page, ProbeOutcome, ToastKind,
+};
 use crate::ui::routing::SecondaryProxyUi;
+use crate::ui::theme;
 use crate::ui::{
     ACCENT, ACCENT_BRIGHT, AMBER, ARROW_DOWN, ARROW_UP, BORDER, CARD, CARD_ALT, CARD_PADDING,
     CARD_RADIUS, CHART_LINE, CYAN, FAINT, GLOBE, GREEN, MUTED, PURPLE, RED, SHIELD_CHECK, TEXT,
     chip, detected_lan_addresses, field_label, icon_text, persist_settings, protocol_color,
-    tun_driver_label, tun_privilege_hint, tun_privilege_label,
+    persist_profiles, tun_driver_label, tun_privilege_hint, tun_privilege_label,
 };
 
 /// Fixed height of the top control strip: ~188 px standby, keeping the
@@ -32,6 +36,8 @@ use crate::ui::{
 const STRIP_HEIGHT: f32 = 188.0;
 /// Height of the first-run card, which has no routing column to fill.
 const ONBOARDING_HEIGHT: f32 = 148.0;
+/// Height of the compact v0.50 telemetry + quick-control card.
+const TELEMETRY_HEIGHT: f32 = 116.0;
 const STRIP_GAP: f32 = 12.0;
 /// Diameter of the compact START / STOP button.
 const ORB_SIZE: f32 = 64.0;
@@ -54,9 +60,20 @@ fn card_inner_width(card_outer_w: f32) -> f32 {
 }
 
 pub fn show(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi) {
-    // One shared width budget for the whole page: the control strip and
-    // the LIVE TRAFFIC card both fill exactly this width, so their right
-    // edges align flush and never exceed the central panel.
+    show_with_health(ui, state, secondary, None);
+}
+
+/// Dashboard entry point with the lock-free engine health snapshot used by the
+/// telemetry tiles and expandable Direct L3 details.
+pub fn show_with_health(
+    ui: &mut Ui,
+    state: &mut AppState,
+    secondary: &mut SecondaryProxyUi,
+    health: Option<&StabilitySnapshot>,
+) {
+    // One shared width budget for the whole page: every card fills exactly
+    // this width, so their right edges align flush and never exceed the
+    // central panel.
     let card_outer_w = ui.available_width();
     if state.profiles.is_empty() {
         onboarding_card(ui, state, card_outer_w);
@@ -64,7 +81,182 @@ pub fn show(ui: &mut Ui, state: &mut AppState, secondary: &mut SecondaryProxyUi)
         control_strip(ui, state, secondary, card_outer_w);
     }
     ui.add_space(STRIP_GAP);
+    telemetry_and_quick_controls(ui, state, health, card_outer_w);
+    ui.add_space(STRIP_GAP);
     analytics_card(ui, state, card_outer_w);
+}
+
+/// v0.50 unified Dashboard: live telemetry tile grid plus one-tap controls for
+/// the settings shared with Desktop Settings/Routing and Android Compose.
+fn telemetry_and_quick_controls(
+    ui: &mut Ui,
+    state: &mut AppState,
+    health: Option<&StabilitySnapshot>,
+    card_outer_w: f32,
+) {
+    fixed_card(ui, card_outer_w, TELEMETRY_HEIGHT, |ui| {
+        ui.spacing_mut().item_spacing.y = 5.0;
+        let inner_w = card_inner_width(card_outer_w);
+        let gap = 6.0;
+        let tile_w = ((inner_w - gap * 5.0) / 6.0).max(84.0);
+
+        // Row 1: live telemetry tiles.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            let ping = state
+                .latest_probe_latency_ms()
+                .map(|ms| format!("{ms} ms"))
+                .unwrap_or_else(|| String::from("—"));
+            let ping_color = state
+                .latest_probe_latency_ms()
+                .map(|ms| if ms < 120 { GREEN } else if ms <= 300 { AMBER } else { RED })
+                .unwrap_or(FAINT);
+            let jitter = state
+                .probe_jitter_ms()
+                .map(|ms| format!("{ms} ms"))
+                .unwrap_or_else(|| String::from("—"));
+            let loss = state
+                .probe_loss_pct()
+                .map(|pct| format!("{pct}%"))
+                .unwrap_or_else(|| String::from("—"));
+            let speed = format!(
+                "↓ {} ↑ {}",
+                format_speed_kbps(state.download_kbps),
+                format_speed_kbps(state.upload_kbps)
+            );
+            let uptime = format_duration(state.session_duration());
+            let (backend, backend_detail, backend_color) = match (state.mode, health) {
+                (ConnectionMode::Tun, Some(snapshot)) => (
+                    String::from("Direct L3 (ipstack)"),
+                    format!(
+                        "UDP {}/{} · drops {}",
+                        snapshot.active_udp,
+                        snapshot.max_active_udp_flows,
+                        snapshot.udp_queue_drops.saturating_add(snapshot.dropped_flows_full)
+                    ),
+                    GREEN,
+                ),
+                (ConnectionMode::Tun, None) => (
+                    String::from("Direct L3 (ipstack)"),
+                    String::from("UDP flows/drops live"),
+                    GREEN,
+                ),
+                (ConnectionMode::Proxy, _) => (
+                    String::from("System Proxy"),
+                    String::from("SOCKS5 + HTTP mixed"),
+                    ACCENT_BRIGHT,
+                ),
+            };
+            theme::stat_tile(ui, tile_w, "PING", &ping, "selected profile", ping_color);
+            theme::stat_tile(ui, tile_w, "JITTER", &jitter, "recent samples", CYAN);
+            theme::stat_tile(ui, tile_w, "LOSS", &loss, "probe failures", AMBER);
+            theme::stat_tile(ui, tile_w, "SPEED", &speed, "down / up", ACCENT_BRIGHT);
+            theme::stat_tile(ui, tile_w, "UPTIME", &uptime, "this session", TEXT);
+            theme::stat_tile(
+                ui,
+                tile_w,
+                "TUN BACKEND",
+                &backend,
+                &backend_detail,
+                backend_color,
+            );
+        });
+
+        // Row 2: quick controls persisted to the same core settings as the
+        // Settings/Routing pages, plus active-profile anti-DPI badges.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            field_label(ui, "QUICK CONTROLS");
+            let mut changed = false;
+            for mode in LatencyMode::ALL {
+                let selected = state.settings.latency_mode == mode;
+                if theme::pill_button(ui, mode.label(), selected, ACCENT_BRIGHT).clicked()
+                    && !selected
+                {
+                    state.settings.latency_mode = mode;
+                    changed = true;
+                }
+            }
+            let failover = state.settings.auto_failover_enabled;
+            if theme::pill_button(
+                ui,
+                if failover { "Auto-Failover ON" } else { "Auto-Failover OFF" },
+                failover,
+                GREEN,
+            )
+            .clicked()
+            {
+                state.settings.auto_failover_enabled = !failover;
+                changed = true;
+            }
+            let block_quic = state.settings.block_quic_udp;
+            if theme::pill_button(
+                ui,
+                if block_quic { "Block QUIC ON" } else { "Block QUIC OFF" },
+                block_quic,
+                AMBER,
+            )
+            .clicked()
+            {
+                state.set_block_quic_udp(!block_quic);
+                changed = true;
+            }
+            if changed {
+                persist_settings(state);
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if let Some(profile) = state.selected_profile_cloned() {
+                    let mux = profile.mux_enabled;
+                    if theme::pill_button(
+                        ui,
+                        if mux { "Mux ON" } else { "Mux OFF" },
+                        mux,
+                        CYAN,
+                    )
+                    .on_hover_text("Opt-in sing-mux/h2mux; lowers game-flow setup latency when the server supports Mux")
+                    .clicked()
+                    {
+                        if let Some(target) =
+                            state.profiles.iter_mut().find(|item| item.id == profile.id)
+                        {
+                            target.mux_enabled = !mux;
+                        }
+                        persist_profiles(state);
+                    }
+                    let fragment = profile.tls_client_hello_fragment;
+                    if theme::pill_button(
+                        ui,
+                        if fragment { "TLS Fragment ON" } else { "TLS Fragment OFF" },
+                        fragment,
+                        PURPLE,
+                    )
+                    .on_hover_text("Split only the first TLS ClientHello write; certificate checks stay unchanged")
+                    .clicked()
+                    {
+                        if let Some(target) =
+                            state.profiles.iter_mut().find(|item| item.id == profile.id)
+                        {
+                            target.tls_client_hello_fragment = !fragment;
+                        }
+                        persist_profiles(state);
+                    }
+                }
+                if theme::pill_button(ui, "Settings →", false, MUTED).clicked() {
+                    state.page = Page::Settings;
+                }
+            });
+        });
+    });
+}
+
+fn format_speed_kbps(kbps: f32) -> String {
+    if kbps >= 1024.0 {
+        format!("{:.1} MB/s", kbps / 1024.0)
+    } else {
+        format!("{kbps:.0} KB/s")
+    }
 }
 
 /// First-run card shown instead of the control strip while no profile exists.
