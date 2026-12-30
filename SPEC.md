@@ -1180,7 +1180,8 @@ holding `save_sudo_password`, the optional plaintext sudo password,
 `auto_set_system_proxy`, `local_socks_port`, `allow_lan`, `lan_port`, optional
 `lan_username`/`lan_password`, `primary_dns`, `secondary_dns`,
 `selected_profile_id`, `last_connected_profile_id`, `bypass_lan`,
-`block_ipv6_in_tun`, `block_quic_udp`, `minimize_to_tray_on_close`, `connection_mode`,
+`block_ipv6_in_tun`, `block_quic_udp` (default `false`), `tun_mtu` (default `1380`, clamped to
+`1280..=1500`), `minimize_to_tray_on_close`, `connection_mode`,
 `auto_connect_on_startup`, `launch_on_startup`, `default_route_action`, `routing_rules`,
 `secondary_proxy_enabled`, `secondary_profile_id`, `secondary_proxy_port`, and
 `secondary_apps` (a list of `{path, name}` launch entries with optional `desktop_id`,
@@ -1189,12 +1190,15 @@ including `secondary_proxy_enabled = false`, `secondary_profile_id = None`,
 `secondary_proxy_port = 10809`, and an empty `secondary_apps` list. Schema 9 adds the optional
 desktop-entry metadata (`desktop_id`, `exec` argv list, `icon`) to secondary launch entries;
 schema 8 entries load unchanged with those fields absent and the executable path in `path`.
-Schema 9 also carries the additive `launch_on_startup` boolean (default `false`): older
-schema 9 files without it load as disabled, and no schema bump is required.
+Schema 9 also carries the additive `launch_on_startup` boolean (default `false`), the additive
+`tun_mtu` integer (default `1380`, clamped to `1280..=1500`), and a `block_quic_udp` default of
+`false`: older schema 9 files without them load as disabled/default MTU, and no schema bump is
+required. Profiles add optional `ws_early_data` (default `0`) and `tls_client_hello_fragment`
+(default `false`); both are ignored when their transport/security does not apply.
 Schema 8 replaces the
 schema 7 single `secondary_app_path` string: a schema 7 file with a non-blank legacy path migrates to a one-entry list (name derived from the executable stem), and saving writes only `secondary_apps`; older defaults: `minimize_to_tray_on_close = true`,
 `connection_mode = "proxy"`, `auto_connect_on_startup = false`, `launch_on_startup = false`,
-`default_route_action = "proxy_auto"`, an empty rule list, `block_quic_udp = true`,
+`default_route_action = "proxy_auto"`, an empty rule list, `block_quic_udp = false`,
 `allow_lan = false`, `lan_port = 10808`, and no LAN credentials. A schema 4
 `tun_dns_server` value migrates into
 `primary_dns`; the secondary defaults to `1.0.0.1`. Routing keys are additive inside schema 4,
@@ -1559,7 +1563,9 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
   1. **Network & Ports:** the loopback SOCKS5/HTTP listener port (`local_socks_port`,
      `1024..=65535`, default `10808`), the `Bypass LAN ranges` switch (`bypass_lan`), the
      `Block IPv6 leaks in TUN mode` switch (`block_ipv6_in_tun`), and the
-     `Block QUIC (UDP 443) over TCP tunnels` switch (`block_quic_udp`, default on).
+     `Block QUIC (UDP 443) over TCP tunnels` switch (`block_quic_udp`, default off; WebRTC and
+     cloud-gaming UDP 443 flows should leave it off), plus TUN MTU preset buttons
+     (`1280`, `1350`, `1380`, `1420`, `1500`; default `1380`).
   2. **DNS Configuration:** the TUN primary and secondary upstream resolvers (`primary_dns` /
      `secondary_dns`, validated IPv4 or IPv6, defaults `1.1.1.1` / `1.0.0.1`) with Cloudflare
      (`1.1.1.1` / `1.0.0.1`), Google (`8.8.8.8` / `8.8.4.4`), Quad9 (`9.9.9.9` /
@@ -2017,7 +2023,7 @@ It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hot
   yields nothing keeps the literal destination. Only this path can report an error after the
   success reply, in which case the socket is closed. Because the policy handle is live, adding
   the first domain rule while connected enables sniffing for new connections immediately.
-  - **QUIC blocking.** With `block_quic_udp` on (default), UDP port 443 datagrams are dropped
+  - **QUIC blocking.** With `block_quic_udp` enabled (default off), UDP port 443 datagrams are dropped
     with one debug log while other UDP flows keep working, and a TCP-only outbound refuses the
     association with a QUIC-specific log line.
 
@@ -2043,7 +2049,9 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
   and a bare IPv6 literal is bracketed. The path is decoded once; the query string is never
   decoded or stripped, so Xray hints such as `?ed=2048` stay in the request target. WS over
   TLS/REALITY always offers only `http/1.1` ALPN (never `h2`), sends one Host header, and keeps
-  early data disabled. The upgrade sends `User-Agent: Go-http-client/1.1`, matching
+  early data disabled unless the profile's additive `ws_early_data` field is nonzero (parsed
+  from `?ed=<bytes>` and clamped to `0..=4096`, then to the transport's 2048-byte ceiling).
+  The upgrade sends `User-Agent: Go-http-client/1.1`, matching
   Xray-core's Go dialer so ISP DPI classifies the request the same way. Early-data hints
   stay in the path while no `Sec-WebSocket-Protocol` early-data payload is sent, because CDN
   edges that reject that header answer `101 Switching Protocols` and then drop the stream.
@@ -2247,8 +2255,9 @@ A password is never passed in argv or written to a log.
 - Linux uses `tun0` on `/dev/net/tun`; Windows uses a Wintun adapter named `netrust0` and requires
   `wintun.dll` next to the executable. The default tunnel layout is `198.19.255.1/32` with the
   on-link subnet `198.19.255.0/24` and virtual peer `198.19.255.2`; both platforms run the TUN
-  interface at MTU 1380 so the outer TLS/WebSocket framing fits PPPoE, mobile-hotspot, and Wi-Fi
-  links. tun2proxy advertises an MSS clamp of `MTU - 40` for IPv4-only TUN and `MTU - 60` when
+  interface at MTU 1380 by default (configurable through the `tun_mtu` preset `1280..=1500`) so
+  the outer TLS/WebSocket framing fits PPPoE, mobile-hotspot, and Wi-Fi links. tun2proxy
+  advertises an MSS clamp of `MTU - 40` for IPv4-only TUN and `MTU - 60` when
   IPv6 is enabled, preventing the inner TCP stack from creating segments that fragment after
   encapsulation. The `/32` tunnel address keeps the connected route narrow so the LAN bypasses
   still win.
@@ -2360,7 +2369,7 @@ A password is never passed in argv or written to a log.
   (250 ms budget) for a TLS ClientHello SNI (TLS record `0x16`, server_name extension) or an HTTP
   `Host` header, and dials the sniffed name so the rule list, including `ProxyIpv4Only` family
   pinning, applies. A connection that yields no name keeps its literal destination.
-- Block QUIC when it cannot work. `block_quic_udp` (default on) makes the listener drop UDP-443
+- Block QUIC when it cannot work. `block_quic_udp` (default off) makes the listener drop UDP-443
   datagrams (one debug log per association) instead of relaying them, so an HTTP/3 client gives
   up on QUIC immediately and uses TLS/TCP. This matters for VLESS-WS and other TCP-only
   outbounds, which cannot carry UDP at all and used to leave the browser in
@@ -3489,3 +3498,33 @@ The first usable release is complete when:
 
 Until these are resolved, the defaults in this document apply. TUN is available through the
 Linux sudo worker and the in-process privileged paths described in 7.4.
+
+## 17. v0.50.0 Phase 1 contract (nightly)
+
+- **Bounded ipstack UDP queues.** `vendor/ipstack` keeps each UDP flow's upstream queue bounded at
+  64 datagrams. The device-read path uses non-blocking `try_send` and drops the newest datagram
+  on overflow, incrementing both a per-flow `IpStackUdpStream::dropped_datagrams()` counter and
+  the process-wide `ipstack::udp_dropped_datagrams()` counter. TCP queues and protocol framing are
+  unchanged; this is the first step toward the Phase 2 Direct In-Core L3 Bridge.
+- **Opt-in QUIC blocking.** `block_quic_udp` defaults to `false` everywhere (Desktop, Android,
+  persisted schema 9 fallback, TUN worker). When enabled it drops only outbound UDP port 443
+  datagrams; TCP port 443 and non-443 UDP (including game/WebRTC traffic) are untouched.
+- **Opt-in WebSocket early data.** `?ed=<bytes>` in a WebSocket path is parsed into the additive
+  `Profile.ws_early_data` field, clamped to `0..=4096` (malformed/missing -> `0`) and forwarded
+  to `meow-transport`'s `WsConfig.max_early_data` only when nonzero; the transport's 2048-byte
+  ceiling still applies. Existing profiles without the field keep early data disabled.
+- **Opt-in TLS ClientHello fragmentation.** `Profile.tls_client_hello_fragment` (default `false`)
+  wraps only the raw TCP stream handed to an outer TLS/REALITY handshake in
+  `core::tls_fragment::ClientHelloFragmentStream`. It splits only the first TLS handshake record
+  (`0x16 0x03 ...`) into 16-byte chunks with 1 ms bounded pacing, caps paced bytes at 4096 per
+  connection, and forwards non-TLS or later writes unchanged. Certificate verification, SNI,
+  ALPN, and normal paths are untouched.
+- **Configurable TUN MTU.** Desktop and Android expose the presets `1280`, `1350`, `1380`, `1420`,
+  `1500`; every path clamps to `1280..=1500` and keeps `1380` as the default. The chosen MTU
+  flows through `NetworkOptions.tun_mtu`, `TunOptions.mtu`, the Linux sudo worker's `--mtu`
+  argument, Windows `platform_set_tun_mtu`, and `run_bridge`'s MSS clamp.
+- **Long-running guards.** Intercepted resolver races acquire a process-wide 32-permit semaphore
+  with a 5-second queue timeout, so a burst of browser lookups cannot fan out unbounded upstream
+  DNS-over-TCP dials. Desktop's `app_icon_texture` cache is bounded to 64 textures with
+  least-recently-used eviction. `v0.45.6` stays intact as the stable safety net; `tun2proxy`
+  removal, the Direct L3 Bridge, single runtime, and UI redesign remain Phase 2/3 work.

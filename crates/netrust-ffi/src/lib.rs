@@ -31,7 +31,7 @@ use netrust_core::install_socket_protector;
 use netrust_core::models::{
     CompiledRoutingPolicy, ConnectionMode, DEFAULT_TUN_DNS, DEFAULT_TUN_DNS_SECONDARY,
     LanCredentials, LogLevel, MAX_ROUTING_RULES, MIN_LOCAL_PORT, NetworkOptions, Profile,
-    RouteAction, RoutingPolicy, RoutingRule, validate_rule_pattern,
+    RouteAction, RoutingPolicy, RoutingRule, normalize_tun_mtu, validate_rule_pattern,
 };
 use netrust_core::parser;
 use tokio::runtime::Runtime;
@@ -1935,6 +1935,7 @@ impl NetRustEngine {
             bypass_lan: true,
             block_ipv6_in_tun: ipv6_leak_block,
             block_quic: block_quic_udp,
+            tun_mtu: normalize_tun_mtu(mtu),
         };
         let routing_plan = Arc::new(CompiledRoutingPolicy::compile(&routing));
         if !engine.connect_on_network(
@@ -2014,6 +2015,7 @@ impl NetRustEngine {
             bypass_lan: true,
             block_ipv6: ipv6_leak_block,
             block_quic: block_quic_udp,
+            mtu: normalize_tun_mtu(mtu),
         };
         let log_host = Arc::clone(&self.host);
         let log_sink: LogSink = Arc::new(move |level, message| {

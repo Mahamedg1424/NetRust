@@ -641,6 +641,9 @@ fn normalize_http_path(profile: &mut Profile) {
         normalized.push_str(query);
     }
     profile.path = normalized;
+    if profile.transport == Transport::Ws {
+        profile.ws_early_data = crate::models::parse_ws_early_data_query(&profile.path);
+    }
 }
 
 /// Decode up to `passes` percent-encoding layers, stopping when a pass makes no
@@ -1823,6 +1826,7 @@ mod tests {
         assert_eq!(profile.sni, "cdn.example.com");
         assert_eq!(profile.host, "ws.example.com");
         assert_eq!(profile.path, "/ws?ed=2048&token=abc%2Fdef");
+        assert_eq!(profile.ws_early_data, 2048);
         assert!(profile.allow_insecure);
 
         let exported = export_uri(&profile).expect("Trojan WS exports");
@@ -1832,6 +1836,7 @@ mod tests {
         assert_eq!(reparsed.security, Security::Tls);
         assert_eq!(reparsed.host, profile.host);
         assert_eq!(reparsed.path, profile.path);
+        assert_eq!(reparsed.ws_early_data, 2048);
         assert_eq!(reparsed.allow_insecure, profile.allow_insecure);
 
         let plain = parse_uri(
@@ -1841,12 +1846,40 @@ mod tests {
         assert_eq!(plain.transport, Transport::Ws);
         assert_eq!(plain.security, Security::None);
         assert_eq!(plain.path, "/plain?ed=256");
+        assert_eq!(plain.ws_early_data, 256);
         assert!(!plain.allow_insecure);
         let exported_plain = export_uri(&plain).expect("plain Trojan WS exports");
         let reparsed_plain = parse_uri(&exported_plain).expect("plain export reparses");
         assert_eq!(reparsed_plain.security, Security::None);
         assert_eq!(reparsed_plain.path, "/plain?ed=256");
+        assert_eq!(reparsed_plain.ws_early_data, 256);
         assert!(!reparsed_plain.allow_insecure);
+    }
+
+    #[test]
+    fn ws_early_data_query_is_clamped_and_malformed_values_stay_disabled() {
+        assert_eq!(crate::models::parse_ws_early_data_query("/ws"), 0);
+        assert_eq!(crate::models::parse_ws_early_data_query("/ws?ed=0"), 0);
+        assert_eq!(crate::models::parse_ws_early_data_query("/ws?ed=abc"), 0);
+        assert_eq!(
+            crate::models::parse_ws_early_data_query("/ws?token=x&ed=1024"),
+            1024
+        );
+        assert_eq!(
+            crate::models::parse_ws_early_data_query("/ws?ed=99999"),
+            crate::models::MAX_WS_EARLY_DATA_BYTES
+        );
+        let clamped = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000002@example.com:443?security=tls&type=ws&sni=example.com&path=%2Fws%3Fed%3D99999#Clamped",
+        )
+        .expect("oversized ed hint parses");
+        assert_eq!(clamped.ws_early_data, crate::models::MAX_WS_EARLY_DATA_BYTES);
+        let xhttp = parse_uri(
+            "vless://00000000-0000-4000-8000-000000000002@example.com:443?security=tls&type=xhttp&sni=example.com&path=%2Fxhttp%3Fed%3D2048#Xhttp",
+        )
+        .expect("xhttp path with ed query parses");
+        assert_eq!(xhttp.ws_early_data, 0);
+        assert_eq!(xhttp.path, "/xhttp?ed=2048");
     }
 
     #[test]

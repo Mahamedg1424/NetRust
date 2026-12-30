@@ -8,7 +8,7 @@ use eframe::egui::{
     ScrollArea, Sense, Stroke, Ui, vec2,
 };
 
-use crate::models::{AppState, LogLevel, MIN_LOCAL_PORT, ToastKind};
+use crate::models::{AppState, LogLevel, MIN_LOCAL_PORT, TUN_MTU_PRESETS, ToastKind};
 use crate::ui::{
     ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, BORDER, CARD, CHECK, COPY, CYAN, FAINT, GEAR, GLOBE,
     GREEN, MAGNIFYING_GLASS, MUTED, RED, SHIELD_CHECK, TEXT, TRASH, X, card, chip,
@@ -176,10 +176,29 @@ fn network_card(ui: &mut Ui, state: &mut AppState) {
         }
         ui.label(
             RichText::new(
-                "VLESS WS and other TCP outbounds cannot carry QUIC, so dropping it forces browsers onto TLS/TCP instead of ERR_QUIC_PROTOCOL_ERROR.",
+                "VLESS WS and other TCP outbounds cannot carry QUIC, so dropping it forces browsers onto TLS/TCP instead of ERR_QUIC_PROTOCOL_ERROR. Leave this off for WebRTC or cloud-gaming streams that need UDP 443.",
             )
             .size(10.0)
             .color(FAINT),
+        );
+
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            field_label(ui, "TUN MTU");
+            ui.add_space(8.0);
+            let current = state.settings.tun_mtu;
+            for preset in TUN_MTU_PRESETS {
+                let selected = current == preset;
+                if ui.selectable_label(selected, preset.to_string()).clicked() && !selected {
+                    state.set_tun_mtu(preset);
+                    persist_settings(state);
+                }
+            }
+        });
+        ui.label(
+            RichText::new("Safe presets 1280-1500; default 1380. Applied on the next TUN start.")
+                .size(10.0)
+                .color(FAINT),
         );
     });
 }

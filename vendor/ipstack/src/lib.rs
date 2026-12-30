@@ -1,8 +1,16 @@
 #![doc = include_str!("../README.md")]
 
 use ahash::AHashMap;
-use packet::{NetworkPacket, NetworkTuple, TransportHeader};
-use std::{sync::Arc, time::Duration};
+use packet::{NetworkTuple, TransportHeader};
+pub use packet::NetworkPacket;
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     select,
@@ -12,7 +20,49 @@ use tokio::{
 
 pub(crate) type PacketSender = UnboundedSender<NetworkPacket>;
 pub(crate) type PacketReceiver = UnboundedReceiver<NetworkPacket>;
-pub(crate) type SessionCollection = AHashMap<NetworkTuple, PacketSender>;
+
+/// A session's upstream packet sender. TCP sessions keep the original
+/// unbounded queue; UDP sessions use a bounded drop-on-full queue so a burst
+/// cannot grow memory without bound.
+#[derive(Clone, Debug)]
+pub(crate) enum SessionSender {
+    Unbounded(PacketSender),
+    Bounded(crate::stream::UdpPacketSender),
+}
+
+impl SessionSender {
+    fn send(&self, packet: NetworkPacket) -> io::Result<()> {
+        match self {
+            SessionSender::Unbounded(sender) => sender
+                .send(packet)
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "session closed")),
+            SessionSender::Bounded(sender) => sender.send(packet),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            SessionSender::Unbounded(sender) => sender.is_closed(),
+            SessionSender::Bounded(sender) => sender.is_closed(),
+        }
+    }
+}
+
+pub(crate) type SessionCollection = AHashMap<NetworkTuple, SessionSender>;
+
+static UDP_DROPPED_DATAGRAMS: AtomicU64 = AtomicU64::new(0);
+
+/// Total UDP datagrams dropped because a per-flow bounded queue was full.
+///
+/// Exposed so a long-running session can report queue pressure without
+/// scraping individual streams.
+pub fn udp_dropped_datagrams() -> u64 {
+    UDP_DROPPED_DATAGRAMS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn note_udp_datagram_dropped() {
+    UDP_DROPPED_DATAGRAMS.fetch_add(1, Ordering::Relaxed);
+}
 
 /// How often abandoned/unclosed flow senders and excess map capacity are
 /// reclaimed while the stack is idle.
@@ -23,7 +73,10 @@ mod packet;
 mod stream;
 
 pub use self::error::{IpStackError, Result};
-pub use self::stream::{IpStackStream, IpStackTcpStream, IpStackUdpStream, IpStackUnknownTransport};
+pub use self::stream::{
+    IpStackStream, IpStackTcpStream, IpStackUdpStream, IpStackUnknownTransport, UdpPacketSender,
+    bounded_udp_channel,
+};
 pub use self::stream::{TcpConfig, TcpOptions};
 pub use etherparse::IpNumber;
 
@@ -389,7 +442,7 @@ async fn process_device_read(
         std::collections::hash_map::Entry::Occupied(entry) => {
             let len = packet.payload.as_ref().map(|p| p.len()).unwrap_or(0);
             log::trace!("packet sent to stream: {network_tuple} len {len}");
-            entry.get().send(packet).map_err(std::io::Error::other)?;
+            entry.get().send(packet)?;
         }
         std::collections::hash_map::Entry::Vacant(entry) => {
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();

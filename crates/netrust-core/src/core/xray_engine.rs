@@ -49,6 +49,7 @@ use crate::core::proxy_server;
 use crate::core::socket_config;
 use crate::core::socket_protect;
 use crate::core::ssh_tunnel;
+use crate::core::tls_fragment::ClientHelloFragmentStream;
 use crate::core::tun_mode;
 use crate::models::{
     CompiledRoutingPolicy, ConnectionMode, HostCheckResult, LogLevel, NetworkOptions,
@@ -3525,6 +3526,7 @@ fn tun_options(network: &NetworkOptions) -> tun_mode::TunOptions {
         bypass_lan: network.bypass_lan,
         block_ipv6: network.block_ipv6_in_tun,
         block_quic: network.block_quic,
+        mtu: network.tun_mtu,
     }
 }
 
@@ -4787,7 +4789,7 @@ fn build_trojan_connector(
         &sni,
         profile.allow_insecure,
         true,
-        dialer_for(bind_ip),
+        dialer_for(bind_ip, fragment_tls_client_hello(profile)),
     );
     if let Some(options) = mux_options_for(profile) {
         adapter = adapter.with_mux(options);
@@ -4822,7 +4824,7 @@ fn build_trojan_xhttp_connector(
         server: profile.address.clone(),
         port: profile.port,
         hex_password,
-        dialer: dialer_for(bind_ip),
+        dialer: dialer_for(bind_ip, fragment_tls_client_hello(profile)),
         handshake_limiter: Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY)),
         origin_backoff: Arc::new(OriginBackoff::default()),
         lazy_response: matches!(profile.transport, Transport::Grpc | Transport::Http2),
@@ -5006,7 +5008,7 @@ fn build_shadowsocks_connector(
         None,
         None,
         None,
-        dialer_for(bind_ip),
+        dialer_for(bind_ip, fragment_tls_client_hello(profile)),
     )
     .map_err(|error| format!("Shadowsocks adapter: {error}"))?;
     if let Some(options) = mux_options_for(profile) {
@@ -5051,11 +5053,18 @@ fn mux_options_for(profile: &Profile) -> Option<MuxOptions> {
 /// Physical-interface dialer while TUN mode is active, otherwise the same
 /// dialer without a bind so every transport socket still gets the shared
 /// `TCP_NODELAY`/keepalive policy and the mobile socket-protection hook.
-fn dialer_for(bind_ip: Option<Ipv4Addr>) -> Arc<dyn TcpDialer> {
+fn dialer_for(bind_ip: Option<Ipv4Addr>, fragment_client_hello: bool) -> Arc<dyn TcpDialer> {
     match bind_ip {
-        Some(address) => Arc::new(PhysicalDialer::new(address)),
-        None => Arc::new(PhysicalDialer::unbound()),
+        Some(address) => Arc::new(PhysicalDialer::new(address, fragment_client_hello)),
+        None => Arc::new(PhysicalDialer::unbound(fragment_client_hello)),
     }
+}
+
+/// Opt-in TLS ClientHello splitting only applies to an outer TLS/REALITY
+/// handshake; plain-TCP transports ignore the toggle.
+fn fragment_tls_client_hello(profile: &Profile) -> bool {
+    profile.tls_client_hello_fragment
+        && matches!(profile.security, Security::Tls | Security::Reality)
 }
 
 fn build_meow_connector(
@@ -5079,7 +5088,7 @@ fn build_meow_connector(
     let credential = normalize_connection_id(profile.protocol, &profile.credential)?;
     let uuid = resolve_xray_uuid(&credential);
     let chain = build_transport_chain(profile)?;
-    let dialer: Arc<dyn TcpDialer> = dialer_for(bind_ip);
+    let dialer: Arc<dyn TcpDialer> = dialer_for(bind_ip, fragment_tls_client_hello(profile));
     let label = format!(
         "{} {} {}",
         profile.protocol.label(),
@@ -5351,10 +5360,10 @@ fn build_transport_chain(profile: &Profile) -> Result<TransportChain, String> {
     }
 
     if profile.transport == Transport::Ws {
-        // Early data stays disabled: CDN fronts that reject a
-        // `Sec-WebSocket-Protocol` early-data header accept the upgrade and
-        // then drop the stream after `101 Switching Protocols`. The request
-        // path and its query (including Xray's `?ed=` hint) are preserved.
+        // Early data is opt-in through the parsed `?ed=` profile field.
+        // Profiles without the field keep `max_early_data: 0`, so CDN fronts
+        // that reject the early-data header stay on the safe upgrade path.
+        // The request path and its query are always preserved byte-for-byte.
         let layer = WsLayer::new(WsConfig {
             path: normalize_ws_path(&profile.path),
             host_header: Some(ws_host_header(profile)),
@@ -5364,8 +5373,7 @@ fn build_transport_chain(profile: &Profile) -> Result<TransportChain, String> {
                 String::from("User-Agent"),
                 String::from("Go-http-client/1.1"),
             )],
-            // Never prepend early data to the upgrade request.
-            max_early_data: 0,
+            max_early_data: ws_early_data_for_transport(profile),
             diagnostic_alpn: Some(
                 if matches!(profile.security, Security::Tls | Security::Reality) {
                     String::from("http/1.1")
@@ -5634,20 +5642,23 @@ impl ServerAddressPin {
 struct PhysicalDialer {
     local_ip: Option<Ipv4Addr>,
     server_pin: ServerAddressPin,
+    fragment_client_hello: bool,
 }
 
 impl PhysicalDialer {
-    fn new(local_ip: Ipv4Addr) -> Self {
+    fn new(local_ip: Ipv4Addr, fragment_client_hello: bool) -> Self {
         Self {
             local_ip: Some(local_ip),
             server_pin: ServerAddressPin::new(),
+            fragment_client_hello,
         }
     }
 
-    fn unbound() -> Self {
+    fn unbound(fragment_client_hello: bool) -> Self {
         Self {
             local_ip: None,
             server_pin: ServerAddressPin::new(),
+            fragment_client_hello,
         }
     }
 
@@ -5668,12 +5679,12 @@ impl TcpDialer for PhysicalDialer {
         let bind_ip = self.local_ip.or_else(outbound_iface::local_ipv4);
         let stream =
             dial_host_pinned(host, port, bind_ip, DialKind::Proxy, &self.server_pin).await?;
-        Ok(Box::new(stream))
+        Ok(self.wrap_stream(stream))
     }
 
     async fn dial_addr(&self, address: SocketAddr, _internal: bool) -> io::Result<Box<dyn Stream>> {
         let stream = connect_address(address, self.local_ip, DialKind::Proxy).await?;
-        Ok(Box::new(stream))
+        Ok(self.wrap_stream(stream))
     }
 
     async fn dial_udp_conn(
@@ -5714,6 +5725,14 @@ impl TcpDialer for PhysicalDialer {
 }
 
 impl PhysicalDialer {
+    fn wrap_stream(&self, stream: TcpStream) -> Box<dyn Stream> {
+        if self.fragment_client_hello {
+            Box::new(ClientHelloFragmentStream::new(stream))
+        } else {
+            Box::new(stream)
+        }
+    }
+
     async fn dial_udp_candidates(
         &self,
         candidates: Vec<SocketAddr>,
@@ -7181,12 +7200,23 @@ fn parse_alpn(raw: &str) -> Result<Vec<String>, String> {
         .collect()
 }
 
+/// Effective WebSocket early-data byte limit for the vendored transport.
+///
+/// The parsed profile field is clamped to `0..=4096`; the transport itself
+/// caps the header payload at its own `MAX_WS_EARLY_DATA` (2048), so clamp
+/// here as well to avoid a per-connection warning.
+fn ws_early_data_for_transport(profile: &Profile) -> usize {
+    usize::from(profile.ws_early_data.min(crate::models::MAX_WS_EARLY_DATA_BYTES))
+        .min(meow_transport::ws::MAX_WS_EARLY_DATA)
+}
+
 /// Normalize the HTTP request path for WebSocket transports.
 ///
 /// Decode the path component once (the URI query parser has already decoded
 /// the share-link value once) while preserving the query string byte-for-byte,
-/// including Xray's `?ed=<n>` early-data hint. Early data itself stays disabled,
-/// but stripping `ed` changes CDN cache keys and can trigger 502 responses.
+/// including Xray's `?ed=<n>` early-data hint. Early data is driven by the
+/// additive profile field, while stripping `ed` would change CDN cache keys
+/// and can trigger 502 responses.
 /// Ensure a leading slash and no surrounding whitespace or repeated leading
 /// slashes; never decode the query as part of path normalization.
 fn normalize_ws_path(raw: &str) -> String {
@@ -7790,6 +7820,21 @@ mod tests {
         assert_eq!(
             parse_alpn("h2, http/1.1,,").expect("alpn"),
             vec![String::from("h2"), String::from("http/1.1")]
+        );
+    }
+
+    #[test]
+    fn ws_early_data_is_clamped_to_the_transport_ceiling() {
+        let mut profile = Profile::new(1, Protocol::Vless, "test", "example.com", 443);
+        assert_eq!(ws_early_data_for_transport(&profile), 0);
+        profile.ws_early_data = 4;
+        assert_eq!(ws_early_data_for_transport(&profile), 4);
+        profile.ws_early_data = 2048;
+        assert_eq!(ws_early_data_for_transport(&profile), 2048);
+        profile.ws_early_data = crate::models::MAX_WS_EARLY_DATA_BYTES;
+        assert_eq!(
+            ws_early_data_for_transport(&profile),
+            meow_transport::ws::MAX_WS_EARLY_DATA
         );
     }
 
@@ -10474,6 +10519,41 @@ mod tests {
         assert!(captured.header("sec-websocket-key").is_some());
         assert_eq!(captured.header("sec-websocket-protocol"), None);
         let _ = stream.write_all(b"ping").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_early_data_is_forwarded_when_profile_field_is_nonzero() {
+        let (port, capture) = spawn_ws_tls_mock(WsMockReply::Upgrade);
+        let mut profile = Profile::new(904, Protocol::Vless, "VLESS WS", "127.0.0.1", port);
+        profile.credential = String::from("00000000-0000-4000-8000-000000000004");
+        profile.transport = Transport::Ws;
+        profile.security = Security::Tls;
+        profile.sni = String::from("wrong.example.test");
+        profile.host = String::from("ws.example.test");
+        profile.path = String::from("/ws?ed=4");
+        profile.ws_early_data = 4;
+        profile.allow_insecure = true;
+
+        let chain = build_transport_chain(&profile).expect("VLESS WS TLS chain");
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect mock WS TLS server");
+        let raw: Box<dyn Stream> = Box::new(tcp);
+        let mut stream = chain
+            .connect(raw)
+            .await
+            .expect("VLESS WS TLS chain connect");
+        stream.write_all(b"ping").await.expect("write early data");
+        let captured = timeout(Duration::from_secs(2), capture)
+            .await
+            .expect("capture timeout")
+            .expect("capture dropped");
+        assert_eq!(captured.request_line, "GET /ws?ed=4 HTTP/1.1");
+        assert_eq!(
+            captured.header("sec-websocket-protocol"),
+            Some("cGluZw"),
+            "early data must be forwarded in the upgrade header"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

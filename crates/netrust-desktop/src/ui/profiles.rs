@@ -1792,6 +1792,7 @@ fn editor_transport_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
     if transport_before == Transport::Ws && editor.profile.transport != Transport::Ws {
         editor.profile.host.clear();
         editor.profile.path.clear();
+        editor.profile.ws_early_data = 0;
     }
     ui.add_space(8.0);
 
@@ -1823,6 +1824,21 @@ fn editor_transport_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
             },
         );
         ui.add_space(8.0);
+        if transport == Transport::Ws {
+            ui.horizontal(|ui| {
+                field_label(ui, "WS EARLY DATA (BYTES, 0 = OFF)");
+                ui.add(
+                    egui::DragValue::new(&mut editor.profile.ws_early_data)
+                        .range(0..=crate::models::MAX_WS_EARLY_DATA_BYTES)
+                        .speed(16.0),
+                );
+            });
+            editor_hint(
+                ui,
+                "0 disables early data. Share links with ?ed=<bytes> set this automatically (clamped to 4096); some CDNs drop streams that send early data.",
+            );
+            ui.add_space(8.0);
+        }
     }
 
     if transport == Transport::Grpc {
@@ -1991,6 +2007,18 @@ fn editor_security_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
         );
     }
 
+    if security != Security::None {
+        ui.add_space(8.0);
+        ui.checkbox(
+            &mut editor.profile.tls_client_hello_fragment,
+            "Fragment TLS ClientHello (anti-DPI)",
+        );
+        editor_hint(
+            ui,
+            "Opt-in: splits only the initial TLS ClientHello into small paced chunks. Certificate verification, SNI, and ALPN are unchanged.",
+        );
+    }
+
     if security == Security::Reality {
         ui.add_space(6.0);
         editor_section(ui, GLOBE, "REALITY");
@@ -2078,6 +2106,8 @@ fn normalize_protocol_change(profile: &mut Profile, previous: Protocol) {
     profile.reality_spider_x.clear();
     profile.xhttp_mode = None;
     profile.xhttp_extra = None;
+    profile.ws_early_data = 0;
+    profile.tls_client_hello_fragment = false;
     profile.grpc_authority.clear();
     profile.grpc_mode.clear();
     profile.custom_payload.clear();

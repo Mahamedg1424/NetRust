@@ -5080,6 +5080,34 @@ mod tests {
             .expect("proxy task");
     }
 
+    /// The QUIC toggle is UDP-only: TCP 443 must keep relaying normally.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn block_quic_does_not_affect_tcp_443() {
+        let (echo_addr, echo_task) = echo_server().await;
+        let (proxy, shutdown_tx, task) = start_loopback_proxy(
+            Arc::new(EchoConnector(echo_addr)),
+            RelayPolicy {
+                dns: None,
+                sniff_domains: false,
+                block_quic: true,
+                auth: None,
+            },
+        )
+        .await;
+        let mut client = socks5_connect(proxy, "203.0.113.10", 443).await;
+        client.write_all(b"tcp-443").await.expect("write tcp 443 payload");
+        let mut reply = [0u8; 7];
+        client.read_exact(&mut reply).await.expect("read tcp 443 echo");
+        assert_eq!(&reply, b"tcp-443");
+        drop(client);
+        let _ = shutdown_tx.send(true);
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("proxy stop timeout")
+            .expect("proxy task");
+        echo_task.abort();
+    }
+
     /// Records the destination the routing layer was asked to dial, so a
     /// sniffed TLS name can be proven to replace the raw TUN address.
     struct TargetRecordingTunnel {

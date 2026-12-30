@@ -37,7 +37,7 @@ use tun2proxy::{ArgDns, Args, CancellationToken, LevelFilter, ProxyParameters};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::NetworkManagement::IpHelper::GetBestInterface;
 
-use crate::models::{LogLevel, Profile};
+use crate::models::{LogLevel, Profile, normalize_tun_mtu};
 
 /// MTU used by the TUN interface and tun2proxy's userspace IP stack.
 ///
@@ -617,6 +617,7 @@ pub struct WorkerOptions {
     pub bypass_lan: bool,
     pub block_ipv6: bool,
     pub block_quic: bool,
+    pub mtu: u16,
 }
 
 /// Network choices the engine snapshots for one TUN start.
@@ -632,6 +633,8 @@ pub struct TunOptions {
     /// Drop UDP port 443 (QUIC/HTTP3) so a TCP-only outbound is not left with a
     /// half-working browser transport.
     pub block_quic: bool,
+    /// TUN interface MTU, clamped to `1280..=1500`.
+    pub mtu: u16,
 }
 
 impl Default for TunOptions {
@@ -641,7 +644,8 @@ impl Default for TunOptions {
             dns_server: IpAddr::V4(DNS_ADDRESS),
             bypass_lan: true,
             block_ipv6: true,
-            block_quic: true,
+            block_quic: false,
+            mtu: TUN_MTU,
         }
     }
 }
@@ -686,6 +690,7 @@ where
     let mut bypass_lan = None;
     let mut block_ipv6 = None;
     let mut block_quic = None;
+    let mut mtu = None;
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
@@ -755,6 +760,19 @@ where
                     .ok_or_else(|| String::from("--block-quic requires a value"))?;
                 block_quic = Some(parse_worker_bool("--block-quic", value)?);
             }
+            "--mtu" => {
+                if mtu.is_some() {
+                    return Err(String::from("--mtu was supplied more than once"));
+                }
+                index += 1;
+                let value = args
+                    .get(index)
+                    .ok_or_else(|| String::from("--mtu requires a value"))?;
+                let parsed = value
+                    .parse::<u16>()
+                    .map_err(|_| format!("invalid --mtu value: {value}"))?;
+                mtu = Some(normalize_tun_mtu(parsed));
+            }
             "--bypass-ip" => {
                 index += 1;
                 let value = args
@@ -799,7 +817,8 @@ where
         dns_server: dns_server.unwrap_or(IpAddr::V4(DNS_ADDRESS)),
         bypass_lan: bypass_lan.unwrap_or(true),
         block_ipv6: block_ipv6.unwrap_or(true),
-        block_quic: block_quic.unwrap_or(true),
+        block_quic: block_quic.unwrap_or(false),
+        mtu: mtu.unwrap_or(TUN_MTU),
     }))
 }
 
@@ -834,6 +853,7 @@ pub async fn run_worker(options: WorkerOptions) -> Result<(), String> {
             bypass_lan: options.bypass_lan,
             block_ipv6: options.block_ipv6,
             block_quic: options.block_quic,
+            mtu: options.mtu,
         },
         logs.clone(),
     )
@@ -1301,6 +1321,8 @@ pub async fn start_privileged_worker(
         .arg(options.block_ipv6.to_string())
         .arg("--block-quic")
         .arg(options.block_quic.to_string())
+        .arg("--mtu")
+        .arg(options.mtu.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2129,11 +2151,12 @@ impl RouteGuard {
                     layout.address
                 ),
             );
-            platform_set_tun_mtu(index)?;
+            let mtu = normalize_tun_mtu(options.mtu);
+            platform_set_tun_mtu(index, mtu)?;
             emit(
                 &logs,
                 LogLevel::Success,
-                format!("Set {TUN_NAME} (IF {index}) IPv4 MTU to {TUN_MTU}."),
+                format!("Set {TUN_NAME} (IF {index}) IPv4 MTU to {mtu}."),
             );
         }
         let bypass_owned = vec![false; bypass_ips.len()];
@@ -2964,9 +2987,11 @@ fn select_layout_with(probe: impl Fn(&str) -> Result<bool, String>, logs: &LogSi
 pub async fn start(
     server_ip: Ipv4Addr,
     bypass_ips: &[Ipv4Addr],
-    options: TunOptions,
+    mut options: TunOptions,
     logs: LogSink,
 ) -> Result<TunRuntime, String> {
+    options.mtu = normalize_tun_mtu(options.mtu);
+    let mtu = options.mtu;
     emit(
         &logs,
         LogLevel::Info,
@@ -3000,14 +3025,14 @@ pub async fn start(
     emit(
         &logs,
         LogLevel::Info,
-        format!("Creating TUN interface {TUN_NAME} ({TUN_MTU} MTU)."),
+        format!("Creating TUN interface {TUN_NAME} ({mtu} MTU)."),
     );
     let mut configuration = tun::Configuration::default();
     configuration
         .tun_name(TUN_NAME)
         .address(layout.address)
         .netmask(TUN_NETMASK)
-        .mtu(TUN_MTU)
+        .mtu(mtu)
         .layer(tun::Layer::L3)
         .up();
     #[cfg(target_os = "windows")]
@@ -3052,7 +3077,7 @@ pub async fn start(
         ),
     );
     let epoch = begin_session();
-    match run_bridge(device, TUN_MTU, options, Some(routes), logs, None, epoch).await {
+    match run_bridge(device, mtu, options, Some(routes), logs, None, epoch).await {
         Ok(runtime) => Ok(runtime),
         Err(error) => {
             end_session(epoch);
@@ -3203,7 +3228,7 @@ async fn run_bridge(
 pub async fn start_with_fd(
     fd: std::os::fd::RawFd,
     mtu: u16,
-    options: TunOptions,
+    mut options: TunOptions,
     logs: LogSink,
 ) -> Result<TunRuntime, String> {
     if fd < 0 {
@@ -3220,6 +3245,7 @@ pub async fn start_with_fd(
             "the VpnService MTU must be between 1280 and 1500, got {mtu}"
         ));
     }
+    options.mtu = mtu;
     emit(
         &logs,
         LogLevel::Info,
@@ -3882,9 +3908,9 @@ fn platform_remove_lan_bypass(_cidr: &str, _physical: &PhysicalRoute) -> Result<
 }
 
 #[cfg(target_os = "windows")]
-fn platform_set_tun_mtu(if_index: u32) -> Result<(), String> {
+fn platform_set_tun_mtu(if_index: u32, mtu: u16) -> Result<(), String> {
     let index = if_index.to_string();
-    let mtu = format!("mtu={TUN_MTU}");
+    let mtu = format!("mtu={mtu}");
     run_windows_command(
         "netsh.exe",
         &[
@@ -3901,7 +3927,7 @@ fn platform_set_tun_mtu(if_index: u32) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn platform_set_tun_mtu(_if_index: u32) -> Result<(), String> {
+fn platform_set_tun_mtu(_if_index: u32, _mtu: u16) -> Result<(), String> {
     Ok(())
 }
 
@@ -5680,6 +5706,35 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
                 drop(wait);
                 drop(pipe);
             });
+        }
+
+        #[test]
+        fn worker_args_parse_and_clamp_mtu() {
+            let base = [
+                "--tun-worker",
+                "--socks-port",
+                "18080",
+                "--server-host",
+                "203.0.113.5",
+            ];
+            let options = parse_worker_args(base)
+                .expect("parse default worker args")
+                .expect("worker mode");
+            assert_eq!(options.mtu, TUN_MTU);
+
+            let mut high: Vec<String> = base.iter().map(|arg| (*arg).to_owned()).collect();
+            high.extend([String::from("--mtu"), String::from("9999")]);
+            let options = parse_worker_args(high)
+                .expect("parse high mtu")
+                .expect("worker mode");
+            assert_eq!(options.mtu, crate::models::MAX_TUN_MTU);
+
+            let mut low: Vec<String> = base.iter().map(|arg| (*arg).to_owned()).collect();
+            low.extend([String::from("--mtu"), String::from("100")]);
+            let options = parse_worker_args(low)
+                .expect("parse low mtu")
+                .expect("worker mode");
+            assert_eq!(options.mtu, crate::models::MIN_TUN_MTU);
         }
     }
 }

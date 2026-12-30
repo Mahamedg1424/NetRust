@@ -1746,6 +1746,8 @@ private class ProfileFormState(
     var sni by mutableStateOf("")
     var host by mutableStateOf("")
     var path by mutableStateOf("")
+    var wsEarlyData by mutableStateOf("0")
+    var tlsClientHelloFragment by mutableStateOf(false)
     var xhttpMode by mutableStateOf("auto")
     var xhttpExtra by mutableStateOf("")
     var allowInsecure by mutableStateOf(true)
@@ -1806,6 +1808,8 @@ private class ProfileFormState(
         sni = root.stringValue("sni")
         host = root.stringValue("host")
         path = root.stringValue("path")
+        wsEarlyData = root.optInt("ws_early_data", 0).coerceIn(0, 4096).toString()
+        tlsClientHelloFragment = root.optBoolean("tls_client_hello_fragment", false)
         xhttpMode = normalizeXhttpMode(root.stringValue("xhttp_mode"))
         xhttpExtra = root.stringValue("xhttp_extra")
         allowInsecure = ProfileSecurityDefaults.resolveAllowInsecure(
@@ -1843,6 +1847,8 @@ private class ProfileFormState(
         sni = ""
         host = ""
         path = ""
+        wsEarlyData = "0"
+        tlsClientHelloFragment = false
         xhttpMode = "auto"
         xhttpExtra = ""
         allowInsecure = true
@@ -1973,6 +1979,7 @@ private class ProfileFormState(
                 "reality_short_id", "reality_spider_x", "path", "host", "xhttp_mode",
                 "xhttp_extra", "grpc_authority", "grpc_mode", "flow", "alpn",
                 "custom_payload", "mux_enabled", "mux_concurrency",
+                "ws_early_data", "tls_client_hello_fragment",
             )) {
                 root.remove(field)
             }
@@ -2046,10 +2053,21 @@ private class ProfileFormState(
                     }
                 },
             )
+            if (effectiveTransport == "Ws") {
+                root.put("ws_early_data", wsEarlyData.toIntOrNull()?.coerceIn(0, 4096) ?: 0)
+            } else {
+                root.remove("ws_early_data")
+            }
+            root.put(
+                "tls_client_hello_fragment",
+                effectiveSecurity != "None" && tlsClientHelloFragment,
+            )
         } else {
             root.put("sni", "")
             root.put("host", "")
             root.put("path", "")
+            root.remove("ws_early_data")
+            root.put("tls_client_hello_fragment", false)
             root.remove("allow_insecure")
         }
         if (effectiveTransport == "Xhttp") {
@@ -2091,6 +2109,8 @@ private class ProfileFormState(
         .put("flow", "")
         .put("alpn", "")
         .put("custom_payload", "")
+        .put("ws_early_data", 0)
+        .put("tls_client_hello_fragment", false)
         .put("mux_enabled", false)
         .put("mux_concurrency", 8)
 }
@@ -2336,6 +2356,23 @@ private fun ProfileFormFields(
                 modifier = Modifier.fillMaxWidth(),
             )
         }
+        if (transport == "Ws") {
+            OutlinedTextField(
+                value = form.wsEarlyData,
+                onValueChange = { form.wsEarlyData = it.filter(Char::isDigit).take(4) },
+                label = { Text("WS early data bytes (0 = off)") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                supportingText = {
+                    Text(
+                        "Parsed from ?ed= in share links; clamped to 0–4096. Some CDNs reject early data.",
+                        fontSize = 10.sp,
+                    )
+                },
+                textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
         if (transport == "Xhttp") {
             ChoicePicker(
                 label = "XHTTP mode",
@@ -2371,6 +2408,12 @@ private fun ProfileFormFields(
                 onCheckedChange = { form.allowInsecure = it },
             )
         }
+        ToggleRow(
+            title = "Fragment TLS ClientHello",
+            detail = "Opt-in anti-DPI: split only the first TLS handshake write; certificate checks stay unchanged",
+            checked = form.tlsClientHelloFragment,
+            onCheckedChange = { form.tlsClientHelloFragment = it },
+        )
     }
     form.error?.let {
         Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)

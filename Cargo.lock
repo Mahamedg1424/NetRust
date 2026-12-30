@@ -4007,6 +4007,7 @@ dependencies = [
  "futures",
  "h2",
  "http",
+ "ipstack",
  "libc",
  "meow-common",
  "meow-proxy",

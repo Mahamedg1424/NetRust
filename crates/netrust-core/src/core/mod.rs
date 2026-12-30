@@ -24,6 +24,7 @@ pub mod socket_config;
 pub mod socket_protect;
 pub mod ssh_tunnel;
 pub mod system_proxy;
+pub mod tls_fragment;
 pub mod tun_dns;
 pub mod tun_mode;
 pub mod tun_sniff;

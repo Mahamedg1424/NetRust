@@ -1176,6 +1176,7 @@ object SettingsStore {
     const val DEFAULT_MTU = 1380
     const val MIN_MTU = 1280
     const val MAX_MTU = 1500
+    val MTU_PRESETS = listOf(1280, 1350, 1380, 1420, 1500)
     const val DEFAULT_LAN_PORT = 10808
     const val MIN_LAN_PORT = 1024
     const val MAX_LAN_PORT = 65535
@@ -1195,7 +1196,7 @@ object SettingsStore {
         return AppSettings(
             primaryDns = primary,
             secondaryDns = secondary,
-            mtu = prefs.getInt(KEY_MTU, DEFAULT_MTU).coerceIn(MIN_MTU, MAX_MTU),
+            mtu = normalizeMtu(prefs.getInt(KEY_MTU, DEFAULT_MTU)),
             bypassPackages = prefs.getStringSet(KEY_BYPASS, emptySet()).orEmpty(),
             logLevel = prefs.getString(KEY_LOG_LEVEL, "info") ?: "info",
             autoReconnect = prefs.getBoolean(KEY_AUTO_RECONNECT, true),
@@ -1215,7 +1216,7 @@ object SettingsStore {
             .putString(KEY_PRIMARY_DNS, primary)
             .putString(KEY_SECONDARY_DNS, secondary)
             .remove(KEY_DNS)
-            .putInt(KEY_MTU, settings.mtu.coerceIn(MIN_MTU, MAX_MTU))
+            .putInt(KEY_MTU, normalizeMtu(settings.mtu))
             .putStringSet(KEY_BYPASS, settings.bypassPackages)
             .putString(KEY_LOG_LEVEL, settings.logLevel)
             .putBoolean(KEY_AUTO_RECONNECT, settings.autoReconnect)
@@ -1227,6 +1228,10 @@ object SettingsStore {
         NetRustState.setLogLevel(settings.logLevel)
     }
 }
+
+/** Clamp a user-entered MTU into the safe 1280-1500 range. */
+fun normalizeMtu(value: Int): Int =
+    value.coerceIn(SettingsStore.MIN_MTU, SettingsStore.MAX_MTU)
 
 /** One active non-loopback IPv4 address shown in the LAN sharing card. */
 data class LanAddress(val name: String, val address: String)

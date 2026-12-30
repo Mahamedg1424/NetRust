@@ -479,9 +479,25 @@ fun SettingsScreen() {
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
-                    supportingText = { Text("${SettingsStore.MIN_MTU}–${SettingsStore.MAX_MTU}; default 1380", fontSize = 10.sp) },
+                    supportingText = {
+                        Text(
+                            "${SettingsStore.MIN_MTU}–${SettingsStore.MAX_MTU}; default 1380; presets below",
+                            fontSize = 10.sp,
+                        )
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    SettingsStore.MTU_PRESETS.forEach { preset ->
+                        AssistChip(
+                            onClick = { mtu = preset.toString() },
+                            label = { Text(preset.toString(), fontSize = 11.sp) },
+                        )
+                    }
+                }
             }
         }
 

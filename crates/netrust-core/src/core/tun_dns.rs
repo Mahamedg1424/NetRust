@@ -55,12 +55,21 @@ const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const DNS_RACE_STAGGER: Duration = Duration::from_millis(25);
 /// Bound on concurrent background stale refreshes across all sessions.
 const DNS_REFRESH_CONCURRENCY: usize = 8;
+/// Bound on concurrent resolver races across all intercepted connections.
+///
+/// A browser opening many tabs can start dozens of lookups at once; queueing
+/// them here prevents an unbounded fan-out of upstream DNS-over-TCP dials and
+/// cascading SERVFAIL responses.
+const DNS_RACE_CONCURRENCY: usize = 32;
+/// Maximum time one lookup waits for a resolver-race permit.
+const DNS_RACE_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Minimum spacing between duplicate short-circuit warning log lines.
 const UPSTREAM_FAILURE_WARNING_INTERVAL: Duration = Duration::from_secs(30);
 /// Reads sound one framed message per syscall in the common case.
 const READ_CHUNK: usize = 4 * 1024;
 
 static DNS_REFRESH_LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static DNS_RACE_LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static UPSTREAM_FAILURE_WARNING: OnceLock<std::sync::Mutex<WarningLimiter>> = OnceLock::new();
 
 #[derive(Default)]
@@ -93,6 +102,10 @@ fn refresh_limiter() -> Arc<Semaphore> {
     Arc::clone(
         DNS_REFRESH_LIMITER.get_or_init(|| Arc::new(Semaphore::new(DNS_REFRESH_CONCURRENCY))),
     )
+}
+
+fn race_limiter() -> Arc<Semaphore> {
+    Arc::clone(DNS_RACE_LIMITER.get_or_init(|| Arc::new(Semaphore::new(DNS_RACE_CONCURRENCY))))
 }
 
 /// The routing decisions the interceptor applies to DNS answers.
@@ -424,6 +437,40 @@ async fn race_resolvers(
     message: &[u8],
     direct: bool,
 ) -> RaceResult {
+    race_resolvers_limited(connector, intercept, message, direct, &race_limiter()).await
+}
+
+async fn race_resolvers_limited(
+    connector: &Arc<dyn OutboundConnector>,
+    intercept: &DnsIntercept,
+    message: &[u8],
+    direct: bool,
+    limiter: &Arc<Semaphore>,
+) -> RaceResult {
+    let _permit = match timeout(
+        DNS_RACE_QUEUE_TIMEOUT,
+        Arc::clone(limiter).acquire_owned(),
+    )
+    .await
+    {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => {
+            return RaceResult {
+                primary: None,
+                secondary: None,
+                result: Err(String::from("DNS resolver concurrency limiter closed")),
+                short_circuited: false,
+            };
+        }
+        Err(_) => {
+            return RaceResult {
+                primary: None,
+                secondary: None,
+                result: Err(String::from("DNS resolver concurrency queue timed out")),
+                short_circuited: false,
+            };
+        }
+    };
     let primary = if direct {
         None
     } else {
@@ -1203,6 +1250,27 @@ mod tests {
         secondary: std::sync::Mutex<Option<tokio::io::DuplexStream>>,
     }
 
+    struct SlowFailingTransport {
+        active: std::sync::atomic::AtomicUsize,
+        max_active: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl OutboundConnector for SlowFailingTransport {
+        async fn connect(&self, _target: &Target) -> Result<BoxedStream, ConnectError> {
+            use std::sync::atomic::Ordering;
+            let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Err(ConnectError::new("test", "resolver unavailable"))
+        }
+
+        fn describe(&self) -> String {
+            String::from("slow failing resolver")
+        }
+    }
+
     #[async_trait]
     impl OutboundConnector for ServfailThenAnswer {
         async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
@@ -1347,6 +1415,39 @@ mod tests {
         assert_eq!(dialed[0].host, "1.1.1.1");
         assert_eq!(dialed[1].host, "1.0.0.1");
         drop((primary_peer, secondary_peer));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn resolver_races_are_bounded_by_the_global_semaphore() {
+        let connector = Arc::new(SlowFailingTransport {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            max_active: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let upstream: Arc<dyn OutboundConnector> = connector.clone();
+        let mut intercept = test_intercept();
+        intercept.upstream_secondary = intercept.upstream;
+        let limiter = Arc::new(Semaphore::new(2));
+        let request = Arc::new(query("example.com", TYPE_A));
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let upstream = Arc::clone(&upstream);
+            let intercept = intercept.clone();
+            let request = Arc::clone(&request);
+            let limiter = Arc::clone(&limiter);
+            tasks.push(tokio::spawn(async move {
+                race_resolvers_limited(&upstream, &intercept, &request, false, &limiter)
+                    .await
+                    .result
+                    .is_err()
+            }));
+        }
+        for task in tasks {
+            assert!(task.await.expect("race task"));
+        }
+        let max = connector.max_active.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(max <= 2, "at most two resolver races may run at once, saw {max}");
+        assert_eq!(max, 2, "the limiter should keep both permits busy");
+        assert_eq!(limiter.available_permits(), 2, "all permits returned");
     }
 
     #[test]

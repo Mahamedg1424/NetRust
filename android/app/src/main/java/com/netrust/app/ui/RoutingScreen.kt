@@ -524,7 +524,7 @@ fun RoutingScreen() {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
                     ToggleRow(
                         title = "Block QUIC (UDP 443)",
-                        subtitle = "Force HTTP/3 clients back to TCP",
+                        subtitle = "Force HTTP/3 clients back to TCP; leave off for WebRTC or cloud gaming on UDP 443",
                         checked = settings.blockQuic,
                         onCheckedChange = { enabled ->
                             persist(settings.copy(blockQuic = enabled))

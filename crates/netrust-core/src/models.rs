@@ -42,6 +42,48 @@ pub const MIN_LOCAL_PORT: u16 = 1024;
 pub const DEFAULT_TUN_DNS: &str = "1.1.1.1";
 /// Default fallback resolver used when the primary DNS server cannot answer.
 pub const DEFAULT_TUN_DNS_SECONDARY: &str = "1.0.0.1";
+/// Safe TUN MTU presets exposed by Desktop and Android settings.
+pub const TUN_MTU_PRESETS: [u16; 5] = [1280, 1350, 1380, 1420, 1500];
+/// Lowest accepted TUN MTU (the IPv6 minimum link MTU).
+pub const MIN_TUN_MTU: u16 = 1280;
+/// Highest accepted TUN MTU.
+pub const MAX_TUN_MTU: u16 = 1500;
+/// Default TUN MTU kept from earlier releases.
+pub const DEFAULT_TUN_MTU: u16 = 1380;
+/// Largest `?ed=` WebSocket early-data hint accepted from a share link.
+pub const MAX_WS_EARLY_DATA_BYTES: u16 = 4096;
+
+/// Clamp a persisted or user-entered TUN MTU into the safe IPv4/IPv6 range.
+pub fn normalize_tun_mtu(mtu: u16) -> u16 {
+    mtu.clamp(MIN_TUN_MTU, MAX_TUN_MTU)
+}
+
+fn default_tun_mtu() -> u16 {
+    DEFAULT_TUN_MTU
+}
+
+/// Parse Xray's `?ed=<bytes>` early-data hint from a WebSocket request path.
+///
+/// Missing, malformed, or zero values mean early data stays disabled; values
+/// above [`MAX_WS_EARLY_DATA_BYTES`] are clamped instead of rejected.
+pub fn parse_ws_early_data_query(path: &str) -> u16 {
+    let Some((_, query)) = path.split_once('?') else {
+        return 0;
+    };
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key == "ed" {
+            return value
+                .trim()
+                .parse::<u64>()
+                .map(|value| value.min(u64::from(MAX_WS_EARLY_DATA_BYTES)) as u16)
+                .unwrap_or(0);
+        }
+    }
+    0
+}
 /// Maximum in-flight steady-state RTT probes for one Test All batch.
 ///
 /// Four keeps a group finishing in a couple of waves while limiting how much
@@ -361,7 +403,11 @@ pub struct AppSettings {
     /// Drop UDP port 443 (QUIC/HTTP3) while the outbound is TCP-based, so the
     /// browser falls back to TLS/TCP instead of reporting
     /// `ERR_QUIC_PROTOCOL_ERROR`.
+    #[serde(default)]
     pub block_quic_udp: bool,
+    /// TUN interface MTU, clamped to `1280..=1500` on load and save.
+    #[serde(default = "default_tun_mtu")]
+    pub tun_mtu: u16,
     /// Hide the window to the tray instead of quitting when it is closed.
     pub minimize_to_tray_on_close: bool,
     /// Routing mode restored on startup and persisted on every switch.
@@ -420,7 +466,8 @@ impl Default for AppSettings {
             last_connected_profile_id: None,
             bypass_lan: true,
             block_ipv6_in_tun: true,
-            block_quic_udp: true,
+            block_quic_udp: false,
+            tun_mtu: DEFAULT_TUN_MTU,
             minimize_to_tray_on_close: true,
             connection_mode: ConnectionMode::Proxy,
             auto_connect_on_startup: false,
@@ -469,6 +516,7 @@ impl AppSettings {
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
         self.lan_password = self.lan_password.take().filter(|value| !value.is_empty());
+        self.tun_mtu = normalize_tun_mtu(self.tun_mtu);
         let (primary, secondary) = self.validated_dns_pair();
         self.primary_dns = primary.to_string();
         self.secondary_dns = secondary.to_string();
@@ -712,6 +760,8 @@ pub struct NetworkOptions {
     pub block_ipv6_in_tun: bool,
     /// Drop UDP port 443 while TUN runs over a TCP-only outbound.
     pub block_quic: bool,
+    /// TUN interface MTU used for the device, routes, and bridge MSS.
+    pub tun_mtu: u16,
 }
 
 impl NetworkOptions {
@@ -726,6 +776,7 @@ impl NetworkOptions {
             bypass_lan: settings.bypass_lan,
             block_ipv6_in_tun: settings.block_ipv6_in_tun,
             block_quic: settings.block_quic_udp,
+            tun_mtu: normalize_tun_mtu(settings.tun_mtu),
         }
     }
 }
@@ -1777,6 +1828,13 @@ pub struct Profile {
     pub path: String,
     #[serde(default)]
     pub host: String,
+    /// WebSocket early-data byte limit parsed from `?ed=` in `path`.
+    /// `0` (the default) keeps early data disabled for existing profiles.
+    #[serde(default)]
+    pub ws_early_data: u16,
+    /// Opt-in anti-DPI split of the initial TLS ClientHello write.
+    #[serde(default)]
+    pub tls_client_hello_fragment: bool,
     /// Last resolved exit-node country (ISO 3166-1 alpha-2). Filled by the
     /// Bulk Server Tester when a working server is imported, and optional so
     /// existing profile files deserialize unchanged.
@@ -1857,6 +1915,8 @@ impl std::fmt::Debug for Profile {
             .field("reality_spider_x", &self.reality_spider_x)
             .field("path", &self.path)
             .field("host", &self.host)
+            .field("ws_early_data", &self.ws_early_data)
+            .field("tls_client_hello_fragment", &self.tls_client_hello_fragment)
             .field("country_code", &self.country_code)
             .field("xhttp_mode", &self.xhttp_mode)
             .field("xhttp_extra", &self.xhttp_extra)
@@ -1900,6 +1960,8 @@ impl Profile {
             reality_spider_x: String::new(),
             path: String::new(),
             host: String::new(),
+            ws_early_data: 0,
+            tls_client_hello_fragment: false,
             country_code: None,
             xhttp_mode: None,
             xhttp_extra: None,
@@ -2939,6 +3001,10 @@ impl AppState {
 
     pub fn set_block_quic_udp(&mut self, enabled: bool) {
         self.settings.block_quic_udp = enabled;
+    }
+
+    pub fn set_tun_mtu(&mut self, mtu: u16) {
+        self.settings.tun_mtu = normalize_tun_mtu(mtu);
     }
 
     pub fn set_minimize_to_tray(&mut self, enabled: bool) {
@@ -5903,6 +5969,24 @@ mod tests {
         let options = NetworkOptions::from_settings(&settings);
         assert_eq!(options.local_port, 18080);
         assert!(!options.allow_lan);
+    }
+
+    #[test]
+    fn tun_mtu_presets_and_defaults_are_clamped_to_the_safe_range() {
+        assert_eq!(TUN_MTU_PRESETS, [1280, 1350, 1380, 1420, 1500]);
+        assert_eq!(DEFAULT_TUN_MTU, 1380);
+        for preset in TUN_MTU_PRESETS {
+            assert_eq!(normalize_tun_mtu(preset), preset);
+        }
+        assert_eq!(normalize_tun_mtu(0), MIN_TUN_MTU);
+        assert_eq!(normalize_tun_mtu(9000), MAX_TUN_MTU);
+        let mut settings = AppSettings {
+            tun_mtu: 700,
+            ..AppSettings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.tun_mtu, MIN_TUN_MTU);
+        assert!(!AppSettings::default().block_quic_udp);
     }
 
     #[test]
