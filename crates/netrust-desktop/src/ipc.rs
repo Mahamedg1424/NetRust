@@ -927,6 +927,13 @@ mod remote {
         }
     }
 
+    fn sleep_unless_stopped(stop: &AtomicBool, duration: Duration) {
+        let deadline = std::time::Instant::now() + duration;
+        while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25).min(deadline.saturating_duration_since(std::time::Instant::now())));
+        }
+    }
+
     fn manager_loop(
         path: std::path::PathBuf,
         command_rx: Receiver<ManagerRequest>,
@@ -954,7 +961,7 @@ mod remote {
             let mut stream = match UnixStream::connect(&path) {
                 Ok(stream) => stream,
                 Err(_) => {
-                    std::thread::sleep(backoff);
+                    sleep_unless_stopped(&stop, backoff);
                     backoff = (backoff * 2).min(Duration::from_secs(2));
                     continue;
                 }
@@ -967,7 +974,7 @@ mod remote {
             )
             .is_err()
             {
-                std::thread::sleep(backoff);
+                sleep_unless_stopped(&stop, backoff);
                 continue;
             }
             let Ok(mut read_stream) = stream.try_clone() else {
@@ -1046,7 +1053,7 @@ mod remote {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .running = false;
             let _ = event_tx.send(ClientEvent::TransportLost);
-            std::thread::sleep(backoff);
+            sleep_unless_stopped(&stop, backoff);
         }
     }
 }

@@ -1668,11 +1668,6 @@ pub struct CompiledRoutingPolicy {
 }
 
 impl CompiledRoutingPolicy {
-    /// Original serializable policy, used by the Linux daemon IPC bridge.
-    pub fn source(&self) -> &RoutingPolicy {
-        &self.source
-    }
-
     /// Compile every rule. Disabled or invalid rules stay in place so the
     /// index returned by [`Self::action_for`] still identifies the saved rule.
     pub fn compile(policy: &RoutingPolicy) -> Self {
