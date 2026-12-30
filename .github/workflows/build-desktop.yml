@@ -313,3 +313,127 @@ jobs:
             netrust-*-desktop-windows-x86_64.zip
             netrust-*-desktop-windows-x86_64-setup.exe
           if-no-files-found: error
+
+  inspect-crates:
+    name: Inspect external UDP crates (temporary)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Fetch locked crates
+        run: cargo fetch --locked
+
+      - name: Inspect tun2proxy and meow-proxy sources
+        run: |
+          python3 - <<'PY'
+          import glob
+          import os
+          import re
+          import shutil
+          import tarfile
+
+          root = "/tmp/inspect-crates"
+          shutil.rmtree(root, ignore_errors=True)
+          os.makedirs(root)
+          wanted = {
+              "tun2proxy-0.8.7",
+              "meow-proxy-0.30.0",
+              "meow-common-0.30.0",
+          }
+          extracted = []
+          for base in (
+              os.path.expanduser("~/.cargo/registry/cache"),
+              "/usr/local/cargo/registry/cache",
+          ):
+              for path in glob.glob(base + "/*/*.crate"):
+                  name = os.path.basename(path)[:-6]
+                  if name not in wanted and not name.startswith("meow-transport-"):
+                      continue
+                  with tarfile.open(path, "r:gz") as archive:
+                      try:
+                          archive.extractall(root, filter="data")
+                      except TypeError:
+                          archive.extractall(root)
+                  extracted.append(name)
+          print("EXTRACTED", sorted(set(extracted)))
+
+          def rust_files(directory):
+              return sorted(
+                  os.path.join(dp, fn)
+                  for dp, _, files in os.walk(directory)
+                  for fn in files
+                  if fn.endswith(".rs")
+              )
+
+          def dump(path, cap=2500):
+              rel = os.path.relpath(path, root)
+              print("===== FILE", rel, "=====")
+              with open(path, encoding="utf-8", errors="replace") as handle:
+                  for number, line in enumerate(handle, 1):
+                      if number > cap:
+                          print("... truncated ...")
+                          break
+                      print(f"{number:5}: {line.rstrip()}")
+
+          def grep(paths, pattern, cap=1200):
+              regex = re.compile(pattern, re.I)
+              count = 0
+              for path in paths:
+                  rel = os.path.relpath(path, root)
+                  with open(path, encoding="utf-8", errors="replace") as handle:
+                      for number, line in enumerate(handle, 1):
+                          if regex.search(line):
+                              print(f"GREP {rel}:{number}: {line.rstrip()}")
+                              count += 1
+                              if count >= cap:
+                                  print("... grep truncated ...")
+                                  return
+
+          for crate in ("tun2proxy-0.8.7", "meow-proxy-0.30.0", "meow-common-0.30.0"):
+              directory = os.path.join(root, crate)
+              if not os.path.isdir(directory):
+                  print("MISSING", crate)
+                  continue
+              files = rust_files(directory)
+              print("FILES", crate)
+              for path in files:
+                  with open(path, encoding="utf-8", errors="replace") as handle:
+                      lines = sum(1 for _ in handle)
+                  print(f"  {os.path.relpath(path, root)} ({lines} lines)")
+
+          tun_files = rust_files(os.path.join(root, "tun2proxy-0.8.7")) if os.path.isdir(os.path.join(root, "tun2proxy-0.8.7")) else []
+          for path in tun_files:
+              text = open(path, encoding="utf-8", errors="replace").read()
+              if "udp_timeout" in text or "struct Args" in text or "impl Default for Args" in text:
+                  dump(path)
+          grep(tun_files, r"udp_timeout|tcp_timeout|nodelay|set_nodelay|mpsc::|channel\(|capacity|SO_RCVBUF|SO_SNDBUF|poll_interval|interval|sleep\(|recv_from|send_to|socks5|UdpSocket|TcpStream|udp_associate|UDP ASSOCIATE")
+
+          meow_files = rust_files(os.path.join(root, "meow-proxy-0.30.0")) if os.path.isdir(os.path.join(root, "meow-proxy-0.30.0")) else []
+          selected = []
+          for path in meow_files:
+              text = open(path, encoding="utf-8", errors="replace").read()
+              if any(token in text for token in ("fn dial_udp", "fn write_packet", "fn read_packet", "trait ProxyPacketConn", "impl ProxyPacketConn")):
+                  selected.append(path)
+          for path in selected[:6]:
+              dump(path, cap=3500)
+          grep(meow_files, r"dial_udp|write_packet|read_packet|poll_flush|flush\(|write_all|TcpStream|UdpSocket|Mutex|RwLock|parking_lot|timeout\(|sleep\(|channel\(|mpsc::|BytesMut|split_to|freeze\(|copy_from_slice|reuse|yamux|mux|WebSocket|grpc")
+
+          all_other = []
+          for crate_dir in sorted(os.listdir(root)):
+              if crate_dir.startswith("meow-transport-") or crate_dir == "meow-common-0.30.0":
+                  all_other.extend(rust_files(os.path.join(root, crate_dir)))
+          for path in all_other:
+              text = open(path, encoding="utf-8", errors="replace").read()
+              if "ProxyPacketConn" in text or "PacketConn" in text:
+                  dump(path, cap=2500)
+          grep(all_other, r"nodelay|set_nodelay|TcpStream|flush\(|poll_flush|write_all|BytesMut|copy_from_slice|Mutex|RwLock|sleep\(|interval|timeout\(")
+          PY
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
