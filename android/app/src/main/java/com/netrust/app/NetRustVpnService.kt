@@ -2001,7 +2001,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                     runEngineIo { it.stabilitySnapshot() }?.getOrNull()?.let { health ->
                         NetRustState.stability(
                             health.activeUdp.toLong(),
-                            health.udpQueueDrops + health.droppedFlowsFull,
+                            health.udpQueueDrops.toLong() + health.droppedFlowsFull.toLong(),
                         )
                         LifecycleDiag.record(
                             this@NetRustVpnService,
