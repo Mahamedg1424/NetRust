@@ -866,6 +866,59 @@ fn parse_worker_bool(flag: &str, value: &str) -> Result<bool, String> {
     }
 }
 
+/// Marker that distinguishes the bridge-config line from a sudo password line
+/// left unconsumed by a valid sudo timestamp cache.
+const WORKER_BRIDGE_CONFIG_PREFIX: &str = "NETRUST_BRIDGE_CONFIG_V1 ";
+
+fn encode_worker_bridge_config(
+    config: &direct_bridge::DirectBridgeConfig,
+) -> Result<String, String> {
+    let json = serde_json::to_string(config)
+        .map_err(|error| format!("cannot serialize TUN worker bridge config: {error}"))?;
+    Ok(format!("{WORKER_BRIDGE_CONFIG_PREFIX}{json}\n"))
+}
+
+fn decode_worker_bridge_config_line(
+    line: &str,
+) -> Result<Option<direct_bridge::DirectBridgeConfig>, String> {
+    let Some(json) = line.strip_prefix(WORKER_BRIDGE_CONFIG_PREFIX) else {
+        return Ok(None);
+    };
+    serde_json::from_str(json)
+        .map(Some)
+        .map_err(|error| format!("invalid TUN worker bridge config: {error}"))
+}
+
+/// Read the marked bridge-config line from the worker's stdin.
+///
+/// When sudo has a valid timestamp cache it does not prompt and does not
+/// consume the password line, so the worker sees that unmarked line first.
+/// Skip at most one leading unmarked line and require the marked config line.
+async fn read_worker_bridge_config<R>(
+    lines: &mut tokio::io::Lines<R>,
+) -> Result<direct_bridge::DirectBridgeConfig, String>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    let mut skipped_unmarked_line = false;
+    loop {
+        let line = lines
+            .next_line()
+            .await
+            .map_err(|error| format!("cannot read TUN worker bridge config: {error}"))?
+            .ok_or_else(|| String::from("TUN worker stdin closed before bridge config"))?;
+        if let Some(config) = decode_worker_bridge_config_line(&line)? {
+            return Ok(config);
+        }
+        if skipped_unmarked_line {
+            return Err(String::from(
+                "invalid TUN worker bridge config: missing protocol marker",
+            ));
+        }
+        skipped_unmarked_line = true;
+    }
+}
+
 /// Run the privileged half of TUN mode: create the bridge, report readiness on
 /// stdout, and keep running until stdin receives `STOP` or reaches EOF.
 pub async fn run_worker(options: WorkerOptions) -> Result<(), String> {
@@ -879,13 +932,7 @@ pub async fn run_worker(options: WorkerOptions) -> Result<(), String> {
         ),
     );
     let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
-    let config_line = stdin_lines
-        .next_line()
-        .await
-        .map_err(|error| format!("cannot read TUN worker bridge config: {error}"))?
-        .ok_or_else(|| String::from("TUN worker stdin closed before bridge config"))?;
-    let config: direct_bridge::DirectBridgeConfig = serde_json::from_str(&config_line)
-        .map_err(|error| format!("invalid TUN worker bridge config: {error}"))?;
+    let config = read_worker_bridge_config(&mut stdin_lines).await?;
     let (events_tx, _events_rx) = tokio::sync::mpsc::channel(64);
     let events = crate::core::xray_engine::EventSender::new(events_tx);
     let traffic = Arc::new(crate::core::xray_engine::TrafficCounters::default());
@@ -1430,12 +1477,9 @@ pub(crate) async fn start_privileged_worker(
         write_result = stdin.flush().await;
     }
     if write_result.is_ok() {
-        match serde_json::to_string(bridge_config) {
-            Ok(json) => {
-                write_result = stdin.write_all(json.as_bytes()).await;
-                if write_result.is_ok() {
-                    write_result = stdin.write_all(b"\n").await;
-                }
+        match encode_worker_bridge_config(bridge_config) {
+            Ok(line) => {
+                write_result = stdin.write_all(line.as_bytes()).await;
                 if write_result.is_ok() {
                     write_result = stdin.flush().await;
                 }
@@ -1449,7 +1493,7 @@ pub(crate) async fn start_privileged_worker(
         terminate_child(&mut child).await;
         group_guard.disarm();
         return Err(TunWorkerError::Failed(format!(
-            "cannot send the sudo password: {error}"
+            "cannot send the privileged worker handshake: {error}"
         )));
     }
 
@@ -4709,6 +4753,64 @@ fn parse_windows_ipv6_route_exists(output: &str, prefix: &str, index: u32) -> bo
 mod tests {
     use super::*;
     use crate::models::{Protocol, Security, Transport};
+
+    fn sample_bridge_config() -> direct_bridge::DirectBridgeConfig {
+        direct_bridge::DirectBridgeConfig {
+            profile: Profile::new(1, Protocol::Vless, "Example", "edge.example.com", 443),
+            routing: crate::models::RoutingPolicy::default(),
+            dns_server: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 53)),
+            dns_server_secondary: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 54)),
+            block_quic: false,
+            block_ipv6: false,
+            mtu: 1380,
+            outbound_bind: None,
+            interface_name: None,
+            split_dns_rules: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_bridge_config_survives_a_cached_sudo_password_line() {
+        let config = sample_bridge_config();
+        let marked = encode_worker_bridge_config(&config).expect("encode config");
+        assert!(marked.starts_with(WORKER_BRIDGE_CONFIG_PREFIX));
+        assert!(marked.ends_with('\n'));
+
+        // First stream: sudo consumed the password line after prompting.
+        // Second stream: sudo's timestamp cache left the password line in stdin.
+        for input in [marked.clone(), format!("example-sudo-password\n{marked}")] {
+            let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+            tokio::io::AsyncWriteExt::write_all(&mut writer, input.as_bytes())
+                .await
+                .expect("write worker stdin");
+            drop(writer);
+            let mut lines = tokio::io::AsyncBufReadExt::lines(BufReader::new(reader));
+            let parsed = read_worker_bridge_config(&mut lines)
+                .await
+                .expect("marked config should parse");
+            assert_eq!(parsed.profile.address, "edge.example.com");
+            assert_eq!(parsed.dns_server, config.dns_server);
+            assert_eq!(parsed.mtu, 1380);
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_bridge_config_rejects_unmarked_lines_without_echoing_password() {
+        let (mut writer, reader) = tokio::io::duplex(1024);
+        tokio::io::AsyncWriteExt::write_all(
+            &mut writer,
+            b"example-sudo-password\nextra-unmarked-line\n",
+        )
+        .await
+        .expect("write worker stdin");
+        drop(writer);
+        let mut lines = tokio::io::AsyncBufReadExt::lines(BufReader::new(reader));
+        let error = read_worker_bridge_config(&mut lines)
+            .await
+            .expect_err("missing marked config must fail");
+        assert!(error.contains("missing protocol marker"));
+        assert!(!error.contains("example-sudo-password"));
+    }
 
     #[test]
     fn parses_worker_arguments() {

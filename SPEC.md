@@ -2265,13 +2265,17 @@ Only non-secret routing choices travel in argv; the sudo password stays on stdin
 points the OS resolver at the intercepted `198.18.0.1`. The in-process interceptor in the
 engine owns the primary/secondary pair and performs the fallback.
 
-The password is written to the child's stdin followed by a newline; stdin then remains open as the
-lifecycle pipe. The worker prints exactly `TUN_READY` on stdout once routes, tun2proxy, and the DNS
-interception address are active. Stdout is reserved for that protocol line; diagnostics go to stderr with a
-`[TUN]` prefix. The worker waits for `STOP` or EOF on stdin, then restores routes and DNS and
-exits. If the worker exits before readiness, the parent reports the failure; English sudo
-rejections (`Sorry, try again`, `incorrect password`) are classified as authentication failures.
-A password is never passed in argv or written to a log.
+The password is written to the child's stdin followed by a newline. When sudo requires
+authentication it consumes that line; the parent then writes a marked bridge-config line
+(`NETRUST_BRIDGE_CONFIG_V1 <json>`) followed by a newline, and stdin remains open as the lifecycle
+pipe. When sudo's timestamp cache is valid, sudo does not prompt and leaves the password line for
+the child, so the worker skips at most one leading unmarked line before requiring the marked
+config line. Neither line is logged or echoed. The worker prints exactly `TUN_READY` on stdout
+once the Direct L3 Bridge, routes, and the DNS interception address are active. Stdout is reserved
+for that protocol line; diagnostics go to stderr with a `[TUN]` prefix. The worker waits for `STOP`
+or EOF on stdin, then restores routes and DNS and exits. If the worker exits before readiness, the
+parent reports the failure; English sudo rejections (`Sorry, try again`, `incorrect password`) are
+classified as authentication failures. A password is never passed in argv or written to a log.
 
 - Startup is readiness-driven, not sleep-driven. The TUN device is already up when
   `tun::create_as_async` returns, and a thin `ReadyDevice` wrapper signals a `oneshot` on
