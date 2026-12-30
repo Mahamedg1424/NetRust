@@ -31,7 +31,7 @@ const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const RELAY_BUFFER: usize = 16 * 1024;
 const MAX_ACTIVE_UDP_FLOWS: usize = 1024;
 const MAX_UDP_DATAGRAM: usize = 65_535;
-const BRIDGE_UDP_TIMEOUT_SECS: u64 = 65;
+pub(crate) const BRIDGE_UDP_TIMEOUT_SECS: u64 = 65;
 
 /// Serializable handshake sent to the privileged Linux sudo worker over stdin
 /// after the sudo password line. Never placed in argv.

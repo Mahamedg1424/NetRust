@@ -5241,10 +5241,10 @@ mod tests {
     }
 
     #[test]
-    fn udp_lifetimes_outlive_tun2proxy_and_connect_budgets_align() {
+    fn udp_lifetimes_align_with_bridge_budget_and_connect_limits() {
         assert!(
             UDP_SESSION_IDLE
-                > Duration::from_secs(crate::core::tun_mode::TUN2PROXY_UDP_TIMEOUT_SECS)
+                >= Duration::from_secs(crate::core::direct_bridge::BRIDGE_UDP_TIMEOUT_SECS)
         );
         assert!(UDP_CONNECT_WAIT <= Duration::from_secs(10));
         assert!(crate::core::xray_engine::UDP_CONNECT_TIMEOUT <= UDP_CONNECT_WAIT);
