@@ -1354,8 +1354,7 @@ mod tests {
         assert!(loaded.block_quic_udp, "saved opt-in must be preserved");
         assert_eq!(loaded.tun_mtu, crate::models::MAX_TUN_MTU);
 
-        fs::write(&path, r#"{"schema_version":9,"tun_mtu":100}"#)
-            .expect("write low mtu");
+        fs::write(&path, r#"{"schema_version":9,"tun_mtu":100}"#).expect("write low mtu");
         let loaded = load_settings_from(&path)
             .expect("settings load should work")
             .expect("settings file should exist");

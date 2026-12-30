@@ -1873,7 +1873,10 @@ mod tests {
             "vless://00000000-0000-4000-8000-000000000002@example.com:443?security=tls&type=ws&sni=example.com&path=%2Fws%3Fed%3D99999#Clamped",
         )
         .expect("oversized ed hint parses");
-        assert_eq!(clamped.ws_early_data, crate::models::MAX_WS_EARLY_DATA_BYTES);
+        assert_eq!(
+            clamped.ws_early_data,
+            crate::models::MAX_WS_EARLY_DATA_BYTES
+        );
         let xhttp = parse_uri(
             "vless://00000000-0000-4000-8000-000000000002@example.com:443?security=tls&type=xhttp&sni=example.com&path=%2Fxhttp%3Fed%3D2048#Xhttp",
         )

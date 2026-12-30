@@ -581,7 +581,11 @@ pub fn app_icon_texture(
         .unwrap_or_default();
     cache.tick = cache.tick.wrapping_add(1);
     let tick = cache.tick;
-    if let Some(entry) = cache.entries.iter_mut().find(|entry| entry.path == cache_key) {
+    if let Some(entry) = cache
+        .entries
+        .iter_mut()
+        .find(|entry| entry.path == cache_key)
+    {
         entry.last_used = tick;
         let texture = entry.texture.clone();
         ctx.data_mut(|data| data.insert_temp(cache_id, cache));
@@ -882,13 +886,14 @@ mod tests {
             ..Default::default()
         };
         let mut loaded = 0usize;
-        let _ = ctx.run_ui(input, |ctx| {
+        let mut output = ctx.run_ui(input, |ctx| {
             for path in &paths {
                 if app_icon_texture(ctx, path).is_some() {
                     loaded += 1;
                 }
             }
         });
+        output.textures_delta.clear();
         assert_eq!(loaded, paths.len());
         let cache_id = eframe::egui::Id::unique(APP_ICON_CACHE_ID);
         let cache = ctx

@@ -7206,8 +7206,12 @@ fn parse_alpn(raw: &str) -> Result<Vec<String>, String> {
 /// caps the header payload at its own `MAX_WS_EARLY_DATA` (2048), so clamp
 /// here as well to avoid a per-connection warning.
 fn ws_early_data_for_transport(profile: &Profile) -> usize {
-    usize::from(profile.ws_early_data.min(crate::models::MAX_WS_EARLY_DATA_BYTES))
-        .min(meow_transport::ws::MAX_WS_EARLY_DATA)
+    usize::from(
+        profile
+            .ws_early_data
+            .min(crate::models::MAX_WS_EARLY_DATA_BYTES),
+    )
+    .min(meow_transport::ws::MAX_WS_EARLY_DATA)
 }
 
 /// Normalize the HTTP request path for WebSocket transports.

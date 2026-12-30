@@ -5095,9 +5095,15 @@ mod tests {
         )
         .await;
         let mut client = socks5_connect(proxy, "203.0.113.10", 443).await;
-        client.write_all(b"tcp-443").await.expect("write tcp 443 payload");
+        client
+            .write_all(b"tcp-443")
+            .await
+            .expect("write tcp 443 payload");
         let mut reply = [0u8; 7];
-        client.read_exact(&mut reply).await.expect("read tcp 443 echo");
+        client
+            .read_exact(&mut reply)
+            .await
+            .expect("read tcp 443 echo");
         assert_eq!(&reply, b"tcp-443");
         drop(client);
         let _ = shutdown_tx.send(true);

@@ -447,12 +447,7 @@ async fn race_resolvers_limited(
     direct: bool,
     limiter: &Arc<Semaphore>,
 ) -> RaceResult {
-    let _permit = match timeout(
-        DNS_RACE_QUEUE_TIMEOUT,
-        Arc::clone(limiter).acquire_owned(),
-    )
-    .await
-    {
+    let _permit = match timeout(DNS_RACE_QUEUE_TIMEOUT, Arc::clone(limiter).acquire_owned()).await {
         Ok(Ok(permit)) => permit,
         Ok(Err(_)) => {
             return RaceResult {
@@ -1444,8 +1439,13 @@ mod tests {
         for task in tasks {
             assert!(task.await.expect("race task"));
         }
-        let max = connector.max_active.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(max <= 2, "at most two resolver races may run at once, saw {max}");
+        let max = connector
+            .max_active
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            max <= 2,
+            "at most two resolver races may run at once, saw {max}"
+        );
         assert_eq!(max, 2, "the limiter should keep both permits busy");
         assert_eq!(limiter.available_permits(), 2, "all permits returned");
     }

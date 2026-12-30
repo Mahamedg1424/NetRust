@@ -192,12 +192,22 @@ mod tests {
             let total: usize = recorded.iter().map(Vec::len).sum();
             assert_eq!(total, hello.len());
             assert!(recorded.len() >= 2, "ClientHello must be split");
-            assert!(recorded.iter().all(|chunk| chunk.len() <= CLIENT_HELLO_CHUNK_BYTES));
+            assert!(
+                recorded
+                    .iter()
+                    .all(|chunk| chunk.len() <= CLIENT_HELLO_CHUNK_BYTES)
+            );
             assert_eq!(recorded.concat(), hello);
         }
-        stream.write_all(b"after-handshake").await.expect("write after handshake");
+        stream
+            .write_all(b"after-handshake")
+            .await
+            .expect("write after handshake");
         let recorded = writes.lock().expect("writes lock");
-        assert_eq!(recorded.last().expect("last write").as_slice(), b"after-handshake");
+        assert_eq!(
+            recorded.last().expect("last write").as_slice(),
+            b"after-handshake"
+        );
     }
 
     #[tokio::test]

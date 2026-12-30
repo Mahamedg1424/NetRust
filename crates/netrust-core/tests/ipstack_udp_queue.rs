@@ -36,7 +36,10 @@ async fn bounded_udp_queue_drops_newest_and_preserves_oldest() {
     assert!(udp_dropped_datagrams() >= baseline + 5);
     for expected_packet in expected.iter().take(64) {
         let received = receiver.try_recv().expect("queued datagram");
-        assert_eq!(received.to_bytes().expect("received bytes"), *expected_packet);
+        assert_eq!(
+            received.to_bytes().expect("received bytes"),
+            *expected_packet
+        );
     }
     assert!(matches!(receiver.try_recv(), Err(TryRecvError::Empty)));
 }

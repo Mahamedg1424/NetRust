@@ -1537,6 +1537,9 @@ mod tests {
         assert!(!is_newer_version("0.45.0-nightly.10", "0.45.0-nightly.9").unwrap());
         assert!(is_newer_version("0.45.0-nightly.99", "0.45.0").unwrap());
         assert!(!is_newer_version("0.45.0", "0.45.0-nightly.99").unwrap());
+        assert!(is_newer_version("0.50.0-nightly.1", "0.50.0").unwrap());
+        assert!(!is_newer_version("0.50.0", "0.50.0-nightly.1").unwrap());
+        assert!(is_newer_version("0.50.0-nightly.1", "0.50.0-nightly.2").unwrap());
         assert!(is_newer_version("0.44.9", "0.45.0-nightly.1").unwrap());
         assert!(is_newer_version("1.0.0-alpha", "1.0.0-alpha.1").unwrap());
         assert!(is_newer_version("1.0.0-alpha.1", "1.0.0-alpha.beta").unwrap());
