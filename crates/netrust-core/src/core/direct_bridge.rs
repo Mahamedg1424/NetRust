@@ -83,6 +83,7 @@ impl DirectBridgeContext {
 
     /// Derive a secondary context (Shizuku hotspot) that shares the active
     /// connector but uses the hotspot's explicit resolver pair.
+    #[cfg(unix)]
     pub(crate) fn with_dns(&self, primary: IpAddr, secondary: IpAddr) -> Self {
         let mut dns = self.dns.clone();
         dns.upstream = primary;

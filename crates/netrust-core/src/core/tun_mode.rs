@@ -57,6 +57,7 @@ impl CancellationToken {
         self.sender.send_replace(true);
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn cancelled(&self) {
         let mut receiver = self.sender.subscribe();
         if *receiver.borrow() {
@@ -1316,7 +1317,7 @@ impl Drop for SudoTunRuntime {
 const WORKER_START_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Launch this executable through sudo and wait for its `TUN_READY` line.
-pub async fn start_privileged_worker(
+pub(crate) async fn start_privileged_worker(
     server_ip: Ipv4Addr,
     bypass_ips: &[Ipv4Addr],
     options: TunOptions,

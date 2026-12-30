@@ -30,6 +30,7 @@ pub use flags::{FLAG_HEIGHT, FLAG_WIDTH, paint_country_flag};
 #[cfg(windows)]
 use raw_window_handle::HasWindowHandle as _;
 
+use crate::core::lifecycle::LifecycleReason;
 use crate::core::system_proxy::{SystemProxyAction, SystemProxyController, SystemProxyEvent};
 use crate::core::xray_engine::{EngineEvent, EngineHandle};
 use crate::models::{AppState, ConnectionStatus, LogLevel, Page, Protocol, ToastKind};
@@ -813,6 +814,8 @@ impl NetrustApp {
                 request.network,
                 request.routing_plan,
                 request.sudo_password,
+                0,
+                LifecycleReason::UserStart,
             ) {
                 self.watchdog.record_request(recorded);
                 self.routing_revision_sent = None;

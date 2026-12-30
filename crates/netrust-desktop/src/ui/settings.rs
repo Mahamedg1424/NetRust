@@ -246,28 +246,37 @@ fn network_card(ui: &mut Ui, state: &mut AppState) {
                 .map(|profile| (profile.id, profile.name.clone()))
                 .collect();
             let mut remove = None;
-            for (index, id) in candidates.iter().enumerate() {
+            let mut move_up = None;
+            let mut move_down = None;
+            let len = candidates.len();
+            for index in 0..len {
+                let id = candidates[index];
                 ui.horizontal(|ui| {
                     let label = names
-                        .get(id)
+                        .get(&id)
                         .cloned()
                         .unwrap_or_else(|| format!("Profile {id}"));
                     ui.label(RichText::new(format!("{}. {label}", index + 1)).size(10.5).color(MUTED));
                     if index > 0 && ui.small_button("Up").clicked() {
-                        candidates.swap(index - 1, index);
-                        changed = true;
+                        move_up = Some(index);
                     }
-                    if index + 1 < candidates.len() && ui.small_button("Down").clicked() {
-                        candidates.swap(index, index + 1);
-                        changed = true;
+                    if index + 1 < len && ui.small_button("Down").clicked() {
+                        move_down = Some(index);
                     }
                     if ui.small_button("Remove").clicked() {
                         remove = Some(index);
                     }
                 });
-                if changed {
+                if move_up.is_some() || move_down.is_some() || remove.is_some() {
                     break;
                 }
+            }
+            if let Some(index) = move_up {
+                candidates.swap(index - 1, index);
+                changed = true;
+            } else if let Some(index) = move_down {
+                candidates.swap(index, index + 1);
+                changed = true;
             }
             if let Some(index) = remove {
                 candidates.remove(index);
