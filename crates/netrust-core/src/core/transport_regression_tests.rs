@@ -181,7 +181,7 @@ async fn grpc_gun_write_stops_at_flow_control_window_until_released() {
     let mut client_write =
         Box::pin(async move { stream.write(&payload).await.map(|n| (n, stream)) });
     tokio::select! {
-        result = &mut client_write => panic!("client write completed before window release"),
+        _result = &mut client_write => panic!("client write completed before window release"),
         _ = tokio::time::sleep(Duration::from_millis(300)) => {}
     }
 

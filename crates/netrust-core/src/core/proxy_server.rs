@@ -9,7 +9,7 @@
 //! rejection otherwise. Non-loopback clients can be challenged with SOCKS5
 //! RFC 1929 or HTTP Basic credentials.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -21,7 +21,7 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{interval, timeout};
 
@@ -83,16 +83,20 @@ const BODY_COPY_BUFFER: usize = 64 * 1024;
 const MAX_UDP_TARGETS: usize = 64;
 /// Bounded per-target queue. Every queued datagram is a `Vec<u8>` of up to
 /// [`UDP_MAX_DATAGRAM`] bytes, so the queue depth directly multiplies the
-/// per-association memory ceiling.
-const UDP_QUEUE_CAPACITY: usize = 8;
+/// per-session memory ceiling (1 MiB per session, 64 MiB for 64 targets).
+/// When full, the oldest datagram is evicted so real-time traffic prefers
+/// fresh state over stale queued packets.
+const UDP_QUEUE_CAPACITY: usize = 64;
+/// Minimum interval between queue-overflow log lines for one session.
+const UDP_DROP_LOG_INTERVAL: Duration = Duration::from_secs(5);
 /// Oversized datagrams are dropped instead of being copied into the queue.
 /// 16 KiB covers DNS, QUIC and WebRTC payloads while keeping the worst case
 /// per association (64 targets x 8 queued datagrams) at 8 MiB.
 const UDP_MAX_DATAGRAM: usize = 16 * 1024;
-/// Idle lifetime of one UDP association. Matches a 45-60 s NAT mapping so an
-/// abandoned QUIC/WebRTC flow releases its upstream socket instead of keeping
-/// a relay task and file descriptor for the whole multi-hour session.
-const UDP_SESSION_IDLE: Duration = Duration::from_secs(45);
+/// Idle lifetime of one UDP association. Kept above tun2proxy's 60 s UDP
+/// timeout so NetRust does not evict a session that tun2proxy still considers
+/// live; an abandoned QUIC/WebRTC flow still releases its upstream socket.
+const UDP_SESSION_IDLE: Duration = Duration::from_secs(65);
 const UDP_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
 const UDP_CONNECT_WAIT: Duration = Duration::from_secs(10);
 /// QUIC/HTTP3 runs over UDP port 443.
@@ -1047,6 +1051,7 @@ async fn handle_socks5_udp_associate(
     {
         let _ = crate::core::socket_protect::guard_socket(&socket);
     }
+    socket_config::configure_udp_best_effort(&socket);
     let bound = socket
         .local_addr()
         .map_err(|error| format!("cannot read the local SOCKS5 UDP relay address: {error}"))?;
@@ -1196,22 +1201,24 @@ async fn handle_socks5_udp_associate(
                     entry
                         .last_active
                         .store(udp_activity_now(), Ordering::Relaxed);
-                    entry.sender.try_send(payload.to_vec())
+                    entry.queue.push(payload.to_vec())
                 });
-                if let Some(send_result) = existing {
-                    match send_result {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            log(
-                                events,
-                                LogLevel::Debug,
-                                "PROXY",
-                                format!("UDP queue full for {}; dropped one datagram.", target.authority()),
-                            );
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => {
-                            sessions.remove(&target);
-                        }
+                if let Some(push_result) = existing {
+                    let Some(outcome) = push_result else {
+                        sessions.remove(&target);
+                        continue;
+                    };
+                    if outcome.log_now {
+                        log(
+                            events,
+                            LogLevel::Debug,
+                            "PROXY",
+                            format!(
+                                "UDP queue full for {}; dropped oldest datagram ({} dropped total).",
+                                target.authority(),
+                                outcome.dropped_total
+                            ),
+                        );
                     }
                     continue;
                 }
@@ -1236,7 +1243,9 @@ async fn handle_socks5_udp_associate(
                 if sessions.len() >= MAX_UDP_TARGETS {
                     let oldest = oldest_udp_target(&sessions);
                     if let Some(oldest) = oldest {
-                        sessions.remove(&oldest);
+                        if let Some(entry) = sessions.remove(&oldest) {
+                            entry.queue.close();
+                        }
                         traffic.note_dropped_flow_full();
                         if !limit_logged {
                             limit_logged = true;
@@ -1267,14 +1276,14 @@ async fn handle_socks5_udp_associate(
                     }
                 }
 
-                let (sender, receiver) = mpsc::channel(UDP_QUEUE_CAPACITY);
+                let queue = Arc::new(UdpQueue::new(UDP_QUEUE_CAPACITY));
                 next_session_id = next_session_id.wrapping_add(1);
                 let session_id = next_session_id;
                 let activity = Arc::new(AtomicU64::new(udp_activity_now()));
                 tasks.spawn(run_udp_session(
                     session_id,
                     target.clone(),
-                    receiver,
+                    Arc::clone(&queue),
                     Arc::clone(&socket),
                     source,
                     Arc::clone(connector),
@@ -1282,15 +1291,17 @@ async fn handle_socks5_udp_associate(
                     Arc::clone(traffic),
                     Arc::clone(&activity),
                 ));
-                if sender.try_send(payload.to_vec()).is_ok() {
+                if queue.push(payload.to_vec()).is_some() {
                     sessions.insert(
                         target,
                         UdpSessionEntry {
                             id: session_id,
-                            sender,
+                            queue,
                             last_active: activity,
                         },
                     );
+                } else {
+                    queue.close();
                 }
             }
         }
@@ -1315,11 +1326,120 @@ struct UdpSessionEnd {
 
 struct UdpSessionEntry {
     id: u64,
-    sender: mpsc::Sender<Vec<u8>>,
+    queue: Arc<UdpQueue>,
     /// Monotonic activity stamp updated for both directions (client sends and
     /// upstream receives), so a busy download-only flow is never evicted as
     /// "oldest idle".
     last_active: Arc<AtomicU64>,
+}
+
+struct UdpQueueState {
+    packets: VecDeque<Vec<u8>>,
+    capacity: usize,
+    closed: bool,
+    dropped_total: u64,
+    last_drop_log: Option<Instant>,
+}
+
+struct UdpQueuePush {
+    dropped_total: u64,
+    log_now: bool,
+}
+
+/// Bounded drop-oldest queue for one UDP target session. The mutex is only
+/// held for short synchronous operations and never across `.await`.
+struct UdpQueue {
+    state: std::sync::Mutex<UdpQueueState>,
+    notify: Notify,
+}
+
+impl UdpQueue {
+    fn new(capacity: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(UdpQueueState {
+                packets: VecDeque::with_capacity(capacity),
+                capacity: capacity.max(1),
+                closed: false,
+                dropped_total: 0,
+                last_drop_log: None,
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    fn push(&self, packet: Vec<u8>) -> Option<UdpQueuePush> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closed {
+            return None;
+        }
+        let dropped_oldest = if state.packets.len() >= state.capacity {
+            state.packets.pop_front();
+            state.dropped_total = state.dropped_total.saturating_add(1);
+            true
+        } else {
+            false
+        };
+        state.packets.push_back(packet);
+        let dropped_total = state.dropped_total;
+        let log_now = if dropped_oldest {
+            let now = Instant::now();
+            let should_log = state
+                .last_drop_log
+                .is_none_or(|last| now.saturating_duration_since(last) >= UDP_DROP_LOG_INTERVAL);
+            if should_log {
+                state.last_drop_log = Some(now);
+            }
+            should_log
+        } else {
+            false
+        };
+        drop(state);
+        self.notify.notify_one();
+        Some(UdpQueuePush {
+            dropped_total,
+            log_now,
+        })
+    }
+
+    async fn pop(&self) -> Option<Vec<u8>> {
+        loop {
+            let notified = self.notify.notified();
+            {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(packet) = state.packets.pop_front() {
+                    return Some(packet);
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.closed = true;
+        drop(state);
+        self.notify.notify_one();
+    }
+
+    #[cfg(test)]
+    fn dropped_total(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .dropped_total
+    }
 }
 
 fn udp_activity_now() -> u64 {
@@ -1369,7 +1489,7 @@ impl Drop for AbortTaskOnDrop {
 async fn run_udp_session(
     id: u64,
     target: Target,
-    mut receiver: mpsc::Receiver<Vec<u8>>,
+    queue: Arc<UdpQueue>,
     socket: Arc<UdpSocket>,
     client: SocketAddr,
     connector: Arc<dyn OutboundConnector>,
@@ -1413,7 +1533,7 @@ async fn run_udp_session(
         // either direction ends, the whole association is torn down.
         let send_loop = async {
             loop {
-                let Some(payload) = receiver.recv().await else {
+                let Some(payload) = queue.pop().await else {
                     break;
                 };
                 upstream
@@ -1495,6 +1615,7 @@ async fn run_udp_session(
         };
         recv_worker.abort();
         let _ = recv_worker.await;
+        queue.close();
         outcome
     }
     .await;
@@ -4427,7 +4548,7 @@ mod tests {
             };
             // Simulates a stream-framed transport between its 2-byte length
             // prefix and the payload arriving.
-            tokio::time::sleep(Duration::from_secs(50)).await;
+            tokio::time::sleep(Duration::from_secs(80)).await;
             guard.armed = false;
             buffer[..4].copy_from_slice(b"ping");
             Ok((4, self.target.clone()))
@@ -4463,7 +4584,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn udp_idle_timeout_does_not_cancel_stream_framed_recv_mid_frame() {
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (_tx, rx) = mpsc::channel::<Vec<u8>>(4);
+        let queue = Arc::new(UdpQueue::new(UDP_QUEUE_CAPACITY));
         let server = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("server udp"));
         let client = UdpSocket::bind("127.0.0.1:0").await.expect("client udp");
         let client_addr = client.local_addr().expect("client addr");
@@ -4473,7 +4594,7 @@ mod tests {
         let session = tokio::spawn(run_udp_session(
             7,
             target,
-            rx,
+            queue,
             Arc::clone(&server),
             client_addr,
             Arc::new(DelayedFrameConnector {
@@ -4484,15 +4605,15 @@ mod tests {
             activity,
         ));
         tokio::task::yield_now().await;
-        // Past UDP_SESSION_IDLE (45 s): the idle timer may elapse, but it must
+        // Past UDP_SESSION_IDLE (65 s): the idle timer may elapse, but it must
         // never cancel the in-flight framed recv.
-        tokio::time::advance(Duration::from_secs(46)).await;
+        tokio::time::advance(Duration::from_secs(66)).await;
         tokio::task::yield_now().await;
         assert!(
             !cancelled.load(Ordering::SeqCst),
             "idle timer cancelled a stream-framed recv mid-frame"
         );
-        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::time::advance(Duration::from_secs(20)).await;
         let mut buffer = [0u8; 128];
         let (length, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buffer))
             .await
@@ -5064,12 +5185,11 @@ mod tests {
             (3, Arc::new(AtomicU64::new(30))),
         ] {
             let target = Target::new("127.0.0.1", 9000 + id as u16).expect("target");
-            let (sender, _receiver) = mpsc::channel(1);
             sessions.insert(
                 target,
                 UdpSessionEntry {
                     id,
-                    sender,
+                    queue: Arc::new(UdpQueue::new(UDP_QUEUE_CAPACITY)),
                     last_active: activity,
                 },
             );
@@ -5083,6 +5203,103 @@ mod tests {
             oldest_udp_target(&sessions),
             Some(Target::new("127.0.0.1", 9002).expect("target"))
         );
+    }
+
+    #[test]
+    fn udp_lifetimes_outlive_tun2proxy_and_connect_budgets_align() {
+        assert!(
+            UDP_SESSION_IDLE
+                > Duration::from_secs(crate::core::tun_mode::TUN2PROXY_UDP_TIMEOUT_SECS)
+        );
+        assert!(UDP_CONNECT_WAIT <= Duration::from_secs(10));
+        assert!(crate::core::xray_engine::UDP_CONNECT_TIMEOUT <= UDP_CONNECT_WAIT);
+    }
+
+    #[tokio::test]
+    async fn udp_queue_drops_oldest_at_capacity_and_counts_drops() {
+        let queue = UdpQueue::new(UDP_QUEUE_CAPACITY);
+        for index in 0..UDP_QUEUE_CAPACITY {
+            let packet = vec![u8::try_from(index % 256).expect("fits in u8")];
+            assert!(queue.push(packet).is_some());
+        }
+        let first_overflow = queue.push(vec![0xAA]).expect("overflow push");
+        assert!(first_overflow.log_now);
+        assert_eq!(first_overflow.dropped_total, 1);
+        let second_overflow = queue.push(vec![0xBB]).expect("second overflow push");
+        assert!(!second_overflow.log_now);
+        assert_eq!(second_overflow.dropped_total, 2);
+
+        let mut packets = Vec::with_capacity(UDP_QUEUE_CAPACITY);
+        for _ in 0..UDP_QUEUE_CAPACITY {
+            packets.push(queue.pop().await.expect("queued datagram"));
+        }
+        assert_eq!(packets[0], vec![2]);
+        assert_eq!(
+            packets[UDP_QUEUE_CAPACITY - 3],
+            vec![u8::try_from(UDP_QUEUE_CAPACITY - 1).expect("fits in u8")]
+        );
+        assert_eq!(packets[UDP_QUEUE_CAPACITY - 2], vec![0xAA]);
+        assert_eq!(packets[UDP_QUEUE_CAPACITY - 1], vec![0xBB]);
+        assert_eq!(queue.dropped_total(), 2);
+        queue.close();
+        assert!(queue.pop().await.is_none());
+    }
+
+    #[test]
+    fn udp_queue_drop_log_is_rate_limited() {
+        let queue = UdpQueue::new(1);
+        assert!(queue.push(vec![1]).is_some());
+        let first = queue.push(vec![2]).expect("first drop");
+        assert!(first.log_now);
+        assert_eq!(first.dropped_total, 1);
+        let second = queue.push(vec![3]).expect("second drop");
+        assert!(!second.log_now);
+        assert_eq!(second.dropped_total, 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn udp_queue_burst_is_bounded_under_concurrent_producers_and_consumer() {
+        const PRODUCERS: usize = 4;
+        const PER_PRODUCER: usize = 256;
+        let queue = Arc::new(UdpQueue::new(UDP_QUEUE_CAPACITY));
+        let consumer = {
+            let queue = Arc::clone(&queue);
+            tokio::spawn(async move {
+                let mut consumed = 0usize;
+                while queue.pop().await.is_some() {
+                    consumed += 1;
+                }
+                consumed
+            })
+        };
+        let mut producers = Vec::new();
+        for producer in 0..PRODUCERS {
+            let queue = Arc::clone(&queue);
+            producers.push(tokio::spawn(async move {
+                for sequence in 0..PER_PRODUCER {
+                    let mut packet = vec![0u8; 8];
+                    packet[..4].copy_from_slice(&(producer as u32).to_le_bytes());
+                    packet[4..].copy_from_slice(&(sequence as u32).to_le_bytes());
+                    let _ = queue.push(packet);
+                    if sequence % 16 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }));
+        }
+        for producer in producers {
+            producer.await.expect("producer must not panic");
+        }
+        queue.close();
+        let consumed = consumer.await.expect("consumer must not panic");
+        let dropped = queue.dropped_total();
+        assert_eq!(
+            consumed as u64 + dropped,
+            (PRODUCERS * PER_PRODUCER) as u64,
+            "every pushed datagram is either consumed or counted as dropped"
+        );
+        assert!(consumed <= PRODUCERS * PER_PRODUCER);
+        assert!(queue.pop().await.is_none());
     }
 
     async fn start_http_forward_proxy(
