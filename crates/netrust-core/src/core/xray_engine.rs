@@ -3299,7 +3299,7 @@ async fn run_engine(
                             shutdown_rx,
                             tun,
                             tun_failure: failure,
-                            bridge_context: Some(bridge_context),
+                            bridge_context,
                         } = prepared;
                         tun_failure = failure;
                         let task_events = events.clone();
