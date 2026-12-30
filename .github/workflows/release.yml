@@ -12,7 +12,7 @@ on:
       version:
         description: 'Version without the leading v; blank reads workspace Cargo.toml at the selected ref'
         required: false
-        default: '0.45.5'
+        default: '0.45.6'
         type: string
       ref:
         description: 'Git ref (branch, tag, or commit SHA) to build; blank uses the workflow ref'
@@ -938,7 +938,7 @@ jobs:
                   "tag": f"v{version}",
                   "android_version_code": android_version_code,
                   "mandatory": False,
-                  "changelog": f"NetRust {version} stable release: desktop Profiles and Routing row layout fixes so selected rows and action badges are no longer clipped; stale pooled TUN DNS streams now retry once on a fresh connection instead of cascading into long SERVFAIL timeouts; and compiler warning cleanup across Windows/core builds.",
+                  "changelog": f"NetRust {version} stable release: Android low-latency Wi-Fi lock on API 29+ with high-performance fallback on API 26-28; UDP sessions kept alive 65s with aligned 10s handshake timeouts while TCP stays at 20s; bounded 64-slot drop-oldest UDP queue with rate-limited overflow counters; best-effort 512 KiB UDP socket buffers and IPv4 low-delay TOS; Linux close-to-tray Wayland fix with an opaque suspended frame and real X11/XWayland unmap; and zero Rust compiler warnings.",
                   **artifacts,
               }
               output = Path("latest.json")
