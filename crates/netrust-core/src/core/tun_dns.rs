@@ -1,6 +1,6 @@
 //! DNS interception and answer filtering for TUN mode.
 //!
-//! tun2proxy converts every UDP port-53 packet that reaches the TUN into one
+//! Direct L3 bridge converts every UDP port-53 packet that reaches the TUN into one
 //! DNS-over-TCP stream to [`crate::core::tun_mode::DNS_ADDRESS`], which is the
 //! local mixed SOCKS5 listener. The listener recognises that destination and
 //! hands the connection here instead of opening a tunnel.
@@ -123,7 +123,7 @@ pub struct DnsIntercept {
     /// Bounded TTL cache shared by every DNS connection of this session.
     pub cache: Arc<DnsCache>,
     /// One idle upstream DNS-over-TCP stream per resolver, shared across
-    /// short-lived tun2proxy client connections so sequential queries reuse
+    /// short-lived Direct L3 bridge client connections so sequential queries reuse
     /// the existing tunnel handshake instead of opening a fresh VLESS/WS/TLS
     /// connection for every lookup.
     pub upstream_pool: Arc<DnsUpstreamPool>,
@@ -310,7 +310,7 @@ fn message_flags(message: &[u8], rcode: u16) -> u16 {
 /// Answer one intercepted DNS-over-TCP session until the client closes it.
 ///
 /// Frames are the RFC 1035 2-byte length prefix followed by the message, which
-/// is what tun2proxy writes for `ArgDns::OverTcp`.
+/// is what Direct L3 bridge writes for `ArgDns::OverTcp`.
 pub(crate) async fn serve_stream(
     stream: &mut TcpStream,
     intercept: &DnsIntercept,

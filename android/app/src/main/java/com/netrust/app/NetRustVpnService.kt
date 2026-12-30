@@ -1994,6 +1994,12 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                                 "backoff_ms=${health.backoffMs} mtu=${health.mtu} " +
                                 "active_tcp=${health.activeTcp} " +
                                 "active_udp=${health.activeUdp} " +
+                                "udp_queue_drops=${health.udpQueueDrops} " +
+                                "accept_overflow=${health.acceptOverflow} " +
+                                "max_active_udp_flows=${health.maxActiveUdpFlows} " +
+                                "max_active_tcp_flows=${health.maxActiveTcpFlows} " +
+                                "tcp_read_buffer_bytes=${health.tcpReadBufferBytes} " +
+                                "tcp_max_unacked_bytes=${health.tcpMaxUnackedBytes} " +
                                 "udp_err=${health.udpErr} " +
                                 "quic_drop=${health.quicDrop} " +
                                 "tun_write_err=${health.tunWriteErr} " +
@@ -2162,7 +2168,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             isRunning = false
             // The lock also covers establish(), so a descriptor published by a
             // racing start is closed here before onStartCommand returns. This
-            // unblocks any native tun2proxy read/write right away.
+            // unblocks any native Direct L3 bridge read/write right away.
             closeTunInterface(previousGeneration)
             NetRustState.stats(0uL, 0uL, "disconnecting")
             next

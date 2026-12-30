@@ -742,6 +742,12 @@ pub struct EngineStabilitySnapshot {
     pub dial_stage: String,
     pub server_pin: bool,
     pub last_err_class: String,
+    pub udp_queue_drops: u64,
+    pub accept_overflow: u64,
+    pub max_active_udp_flows: u64,
+    pub max_active_tcp_flows: u64,
+    pub tcp_read_buffer_bytes: u64,
+    pub tcp_max_unacked_bytes: u64,
 }
 
 /// Compact, lock-free status snapshot fetched by the Android UI off the main
@@ -938,7 +944,7 @@ pub struct NetRustEngine {
     stop_signals: Mutex<Option<SessionSignals>>,
     /// Loopback port of the active mixed listener, `0` while stopped.
     active_port: AtomicU32,
-    /// Secondary tun2proxy bridge for the Shizuku test-network hotspot.
+    /// Secondary Direct L3 bridge bridge for the Shizuku test-network hotspot.
     hotspot: Mutex<Option<HotspotTunRuntime>>,
     /// Counters shared with the engine route; polled by the Android meter.
     traffic: Arc<TrafficCounters>,
@@ -1004,7 +1010,7 @@ impl Session {
     /// descriptor is closed, so teardown is capped at [`TUN_STOP_TIMEOUT`] and
     /// a bridge that misses that bound is aborted outright. The core's
     /// `TunRuntime::stop` owns the kernel descriptor and closes it before it
-    /// waits on tun2proxy, so a wedged bridge can no longer hold the VPN key
+    /// waits on Direct L3 bridge, so a wedged bridge can no longer hold the VPN key
     /// open. Dropping the runtime below then releases the remaining task.
     fn shut_down(&mut self) {
         self.signals.signal_stop();
@@ -1120,6 +1126,12 @@ impl NetRustEngine {
             dial_stage: snapshot.dial_stage.to_string(),
             server_pin: snapshot.server_pin,
             last_err_class: snapshot.last_err_class.to_string(),
+            udp_queue_drops: snapshot.udp_queue_drops,
+            accept_overflow: snapshot.accept_overflow,
+            max_active_udp_flows: snapshot.max_active_udp_flows,
+            max_active_tcp_flows: snapshot.max_active_tcp_flows,
+            tcp_read_buffer_bytes: snapshot.tcp_read_buffer_bytes,
+            tcp_max_unacked_bytes: snapshot.tcp_max_unacked_bytes,
         }
     }
 
@@ -1149,7 +1161,7 @@ impl NetRustEngine {
 
     /// Port the live mixed listener is bound to, or `0` while stopped.
     ///
-    /// The Shizuku hotspot bridge points tun2proxy at this exact port. Reading
+    /// The Shizuku hotspot bridge points Direct L3 bridge at this exact port. Reading
     /// it back from the engine is required when LAN sharing is off because the
     /// loopback listener then uses an ephemeral port rather than the saved LAN
     /// port.
@@ -1189,7 +1201,7 @@ impl NetRustEngine {
         netrust_core::core::xray_engine::set_physical_ipv6_available(available);
     }
 
-    /// Attach the Shizuku test-network TUN descriptor to a second tun2proxy
+    /// Attach the Shizuku test-network TUN descriptor to a second Direct L3 bridge
     /// bridge.
     ///
     /// `tun_fd` must come from `TestNetworkInterface.getFileDescriptor()` and
@@ -2335,7 +2347,7 @@ async fn attach_tun(
     ))
 }
 
-/// Resolve once the tun2proxy bridge reports that it exited after startup.
+/// Resolve once the Direct L3 bridge bridge reports that it exited after startup.
 #[cfg(target_os = "android")]
 async fn wait_for_bridge_failure(
     failure: &mut tokio::sync::watch::Receiver<Option<String>>,
@@ -3168,6 +3180,12 @@ mod tests {
         let core_counters = netrust_core::core::xray_engine::TrafficCounters::default();
         let core_snapshot = core_counters.stability_snapshot();
         assert_eq!(health.direct_v6_unreach, core_snapshot.direct_v6_unreach);
+        assert_eq!(health.max_active_udp_flows, 1024);
+        assert_eq!(health.max_active_tcp_flows, 2048);
+        assert_eq!(health.tcp_read_buffer_bytes, 16 * 1024);
+        assert_eq!(health.tcp_max_unacked_bytes, 16 * 1024);
+        assert_eq!(health.udp_queue_drops, core_snapshot.udp_queue_drops);
+        assert_eq!(health.accept_overflow, core_snapshot.accept_overflow);
     }
 
     #[test]

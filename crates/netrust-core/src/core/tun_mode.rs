@@ -6,9 +6,9 @@
 //! points the two /1 halves of the IPv4 default range at the TUN device. Windows also installs an on-link /24 for the virtual
 //! peer gateway and a physical multicast bypass. When IPv6 leak blocking is
 //! enabled (the default) the two IPv6 /1 halves are pointed at the TUN device
-//! and tun2proxy drops IPv6, so nothing escapes; when it is disabled the TUN
-//! device also gets a ULA address and tun2proxy forwards IPv6 through the local
-//! listener just like IPv4. tun2proxy bridges those packets back into the local
+//! and Direct L3 bridge drops IPv6, so nothing escapes; when it is disabled the TUN
+//! device also gets a ULA address and Direct L3 bridge forwards IPv6 through the local
+//! listener just like IPv4. Direct L3 bridge bridges those packets back into the local
 //! listener, with virtual DNS interception enabled.
 //!
 //! The `0.0.0.0/0` route is intentionally left alone. A drop guard removes only
@@ -76,7 +76,7 @@ impl CancellationToken {
     }
 }
 
-/// MTU used by the TUN interface and tun2proxy's userspace IP stack.
+/// MTU used by the TUN interface and Direct L3 bridge's userspace IP stack.
 ///
 /// 1380 leaves room for the outer TCP/IP headers plus TLS and WebSocket
 /// framing on PPPoE, mobile-hotspot, and Wi-Fi links. The matching MSS clamp
@@ -123,7 +123,7 @@ pub const TUN_NETMASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 255);
 /// Reserved range that stays unassigned on the host, so packets sent to the
 /// interception address enter the TUN instead of being delivered locally.
 pub const VIRTUAL_DNS_POOL: &str = "198.18.0.0/15";
-/// Interception address handed to the OS resolver and to tun2proxy. It must
+/// Interception address handed to the OS resolver and to Direct L3 bridge. It must
 /// stay inside the reserved range and outside the TUN subnet; an address
 /// assigned to the TUN would be delivered locally instead of entering the
 /// device.
@@ -168,7 +168,7 @@ struct Ipv6Plan {
     address: Option<Ipv6Addr>,
     /// The two `/1` halves cover the whole IPv6 space without touching `::/0`.
     routes: [&'static str; 2],
-    /// Whether tun2proxy should forward IPv6 to the local listener.
+    /// Whether Direct L3 bridge should forward IPv6 to the local listener.
     forwards: bool,
 }
 
@@ -252,9 +252,9 @@ fn end_session(epoch: u64) {
     }
 }
 
-/// TUN device wrapper that reports the first time tun2proxy actually polls it.
+/// TUN device wrapper that reports the first time Direct L3 bridge actually polls it.
 ///
-/// tun2proxy has no readiness callback. Its userspace stack is live once it
+/// Direct L3 bridge has no readiness callback. Its userspace stack is live once it
 /// reads from (or writes to) the device, so the first poll is a deterministic
 /// readiness edge: no fixed startup sleep is needed, and a stack that fails
 /// before that edge still surfaces its task error immediately.
@@ -2121,7 +2121,7 @@ pub struct TunRuntime {
     ///
     /// The tun crate opens this descriptor with `close_fd_on_drop(false)`, so
     /// this guard is the one deterministic closer. Dropping it tears down
-    /// `tun0` and the status-bar VPN key even if the tun2proxy task leaks or
+    /// `tun0` and the status-bar VPN key even if the Direct L3 bridge task leaks or
     /// ignores its abort.
     device_fd: Option<std::fs::File>,
     failure: tokio::sync::watch::Receiver<Option<String>>,
@@ -2152,7 +2152,7 @@ impl TunRuntime {
         );
         // Close the host descriptor first. Android tears down the interface
         // (and removes the VPN key) as soon as the last descriptor closes, and
-        // this does not depend on the tun2proxy task observing its abort.
+        // this does not depend on the Direct L3 bridge task observing its abort.
         drop(self.device_fd.take());
         // Stop the bridge before touching the route table so no packet is
         // written into a device whose routes are disappearing.
@@ -2631,8 +2631,8 @@ impl RouteGuard {
     }
 
     /// Point the IPv6 halves at the TUN device. When forwarding is enabled the
-    /// traffic reaches tun2proxy; when leak blocking is enabled the same route
-    /// is a blackhole because tun2proxy has IPv6 disabled.
+    /// traffic reaches Direct L3 bridge; when leak blocking is enabled the same route
+    /// is a blackhole because Direct L3 bridge has IPv6 disabled.
     fn add_ipv6_splits(&mut self, prefixes: [&'static str; 2]) {
         let results = match parallel_route_map(prefixes.len(), |index| {
             platform_add_ipv6_split(prefixes[index], self.tun_if_index)
@@ -2979,7 +2979,7 @@ impl StartupGuard {
         }
     }
 
-    /// Wait for tun2proxy's first device poll without a fixed startup sleep.
+    /// Wait for Direct L3 bridge's first device poll without a fixed startup sleep.
     ///
     /// The task itself is the only other event: if it exits or drops its
     /// device before polling, startup fails immediately instead of waiting for
@@ -3004,9 +3004,9 @@ impl StartupGuard {
                 self.task.take();
                 let message = match outcome {
                     Ok(Err(message)) => message,
-                    Ok(Ok(())) => String::from("tun2proxy TUN bridge exited during startup."),
+                    Ok(Ok(())) => String::from("Direct L3 bridge exited during startup."),
                     Err(error) => {
-                        format!("tun2proxy TUN bridge task failed during startup: {error}")
+                        format!("Direct L3 bridge task failed during startup: {error}")
                     }
                 };
                 Err(message)
@@ -3024,7 +3024,7 @@ impl StartupGuard {
                     task.abort();
                 }
                 Err(format!(
-                    "tun2proxy did not begin reading the TUN device within {} seconds",
+                    "Direct L3 bridge did not begin reading the TUN device within {} seconds",
                     BRIDGE_START_TIMEOUT.as_secs()
                 ))
             }
@@ -3096,7 +3096,7 @@ fn select_layout_with(probe: impl Fn(&str) -> Result<bool, String>, logs: &LogSi
 
 /// Start the TUN device, install a /32 bypass for the tunnel server, then the
 /// on-link subnet, multicast bypass and /1 split
-/// routes, and finally run tun2proxy into the already-bound loopback SOCKS5
+/// routes, and finally run Direct L3 bridge into the already-bound loopback SOCKS5
 /// port.
 pub async fn start(
     server_ip: Ipv4Addr,
@@ -3222,7 +3222,7 @@ async fn start_inner(
     }
 }
 
-/// Start tun2proxy over an already-created device and own the bridge task.
+/// Start Direct L3 bridge over an already-created device and own the bridge task.
 ///
 /// Split from [`start`] so a mobile host can attach the engine to a device it
 /// created itself (Android `VpnService.establish()`) without the desktop route
@@ -3325,7 +3325,7 @@ async fn run_bridge(
 ///
 /// Android's `VpnService.establish()` returns a descriptor whose addresses,
 /// routes, and DNS servers the platform already configured. The engine only
-/// attaches tun2proxy to it: no `sudo`, no `wintun`, and no route-table edits
+/// attaches Direct L3 bridge to it: no `sudo`, no `wintun`, and no route-table edits
 /// are involved. The descriptor is owned from here on and is closed when the
 /// bridge stops, so the host must detach its `ParcelFileDescriptor`.
 #[cfg(target_os = "android")]
@@ -3359,9 +3359,9 @@ pub async fn start_with_fd(
     // The `tun` crate's Android backend always constructs the device with
     // `packet_information = false`, so no explicit flag exists here.
     let mut configuration = tun::Configuration::default();
-    // Keep the one deterministic closer in `TunRuntime`, not in tun2proxy.
+    // Keep the one deterministic closer in `TunRuntime`, not in Direct L3 bridge.
     // The `tun` crate must not close this descriptor itself
-    // (`close_fd_on_drop(false)`) because an aborted or wedged tun2proxy task
+    // (`close_fd_on_drop(false)`) because an aborted or wedged Direct L3 bridge task
     // would otherwise leave the kernel fd open and the Android VPN key visible
     // after Disconnect. Callers detach their `ParcelFileDescriptor` exactly
     // once; this guard and nothing else closes the raw fd.
@@ -5322,7 +5322,7 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
         use std::os::fd::OwnedFd;
         use std::os::unix::net::UnixStream;
 
-        // The bridge task owns the `AsyncDevice` exactly like tun2proxy does:
+        // The bridge task owns the `AsyncDevice` exactly like Direct L3 bridge does:
         // dropping the future closes the descriptor. The socket pair stands in
         // for the VpnService descriptor so the test can observe the close
         // without CAP_NET_ADMIN.

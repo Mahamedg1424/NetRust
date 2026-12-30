@@ -2071,7 +2071,7 @@ fn editor_advanced_tab(ui: &mut Ui, editor: &mut ProfileEditor) {
     });
     editor_hint(
         ui,
-        "gRPC and HTTP/2 already multiplex, so mux is skipped there; SSH, SOCKS5, and HTTP use single streams.",
+        "Opt-in. VLESS, VMess, Trojan, and Shadowsocks over TCP/WS use a sing-mux (h2mux) session that can also carry UDP flows, lowering game-flow setup latency when the server supports Mux. gRPC, HTTP/2, and XHTTP already multiplex and skip this layer; SSH, SOCKS5, and HTTP use single streams.",
     );
 }
 /// Keep dependent fields consistent when the editor switches protocols.

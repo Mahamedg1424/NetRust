@@ -710,6 +710,18 @@ pub struct StabilitySnapshot {
     pub server_pin: bool,
     /// Bounded slug, never free-form error text.
     pub last_err_class: &'static str,
+    /// Datagrams dropped/evicted by the bounded ipstack UDP queues.
+    pub udp_queue_drops: u64,
+    /// Streams dropped because the bounded ipstack accept queue was full.
+    pub accept_overflow: u64,
+    /// Hard cap on concurrent Direct L3 Bridge UDP flows.
+    pub max_active_udp_flows: u64,
+    /// Hard cap on concurrent Direct L3 Bridge TCP flows.
+    pub max_active_tcp_flows: u64,
+    /// Per-flow TCP out-of-order receive buffer ceiling (bytes).
+    pub tcp_read_buffer_bytes: u64,
+    /// Per-flow TCP unacknowledged send buffer ceiling (bytes).
+    pub tcp_max_unacked_bytes: u64,
 }
 
 impl Default for StabilitySnapshot {
@@ -739,6 +751,12 @@ impl Default for StabilitySnapshot {
             dial_stage: "unknown",
             server_pin: false,
             last_err_class: "none",
+            udp_queue_drops: 0,
+            accept_overflow: 0,
+            max_active_udp_flows: 0,
+            max_active_tcp_flows: 0,
+            tcp_read_buffer_bytes: 0,
+            tcp_max_unacked_bytes: 0,
         }
     }
 }
@@ -956,6 +974,12 @@ impl TrafficCounters {
             } else {
                 error_class_label(class)
             },
+            udp_queue_drops: ipstack::udp_dropped_datagrams(),
+            accept_overflow: ipstack::accept_dropped_streams(),
+            max_active_udp_flows: crate::core::direct_bridge::MAX_ACTIVE_UDP_FLOWS as u64,
+            max_active_tcp_flows: crate::core::direct_bridge::MAX_ACTIVE_TCP_FLOWS as u64,
+            tcp_read_buffer_bytes: ipstack::TCP_READ_BUFFER_SIZE as u64,
+            tcp_max_unacked_bytes: u64::from(ipstack::TCP_MAX_UNACK_BYTES),
         }
     }
 
@@ -3662,7 +3686,7 @@ async fn prepare_route(
     }
 
     let mut profile = profile;
-    // Android attaches tun2proxy after the engine starts, so the desktop TUN
+    // Android attaches Direct L3 bridge after the engine starts, so the desktop TUN
     // pre-resolve path below never runs for it. Warm the platform resolver
     // before the listener is published so the first tunnel flow dials the
     // pinned IPv4 address instead of starting a DNS resolve storm. The
@@ -4335,7 +4359,7 @@ fn bind_mixed_listener(
 }
 
 /// Rebind the listener at exactly the port a live session already announced.
-/// Route rebuilds must not move the proxy port: tun2proxy, the LAN URL, and the
+/// Route rebuilds must not move the proxy port: Direct L3 bridge, the LAN URL, and the
 /// Android host keep targeting the port negotiated when the session started.
 fn bind_mixed_listener_exact(
     scope: ListenerScope,

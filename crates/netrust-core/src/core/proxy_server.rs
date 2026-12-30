@@ -93,8 +93,8 @@ const UDP_DROP_LOG_INTERVAL: Duration = Duration::from_secs(5);
 /// 16 KiB covers DNS, QUIC and WebRTC payloads while keeping the worst case
 /// per association (64 targets x 8 queued datagrams) at 8 MiB.
 const UDP_MAX_DATAGRAM: usize = 16 * 1024;
-/// Idle lifetime of one UDP association. Kept above tun2proxy's 60 s UDP
-/// timeout so NetRust does not evict a session that tun2proxy still considers
+/// Idle lifetime of one UDP association. Kept above Direct L3 bridge's 60 s UDP
+/// timeout so NetRust does not evict a session that Direct L3 bridge still considers
 /// live; an abandoned QUIC/WebRTC flow still releases its upstream socket.
 const UDP_SESSION_IDLE: Duration = Duration::from_secs(65);
 const UDP_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
@@ -121,7 +121,7 @@ pub struct RelayPolicy {
     /// Drop UDP port 443 (QUIC/HTTP3) while the outbound is TCP-based.
     pub block_quic: bool,
     /// Optional credentials enforced for non-loopback clients. Loopback
-    /// clients (browsers on this host, tun2proxy) stay unauthenticated.
+    /// clients (browsers on this host, Direct L3 bridge) stay unauthenticated.
     pub auth: Option<ProxyAuth>,
 }
 
@@ -901,7 +901,7 @@ async fn handle_socks5(
 
     // A TUN forwards raw IP packets, so a domain rule can only match after a
     // peek at the first client bytes. The peek needs the SOCKS5 success reply
-    // first: tun2proxy forwards the ClientHello only once it has the reply.
+    // first: Direct L3 bridge forwards the ClientHello only once it has the reply.
     let mut target = target;
     let mut replied = false;
     if relay.sniff_domains
@@ -5153,7 +5153,7 @@ mod tests {
 
         let mut client = socks5_connect(proxy, "142.250.185.78", 443).await;
         // The listener replied success before the peek, so the ClientHello can
-        // follow immediately, exactly like tun2proxy after its SOCKS5 reply.
+        // follow immediately, exactly like Direct L3 bridge after its SOCKS5 reply.
         client
             .write_all(&hello_with_sni("gemini.google.com"))
             .await

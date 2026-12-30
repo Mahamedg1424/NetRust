@@ -7,7 +7,7 @@ use crate::{
         tcp_flags::{ACK, FIN, PSH, RST, SYN},
         tcp_header_flags, tcp_header_fmt,
     },
-    stream::tcb::{MAX_COUNT_FOR_DUP_ACK, MAX_RETRANSMIT_COUNT, MAX_UNACK, PacketType, READ_BUFFER_SIZE, RTO, Tcb, TcpState},
+    stream::tcb::{MAX_COUNT_FOR_DUP_ACK, MAX_RETRANSMIT_COUNT, PacketType, RTO, Tcb, TcpState},
 };
 use etherparse::{IpNumber, Ipv4Header, Ipv6FlowLabel, TcpHeader, TcpOptionElement};
 use std::{
@@ -72,8 +72,8 @@ impl Default for TcpConfig {
             close_wait_timeout: CLOSE_WAIT_TIMEOUT,
             timeout: TIMEOUT,
             two_msl: TWO_MSL,
-            max_unacked_bytes: MAX_UNACK,
-            read_buffer_size: READ_BUFFER_SIZE,
+            max_unacked_bytes: crate::TCP_MAX_UNACK_BYTES,
+            read_buffer_size: crate::TCP_READ_BUFFER_SIZE,
             max_count_for_dup_ack: MAX_COUNT_FOR_DUP_ACK,
             rto: RTO,
             max_retransmit_count: MAX_RETRANSMIT_COUNT,
@@ -710,11 +710,12 @@ async fn tcp_main_logic_loop(
                         }
                         PacketType::Invalid => {}
                     }
-                } else if flags == (ACK | FIN) {
+                } else if flags & (ACK | FIN) == (ACK | FIN) {
                     // The peer closed its write half. Deliver any data that
-                    // rode with FIN, send an ACK, and enter CLOSE_WAIT without
-                    // closing our own write half until the application calls
-                    // shutdown() (or the bounded close-wait timeout fires).
+                    // rode with FIN (including PSH|ACK|FIN), send an ACK, and
+                    // enter CLOSE_WAIT without closing our own write half until
+                    // the application calls shutdown() (or the bounded
+                    // close-wait timeout fires).
                     if len > 0 {
                         tcb.add_unordered_packet(incoming_seq, payload);
                         extract_data_n_write_upstream(&up_packet_sender, &mut tcb, network_tuple, &data_tx, &read_notify)?;

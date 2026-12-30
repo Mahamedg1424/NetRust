@@ -1,6 +1,6 @@
 //! Direct In-Core L3 Bridge: `TUN -> vendor/ipstack -> netrust-core`.
 //!
-//! Replaces the loopback SOCKS5 hop (`tun2proxy -> 127.0.0.1`) for desktop
+//! Replaces the old loopback SOCKS5 hop for desktop
 //! TUN, Android `VpnService`, and the Shizuku hotspot test TUN. Each accepted
 //! `IpStackStream` is dispatched directly through the active routed
 //! `OutboundConnector`, with policy-aware DNS interception for port 53 and
@@ -32,7 +32,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SNIFF_TIMEOUT: Duration = Duration::from_millis(150);
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const RELAY_BUFFER: usize = 16 * 1024;
-const MAX_ACTIVE_UDP_FLOWS: usize = 1024;
+pub(crate) const MAX_ACTIVE_UDP_FLOWS: usize = 1024;
+pub(crate) const MAX_ACTIVE_TCP_FLOWS: usize = 2048;
 const MAX_UDP_DATAGRAM: usize = 65_535;
 pub(crate) const BRIDGE_UDP_TIMEOUT_SECS: u64 = 65;
 
@@ -166,7 +167,8 @@ where
     config.tcp_config = Arc::new(tcp);
 
     let mut stack = IpStack::new(config, device);
-    let flow_limit = Arc::new(Semaphore::new(MAX_ACTIVE_UDP_FLOWS));
+    let udp_flow_limit = Arc::new(Semaphore::new(MAX_ACTIVE_UDP_FLOWS));
+    let tcp_flow_limit = Arc::new(Semaphore::new(MAX_ACTIVE_TCP_FLOWS));
     let mut tasks = JoinSet::new();
     log(
         &context.events,
@@ -181,11 +183,15 @@ where
             accepted = stack.accept() => {
                 match accepted {
                     Ok(IpStackStream::Tcp(stream)) => {
+                        let Ok(permit) = Arc::clone(&tcp_flow_limit).try_acquire_owned() else {
+                            context.traffic.note_dropped_flow_full();
+                            continue;
+                        };
                         let ctx = Arc::clone(&context);
-                        tasks.spawn(async move { handle_tcp(stream, ctx).await });
+                        tasks.spawn(async move { handle_tcp(stream, ctx, permit).await });
                     }
                     Ok(IpStackStream::Udp(stream)) => {
-                        let Ok(permit) = Arc::clone(&flow_limit).try_acquire_owned() else {
+                        let Ok(permit) = Arc::clone(&udp_flow_limit).try_acquire_owned() else {
                             context.traffic.note_dropped_flow_full();
                             continue;
                         };
@@ -216,7 +222,11 @@ async fn wait_cancel(cancel: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
-async fn handle_tcp(mut stream: IpStackTcpStream, ctx: Arc<DirectBridgeContext>) {
+async fn handle_tcp(
+    mut stream: IpStackTcpStream,
+    ctx: Arc<DirectBridgeContext>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+) {
     let _flow = ctx.traffic.tcp_flow_guard();
     let peer = stream.peer_addr();
     let port = peer.port();

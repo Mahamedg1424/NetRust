@@ -75,6 +75,12 @@ pub fn accept_dropped_streams() -> u64 {
     ACCEPT_DROPPED_STREAMS.load(Ordering::Relaxed)
 }
 
+/// `(read_buffer_bytes, max_unacked_bytes)` per-flow TCP ceilings in effect
+/// for stacks created with [`IpStackConfig::default`].
+pub fn tcp_buffer_limits() -> (usize, u32) {
+    (TCP_READ_BUFFER_SIZE, TCP_MAX_UNACK_BYTES)
+}
+
 fn note_accept_dropped() {
     ACCEPT_DROPPED_STREAMS.fetch_add(1, Ordering::Relaxed);
 }
@@ -121,6 +127,13 @@ const TUN_PROTO_IP4: [u8; 2] = [0x00, 0x02];
 /// Minimum MTU required for IPv6 (per RFC 8200 §5: MTU ≥ 1280).
 /// Also satisfies IPv4 minimum MTU (RFC 791 §3.1: 68 bytes).
 const MIN_MTU: u16 = 1280;
+
+/// Per-flow ceiling for out-of-order TCP receive bytes buffered while the
+/// application drains contiguous data. Exposed for engine diagnostics/tests.
+pub const TCP_READ_BUFFER_SIZE: usize = 16 * 1024;
+/// Per-flow ceiling for unacknowledged outbound TCP bytes. Exposed for
+/// engine diagnostics/tests.
+pub const TCP_MAX_UNACK_BYTES: u32 = 16 * 1024;
 
 /// Configuration for the IP stack.
 ///

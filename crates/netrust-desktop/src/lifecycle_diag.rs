@@ -286,7 +286,9 @@ fn health_fields(snapshot: &StabilitySnapshot, uptime_s: u64) -> String {
          dropped_flows_full={} backoff_ms={} mtu={} active_tcp={} active_udp={} \
          udp_err={} quic_drop={} dns_timeout={} tun_write_err={} \
          route_rebuild_count={} enetunreach_count={} direct_v6_unreach={} \
-         dial_family={} dial_stage={} server_pin={} last_err_class={}",
+         dial_family={} dial_stage={} server_pin={} last_err_class={} \
+         udp_queue_drops={} accept_overflow={} max_active_udp_flows={} \
+         max_active_tcp_flows={} tcp_read_buffer_bytes={} tcp_max_unacked_bytes={}",
         snapshot.reconnect_count,
         snapshot.protect_fail,
         snapshot.bind_fail,
@@ -310,7 +312,13 @@ fn health_fields(snapshot: &StabilitySnapshot, uptime_s: u64) -> String {
         snapshot.dial_family,
         snapshot.dial_stage,
         snapshot.server_pin,
-        snapshot.last_err_class
+        snapshot.last_err_class,
+        snapshot.udp_queue_drops,
+        snapshot.accept_overflow,
+        snapshot.max_active_udp_flows,
+        snapshot.max_active_tcp_flows,
+        snapshot.tcp_read_buffer_bytes,
+        snapshot.tcp_max_unacked_bytes
     )
 }
 
@@ -401,6 +409,12 @@ mod tests {
                 dial_stage: "connect",
                 server_pin: true,
                 last_err_class: "udp_error",
+                udp_queue_drops: 20,
+                accept_overflow: 21,
+                max_active_udp_flows: 1024,
+                max_active_tcp_flows: 2048,
+                tcp_read_buffer_bytes: 16384,
+                tcp_max_unacked_bytes: 16384,
             },
             3661,
         );
@@ -430,6 +444,12 @@ mod tests {
             "dial_stage=connect",
             "server_pin=true",
             "last_err_class=udp_error",
+            "udp_queue_drops=20",
+            "accept_overflow=21",
+            "max_active_udp_flows=1024",
+            "max_active_tcp_flows=2048",
+            "tcp_read_buffer_bytes=16384",
+            "tcp_max_unacked_bytes=16384",
         ] {
             assert!(fields.contains(expected), "missing {expected}: {fields}");
         }

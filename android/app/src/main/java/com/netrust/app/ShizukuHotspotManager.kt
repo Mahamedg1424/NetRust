@@ -24,7 +24,7 @@ import java.net.InetAddress
 
 /**
  * Creates Android's hidden test TUN through Shizuku and attaches it to the
- * secondary Rust tun2proxy bridge.
+ * secondary Rust Direct L3 bridge bridge.
  *
  * Android's tethering stack accepts a network created by
  * `ITestNetworkManager` as a hotspot upstream. The binder returned by
@@ -64,7 +64,7 @@ object ShizukuHotspotManager {
      * descriptor to [com.netrust.app.ui.EngineHolder].
      *
      * [socksPort] must be the engine's live mixed-listener port. [primaryDns]
-     * and [secondaryDns] are the Settings resolvers; tun2proxy forwards
+     * and [secondaryDns] are the Settings resolvers; Direct L3 bridge forwards
      * intercepted DNS-over-TCP to the primary and records the secondary.
      *
      * Throws [IllegalStateException] with a user-readable reason when the

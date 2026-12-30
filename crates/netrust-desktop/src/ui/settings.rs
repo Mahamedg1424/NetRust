@@ -396,7 +396,7 @@ fn lan_card(ui: &mut Ui, state: &mut AppState) {
         field_label(ui, "LAN AUTHENTICATION (OPTIONAL)");
         ui.label(
             RichText::new(
-                "When set, non-loopback SOCKS5 and HTTP clients must authenticate. This host and tun2proxy keep using loopback without a password.",
+                "When set, non-loopback SOCKS5 and HTTP clients must authenticate. This host and Direct L3 bridge keep using loopback without a password.",
             )
             .size(10.5)
             .color(MUTED),
