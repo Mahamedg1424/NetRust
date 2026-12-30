@@ -1,5 +1,6 @@
 package com.netrust.app
 
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -58,6 +59,20 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Wi-Fi lock mode for the connected tunnel. API 29+ uses the low-latency lock
+ * so Wi-Fi power-save does not add game/UDP jitter; older releases keep the
+ * legacy high-performance mode.
+ */
+@SuppressLint("InlinedApi")
+@Suppress("DEPRECATION")
+internal fun wifiLockModeForSdk(sdkInt: Int): Int =
+    if (sdkInt >= Build.VERSION_CODES.Q) {
+        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+    } else {
+        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+    }
 
 /**
  * Foreground VPN service and the Android side of the engine bridge.
@@ -1846,7 +1861,6 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
      * Doze can otherwise freeze the process between long-lived proxy reads,
      * which looks exactly like a dropped session when the user returns.
      */
-    @Suppress("DEPRECATION")
     private fun acquireSessionLocks(token: Long) {
         synchronized(wakeLockGuard) {
             if (stopping || token != generation.get()) return
@@ -1870,7 +1884,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 val wifi = applicationContext.getSystemService(WifiManager::class.java)
                     ?: return@runCatching
                 wifiLock = wifi
-                    .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "netrust:wifi")
+                    .createWifiLock(wifiLockModeForSdk(Build.VERSION.SDK_INT), "netrust:wifi")
                     .apply {
                         setReferenceCounted(false)
                         acquire()

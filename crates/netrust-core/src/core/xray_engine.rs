@@ -58,6 +58,9 @@ use crate::models::{
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// UDP association handshake budget shared with the local SOCKS5 relay's
+/// outer wait. TCP keeps the longer [`CONNECT_TIMEOUT`].
+pub(crate) const UDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Bound on a session's pinned server address before it is re-resolved.
 const SERVER_ADDRESS_PIN_TTL: Duration = Duration::from_secs(600);
 /// Repeated dial failures to a pinned server address force a fresh lookup.
@@ -5748,6 +5751,7 @@ impl PhysicalDialer {
                 continue;
             }
             note_protect_result(true);
+            socket_config::configure_udp_best_effort(&socket);
             if remote.is_ipv4() {
                 if let Err(error) = outbound_iface::pin_ipv4(&socket, remote.ip()) {
                     last_error = Some(error);
@@ -5945,12 +5949,12 @@ impl OutboundConnector for MeowRoute {
                 ));
             }
             let metadata = meow_metadata(target, Network::Udp);
-            let conn = timeout(CONNECT_TIMEOUT, self.adapter.dial_udp(&metadata))
+            let conn = timeout(UDP_CONNECT_TIMEOUT, self.adapter.dial_udp(&metadata))
                 .await
                 .map_err(|_| {
                     ConnectError::new(
                         "udp handshake",
-                        format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
+                        format!("timed out after {}s", UDP_CONNECT_TIMEOUT.as_secs()),
                     )
                 })?
                 .map_err(|error| ConnectError::new("udp handshake", error.to_string()))?;
@@ -6524,6 +6528,7 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
     })?;
     socket_protect::guard_socket(&socket)
         .map_err(|error| ConnectError::new("direct udp protect", error.to_string()))?;
+    socket_config::configure_udp_best_effort(&socket);
     if remote.is_ipv4() {
         outbound_iface::pin_ipv4(&socket, remote.ip())
             .map_err(|error| ConnectError::new("direct udp interface", error.to_string()))?;
@@ -6972,6 +6977,7 @@ impl OutboundConnector for Socks5Route {
         })?;
         socket_protect::guard_socket(&socket)
             .map_err(|error| ConnectError::new("socks5 udp protect", error.to_string()))?;
+        socket_config::configure_udp_best_effort(&socket);
         if bind.is_ipv4() {
             outbound_iface::pin_ipv4(&socket, endpoint.ip())
                 .map_err(|error| ConnectError::new("socks5 udp interface", error.to_string()))?;

@@ -46,6 +46,10 @@ use crate::models::{LogLevel, Profile};
 /// in [`tcp_mss_for`] keeps the inner TCP segments below the physical MTU even
 /// when the link is narrower than a full 1500-byte Ethernet frame.
 pub const TUN_MTU: u16 = 1380;
+/// Idle lifetime tun2proxy keeps for one intercepted UDP flow. NetRust's
+/// upstream UDP association must outlive this window so a live game flow is
+/// not evicted while tun2proxy still considers it open.
+pub(crate) const TUN2PROXY_UDP_TIMEOUT_SECS: u64 = 60;
 /// Hard ceiling for route/DNS restoration after Disconnect. Route deletions run
 /// concurrently, so this only trips on a wedged platform command.
 const TUN_ROUTE_STOP_TIMEOUT: Duration = Duration::from_millis(1_500);
@@ -3082,7 +3086,7 @@ fn bridge_args(options: &TunOptions, mtu: u16) -> Result<Args, String> {
     // ASSOCIATE for every intercepted UDP flow.
     let mut args = Args {
         tcp_timeout: 180,
-        udp_timeout: 60,
+        udp_timeout: TUN2PROXY_UDP_TIMEOUT_SECS,
         ..Args::default()
     };
     // Advertise an MSS that leaves room for the IP/TCP headers on the inner

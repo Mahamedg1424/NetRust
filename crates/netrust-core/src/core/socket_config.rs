@@ -10,7 +10,7 @@ use std::io;
 use std::time::Duration;
 
 use socket2::{SockRef, TcpKeepalive};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 
 /// Idle time before the kernel starts probing a silent TCP peer during an
 /// active tunnel. Thirty seconds catches a dead mobile NAT before the browser's
@@ -83,6 +83,37 @@ pub(crate) fn configure_tcp_best_effort(stream: &TcpStream) {
     let _ = configure_tcp(stream);
 }
 
+/// Best-effort UDP socket tuning: larger kernel buffers and low-delay TOS on
+/// IPv4. Every option is optional and errors are ignored so a constrained
+/// Android or Windows kernel never turns a bind into a failure.
+pub(crate) const UDP_SOCKET_BUFFER_BYTES: usize = 512 * 1024;
+#[cfg(unix)]
+pub(crate) const UDP_LOW_DELAY_TOS: i32 = 0x10;
+
+pub(crate) fn configure_udp_best_effort(socket: &UdpSocket) {
+    let sock = SockRef::from(socket);
+    let _ = sock.set_recv_buffer_size(UDP_SOCKET_BUFFER_BYTES);
+    let _ = sock.set_send_buffer_size(UDP_SOCKET_BUFFER_BYTES);
+    #[cfg(unix)]
+    {
+        if socket.local_addr().is_ok_and(|address| address.is_ipv4()) {
+            use std::os::fd::AsRawFd;
+            let tos = UDP_LOW_DELAY_TOS;
+            // SAFETY: `socket` owns a live descriptor for this call and
+            // `setsockopt` copies one `c_int` from `&tos`.
+            unsafe {
+                let _ = libc::setsockopt(
+                    socket.as_raw_fd(),
+                    libc::IPPROTO_IP,
+                    libc::IP_TOS,
+                    &tos as *const libc::c_int as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,5 +169,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn configure_udp_best_effort_succeeds_on_loopback() {
+        let socket = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind loopback udp");
+        configure_udp_best_effort(&socket);
+        assert!(socket.local_addr().is_ok());
     }
 }
