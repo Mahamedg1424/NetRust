@@ -36,6 +36,7 @@ const UPDATE_FOLDER: &str = "netrust-updates";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallKind {
     WindowsSetup,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     WindowsPortable,
     LinuxAppImage,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

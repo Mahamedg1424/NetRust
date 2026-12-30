@@ -225,6 +225,7 @@ fn run_dialog_with_fallback(
 }
 
 /// Open a native file chooser on Linux using kdialog, falling back to zenity.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn open_file_dialog(
     title: &str,
     filter: Option<(&str, &str)>,
@@ -257,6 +258,7 @@ pub fn open_file_dialog(
 }
 
 /// Save-file chooser on Linux using kdialog, falling back to zenity.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn save_file_dialog(
     title: &str,
     suggested_name: &str,

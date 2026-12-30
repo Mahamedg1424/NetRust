@@ -1574,7 +1574,7 @@ impl NetRustEngine {
         if let Some(signals) = &signals {
             signals.signal_stop_with_reason(reason);
         }
-        let mut session = {
+        let session = {
             // `lifecycle` is only ever held for the short session commit/take;
             // no tunnel dial, handshake, or relay runs under it.
             let _lifecycle = self
