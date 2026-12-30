@@ -27,6 +27,7 @@ use crate::core::socket_protect;
 
 const DNS_PORT: u16 = 53;
 const DNS_TIMEOUT: Duration = Duration::from_millis(1_200);
+#[cfg(not(target_os = "android"))]
 const SYSTEM_TIMEOUT: Duration = Duration::from_millis(400);
 const DNS_SERVERS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)];
 /// Hard deadline around the parallel explicit-resolver race.

@@ -525,6 +525,7 @@ pub(crate) struct SecondaryBypass {
 }
 
 impl SecondaryBypass {
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(crate) fn local_ip(&self) -> Ipv4Addr {
         self.physical.local_ip
     }
@@ -546,6 +547,7 @@ impl SecondaryBypass {
 
 /// Install the secondary server's host route through the physical gateway.
 /// Call only while [`is_active`] is true; ordinary Proxy mode needs no route.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 pub(crate) fn install_secondary_bypass(server_ip: Ipv4Addr) -> Result<SecondaryBypass, String> {
     let _lifecycle = RouteLifecycleGuard::acquire();
     let physical = platform_detect_physical_route(server_ip)?;

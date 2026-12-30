@@ -57,7 +57,7 @@ pub struct SystemProxyGuard {
 /// shutdown the whole restore has to fit in [`SHUTDOWN_DEADLINE`], so each call
 /// receives the remaining time and the sequence stops once the budget is spent.
 #[derive(Clone, Copy, Debug)]
-struct SettingsDeadline(Instant);
+struct SettingsDeadline(#[allow(dead_code)] Instant);
 
 impl SettingsDeadline {
     fn after(budget: Duration) -> Self {
