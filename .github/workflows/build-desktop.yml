@@ -313,18 +313,3 @@ jobs:
             netrust-*-desktop-windows-x86_64.zip
             netrust-*-desktop-windows-x86_64-setup.exe
           if-no-files-found: error
-
-  format-check:
-    name: Check Rust formatting (temporary)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
-
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
