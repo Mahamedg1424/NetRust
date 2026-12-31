@@ -111,6 +111,16 @@ impl SessionWatchdog {
         self.invalidate_probe();
     }
 
+    /// Update the recovery request after a live profile switch without
+    /// disarming supervision or resetting the current session epoch.
+    pub fn update_request(&mut self, request: ConnectionRequest) {
+        self.request = Some(request);
+        if self.armed {
+            self.last_check = Some(Instant::now());
+            self.invalidate_probe();
+        }
+    }
+
     /// Arm health checks after the engine reports a live listener.
     pub fn on_connected(&mut self) {
         self.epoch = SESSION_EPOCH.fetch_add(1, Ordering::SeqCst).wrapping_add(1);

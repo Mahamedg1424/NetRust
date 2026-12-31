@@ -89,6 +89,7 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit, onOpenProfiles: () -
     var pinging by remember { mutableStateOf(false) }
     var pingResult by remember { mutableStateOf<String?>(null) }
     var lanEndpoint by remember { mutableStateOf<String?>(null) }
+    var switchingName by remember { mutableStateOf<String?>(null) }
     var settings by remember { mutableStateOf(AppSettings()) }
     var routing by remember { mutableStateOf(RoutingSettings()) }
 
@@ -381,6 +382,14 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit, onOpenProfiles: () -
                             color = NetRustGreen,
                         )
                     }
+                    switchingName?.let { name ->
+                        Text(
+                            text = "Switching to ${sanitizeDisplayName(name)}...",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = NetRustAmber,
+                        )
+                    }
                 }
                 Box {
                     OutlinedButton(
@@ -407,9 +416,29 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit, onOpenProfiles: () -
                                     )
                                 },
                                 onClick = {
+                                    val wasConnected = snapshot.connected
                                     scope.launch {
                                         withContext(Dispatchers.IO) {
                                             ProfileStore.select(context, profile.id)
+                                        }
+                                        if (wasConnected) {
+                                            switchingName = profile.name
+                                            val outcome = runFfiIo(UI_JNI_TIMEOUT_MS) {
+                                                EngineHolder.engine().switchProfileLive(
+                                                    profile.id.toULong(),
+                                                    profile.json,
+                                                    routing.policy.toJson(),
+                                                )
+                                            }
+                                            switchingName = null
+                                            if (outcome?.isFailure == true) {
+                                                NetRustState.log(
+                                                    "warn",
+                                                    "VPN",
+                                                    "Profile switch failed: " +
+                                                        (outcome.exceptionOrNull()?.message ?: "unknown error"),
+                                                )
+                                            }
                                         }
                                     }
                                     selected = profile

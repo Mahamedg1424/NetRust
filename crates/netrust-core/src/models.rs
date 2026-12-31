@@ -2690,6 +2690,8 @@ pub struct AppState {
     pub tray_available: bool,
     pub clipboard_import_pending: bool,
     pub clipboard_requested_at: Option<Instant>,
+    /// Profile id currently being swapped live while the tunnel stays up.
+    pub switching_profile_id: Option<u64>,
     pub settings: AppSettings,
     /// Polled desktop/Android status of the independent secondary listener.
     pub secondary_proxy_active: bool,
@@ -2716,6 +2718,9 @@ pub struct AppState {
     ping_all_batch: Option<u64>,
     host_check_batch: Option<u64>,
     pending_connect: Option<ConnectionRequest>,
+    pending_hot_switch: Option<ConnectionRequest>,
+    hot_switch_previous_running: Option<u64>,
+    hot_switch_previous_selected: Option<u64>,
     last_auth_request: Option<ConnectionRequest>,
     pending_disconnect: bool,
     /// Status to restore if the disconnect command could not be queued.
@@ -2806,6 +2811,7 @@ impl AppState {
             tray_available: false,
             clipboard_import_pending: false,
             clipboard_requested_at: None,
+            switching_profile_id: None,
             settings: AppSettings::default(),
             secondary_proxy_active: false,
             secondary_proxy_name: String::new(),
@@ -2825,6 +2831,9 @@ impl AppState {
             ping_all_batch: None,
             host_check_batch: None,
             pending_connect: None,
+            pending_hot_switch: None,
+            hot_switch_previous_running: None,
+            hot_switch_previous_selected: None,
             last_auth_request: None,
             pending_disconnect: false,
             stop_resume: None,
@@ -3385,6 +3394,7 @@ impl AppState {
         self.upload_kbps = 0.0;
         self.download_kbps = 0.0;
         self.pending_disconnect = false;
+        self.pending_hot_switch = None;
         self.running_profile_id = Some(profile.id);
         self.settings.selected_profile_id = Some(profile.id);
         self.running_local_port = Some(request.network.local_port);
@@ -3848,6 +3858,17 @@ impl AppState {
         );
     }
 
+    /// Begin a clipboard import from the global Ctrl+V shortcut. Returns false
+    /// when an import is already waiting for the OS paste event so repeated
+    /// shortcuts cannot queue prompt loops or double-import the same text.
+    pub fn begin_clipboard_import_shortcut(&mut self) -> bool {
+        if self.clipboard_import_pending {
+            return false;
+        }
+        self.request_clipboard_import();
+        true
+    }
+
     /// Import every server in a pasted block, one URI per line.
     ///
     /// Valid lines are added to `group` (blank means ungrouped) and each bad
@@ -3933,6 +3954,24 @@ impl AppState {
         self.clipboard_requested_at = None;
         let group = self.import.group.clone();
         let summary = self.import_profiles(text, &group);
+        if summary.imported == 1 {
+            let name = self
+                .profiles
+                .last()
+                .map(|profile| profile.name.chars().take(64).collect::<String>())
+                .unwrap_or_default();
+            self.notify(ToastKind::Success, format!("Imported 1 profile: {name}"));
+        } else if summary.imported > 1 {
+            self.notify(
+                ToastKind::Success,
+                format!("Imported {} profiles", summary.imported),
+            );
+        } else {
+            self.notify(
+                ToastKind::Warning,
+                "Clipboard did not contain a supported profile",
+            );
+        }
         summary.imported > 0
     }
 
@@ -4563,6 +4602,74 @@ impl AppState {
         self.pending_connect.take()
     }
 
+    /// Queue a live profile swap while connected. The engine keeps the TUN,
+    /// VpnService descriptor, and loopback listener alive; existing flows drain
+    /// on the old upstream and new flows use the replacement.
+    pub fn switch_profile_live(&mut self, id: u64) -> bool {
+        if self.status != ConnectionStatus::Connected
+            || self.running_profile_id == Some(id)
+            || self.pending_hot_switch.is_some()
+        {
+            return false;
+        }
+        let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .cloned()
+        else {
+            return false;
+        };
+        self.hot_switch_previous_running = self.running_profile_id;
+        self.hot_switch_previous_selected = self.settings.selected_profile_id;
+        self.select_profile(id);
+        self.switching_profile_id = Some(id);
+        let routing_plan = self.compiled_routing();
+        let request = ConnectionRequest {
+            profile: profile.clone(),
+            mode: self.mode,
+            network: NetworkOptions::from_settings(&self.settings),
+            routing_plan,
+            sudo_password: None,
+        };
+        self.running_profile_id = Some(id);
+        self.pending_hot_switch = Some(request);
+        self.push_log(
+            LogLevel::Info,
+            "CORE",
+            format!(
+                "Switching upstream profile live ({}, {})",
+                profile.protocol.label(),
+                profile.transport.display()
+            ),
+        );
+        true
+    }
+
+    pub fn take_pending_hot_switch(&mut self) -> Option<ConnectionRequest> {
+        self.pending_hot_switch.take()
+    }
+
+    pub fn finish_hot_switch(&mut self) {
+        if let Some(id) = self.switching_profile_id.take() {
+            self.running_profile_id = Some(id);
+        }
+        self.hot_switch_previous_running = None;
+        self.hot_switch_previous_selected = None;
+    }
+
+    pub fn fail_hot_switch(&mut self) {
+        if self.switching_profile_id.take().is_some() {
+            self.running_profile_id = self.hot_switch_previous_running;
+            if let Some(previous) = self.hot_switch_previous_selected {
+                self.select_profile(previous);
+            }
+        }
+        self.hot_switch_previous_running = None;
+        self.hot_switch_previous_selected = None;
+        self.pending_hot_switch = None;
+    }
+
     pub fn take_pending_disconnect(&mut self) -> bool {
         let pending = self.pending_disconnect;
         self.pending_disconnect = false;
@@ -4620,6 +4727,10 @@ impl AppState {
 
     fn mark_route_disconnected(&mut self) {
         self.status = ConnectionStatus::Disconnected;
+        self.pending_hot_switch = None;
+        self.switching_profile_id = None;
+        self.hot_switch_previous_running = None;
+        self.hot_switch_previous_selected = None;
         self.stop_resume = None;
         self.stop_resume_connect = None;
         self.running_profile_id = None;
@@ -6350,5 +6461,103 @@ mod tests {
         state.mark_disconnected();
         assert!(state.connected_since.is_none());
         assert_eq!(state.session_duration(), Duration::ZERO);
+    }
+
+    #[test]
+    fn live_profile_switch_queues_a_swap_without_tearing_down_the_session() {
+        let mut state = AppState::new();
+        state.profiles.push(Profile::new(
+            1,
+            Protocol::Vless,
+            "First",
+            "edge.example.com",
+            443,
+        ));
+        state.profiles.push(Profile::new(
+            2,
+            Protocol::Trojan,
+            "Second",
+            "alt.example.com",
+            8443,
+        ));
+        state.selected_profile_id = Some(1);
+        state.running_profile_id = Some(1);
+        state.mark_connected_on_port(1080);
+        let started = state.connected_since.expect("session anchor");
+        assert!(state.switch_profile_live(2));
+        assert_eq!(state.status, ConnectionStatus::Connected);
+        assert_eq!(state.connected_since, Some(started));
+        assert_eq!(state.selected_profile_id, Some(2));
+        assert_eq!(state.running_profile_id, Some(2));
+        let request = state.take_pending_hot_switch().expect("hot-switch request");
+        assert_eq!(request.profile.id, 2);
+        assert_eq!(request.mode, state.mode);
+        assert!(state.take_pending_hot_switch().is_none());
+        assert!(!state.switch_profile_live(2));
+        state.mark_disconnected();
+        assert!(!state.switch_profile_live(1));
+    }
+
+    #[test]
+    fn clipboard_import_toasts_without_leaking_uri_and_rejects_unrecognized_text() {
+        let mut state = AppState::new();
+        assert!(state.complete_clipboard_import(
+            "vless://11111111-1111-4111-8111-111111111111@edge.example.com:443?security=tls#Example"
+        ));
+        let toast = state.toast.as_ref().expect("success toast");
+        assert!(toast.message.starts_with("Imported 1 profile:"));
+        assert!(!toast.message.contains("vless://"));
+        state.toast = None;
+        assert!(!state.complete_clipboard_import("not a supported profile"));
+        assert!(state.toast.as_ref().is_some_and(|toast| {
+            toast
+                .message
+                .contains("did not contain a supported profile")
+        }));
+    }
+
+    #[test]
+    fn clipboard_shortcut_does_not_requeue_while_a_paste_is_pending() {
+        let mut state = AppState::new();
+        assert!(state.begin_clipboard_import_shortcut());
+        assert!(state.clipboard_import_pending);
+        assert!(!state.begin_clipboard_import_shortcut());
+        state.clipboard_import_pending = false;
+        state.clipboard_requested_at = None;
+        assert!(state.begin_clipboard_import_shortcut());
+    }
+
+    #[test]
+    fn hot_switch_guard_blocks_overlap_and_failure_restores_previous_profile() {
+        let mut state = AppState::new();
+        state.profiles.push(Profile::new(
+            1,
+            Protocol::Vless,
+            "First",
+            "edge.example.com",
+            443,
+        ));
+        state.profiles.push(Profile::new(
+            2,
+            Protocol::Trojan,
+            "Second",
+            "alt.example.com",
+            8443,
+        ));
+        state.select_profile(1);
+        state.running_profile_id = Some(1);
+        state.mark_connected_on_port(1080);
+        assert!(state.switch_profile_live(2));
+        assert_eq!(state.switching_profile_id, Some(2));
+        assert!(!state.switch_profile_live(1));
+        state.fail_hot_switch();
+        assert_eq!(state.selected_profile_id, Some(1));
+        assert_eq!(state.running_profile_id, Some(1));
+        assert_eq!(state.switching_profile_id, None);
+        assert!(state.pending_hot_switch.is_none());
+        assert!(state.switch_profile_live(2));
+        state.finish_hot_switch();
+        assert_eq!(state.running_profile_id, Some(2));
+        assert_eq!(state.switching_profile_id, None);
     }
 }

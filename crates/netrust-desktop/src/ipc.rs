@@ -47,6 +47,11 @@ pub enum DaemonCommand {
     UpdateRouting {
         routing: RoutingPolicy,
     },
+    SwitchProfile {
+        profile: Profile,
+        failover_profiles: Vec<Profile>,
+        routing: RoutingPolicy,
+    },
     Probe(ProbeRequest),
     SetSystemProxy {
         enabled: bool,
@@ -644,6 +649,23 @@ impl EngineClient {
         }
     }
 
+    pub fn hot_switch_profile(
+        &mut self,
+        profile: Profile,
+        failover_profiles: Vec<Profile>,
+        routing_plan: Arc<CompiledRoutingPolicy>,
+    ) -> bool {
+        match self {
+            Self::Local(handle) => {
+                handle.hot_switch_profile(profile, failover_profiles, routing_plan)
+            }
+            #[cfg(unix)]
+            Self::Remote(remote) => {
+                remote.hot_switch_profile(profile, failover_profiles, routing_plan.source().clone())
+            }
+        }
+    }
+
     pub fn probe(&mut self, request: ProbeRequest) -> bool {
         match self {
             Self::Local(handle) => handle.probe(request),
@@ -841,6 +863,19 @@ mod remote {
 
         pub fn update_routing(&mut self, routing: RoutingPolicy) -> bool {
             self.send(DaemonCommand::UpdateRouting { routing })
+        }
+
+        pub fn hot_switch_profile(
+            &mut self,
+            profile: Profile,
+            failover_profiles: Vec<Profile>,
+            routing: RoutingPolicy,
+        ) -> bool {
+            self.send(DaemonCommand::SwitchProfile {
+                profile,
+                failover_profiles,
+                routing,
+            })
         }
 
         pub fn probe(&mut self, request: ProbeRequest) -> bool {

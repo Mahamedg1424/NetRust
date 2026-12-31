@@ -253,6 +253,47 @@ impl IpStackTcpStream {
     pub fn stream_sender(&self) -> PacketSender {
         self.stream_sender.clone()
     }
+
+    /// Fail the connection immediately with RST/ACK.
+    ///
+    /// Direct L3 bridge uses this when it cannot establish or sustain the
+    /// outbound half, so the local TCP client sees a prompt reset instead of
+    /// waiting for retransmission timeouts after the bridge task exits.
+    pub fn reset(&mut self) -> std::io::Result<()> {
+        let nt = self.network_tuple();
+        {
+            let mut tcb = self.tcb.lock().unwrap();
+            if tcb.get_state() != TcpState::Closed {
+                let _ = write_packet_to_device(
+                    &self.up_packet_sender,
+                    nt,
+                    &tcb,
+                    None,
+                    ACK | RST,
+                    None,
+                    None,
+                );
+                tcb.change_state(TcpState::Closed);
+            }
+        }
+        self.shutdown.lock().unwrap().ready();
+        self.read_notify
+            .lock()
+            .unwrap()
+            .take()
+            .map(|w| w.wake_by_ref())
+            .unwrap_or(());
+        self.write_notify
+            .lock()
+            .unwrap()
+            .take()
+            .map(|w| w.wake_by_ref())
+            .unwrap_or(());
+        if let Some(notifier) = &self.exit_notifier {
+            let _ = notifier.try_send(());
+        }
+        Ok(())
+    }
 }
 
 impl AsyncRead for IpStackTcpStream {

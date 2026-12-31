@@ -148,7 +148,13 @@ impl ksni::Tray for DaemonTray {
         } else {
             "Connect"
         };
-        vec![
+        let mut switch_items = Vec::new();
+        if self.snapshot.connected {
+            for (id, name) in &self.snapshot.profiles {
+                switch_items.push(item(name.clone(), TrayAction::SwitchProfile(*id)));
+            }
+        }
+        let mut menu = vec![
             item(String::from("Show Window"), TrayAction::ShowWindow),
             MenuItem::Separator,
             item(connect_label.to_owned(), TrayAction::ToggleConnection),
@@ -166,9 +172,18 @@ impl ksni::Tray for DaemonTray {
                 ],
                 ..Default::default()
             }),
-            MenuItem::Separator,
-            item(String::from("Quit"), TrayAction::Quit),
-        ]
+        ];
+        if !switch_items.is_empty() {
+            menu.push(MenuItem::Separator);
+            menu.push(MenuItem::SubMenu(SubMenu {
+                label: String::from("Switch Profile"),
+                submenu: switch_items,
+                ..Default::default()
+            }));
+        }
+        menu.push(MenuItem::Separator);
+        menu.push(item(String::from("Quit"), TrayAction::Quit));
+        menu
     }
 }
 
@@ -229,6 +244,7 @@ impl DaemonState {
                 mode: String::from("Proxy"),
                 port: 0,
                 connected: false,
+                profiles: Vec::new(),
             },
             tray_mode: ConnectionMode::Proxy,
             last_snapshot_at: Instant::now(),
@@ -366,6 +382,16 @@ impl DaemonState {
             mode: mode_label(self.tray_mode).to_owned(),
             port: self.listener_port,
             connected: self.engine_connected,
+            profiles: self
+                .last_connect
+                .as_ref()
+                .map(|saved| {
+                    std::iter::once(&saved.profile)
+                        .chain(saved.failover_profiles.iter())
+                        .map(|profile| (profile.id, profile.name.clone()))
+                        .collect()
+                })
+                .unwrap_or_default(),
         };
         if snapshot == self.tray_snapshot {
             return;
@@ -854,6 +880,27 @@ impl DaemonState {
                     );
                 }
             }
+            DaemonCommand::SwitchProfile {
+                profile,
+                failover_profiles,
+                routing,
+            } => {
+                let plan = Arc::new(CompiledRoutingPolicy::compile(&routing));
+                if let Some(saved) = self.last_connect.as_mut() {
+                    saved.profile = profile.clone();
+                    saved.failover_profiles = failover_profiles.clone();
+                    saved.routing = routing;
+                }
+                if !self
+                    .engine
+                    .hot_switch_profile(profile, failover_profiles, Arc::clone(&plan))
+                {
+                    self.emit_log(
+                        crate::models::LogLevel::Warn,
+                        "Engine command queue is full; profile switch skipped",
+                    );
+                }
+            }
             DaemonCommand::Probe(request) => {
                 if !self.engine.probe(request) {
                     self.emit_log(
@@ -901,6 +948,39 @@ impl DaemonState {
             }
             TrayAction::SetProxyMode => self.set_mode_from_tray(ConnectionMode::Proxy),
             TrayAction::SetTunMode => self.set_mode_from_tray(ConnectionMode::Tun),
+            TrayAction::SwitchProfile(id) => {
+                let Some(saved) = self.last_connect.as_ref() else {
+                    return;
+                };
+                let Some(profile) = std::iter::once(&saved.profile)
+                    .chain(saved.failover_profiles.iter())
+                    .find(|profile| profile.id == id)
+                    .cloned()
+                else {
+                    return;
+                };
+                if saved.profile.id == id {
+                    return;
+                }
+                let failover_profiles = saved
+                    .failover_profiles
+                    .iter()
+                    .filter(|profile| profile.id != id)
+                    .cloned()
+                    .chain(std::iter::once(saved.profile.clone()))
+                    .collect();
+                let routing = saved.routing.clone();
+                let plan = Arc::new(CompiledRoutingPolicy::compile(&routing));
+                let next_profile = profile.clone();
+                if self
+                    .engine
+                    .hot_switch_profile(profile, failover_profiles, plan)
+                {
+                    if let Some(saved) = self.last_connect.as_mut() {
+                        saved.profile = next_profile;
+                    }
+                }
+            }
             TrayAction::Quit => self.quitting = true,
         }
     }

@@ -3620,3 +3620,24 @@ Linux sudo worker and the in-process privileged paths described in 7.4.
   DNS-over-TCP dials. Desktop's `app_icon_texture` cache is bounded to 64 textures with
   least-recently-used eviction. `v0.45.6` stays intact as the stable safety net; `tun2proxy`
   removal, the Direct L3 Bridge, single runtime, and UI redesign remain Phase 2/3 work.
+
+## 18. Direct L3 Bridge hardening and live profile switching (nightly.4)
+
+- **Bridge flow semantics.** UDP receive futures are independent of TUN sends and are never
+  cancelled mid-frame. SNI/HTTP Host sniffing and retargeting run only when the active routing
+  policy requires domain names. The bridge TCP idle timeout is 180 seconds, IPv6 flows are
+  dropped when leak blocking is enabled, and failed TCP dials emit RST/ACK through the ipstack
+  stream reset helper. Port 53 interception covers both UDP and TCP DNS flows.
+- **Privileged worker protocol.** After `TUN_READY`, worker stdout carries sanitized
+  `NETRUST_WORKER_LOG_V1 <level>\t<message>` lines forwarded to the UI log sink. Stdin accepts
+  `NETRUST_BRIDGE_UPDATE_V1 <json>` handshakes in addition to `STOP`; an update rebuilds the
+  worker's DirectBridge context, swaps the active context for new flows, and adds a physical
+  `/32` bypass for a changed server address without recreating the TUN interface or routes.
+- **Live connector swap.** The loopback listener and Direct L3 Bridge hold a `LiveConnector`
+  whose inner routed connector is replaced atomically on a profile hot switch. Existing
+  connections drain on their already-dialed upstream streams; new connections use the new
+  profile. Health probes, watchdog state, route counters, and the pinned outbound bind are
+  refreshed without dropping the TUN, VpnService descriptor, or loopback listener.
+- **Desktop Ctrl+V import.** With no text field focused and no editor/modal open, Ctrl+V
+  (Cmd+V on macOS) requests one clipboard paste for profile import; repeated shortcuts while
+  pending are ignored, and focused text inputs keep their normal paste behavior.

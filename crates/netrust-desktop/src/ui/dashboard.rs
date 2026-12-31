@@ -493,6 +493,15 @@ fn endpoint_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache
             {
                 if state.status == ConnectionStatus::Disconnected {
                     state.select_profile(next_id);
+                } else if state.status == ConnectionStatus::Connected {
+                    if state.switch_profile_live(next_id) {
+                        state.notify(
+                            ToastKind::Success,
+                            "Switching profile live; existing connections drain",
+                        );
+                    } else {
+                        state.notify(ToastKind::Warning, "Could not switch profile live");
+                    }
                 } else {
                     state.notify(
                         ToastKind::Warning,

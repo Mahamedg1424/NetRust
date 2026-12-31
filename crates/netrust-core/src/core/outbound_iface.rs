@@ -55,6 +55,45 @@ pub(crate) fn clear_pin() {
     }
 }
 
+/// Snapshot of the active physical-interface pin, used to roll back a failed
+/// hot-switch preflight without disturbing the live route.
+pub(crate) struct PinSnapshot {
+    local_ipv4: u32,
+    #[cfg(windows)]
+    interface_index: u32,
+    #[cfg(target_os = "linux")]
+    interface_name: Option<String>,
+}
+
+pub(crate) fn snapshot_pin() -> PinSnapshot {
+    PinSnapshot {
+        local_ipv4: LOCAL_IPV4.load(Ordering::Relaxed),
+        #[cfg(windows)]
+        interface_index: INTERFACE_INDEX.load(Ordering::Relaxed),
+        #[cfg(target_os = "linux")]
+        interface_name: INTERFACE_NAME
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+            .and_then(|name| name.to_str().ok())
+            .map(str::to_owned),
+    }
+}
+
+pub(crate) fn restore_pin(snapshot: PinSnapshot) {
+    LOCAL_IPV4.store(snapshot.local_ipv4, Ordering::Relaxed);
+    #[cfg(windows)]
+    INTERFACE_INDEX.store(snapshot.interface_index, Ordering::Relaxed);
+    #[cfg(target_os = "linux")]
+    {
+        *INTERFACE_NAME
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = snapshot
+            .interface_name
+            .and_then(|name| CString::new(name).ok());
+    }
+}
+
 /// Record the physical interface index and local IPv4 for the active session.
 #[cfg(windows)]
 fn set_pin(index: u32, local_ipv4: Ipv4Addr) {

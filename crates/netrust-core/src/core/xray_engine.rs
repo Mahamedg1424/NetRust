@@ -12,8 +12,8 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -1359,10 +1359,87 @@ pub trait OutboundConnector: Send + Sync {
         false
     }
 
+    /// Whether destination sniffing (TLS SNI / HTTP Host) is required before
+    /// routing. Empty or all-proxy policies keep the raw IP target, matching
+    /// the loopback relay and avoiding an unnecessary ClientHello wait.
+    fn needs_domain_sniff(&self) -> bool {
+        false
+    }
+
     /// Release long-lived protocol resources before the route is dropped.
     async fn shutdown(&self) {}
 
     fn describe(&self) -> String;
+}
+
+/// Atomically swappable upstream connector used by the loopback listener and
+/// Direct L3 bridge. Existing connections keep their dialed stream; new
+/// connections resolve the current inner connector on every call.
+pub(crate) struct LiveConnector {
+    inner: RwLock<Arc<dyn OutboundConnector>>,
+}
+
+impl LiveConnector {
+    pub(crate) fn new(inner: Arc<dyn OutboundConnector>) -> Self {
+        Self {
+            inner: RwLock::new(inner),
+        }
+    }
+
+    pub(crate) fn replace(&self, inner: Arc<dyn OutboundConnector>) {
+        *self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = inner;
+    }
+
+    fn current(&self) -> Arc<dyn OutboundConnector> {
+        Arc::clone(
+            &self
+                .inner
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+}
+
+#[async_trait]
+impl OutboundConnector for LiveConnector {
+    async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+        self.current().connect(target).await
+    }
+
+    async fn connect_service(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+        self.current().connect_service(target).await
+    }
+
+    async fn connect_direct_service(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+        self.current().connect_direct_service(target).await
+    }
+
+    fn supports_udp(&self) -> bool {
+        self.current().supports_udp()
+    }
+
+    async fn connect_udp(&self, target: &Target) -> Result<BoxedUdp, ConnectError> {
+        self.current().connect_udp(target).await
+    }
+
+    fn counts_traffic(&self) -> bool {
+        self.current().counts_traffic()
+    }
+
+    fn needs_domain_sniff(&self) -> bool {
+        self.current().needs_domain_sniff()
+    }
+
+    async fn shutdown(&self) {
+        self.current().shutdown().await;
+    }
+
+    fn describe(&self) -> String {
+        self.current().describe()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1473,6 +1550,14 @@ enum EngineCommand {
     UpdateRouting {
         routing_plan: Arc<CompiledRoutingPolicy>,
     },
+    /// Swap the upstream profile while keeping the TUN, VpnService descriptor,
+    /// and loopback listener alive. Existing flows drain on the old upstream;
+    /// new flows use the replacement connector.
+    HotSwitchProfile {
+        profile: Box<Profile>,
+        failover_profiles: Vec<Profile>,
+        routing_plan: Arc<CompiledRoutingPolicy>,
+    },
     /// Android's default physical network changed (Wi-Fi <-> cellular).
     /// Rebuild the upstream transport immediately on the new network.
     NotifyNetworkChanged {
@@ -1500,6 +1585,23 @@ impl EngineControl {
     pub fn disconnect_with_reason(&self, reason: LifecycleReason) -> bool {
         self.commands
             .try_send(EngineCommand::Disconnect { reason })
+            .is_ok()
+    }
+
+    /// Ask the supervisor to swap the active upstream profile without
+    /// restarting the TUN/VpnService descriptor or loopback listener.
+    pub fn hot_switch_profile(
+        &self,
+        profile: Profile,
+        failover_profiles: Vec<Profile>,
+        routing_plan: Arc<CompiledRoutingPolicy>,
+    ) -> bool {
+        self.commands
+            .try_send(EngineCommand::HotSwitchProfile {
+                profile: Box::new(profile),
+                failover_profiles,
+                routing_plan,
+            })
             .is_ok()
     }
 }
@@ -1680,6 +1782,26 @@ impl EngineHandle {
         })
     }
 
+    /// Swap the active profile while connected without dropping the TUN,
+    /// Android VpnService descriptor, or loopback listener. Returns false when
+    /// the command queue is full or the engine has shut down.
+    pub fn hot_switch_profile(
+        &self,
+        profile: Profile,
+        failover_profiles: Vec<Profile>,
+        routing_plan: Arc<CompiledRoutingPolicy>,
+    ) -> bool {
+        self.commands.as_ref().is_some_and(|commands| {
+            commands
+                .try_send(EngineCommand::HotSwitchProfile {
+                    profile: Box::new(profile),
+                    failover_profiles,
+                    routing_plan,
+                })
+                .is_ok()
+        })
+    }
+
     /// Disconnect with an explicit host-supplied reason.
     pub fn disconnect_with_reason(&self, reason: LifecycleReason) -> bool {
         self.commands.as_ref().is_some_and(|commands| {
@@ -1772,6 +1894,7 @@ impl Drop for EngineHandle {
 
 struct PreparedRoute {
     connector: Arc<dyn OutboundConnector>,
+    live_connector: Arc<LiveConnector>,
     probe_connector: Arc<dyn OutboundConnector>,
     probe_target: Result<Target, ConnectError>,
     probe_endpoint: String,
@@ -1806,6 +1929,7 @@ struct ReadyRoute {
 struct ActiveRoute {
     shutdown: tokio::sync::watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
+    live_connector: Arc<LiveConnector>,
     /// Advisory preflight probe that runs once after the route is ready.
     probe_task: Option<tokio::task::JoinHandle<()>>,
     /// End-to-end watchdog probe through the active loopback listener.
@@ -2874,6 +2998,229 @@ async fn run_host_batch(
     };
     let _ = events.send(EngineEvent::HostCheckFinished { batch, result });
 }
+async fn hot_switch_upstream(
+    spec: &mut SessionSpec,
+    route: &mut ActiveRoute,
+    profile: Profile,
+    failover_profiles: Vec<Profile>,
+    routing_plan: Arc<CompiledRoutingPolicy>,
+    events: &EventSender,
+    watchdog: &mut Option<UpstreamWatchdog>,
+) -> Result<(), String> {
+    let mut profile = profile;
+    let previous_pin = outbound_iface::snapshot_pin();
+    let old_server_ip = spec.profile.address.parse::<Ipv4Addr>().ok();
+
+    let mut outbound_bind = None;
+    let mut bridge_interface_name = None;
+    let mut server_ip = None;
+    if spec.mode == ConnectionMode::Tun {
+        let resolved = tun_mode::resolve_server_ipv4(&profile).await?;
+        server_ip = Some(resolved);
+        profile = tun_mode::pin_server_ip(&profile, resolved);
+        let bind = match outbound_iface::local_ipv4() {
+            Some(existing) => existing,
+            None => tokio::task::spawn_blocking(move || tun_mode::physical_local_ipv4(resolved))
+                .await
+                .map_err(|error| format!("physical IPv4 detection task failed: {error}"))??,
+        };
+        outbound_bind = Some(bind);
+        #[cfg(target_os = "linux")]
+        {
+            let interface =
+                tokio::task::spawn_blocking(move || tun_mode::physical_interface_name(resolved))
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+            if let Some(interface) = interface.as_deref() {
+                match outbound_iface::set_interface_name(interface) {
+                    Ok(()) => bridge_interface_name = Some(interface.to_owned()),
+                    Err(error) => log(
+                        events,
+                        LogLevel::Warn,
+                        "TUN",
+                        format!(
+                            "Hot-switch SO_BINDTODEVICE pinning on {interface} is unavailable: {error}; falling back to source-address binding."
+                        ),
+                    ),
+                }
+            }
+            let mut pin = outbound_iface::PinGuard::new_linux(bind);
+            pin.commit();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            match tun_mode::physical_interface_index(resolved) {
+                Ok(index) => {
+                    let mut pin = outbound_iface::PinGuard::new(index, bind);
+                    pin.commit();
+                }
+                Err(error) => log(
+                    events,
+                    LogLevel::Warn,
+                    "TUN",
+                    format!(
+                        "Hot-switch physical interface index detection failed: {error}; falling back to source-address binding."
+                    ),
+                ),
+            }
+        }
+    }
+
+    let tunnel_log_target = match profile.protocol {
+        Protocol::Ssh => Some("SSH"),
+        _ => None,
+    };
+    let ssh_log: Option<ssh_tunnel::LogSink> = tunnel_log_target.map(|target| {
+        let events = events.clone();
+        Arc::new(move |level, message| log(&events, level, target, message)) as ssh_tunnel::LogSink
+    });
+    let raw_connector =
+        match build_connector_with(&profile, outbound_bind, Arc::clone(&spec.traffic), ssh_log) {
+            Ok(connector) => connector,
+            Err(error) => {
+                outbound_iface::restore_pin(previous_pin);
+                return Err(error);
+            }
+        };
+    let preflight_target = Target::new(profile.address.clone(), profile.port);
+    let mut added_bypass = None;
+    if spec.mode == ConnectionMode::Tun
+        && let Some(server_ip) = server_ip
+        && old_server_ip != Some(server_ip)
+    {
+        if let Some(tun) = route.tun.as_mut()
+            && let Err(error) = tun.add_bypass(server_ip).await
+        {
+            outbound_iface::restore_pin(previous_pin);
+            return Err(error);
+        }
+        added_bypass = Some(server_ip);
+    }
+    let preflight = match preflight_target {
+        Ok(target) => match timeout(PREFLIGHT_TIMEOUT, raw_connector.connect(&target)).await {
+            Ok(Ok(stream)) => {
+                drop(stream);
+                Ok(())
+            }
+            Ok(Err(error)) if probe_error_proves_transport_alive(&error) => Ok(()),
+            Ok(Err(error)) => Err(format!("hot-switch preflight failed: {error}")),
+            Err(_) => Err(format!(
+                "hot-switch preflight timed out after {}s",
+                PREFLIGHT_TIMEOUT.as_secs()
+            )),
+        },
+        Err(error) => Err(error.to_string()),
+    };
+    if let Err(message) = preflight {
+        if let Some(server_ip) = added_bypass
+            && let Some(tun) = route.tun.as_mut()
+        {
+            let _ = tun.remove_bypass(server_ip).await;
+        }
+        outbound_iface::restore_pin(previous_pin);
+        return Err(message);
+    }
+
+    spec.failover_profiles = failover_profiles;
+    spec.failover_index = 0;
+    spec.routing.replace(routing_plan);
+    spec.dns_cache.clear();
+    dns::clear_resolution_cache();
+    let routed = wrap_with_routing(
+        Arc::clone(&raw_connector),
+        spec.routing.clone(),
+        outbound_bind,
+        events.clone(),
+    );
+    route.live_connector.replace(routed);
+    route.health_connector = Arc::clone(&raw_connector);
+    route.health_target =
+        Target::new(profile.address.clone(), profile.port).map_err(|error| error.message);
+    if let Some((_, probe)) = route.health_probe.take() {
+        probe.abort();
+    }
+    if let Some(probe) = route.probe_task.take() {
+        probe.abort();
+    }
+    route.health_seq = 0;
+    spec.traffic.reset();
+    let (tx, rx, _last_tx, _last_rx, failures) = spec.traffic.activity_snapshot();
+    *watchdog = Some(UpstreamWatchdog::new(Instant::now(), tx, rx, failures));
+
+    let probe_endpoint = profile.endpoint();
+    route.probe_task = Some(spawn_preflight_probe(
+        Arc::clone(&raw_connector),
+        Target::new(profile.address.clone(), profile.port),
+        probe_endpoint,
+        events.clone(),
+    ));
+
+    if spec.mode == ConnectionMode::Tun {
+        let Some(server_ip) = server_ip else {
+            return Err(String::from("hot-switch server address is unavailable"));
+        };
+        let dns = route
+            .bridge_context
+            .as_ref()
+            .map(|context| context.dns.clone())
+            .ok_or_else(|| String::from("Direct L3 Bridge DNS context is unavailable"))?;
+        let new_context = Arc::new(DirectBridgeContext::new(
+            Arc::clone(&route.live_connector) as Arc<dyn OutboundConnector>,
+            dns,
+            events.clone(),
+            Arc::clone(&spec.traffic),
+            spec.network.block_quic,
+            spec.network.block_ipv6_in_tun,
+        ));
+        direct_bridge::set_active_context(Arc::clone(&new_context));
+        route.bridge_context = Some(new_context);
+        let bridge_config = DirectBridgeConfig {
+            profile: profile.clone(),
+            routing: spec.routing.current().source().clone(),
+            dns_server: spec.network.tun_dns,
+            dns_server_secondary: spec.network.tun_dns_secondary,
+            block_quic: spec.network.block_quic,
+            block_ipv6: spec.network.block_ipv6_in_tun,
+            mtu: spec.network.tun_mtu,
+            outbound_bind,
+            interface_name: bridge_interface_name,
+            split_dns_rules: spec.network.split_dns_rules.clone(),
+            server_ip: Some(server_ip),
+        };
+        if let Some(tun) = route.tun.as_mut() {
+            tun.hot_switch(&bridge_config).await?;
+        }
+        if let Some(old_server_ip) = old_server_ip
+            && old_server_ip != server_ip
+            && let Some(tun) = route.tun.as_mut()
+            && let Err(error) = tun.remove_bypass(old_server_ip).await
+        {
+            log(
+                events,
+                LogLevel::Warn,
+                "TUN",
+                format!("Could not remove old hot-switch server bypass {old_server_ip}: {error}"),
+            );
+        }
+    } else if let Some(old_context) = route.bridge_context.as_ref() {
+        let new_context = Arc::new(DirectBridgeContext::new(
+            Arc::clone(&route.live_connector) as Arc<dyn OutboundConnector>,
+            old_context.dns.clone(),
+            events.clone(),
+            Arc::clone(&spec.traffic),
+            old_context.block_quic,
+            old_context.block_ipv6,
+        ));
+        direct_bridge::set_active_context(Arc::clone(&new_context));
+        route.bridge_context = Some(new_context);
+    }
+    spec.profile = profile;
+    spec.dns_cache.clear();
+    dns::clear_resolution_cache();
+    Ok(())
+}
+
 async fn run_engine(
     mut commands: mpsc::Receiver<EngineCommand>,
     mut stop: tokio::sync::watch::Receiver<bool>,
@@ -3009,6 +3356,63 @@ async fn run_engine(
                                     policy.rule_count()
                                 ),
                             );
+                        }
+                    }
+                    Some(EngineCommand::HotSwitchProfile {
+                        profile,
+                        failover_profiles,
+                        routing_plan,
+                    }) => {
+                        let (Some(spec), Some(route)) = (active_spec.as_mut(), active.as_mut()) else {
+                            log(
+                                &events,
+                                LogLevel::Warn,
+                                "CORE",
+                                "Ignoring profile hot switch because no route is active.",
+                            );
+                            continue;
+                        };
+                        let _ = events.send(EngineEvent::Lifecycle {
+                            reason: LifecycleReason::ProfileSwitching,
+                            detail: String::from("live profile switch preflight started"),
+                        });
+                        match hot_switch_upstream(
+                            spec,
+                            route,
+                            *profile,
+                            failover_profiles,
+                            routing_plan,
+                            &events,
+                            &mut watchdog,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                let _ = events.send(EngineEvent::Lifecycle {
+                                    reason: LifecycleReason::ProfileSwitched,
+                                    detail: String::from(
+                                        "upstream profile hot-switched; TUN and listener kept alive",
+                                    ),
+                                });
+                                log(
+                                    &events,
+                                    LogLevel::Success,
+                                    "CORE",
+                                    "Upstream profile hot-switched; existing flows drain on the previous upstream and new flows use the replacement.",
+                                );
+                            }
+                            Err(message) => {
+                                let _ = events.send(EngineEvent::Lifecycle {
+                                    reason: LifecycleReason::ProfileSwitchFailed,
+                                    detail: message.clone(),
+                                });
+                                log(
+                                    &events,
+                                    LogLevel::Error,
+                                    "CORE",
+                                    format!("Profile hot switch failed: {message}"),
+                                );
+                            }
                         }
                     }
                     Some(EngineCommand::NotifyNetworkChanged { network_handle }) => {
@@ -3307,6 +3711,7 @@ async fn run_engine(
                     Ok(prepared) => {
                         let PreparedRoute {
                             connector,
+                            live_connector,
                             probe_connector,
                             probe_target,
                             probe_endpoint,
@@ -3337,6 +3742,7 @@ async fn run_engine(
                         active = Some(ActiveRoute {
                             shutdown,
                             task,
+                            live_connector,
                             probe_task: None,
                             health_probe: None,
                             health_seq: 0,
@@ -4108,7 +4514,10 @@ async fn prepare_route(
                 password: auth.password,
             }),
     };
-    let connector = wrap_with_routing(connector, routing.clone(), outbound_bind, events.clone());
+    let routed_connector =
+        wrap_with_routing(connector, routing.clone(), outbound_bind, events.clone());
+    let live_connector = Arc::new(LiveConnector::new(routed_connector));
+    let connector: Arc<dyn OutboundConnector> = live_connector.clone();
     let bridge_context = Arc::new(DirectBridgeContext::new(
         Arc::clone(&connector),
         dns_intercept,
@@ -4142,6 +4551,7 @@ async fn prepare_route(
                 outbound_bind,
                 interface_name: bridge_interface_name.clone(),
                 split_dns_rules: network.split_dns_rules.clone(),
+                server_ip: Some(server_ip),
             };
             tun_mode::start_privileged_worker(
                 server_ip,
@@ -4200,6 +4610,7 @@ async fn prepare_route(
     );
     Ok(PreparedRoute {
         connector,
+        live_connector,
         probe_connector,
         probe_target,
         probe_endpoint,
@@ -6875,6 +7286,10 @@ impl OutboundConnector for RoutingRoute {
         self.inner.supports_udp()
             || policy.default_action == RouteAction::Direct
             || policy.has_direct_rule()
+    }
+
+    fn needs_domain_sniff(&self) -> bool {
+        self.policy.current().needs_domain_sniff()
     }
 
     async fn connect_udp(&self, target: &Target) -> Result<BoxedUdp, ConnectError> {
@@ -9677,6 +10092,7 @@ mod tests {
         let route = ActiveRoute {
             shutdown,
             task,
+            live_connector: Arc::new(LiveConnector::new(Arc::new(TunnelNeverUsed))),
             probe_task: None,
             health_probe: None,
             health_seq: 0,

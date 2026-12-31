@@ -869,6 +869,119 @@ fn parse_worker_bool(flag: &str, value: &str) -> Result<bool, String> {
 /// Marker that distinguishes the bridge-config line from a sudo password line
 /// left unconsumed by a valid sudo timestamp cache.
 const WORKER_BRIDGE_CONFIG_PREFIX: &str = "NETRUST_BRIDGE_CONFIG_V1 ";
+const WORKER_BRIDGE_UPDATE_PREFIX: &str = "NETRUST_BRIDGE_UPDATE_V1 ";
+const WORKER_BRIDGE_BYPASS_PREFIX: &str = "NETRUST_BRIDGE_BYPASS_V1 ";
+const WORKER_LOG_PREFIX: &str = "NETRUST_WORKER_LOG_V1 ";
+
+struct WorkerLogSink {
+    ready: Mutex<bool>,
+}
+
+impl WorkerLogSink {
+    fn new() -> Self {
+        Self {
+            ready: Mutex::new(false),
+        }
+    }
+
+    fn emit(&self, level: LogLevel, message: &str) {
+        let ready = *self
+            .ready
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !ready {
+            eprintln!("[TUN] {message}");
+            return;
+        }
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        let _ = writeln!(
+            out,
+            "{WORKER_LOG_PREFIX}{}\t{}",
+            level.label(),
+            sanitize_worker_log_message(message)
+        );
+        let _ = out.flush();
+    }
+
+    fn mark_ready(&self) {
+        *self
+            .ready
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+    }
+}
+
+fn sanitize_worker_log_message(message: &str) -> String {
+    message
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '\n' | '\r' | '\t') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .take(2048)
+        .collect()
+}
+
+fn parse_worker_log_line(line: &str) -> Option<(LogLevel, String)> {
+    let payload = line.strip_prefix(WORKER_LOG_PREFIX)?;
+    let (level, message) = payload.split_once('\t')?;
+    let level = match level.trim() {
+        "ERROR" => LogLevel::Error,
+        "WARN" => LogLevel::Warn,
+        "OK" => LogLevel::Success,
+        "DEBUG" => LogLevel::Debug,
+        _ => LogLevel::Info,
+    };
+    let message = message.trim();
+    if message.is_empty() {
+        return None;
+    }
+    Some((level, message.to_owned()))
+}
+
+async fn forward_worker_stdout(stdout: BufReader<ChildStdout>, logs: LogSink) {
+    let mut lines = stdout.lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if let Some((level, message)) = parse_worker_log_line(&line) {
+            logs(level, message);
+        }
+    }
+}
+
+fn encode_worker_bridge_update(
+    config: &direct_bridge::DirectBridgeConfig,
+) -> Result<String, String> {
+    let json = serde_json::to_string(config)
+        .map_err(|error| format!("cannot serialize TUN worker bridge update: {error}"))?;
+    Ok(format!("{WORKER_BRIDGE_UPDATE_PREFIX}{json}\n"))
+}
+
+fn decode_worker_bridge_update_line(
+    line: &str,
+) -> Result<Option<direct_bridge::DirectBridgeConfig>, String> {
+    let Some(json) = line.strip_prefix(WORKER_BRIDGE_UPDATE_PREFIX) else {
+        return Ok(None);
+    };
+    serde_json::from_str(json)
+        .map(Some)
+        .map_err(|error| format!("invalid TUN worker bridge update: {error}"))
+}
+
+fn encode_worker_bypass_line(action: &str, server_ip: Ipv4Addr) -> String {
+    format!("{WORKER_BRIDGE_BYPASS_PREFIX}{action} {server_ip}\n")
+}
+
+fn decode_worker_bypass_line(line: &str) -> Option<(&str, Ipv4Addr)> {
+    let rest = line.strip_prefix(WORKER_BRIDGE_BYPASS_PREFIX)?;
+    let mut parts = rest.split_whitespace();
+    let action = parts.next()?;
+    let ip = parts.next()?.parse::<Ipv4Addr>().ok()?;
+    Some((action, ip))
+}
 
 fn encode_worker_bridge_config(
     config: &direct_bridge::DirectBridgeConfig,
@@ -922,7 +1035,11 @@ where
 /// Run the privileged half of TUN mode: create the bridge, report readiness on
 /// stdout, and keep running until stdin receives `STOP` or reaches EOF.
 pub async fn run_worker(options: WorkerOptions) -> Result<(), String> {
-    let logs: LogSink = Arc::new(|_, message| eprintln!("[TUN] {message}"));
+    let worker_log = Arc::new(WorkerLogSink::new());
+    let logs: LogSink = {
+        let worker_log = Arc::clone(&worker_log);
+        Arc::new(move |level, message| worker_log.emit(level, &message))
+    };
     emit(
         &logs,
         LogLevel::Info,
@@ -933,16 +1050,30 @@ pub async fn run_worker(options: WorkerOptions) -> Result<(), String> {
     );
     let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
     let config = read_worker_bridge_config(&mut stdin_lines).await?;
-    let (events_tx, _events_rx) = tokio::sync::mpsc::channel(64);
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(64);
     let events = crate::core::xray_engine::EventSender::new(events_tx);
+    let event_logs = logs.clone();
+    let event_task = tokio::spawn(async move {
+        while let Some(event) = events_rx.recv().await {
+            if let crate::core::xray_engine::EngineEvent::Log {
+                level,
+                target,
+                message,
+            } = event
+            {
+                event_logs(level, format!("{target}: {message}"));
+            }
+        }
+    });
     let traffic = Arc::new(crate::core::xray_engine::TrafficCounters::default());
     let bridge = crate::core::xray_engine::build_bridge_context_from_config(
         &config,
-        events,
+        events.clone(),
         Arc::clone(&traffic),
     )?;
+    direct_bridge::set_active_context(Arc::clone(&bridge));
     let server_ip = resolve_host_ipv4(options.server_host.trim(), 443).await?;
-    let runtime = start_inner(
+    let mut runtime = start_inner(
         server_ip,
         &options.bypass_ips,
         TunOptions {
@@ -964,17 +1095,105 @@ pub async fn run_worker(options: WorkerOptions) -> Result<(), String> {
         return Err(format!("cannot report TUN readiness on stdout: {error}"));
     }
     drop(stdout);
+    worker_log.mark_ready();
     emit(
         &logs,
         LogLevel::Success,
         "TUN_READY written; waiting for STOP or EOF on stdin.",
     );
 
-    let wait_result = tokio::select! {
-        result = wait_for_worker_stop(&mut stdin_lines) => result,
-        _ = worker_signal_wait() => Ok::<(), String>(()),
+    let wait_result = loop {
+        tokio::select! {
+            line = stdin_lines.next_line() => {
+                let line = line
+                    .map_err(|error| format!("cannot read TUN worker stdin: {error}"))?;
+                match line {
+                    None => break Ok::<(), String>(()),
+                    Some(line) if line.trim().eq_ignore_ascii_case("STOP") => {
+                        break Ok(());
+                    }
+                    Some(line) if line.starts_with(WORKER_BRIDGE_BYPASS_PREFIX) => {
+                        match decode_worker_bypass_line(&line) {
+                            Some(("add", server_ip)) => {
+                                if let Some(routes) = runtime.routes.as_mut()
+                                    && let Err(error) = routes.add_bypass_live(server_ip)
+                                {
+                                    emit(
+                                        &logs,
+                                        LogLevel::Warn,
+                                        format!(
+                                            "Could not add hot-switch bypass for {server_ip}: {error}"
+                                        ),
+                                    );
+                                }
+                            }
+                            Some(("remove", server_ip)) => {
+                                if let Some(routes) = runtime.routes.as_mut()
+                                    && let Err(error) = routes.remove_bypass_live(server_ip)
+                                {
+                                    emit(
+                                        &logs,
+                                        LogLevel::Warn,
+                                        format!(
+                                            "Could not remove old hot-switch bypass for {server_ip}: {error}"
+                                        ),
+                                    );
+                                }
+                            }
+                            _ => emit(
+                                &logs,
+                                LogLevel::Warn,
+                                "Ignoring malformed privileged bridge bypass command.",
+                            ),
+                        }
+                    }
+                    Some(line) => match decode_worker_bridge_update_line(&line) {
+                        Ok(Some(update)) => {
+                            match crate::core::xray_engine::build_bridge_context_from_config(
+                                &update,
+                                events.clone(),
+                                Arc::clone(&traffic),
+                            ) {
+                                Ok(new_context) => {
+                                    if let Some(server_ip) = update.server_ip
+                                        && let Some(routes) = runtime.routes.as_mut()
+                                        && let Err(error) = routes.add_bypass_live(server_ip)
+                                    {
+                                        emit(
+                                            &logs,
+                                            LogLevel::Warn,
+                                            format!(
+                                                "Could not add hot-switch bypass for {server_ip}: {error}"
+                                            ),
+                                        );
+                                    }
+                                    direct_bridge::set_active_context(Arc::clone(&new_context));
+                                    emit(
+                                        &logs,
+                                        LogLevel::Info,
+                                        format!(
+                                            "Hot-switched privileged bridge upstream ({}); existing flows drain on the previous upstream.",
+                                            update.profile.protocol.label()
+                                        ),
+                                    );
+                                }
+                                Err(error) => emit(
+                                    &logs,
+                                    LogLevel::Error,
+                                    format!("Privileged bridge hot switch rejected: {error}"),
+                                ),
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => emit(&logs, LogLevel::Warn, error),
+                    },
+                }
+            }
+            _ = worker_signal_wait() => break Ok::<(), String>(()),
+        }
     };
     runtime.stop().await;
+    event_task.abort();
     // Reclaim our own staged copy even if the GUI exited via SIGTERM/SIGKILL
     // without running StagedExecutable::drop (which is idempotent on retry).
     cleanup_own_staged_dir();
@@ -1147,21 +1366,6 @@ fn cleanup_own_staged_dir() {
 #[cfg(not(target_os = "linux"))]
 fn cleanup_own_staged_dir() {}
 
-async fn wait_for_worker_stop(
-    lines: &mut tokio::io::Lines<BufReader<tokio::io::Stdin>>,
-) -> Result<(), String> {
-    while let Some(line) = lines
-        .next_line()
-        .await
-        .map_err(|error| format!("cannot read TUN worker stdin: {error}"))?
-    {
-        if line.trim().eq_ignore_ascii_case("STOP") {
-            return Ok(());
-        }
-    }
-    Ok(())
-}
-
 /// Whether the GUI must launch a privileged worker instead of creating the TUN
 /// device in this process.
 #[cfg(target_os = "linux")]
@@ -1212,6 +1416,45 @@ impl TunSession {
         }
     }
 
+    pub(crate) async fn hot_switch(
+        &mut self,
+        config: &direct_bridge::DirectBridgeConfig,
+    ) -> Result<(), String> {
+        match self {
+            Self::Direct(runtime) => {
+                if let Some(server_ip) = config.server_ip
+                    && let Some(routes) = runtime.routes.as_mut()
+                {
+                    routes.add_bypass_live(server_ip)?;
+                }
+                Ok(())
+            }
+            Self::Privileged(runtime) => runtime.hot_switch(config).await,
+        }
+    }
+
+    pub(crate) async fn add_bypass(&mut self, server_ip: Ipv4Addr) -> Result<(), String> {
+        match self {
+            Self::Direct(runtime) => runtime.add_bypass_live(server_ip),
+            Self::Privileged(runtime) => {
+                runtime
+                    .send_worker_line(&encode_worker_bypass_line("add", server_ip))
+                    .await
+            }
+        }
+    }
+
+    pub(crate) async fn remove_bypass(&mut self, server_ip: Ipv4Addr) -> Result<(), String> {
+        match self {
+            Self::Direct(runtime) => runtime.remove_bypass_live(server_ip),
+            Self::Privileged(runtime) => {
+                runtime
+                    .send_worker_line(&encode_worker_bypass_line("remove", server_ip))
+                    .await
+            }
+        }
+    }
+
     pub async fn stop(self) {
         match self {
             Self::Direct(runtime) => runtime.stop().await,
@@ -1240,6 +1483,30 @@ pub struct SudoTunRuntime {
 impl SudoTunRuntime {
     pub fn failure_receiver(&self) -> tokio::sync::watch::Receiver<Option<String>> {
         self.failure.clone()
+    }
+
+    pub(crate) async fn hot_switch(
+        &mut self,
+        config: &direct_bridge::DirectBridgeConfig,
+    ) -> Result<(), String> {
+        let line = encode_worker_bridge_update(config)?;
+        self.send_worker_line(&line).await
+    }
+
+    async fn send_worker_line(&mut self, line: &str) -> Result<(), String> {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| String::from("privileged TUN worker stdin is closed"))?;
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|error| format!("cannot send control command to TUN worker: {error}"))?;
+        stdin
+            .flush()
+            .await
+            .map_err(|error| format!("cannot flush control command to TUN worker: {error}"))?;
+        Ok(())
     }
 
     pub async fn stop(mut self) {
@@ -1527,6 +1794,7 @@ pub(crate) async fn start_privileged_worker(
     }
 
     group_guard.disarm();
+    let _worker_log_task = tokio::spawn(forward_worker_stdout(stdout, logs.clone()));
     let (failure_tx, failure) = tokio::sync::watch::channel(None);
     let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let task = spawn_worker_monitor(
@@ -2130,6 +2398,20 @@ pub struct TunRuntime {
 }
 
 impl TunRuntime {
+    fn add_bypass_live(&mut self, server_ip: Ipv4Addr) -> Result<(), String> {
+        if let Some(routes) = self.routes.as_mut() {
+            routes.add_bypass_live(server_ip)?;
+        }
+        Ok(())
+    }
+
+    fn remove_bypass_live(&mut self, server_ip: Ipv4Addr) -> Result<(), String> {
+        if let Some(routes) = self.routes.as_mut() {
+            routes.remove_bypass_live(server_ip)?;
+        }
+        Ok(())
+    }
+
     /// Watch for a bridge that exits after startup. The engine turns this into
     /// a failed connection and tears down the split routes.
     pub fn failure_receiver(&self) -> tokio::sync::watch::Receiver<Option<String>> {
@@ -2407,6 +2689,57 @@ impl RouteGuard {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    /// Add a physical /32 bypass for a profile switched live on TUN. Existing
+    /// bypasses stay owned and are removed by the normal teardown path.
+    fn add_bypass_live(&mut self, server_ip: Ipv4Addr) -> Result<(), String> {
+        if self.bypass_ips.contains(&server_ip) {
+            return Ok(());
+        }
+        let _lifecycle = RouteLifecycleGuard::acquire();
+        let owned = platform_add_bypass(server_ip, &self.physical)?;
+        self.bypass_ips.push(server_ip);
+        self.bypass_owned.push(owned);
+        if owned {
+            emit(
+                &self.logs,
+                LogLevel::Success,
+                format!(
+                    "Installed hot-switch server bypass {server_ip}/32 via {}.",
+                    self.physical.describe()
+                ),
+            );
+        } else {
+            emit(
+                &self.logs,
+                LogLevel::Info,
+                format!("Server route {server_ip}/32 already exists; leaving it untouched."),
+            );
+        }
+        Ok(())
+    }
+
+    fn remove_bypass_live(&mut self, server_ip: Ipv4Addr) -> Result<(), String> {
+        let Some(index) = self.bypass_ips.iter().position(|ip| *ip == server_ip) else {
+            return Ok(());
+        };
+        let owned = self.bypass_owned[index];
+        self.bypass_ips.remove(index);
+        self.bypass_owned.remove(index);
+        if owned {
+            let _lifecycle = RouteLifecycleGuard::acquire();
+            platform_remove_bypass(server_ip, &self.physical)?;
+            emit(
+                &self.logs,
+                LogLevel::Info,
+                format!(
+                    "Removed stale hot-switch server bypass {server_ip}/32 via {}.",
+                    self.physical.describe()
+                ),
+            );
+        }
+        Ok(())
     }
 
     /// Keep private LAN traffic on the physical interface. Routes that already
@@ -4766,7 +5099,46 @@ mod tests {
             outbound_bind: None,
             interface_name: None,
             split_dns_rules: Vec::new(),
+            server_ip: None,
         }
+    }
+
+    #[test]
+    fn worker_log_protocol_parses_levels_and_sanitizes_control_characters() {
+        let line = format!(
+            "{WORKER_LOG_PREFIX}WARN\tDirect bridge TCP edge.example:443 failed: refused\n"
+        );
+        let (level, message) = parse_worker_log_line(line.trim_end()).expect("parse log line");
+        assert!(matches!(level, LogLevel::Warn));
+        assert_eq!(
+            message,
+            "Direct bridge TCP edge.example:443 failed: refused"
+        );
+        assert!(parse_worker_log_line("unrelated worker output").is_none());
+        assert!(parse_worker_log_line(&format!("{WORKER_LOG_PREFIX}INFO\t")).is_none());
+        let sanitized = sanitize_worker_log_message("line one\nline\ttwo");
+        assert!(!sanitized.contains('\n'));
+        assert!(!sanitized.contains('\t'));
+    }
+
+    #[test]
+    fn worker_bridge_update_round_trips_and_rejects_bad_json() {
+        let config = sample_bridge_config();
+        let line = encode_worker_bridge_update(&config).expect("encode update");
+        assert!(line.starts_with(WORKER_BRIDGE_UPDATE_PREFIX));
+        assert!(line.ends_with('\n'));
+        let decoded = decode_worker_bridge_update_line(line.trim_end())
+            .expect("decode update")
+            .expect("marked update");
+        assert_eq!(decoded.profile.address, config.profile.address);
+        assert!(
+            decode_worker_bridge_update_line(&format!("{WORKER_BRIDGE_UPDATE_PREFIX}{{")).is_err()
+        );
+        assert!(
+            decode_worker_bridge_update_line("STOP")
+                .expect("unmarked")
+                .is_none()
+        );
     }
 
     #[tokio::test]

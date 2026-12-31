@@ -43,7 +43,7 @@ fn show_inner(
         ui,
         GLOBE,
         "Profiles",
-        "Saved endpoints for proxies, tunnels, and local gateways.",
+        "Saved endpoints for proxies, tunnels, and local gateways. Press Ctrl+V to import.",
     );
     ui.add_space(12.0);
     // Actions get two deliberate toolbar rows with uniform button heights so
@@ -163,7 +163,7 @@ fn show_inner(
             );
             ui.label(
                 RichText::new(
-                    "Copy a vless, vmess, trojan, ss, ssh, socks5, or http URI and import it, or build a profile by hand.",
+                    "Copy a vless, vmess, trojan, ss, ssh, socks5, or http URI and press Ctrl+V to import, or build a profile by hand.",
                 )
                 .size(11.5)
                 .color(MUTED),
@@ -909,12 +909,32 @@ fn actions_zone(
             state.start_connection();
             ui.ctx().request_repaint();
         }
-    } else {
+    } else if state.switching_profile_id.is_some() {
         ui.add_enabled(
             false,
-            action_button(POWER, Some("Connect"), ButtonTone::Neutral),
+            action_button(POWER, Some("Switching..."), ButtonTone::Neutral),
         )
-        .on_disabled_hover_text("Stop the current tunnel before switching profiles");
+        .on_disabled_hover_text("A live profile switch is already in progress");
+    } else if row_action(
+        ui,
+        POWER,
+        Some("Switch"),
+        "Switch upstream live without dropping the tunnel",
+        ButtonTone::Primary,
+    )
+    .clicked()
+    {
+        if state.switch_profile_live(profile.id) {
+            state.notify(
+                crate::models::ToastKind::Success,
+                format!("Switching to {}...", profile.name),
+            );
+        } else {
+            state.notify(
+                crate::models::ToastKind::Warning,
+                "Could not switch profile live",
+            );
+        }
     }
 
     let mut copy = false;

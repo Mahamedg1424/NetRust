@@ -1395,6 +1395,51 @@ impl NetRustEngine {
         Ok(())
     }
 
+    /// Swap the active Android VPN upstream profile without recreating the
+    /// VpnService descriptor, engine listener, or Direct L3 bridge. Existing
+    /// connections drain on the previous upstream; new flows use the
+    /// replacement profile.
+    pub fn hot_switch_vpn_profile(
+        &self,
+        profile_uri_or_json: String,
+        routing_json: String,
+    ) -> Result<(), FfiError> {
+        let profile = parse_profile(&profile_uri_or_json)?;
+        let routing = parse_routing(&routing_json)?;
+        let routing_plan = Arc::new(CompiledRoutingPolicy::compile(&routing));
+        let control = self
+            .stop_signals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .and_then(|signals| signals.engine_control.clone())
+            .ok_or_else(|| FfiError::Engine {
+                message: String::from("no active VPN session to switch"),
+            })?;
+        let failover_profiles = FFI_FAILOVER_PROFILES
+            .get()
+            .and_then(|profiles| profiles.lock().ok().map(|guard| guard.clone()))
+            .unwrap_or_default();
+        if !control.hot_switch_profile(profile, failover_profiles, routing_plan) {
+            return Err(FfiError::Engine {
+                message: String::from("the engine command queue is full"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Stable profile-id entry point used by Android list rows and the Home
+    /// quick-switch menu while the VpnService stays connected.
+    pub fn switch_profile_live(
+        &self,
+        profile_id: u64,
+        profile_uri_or_json: String,
+        routing_json: String,
+    ) -> Result<(), FfiError> {
+        let _ = profile_id;
+        self.hot_switch_vpn_profile(profile_uri_or_json, routing_json)
+    }
+
     // UniFFI exposes a flat argument list; keeping the Builder values explicit
     // is worth the extra parameter at this single boundary.
     /// Same as [`Self::start_vpn`], with explicit primary/secondary resolvers

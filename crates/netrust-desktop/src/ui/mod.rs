@@ -184,6 +184,9 @@ pub struct NetrustApp {
     /// Last routing revision sent to the live engine route. `None` forces a
     /// fresh policy update after connect/reconnect.
     routing_revision_sent: Option<u64>,
+    /// Bounded fallback clipboard reader for Wayland/COSMIC when the window
+    /// system delivers Ctrl+V without an `Event::Paste`.
+    clipboard_fallback: Option<std::sync::mpsc::Receiver<String>>,
     /// Bounded retry state for the login-time auto-connect.
     startup_auto_connect: Option<StartupAutoConnect>,
     /// Native main-window handle, resolved on the first Windows frame. The
@@ -191,6 +194,91 @@ pub struct NetrustApp {
     /// wakes the message loop before the queued viewport commands run.
     #[cfg(windows)]
     main_hwnd: Option<isize>,
+}
+
+/// Whether a global Ctrl/Cmd+V shortcut may start a Profiles clipboard
+/// import. Kept pure so focus/modal/tab guards are unit-tested without an
+/// egui context.
+pub(crate) fn clipboard_shortcut_eligible(
+    page: Page,
+    wants_keyboard_input: bool,
+    editor_open: bool,
+    import_open: bool,
+    sudo_prompt_open: bool,
+    routing_editor_open: bool,
+) -> bool {
+    page == Page::Profiles
+        && !wants_keyboard_input
+        && !editor_open
+        && !import_open
+        && !sudo_prompt_open
+        && !routing_editor_open
+}
+
+/// Read the system clipboard without touching the UI thread. Some Wayland
+/// compositors (including COSMIC) do not answer eframe's RequestPaste with an
+/// `Event::Paste`, so this bounded fallback uses the platform clipboard tool
+/// when present. The receiver is drained on the UI thread.
+fn spawn_clipboard_fallback() -> std::sync::mpsc::Receiver<String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name(String::from("netrust-clipboard"))
+        .spawn(move || {
+            let mut commands: Vec<(&str, Vec<&str>)> = Vec::new();
+            #[cfg(target_os = "linux")]
+            {
+                commands.push(("wl-paste", vec!["--no-newline"]));
+                commands.push(("xclip", vec!["-selection", "clipboard", "-o"]));
+                commands.push(("xsel", vec!["--clipboard", "--output"]));
+            }
+            #[cfg(target_os = "windows")]
+            {
+                commands.push((
+                    "powershell",
+                    vec!["-NoProfile", "-Command", "Get-Clipboard -Raw"],
+                ));
+            }
+            for (program, args) in commands {
+                let Ok(mut child) = std::process::Command::new(program)
+                    .args(&args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                else {
+                    continue;
+                };
+                let deadline = Instant::now() + Duration::from_millis(900);
+                let finished = loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break true,
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                        _ => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break false;
+                        }
+                    }
+                };
+                if !finished {
+                    continue;
+                }
+                let mut bytes = Vec::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    use std::io::Read as _;
+                    let _ = stdout.read_to_end(&mut bytes);
+                }
+                let text = String::from_utf8_lossy(&bytes).to_string();
+                if !text.trim().is_empty() {
+                    let _ = sender.send(text);
+                    return;
+                }
+            }
+        })
+        .ok();
+    receiver
 }
 
 impl NetrustApp {
@@ -366,6 +454,11 @@ impl NetrustApp {
                 mode: state.mode.short_label().to_owned(),
                 port: state.active_listener_port(),
                 connected: state.status.is_connected(),
+                profiles: state
+                    .profiles
+                    .iter()
+                    .map(|profile| (profile.id, profile.name.clone()))
+                    .collect(),
             },
             &cc.egui_ctx,
         );
@@ -410,6 +503,7 @@ impl NetrustApp {
             diag_watchdog_recovering: false,
             persisted_selection,
             routing_revision_sent: None,
+            clipboard_fallback: None,
             startup_auto_connect,
             #[cfg(windows)]
             main_hwnd: None,
@@ -485,6 +579,19 @@ impl NetrustApp {
                 self.state.set_mode(crate::models::ConnectionMode::Tun);
                 persist_settings(&mut self.state);
             }
+            tray::TrayAction::SwitchProfile(id) => {
+                if self.state.switch_profile_live(id) {
+                    self.state.notify(
+                        crate::models::ToastKind::Success,
+                        "Switching profile live; existing connections drain",
+                    );
+                } else {
+                    self.state.notify(
+                        crate::models::ToastKind::Warning,
+                        "Could not switch profile live",
+                    );
+                }
+            }
             tray::TrayAction::Quit => {
                 // Stop an active route before the window closes so no tunnel,
                 // route, or desktop proxy outlives the process.
@@ -513,6 +620,12 @@ impl NetrustApp {
                 mode: self.state.mode.short_label().to_owned(),
                 port: self.state.active_listener_port(),
                 connected: self.state.status.is_connected(),
+                profiles: self
+                    .state
+                    .profiles
+                    .iter()
+                    .map(|profile| (profile.id, profile.name.clone()))
+                    .collect(),
             },
             ctx,
         );
@@ -671,7 +784,31 @@ impl NetrustApp {
     }
 
     fn consume_clipboard_paste(&mut self, ctx: &egui::Context) {
+        let eligible = clipboard_shortcut_eligible(
+            self.state.page,
+            ctx.egui_wants_keyboard_input(),
+            self.state.editor.is_some(),
+            self.state.import.open,
+            self.state.sudo_prompt.is_some(),
+            self.state.routing_editor.is_some(),
+        );
+        let shortcut = eligible
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::V));
+        if shortcut && self.state.begin_clipboard_import_shortcut() {
+            self.clipboard_fallback = Some(spawn_clipboard_fallback());
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        }
         if !self.state.clipboard_import_pending {
+            self.clipboard_fallback = None;
+            return;
+        }
+        if let Some(receiver) = self.clipboard_fallback.as_ref()
+            && let Ok(text) = receiver.try_recv()
+        {
+            self.clipboard_fallback = None;
+            if self.state.complete_clipboard_import(&text) {
+                persist_profiles(&mut self.state);
+            }
             return;
         }
         let pasted = ctx.input(|input| {
@@ -683,6 +820,7 @@ impl NetrustApp {
         if let Some(text) = pasted
             && self.state.complete_clipboard_import(&text)
         {
+            self.clipboard_fallback = None;
             persist_profiles(&mut self.state);
         }
     }
@@ -772,6 +910,17 @@ impl NetrustApp {
                 EngineEvent::Lifecycle { reason, detail } => {
                     self.lifecycle_diag
                         .event("lifecycle", reason.label(), &detail);
+                    match reason {
+                        LifecycleReason::ProfileSwitched => self.state.finish_hot_switch(),
+                        LifecycleReason::ProfileSwitchFailed => {
+                            self.state.fail_hot_switch();
+                            self.state.notify(
+                                crate::models::ToastKind::Warning,
+                                "Profile switch failed; previous upstream kept live",
+                            );
+                        }
+                        _ => {}
+                    }
                 }
                 EngineEvent::SudoAuthFailed => {
                     self.lifecycle_diag.event("failed", "SudoAuthFailed", "");
@@ -883,6 +1032,47 @@ impl NetrustApp {
             } else {
                 self.state
                     .mark_failed(String::from("Engine command queue is full"));
+            }
+        }
+        if let Some(request) = self.state.take_pending_hot_switch() {
+            let recorded = request.clone();
+            let failover_profiles = if self.state.settings.auto_failover_enabled {
+                self.state
+                    .settings
+                    .auto_failover_profile_ids
+                    .iter()
+                    .filter(|id| **id != request.profile.id)
+                    .filter_map(|id| {
+                        self.state
+                            .profiles
+                            .iter()
+                            .find(|profile| profile.id == *id)
+                            .cloned()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if self.engine.hot_switch_profile(
+                request.profile,
+                failover_profiles,
+                request.routing_plan,
+            ) {
+                self.watchdog.update_request(recorded);
+                self.routing_revision_sent = None;
+            } else {
+                self.state.fail_hot_switch();
+                self.state.notify(
+                    crate::models::ToastKind::Warning,
+                    "Could not queue profile switch; previous upstream kept live",
+                );
+                self.state.push_log(
+                    LogLevel::Warn,
+                    "CORE",
+                    "Engine command queue is full; profile switch skipped",
+                );
+                self.state
+                    .notify(ToastKind::Warning, "Engine is busy; profile switch skipped");
             }
         }
         if self.state.status == ConnectionStatus::Connected {
@@ -2348,5 +2538,65 @@ mod tests {
             assert!(hint.contains("wintun.dll"), "{hint}");
         }
         assert!(!tun_driver_label().is_empty());
+    }
+
+    #[test]
+    fn clipboard_shortcut_requires_profiles_tab_without_focus_or_modals() {
+        assert!(clipboard_shortcut_eligible(
+            Page::Profiles,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!clipboard_shortcut_eligible(
+            Page::Home,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!clipboard_shortcut_eligible(
+            Page::Profiles,
+            true,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!clipboard_shortcut_eligible(
+            Page::Profiles,
+            false,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!clipboard_shortcut_eligible(
+            Page::Profiles,
+            false,
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(!clipboard_shortcut_eligible(
+            Page::Profiles,
+            false,
+            false,
+            false,
+            true,
+            false
+        ));
+        assert!(!clipboard_shortcut_eligible(
+            Page::Profiles,
+            false,
+            false,
+            false,
+            false,
+            true
+        ));
     }
 }
