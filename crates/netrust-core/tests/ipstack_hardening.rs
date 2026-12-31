@@ -178,7 +178,7 @@ async fn establish_ipv4_tcp() -> (IpStack, DuplexStream, IpStackTcpStream, u32) 
 
 #[tokio::test]
 async fn tcp_half_close_keeps_receiving_until_peer_fin() {
-    let (mut stack, mut client, mut stream, _stack_seq) = establish_ipv4_tcp().await;
+    let (stack, mut client, mut stream, _stack_seq) = establish_ipv4_tcp().await;
     let src = Ipv4Addr::new(192, 0, 2, 1);
     let dst = Ipv4Addr::new(198, 51, 100, 2);
 
@@ -250,7 +250,7 @@ async fn tcp_rst_and_fin_teardown_do_not_hang_or_leak() {
     let dst = Ipv4Addr::new(198, 51, 100, 2);
 
     // RST tears down both halves immediately.
-    let (mut stack, mut client, mut stream, stack_seq) = establish_ipv4_tcp().await;
+    let (stack, mut client, mut stream, stack_seq) = establish_ipv4_tcp().await;
     client
         .write_all(&ipv4_tcp(
             src,
@@ -281,7 +281,7 @@ async fn tcp_rst_and_fin_teardown_do_not_hang_or_leak() {
         .expect("RST stack shutdown");
 
     // Peer FIN with a local drop must also release the session task promptly.
-    let (mut stack, mut client, mut stream, stack_seq) = establish_ipv4_tcp().await;
+    let (stack, mut client, mut stream, stack_seq) = establish_ipv4_tcp().await;
     client
         .write_all(&ipv4_tcp(
             src,

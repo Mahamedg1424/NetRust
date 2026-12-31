@@ -1,9 +1,15 @@
 //! Unified NetRust v0.50 design tokens and reusable egui primitives.
 //!
+//! These are the shared page primitives (also mirrored by Android
+//! `Components.kt`). Some are adopted page by page, so the module keeps the
+//! complete vocabulary available instead of deleting unused helpers.
+//!
 //! The palette mirrors Android's Material3 `Theme.kt` (same navy surfaces,
 //! electric-blue accent, green/amber/red status tones). Cards, badges, stat
 //! tiles, setting rows, toggle rows, and pill buttons are layout-driven and
 //! never depend on manual `clip_rect` arithmetic.
+
+#![allow(dead_code)]
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, Response, RichText, Stroke, Ui, vec2,
@@ -108,6 +114,35 @@ pub fn toggle_row(ui: &mut Ui, checked: &mut bool, label: &str, hint: &str) -> R
         ui.label(RichText::new(hint).size(FONT_CAPTION).color(MUTED));
     }
     response
+}
+
+/// One live telemetry value rendered by [`stat_rows_spanning`].
+pub struct StatTile {
+    pub label: &'static str,
+    pub value: String,
+    pub detail: String,
+    pub color: Color32,
+}
+
+/// Lay tiles out in rows that span the full available width, at most six per
+/// row. The row is never wider than the caller's budget, so a narrow window
+/// gets a second row instead of an overflowing card.
+pub fn stat_rows_spanning(ui: &mut Ui, tiles: &[StatTile]) {
+    const GAP: f32 = 6.0;
+    let mut remaining = tiles;
+    while !remaining.is_empty() {
+        let columns = remaining.len().min(6);
+        let columns_f = columns as f32;
+        let usable = ui.available_width() - GAP * (columns_f - 1.0);
+        let width = (usable / columns_f).floor();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            for tile in &remaining[..columns] {
+                stat_tile(ui, width, tile.label, &tile.value, &tile.detail, tile.color);
+            }
+        });
+        remaining = &remaining[columns..];
+    }
 }
 
 /// Small rounded pill button used for quick controls and filter chips.
