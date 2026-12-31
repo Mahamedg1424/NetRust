@@ -128,7 +128,7 @@ pub struct StatTile {
     pub color: Color32,
 }
 
-/// Lay tiles out in rows that span `total_width`, at most six per row. The
+/// Lay tiles out in rows that span `total_width`, at most three per row. The
 /// budget includes each tile's 10 px inner margin and 1 px stroke on both
 /// sides, so the rendered row can never exceed the caller's card inner width.
 pub fn stat_rows_spanning(ui: &mut Ui, tiles: &[StatTile], total_width: f32) {
@@ -138,7 +138,7 @@ pub fn stat_rows_spanning(ui: &mut Ui, tiles: &[StatTile], total_width: f32) {
     // Keep room for labels such as "Mixed proxy" before dropping a column.
     const MIN_TILE_INNER: f32 = 118.0;
     let columns_available = (total_width + GAP) / (MIN_TILE_INNER + TILE_CHROME + GAP);
-    let max_columns = (columns_available.floor() as usize).clamp(1, 6);
+    let max_columns = (columns_available.floor() as usize).clamp(1, 3);
     let mut remaining = tiles;
     while !remaining.is_empty() {
         let columns = remaining.len().min(max_columns);

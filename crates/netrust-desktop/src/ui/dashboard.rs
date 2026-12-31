@@ -2039,12 +2039,12 @@ mod tests {
         // budget without forcing a seventh column or an overflowing card.
         let window = vec2(1000.0, 640.0);
         let inner = card_inner_width(window.x - crate::ui::NAV_RAIL_WIDTH);
-        let tile_inner = ((inner - 6.0 * 5.0 - 6.0 * 22.0) / 6.0).floor();
+        let tile_inner = ((inner - 2.0 * 6.0 - 3.0 * 22.0) / 3.0).floor();
         assert!(tile_inner >= 84.0, "tile width {tile_inner} below minimum");
         assert!(
-            6.0 * (tile_inner + 22.0) + 6.0 * 5.0 <= inner,
+            3.0 * (tile_inner + 22.0) + 2.0 * 6.0 <= inner,
             "tile row {} px exceeds inner width {inner}",
-            6.0 * (tile_inner + 22.0) + 6.0 * 5.0
+            3.0 * (tile_inner + 22.0) + 2.0 * 6.0
         );
     }
 
