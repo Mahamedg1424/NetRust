@@ -29,6 +29,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use crate::core::direct_bridge::{self, DirectBridgeContext};
+use crate::core::xray_engine::{TrafficCounters, WorkerStats, WorkerStatsForwarder};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command as TokioCommand};
 use tokio::sync::oneshot;
@@ -872,6 +873,8 @@ const WORKER_BRIDGE_CONFIG_PREFIX: &str = "NETRUST_BRIDGE_CONFIG_V1 ";
 const WORKER_BRIDGE_UPDATE_PREFIX: &str = "NETRUST_BRIDGE_UPDATE_V1 ";
 const WORKER_BRIDGE_BYPASS_PREFIX: &str = "NETRUST_BRIDGE_BYPASS_V1 ";
 const WORKER_LOG_PREFIX: &str = "NETRUST_WORKER_LOG_V1 ";
+const WORKER_STATS_PREFIX: &str = "NETRUST_WORKER_STATS_V1 ";
+const WORKER_STATS_INTERVAL: Duration = Duration::from_millis(500);
 
 struct WorkerLogSink {
     ready: Mutex<bool>,
@@ -943,13 +946,32 @@ fn parse_worker_log_line(line: &str) -> Option<(LogLevel, String)> {
     Some((level, message.to_owned()))
 }
 
-async fn forward_worker_stdout(stdout: BufReader<ChildStdout>, logs: LogSink) {
+fn encode_worker_stats_line(stats: &WorkerStats) -> Result<String, String> {
+    let json = serde_json::to_string(stats)
+        .map_err(|error| format!("cannot serialize TUN worker stats: {error}"))?;
+    Ok(format!("{WORKER_STATS_PREFIX}{json}\n"))
+}
+
+fn parse_worker_stats_line(line: &str) -> Option<WorkerStats> {
+    let json = line.strip_prefix(WORKER_STATS_PREFIX)?;
+    serde_json::from_str(json.trim()).ok()
+}
+
+async fn forward_worker_stdout(
+    stdout: BufReader<ChildStdout>,
+    logs: LogSink,
+    traffic: Arc<TrafficCounters>,
+) {
     let mut lines = stdout.lines();
+    let mut forwarder = WorkerStatsForwarder::default();
     while let Ok(Some(line)) = lines.next_line().await {
-        if let Some((level, message)) = parse_worker_log_line(&line) {
+        if let Some(stats) = parse_worker_stats_line(&line) {
+            forwarder.apply(&traffic, &stats);
+        } else if let Some((level, message)) = parse_worker_log_line(&line) {
             logs(level, message);
         }
     }
+    traffic.clear_worker_gauges();
 }
 
 fn encode_worker_bridge_update(
@@ -1096,6 +1118,26 @@ pub async fn run_worker(options: WorkerOptions) -> Result<(), String> {
     }
     drop(stdout);
     worker_log.mark_ready();
+    let stats_traffic = Arc::clone(&traffic);
+    let stats_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(WORKER_STATS_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let Ok(line) = encode_worker_stats_line(&stats_traffic.worker_stats()) else {
+                continue;
+            };
+            let stdout = std::io::stdout();
+            let mut out = stdout.lock();
+            if out
+                .write_all(line.as_bytes())
+                .and_then(|()| out.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
     emit(
         &logs,
         LogLevel::Success,
@@ -1192,6 +1234,7 @@ pub async fn run_worker(options: WorkerOptions) -> Result<(), String> {
             _ = worker_signal_wait() => break Ok::<(), String>(()),
         }
     };
+    stats_task.abort();
     runtime.stop().await;
     event_task.abort();
     // Reclaim our own staged copy even if the GUI exited via SIGTERM/SIGKILL
@@ -1478,6 +1521,8 @@ pub struct SudoTunRuntime {
     /// Dropping it removes the staging directory after the worker exits.
     staged: Option<StagedExecutable>,
     logs: LogSink,
+    worker_log_task: Option<JoinHandle<()>>,
+    traffic: Arc<TrafficCounters>,
 }
 
 impl SudoTunRuntime {
@@ -1531,6 +1576,10 @@ impl SudoTunRuntime {
         let Some(mut task) = self.task.take() else {
             self.pid = 0;
             let _ = self.staged.take();
+            if let Some(handle) = self.worker_log_task.take() {
+                handle.abort();
+            }
+            self.traffic.clear_worker_gauges();
             return;
         };
         match tokio::time::timeout(WORKER_STOP_GRACE, &mut task).await {
@@ -1565,6 +1614,10 @@ impl SudoTunRuntime {
         }
         self.pid = 0;
         let _ = self.staged.take();
+        if let Some(handle) = self.worker_log_task.take() {
+            handle.abort();
+        }
+        self.traffic.clear_worker_gauges();
     }
 }
 
@@ -1603,6 +1656,10 @@ impl Drop for SudoTunRuntime {
         end_session(self.epoch);
         if self.pid == 0 && self.task.is_none() {
             self.stdin.take();
+            if let Some(handle) = self.worker_log_task.take() {
+                handle.abort();
+            }
+            self.traffic.clear_worker_gauges();
             return;
         }
         self.stopping
@@ -1626,6 +1683,10 @@ impl Drop for SudoTunRuntime {
         {
             task.abort();
         }
+        if let Some(handle) = self.worker_log_task.take() {
+            handle.abort();
+        }
+        self.traffic.clear_worker_gauges();
         let _ = self.staged.take();
     }
 }
@@ -1640,6 +1701,7 @@ pub(crate) async fn start_privileged_worker(
     bridge_config: &direct_bridge::DirectBridgeConfig,
     password: &str,
     logs: LogSink,
+    traffic: Arc<TrafficCounters>,
 ) -> Result<SudoTunRuntime, TunWorkerError> {
     if password.is_empty() {
         return Err(TunWorkerError::Failed(String::from(
@@ -1794,7 +1856,11 @@ pub(crate) async fn start_privileged_worker(
     }
 
     group_guard.disarm();
-    let _worker_log_task = tokio::spawn(forward_worker_stdout(stdout, logs.clone()));
+    let worker_log_task = Some(tokio::spawn(forward_worker_stdout(
+        stdout,
+        logs.clone(),
+        Arc::clone(&traffic),
+    )));
     let (failure_tx, failure) = tokio::sync::watch::channel(None);
     let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let task = spawn_worker_monitor(
@@ -1820,6 +1886,8 @@ pub(crate) async fn start_privileged_worker(
         stopping,
         staged,
         logs,
+        worker_log_task,
+        traffic,
     })
 }
 
@@ -5119,6 +5187,81 @@ mod tests {
         let sanitized = sanitize_worker_log_message("line one\nline\ttwo");
         assert!(!sanitized.contains('\n'));
         assert!(!sanitized.contains('\t'));
+    }
+
+    #[test]
+    fn worker_stats_protocol_round_trips_numbers_only() {
+        let stats = WorkerStats {
+            up: 1_234,
+            down: 5_678,
+            active_tcp: 2,
+            active_udp: 3,
+            udp_errors: 4,
+            quic_drops: 5,
+            dropped_flows_full: 6,
+            stream_timeouts: 7,
+            half_open_resets: 8,
+        };
+        let line = encode_worker_stats_line(&stats).expect("encode worker stats");
+        assert!(line.starts_with(WORKER_STATS_PREFIX));
+        assert!(line.ends_with('\n'));
+        assert_eq!(parse_worker_stats_line(line.trim_end()), Some(stats));
+        assert!(!line.contains("example") && !line.contains("://"));
+        assert!(parse_worker_stats_line("unrelated worker output").is_none());
+        assert!(parse_worker_stats_line(&format!("{WORKER_STATS_PREFIX}{{")).is_none());
+        assert!(parse_worker_log_line(line.trim_end()).is_none());
+    }
+
+    #[test]
+    fn worker_stats_forwarder_updates_parent_counters_and_activity() {
+        let traffic = TrafficCounters::default();
+        let mut forwarder = WorkerStatsForwarder::default();
+        let first = WorkerStats {
+            up: 1_000,
+            down: 2_000,
+            active_tcp: 3,
+            active_udp: 2,
+            udp_errors: 4,
+            quic_drops: 1,
+            dropped_flows_full: 2,
+            stream_timeouts: 1,
+            half_open_resets: 1,
+        };
+        forwarder.apply(&traffic, &first);
+        let (tx, rx, last_tx, last_rx, _) = traffic.activity_snapshot();
+        assert_eq!((tx, rx), (1_000, 2_000));
+        assert!(last_tx > 0 && last_rx > 0);
+        let snapshot = traffic.stability_snapshot();
+        assert_eq!(snapshot.active_tcp, 3);
+        assert_eq!(snapshot.active_udp, 2);
+        assert_eq!(snapshot.udp_err, 4);
+        assert_eq!(snapshot.quic_drop, 1);
+        assert_eq!(snapshot.dropped_flows_full, 2);
+        assert_eq!(snapshot.stream_timeout, 1);
+        assert_eq!(snapshot.half_open_reset, 1);
+        assert_eq!(snapshot.last_err_class, "quic_drop");
+
+        let second = WorkerStats {
+            up: 1_500,
+            down: 2_700,
+            active_tcp: 1,
+            active_udp: 0,
+            udp_errors: 6,
+            quic_drops: 3,
+            ..first
+        };
+        forwarder.apply(&traffic, &second);
+        assert_eq!(traffic.snapshot(), (1_500, 2_700));
+        let snapshot = traffic.stability_snapshot();
+        assert_eq!(snapshot.active_tcp, 1);
+        assert_eq!(snapshot.active_udp, 0);
+        assert_eq!(snapshot.udp_err, 6);
+        assert_eq!(snapshot.quic_drop, 3);
+
+        traffic.clear_worker_gauges();
+        let snapshot = traffic.stability_snapshot();
+        assert_eq!(snapshot.active_tcp, 0);
+        assert_eq!(snapshot.active_udp, 0);
     }
 
     #[test]

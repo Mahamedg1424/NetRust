@@ -1,4 +1,4 @@
-//! Native file-dialog helper with a `kdialog` → `zenity` fallback on Linux.
+//! Native file-dialog helper with a `kdialog` to `zenity` fallback on Linux.
 //!
 //! Dialogs run on a worker thread with a bounded wait so a stuck dialog
 //! cannot leave the secondary-proxy picker spinning forever. Exit code 1 is

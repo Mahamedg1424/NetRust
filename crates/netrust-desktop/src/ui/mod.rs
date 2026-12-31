@@ -80,6 +80,8 @@ pub const ACCENT_BRIGHT: Color32 = Color32::from_rgb(45, 212, 191);
 pub const CYAN: Color32 = Color32::from_rgb(56, 189, 248);
 /// Connected / download emerald.
 pub const GREEN: Color32 = Color32::from_rgb(34, 197, 94);
+/// Restrained emerald used for active controls and positive metadata.
+pub const EMERALD: Color32 = Color32::from_rgb(16, 185, 129);
 pub const AMBER: Color32 = Color32::from_rgb(245, 158, 11);
 pub const RED: Color32 = Color32::from_rgb(248, 113, 113);
 pub const PURPLE: Color32 = Color32::from_rgb(167, 139, 250);
@@ -140,6 +142,9 @@ pub struct NetrustApp {
     tray_key: Option<(ConnectionStatus, crate::models::ConnectionMode, u16)>,
     /// Set when the tray asked for a real quit; allows the close request.
     quit_requested: bool,
+    /// Set when the daemon requested shutdown or its control socket closed.
+    /// This close path must never be converted into hide-to-tray.
+    daemon_shutdown: bool,
     /// True while the window is hidden (Windows) or minimized (Linux) by the
     /// close-to-tray behaviour. Frames stop scheduling repaints in this state;
     /// only the periodic working-set trim wakes the UI.
@@ -377,7 +382,7 @@ impl NetrustApp {
         } else {
             None
         };
-        let engine = if remote {
+        let mut engine = if remote {
             match crate::ipc::connect_remote() {
                 Ok(remote_engine) => {
                     state.push_log(
@@ -406,6 +411,29 @@ impl NetrustApp {
             );
             EngineClient::local(EngineHandle::spawn())
         };
+        if remote {
+            // The IPC reader runs independently of the render loop. On native
+            // Wayland an idle/minimized surface may not receive another frame
+            // until the user clicks it, so shutdown must wake eframe directly
+            // and close the viewport from this callback.
+            let wake_ctx = cc.egui_ctx.clone();
+            let fallback_armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            engine.set_wake_callback(move || {
+                wake_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                wake_ctx.request_repaint();
+                if !fallback_armed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    // Bounded last-resort exit if winit is wedged on an idle
+                    // compositor surface and never dispatches the close.
+                    #[cfg(not(test))]
+                    let _ = std::thread::Builder::new()
+                        .name(String::from("netrust-ui-exit-fallback"))
+                        .spawn(|| {
+                            std::thread::sleep(Duration::from_millis(400));
+                            std::process::exit(0);
+                        });
+                }
+            });
+        }
         let system_proxy = if remote {
             None
         } else {
@@ -479,6 +507,7 @@ impl NetrustApp {
             tray,
             tray_key: None,
             quit_requested: false,
+            daemon_shutdown: false,
             hidden_in_tray: false,
             hidden_trim_at: None,
             connected_trim_at: None,
@@ -634,6 +663,12 @@ impl NetrustApp {
     /// Hide instead of quitting when the tray owns the app lifecycle.
     fn handle_close_request(&mut self, ctx: &egui::Context) {
         let close_requested = ctx.input(|input| input.viewport().close_requested());
+        if self.daemon_shutdown && close_requested {
+            // A daemon Quit or lost control socket is never hide-to-tray:
+            // the UI process must exit completely so no ghost surface remains.
+            self.quit_requested = true;
+            return;
+        }
         if self.engine.is_remote() && close_requested {
             // The daemon and tray own the long-lived session. Closing the
             // window exits this UI process completely (no ghost Wayland
@@ -646,6 +681,7 @@ impl NetrustApp {
             close_requested,
             self.state.settings.minimize_to_tray_on_close,
             self.tray.available(),
+            self.daemon_shutdown,
         );
         if action == CloseAction::HideToTray {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1411,8 +1447,12 @@ impl eframe::App for NetrustApp {
             self.show_window(&ctx);
         }
         if self.engine.take_shutdown_request() {
+            self.daemon_shutdown = true;
             self.quit_requested = true;
+            self.hidden_in_tray = false;
+            self.hidden_trim_at = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint();
         }
         self.watchdog.tick(&mut self.state, &mut self.engine);
         let recovering = self.watchdog.is_recovering();
@@ -1782,8 +1822,10 @@ pub(crate) fn close_decision(
     close_requested: bool,
     minimize_to_tray: bool,
     tray_available: bool,
+    daemon_shutdown: bool,
 ) -> CloseAction {
-    if !close_requested || quit_requested || !minimize_to_tray || !tray_available {
+    if daemon_shutdown || !close_requested || quit_requested || !minimize_to_tray || !tray_available
+    {
         CloseAction::Quit
     } else {
         CloseAction::HideToTray
@@ -1911,9 +1953,11 @@ pub(crate) fn nav_rail(
             // Pin the live status card to the bottom of the rail. The card has
             // a fixed height, so reserving exactly that space keeps its last
             // row above the window edge.
-            let spacer = (ui.available_height() - RAIL_STATUS_CARD_HEIGHT - RAIL_ITEM_GAP).max(2.0);
+            let spacer =
+                (ui.available_height() - RAIL_STATUS_CARD_HEIGHT - RAIL_ITEM_GAP - 6.0).max(2.0);
             ui.add_space(spacer);
             status = rail_status_card(ui, state);
+            ui.add_space(6.0);
         });
     status
 }
@@ -2038,7 +2082,7 @@ fn rail_status_card(ui: &mut Ui, state: &AppState) -> RailStatusLayout {
                     RichText::new(format!("{host}:{}", state.active_listener_port()))
                         .monospace()
                         .size(9.5)
-                        .color(CYAN),
+                        .color(EMERALD),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     mode_pill = mode_pill_chip(ui, state.mode).rect;
@@ -2450,14 +2494,32 @@ mod tests {
     fn close_request_hides_only_when_a_tray_can_restore_the_window() {
         // X with the setting on and a live tray: keep the tunnel, hide the window.
         assert_eq!(
-            close_decision(false, true, true, true),
+            close_decision(false, true, true, true, false),
             CloseAction::HideToTray
         );
         // Tray Quit, no tray, setting off, or no close request: real exit.
-        assert_eq!(close_decision(true, true, true, true), CloseAction::Quit);
-        assert_eq!(close_decision(false, true, true, false), CloseAction::Quit);
-        assert_eq!(close_decision(false, true, false, true), CloseAction::Quit);
-        assert_eq!(close_decision(false, false, true, true), CloseAction::Quit);
+        assert_eq!(
+            close_decision(true, true, true, true, false),
+            CloseAction::Quit
+        );
+        assert_eq!(
+            close_decision(false, true, true, false, false),
+            CloseAction::Quit
+        );
+        assert_eq!(
+            close_decision(false, true, false, true, false),
+            CloseAction::Quit
+        );
+        assert_eq!(
+            close_decision(false, false, true, true, false),
+            CloseAction::Quit
+        );
+        // A daemon-initiated shutdown must bypass hide-to-tray even when the
+        // window is configured to minimize on close.
+        assert_eq!(
+            close_decision(false, true, true, true, true),
+            CloseAction::Quit
+        );
     }
 
     #[test]
@@ -2606,5 +2668,47 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn production_ui_strings_do_not_use_unsupported_arrow_or_symbol_glyphs() {
+        // Keep every UI source literal inside glyphs that are present in both
+        // the proportional and monospace fallback stacks on Linux/Windows.
+        // The old SPEED tile used U+2191 and rendered as a tofu box in the
+        // system monospace/proportional fallback; vector/Phosphor icons now
+        // replace those literals.
+        const SOURCES: &[(&str, &str)] = &[
+            ("app_picker.rs", include_str!("app_picker.rs")),
+            ("dashboard.rs", include_str!("dashboard.rs")),
+            ("files.rs", include_str!("files.rs")),
+            ("flags.rs", include_str!("flags.rs")),
+            ("free_nodes.rs", include_str!("free_nodes.rs")),
+            ("icon.rs", include_str!("icon.rs")),
+            ("info.rs", include_str!("info.rs")),
+            ("logs.rs", include_str!("logs.rs")),
+            ("mod.rs", include_str!("mod.rs")),
+            ("native_dialog.rs", include_str!("native_dialog.rs")),
+            ("profiles.rs", include_str!("profiles.rs")),
+            ("routing.rs", include_str!("routing.rs")),
+            ("settings.rs", include_str!("settings.rs")),
+            ("theme.rs", include_str!("theme.rs")),
+            ("tools.rs", include_str!("tools.rs")),
+            ("tray.rs", include_str!("tray.rs")),
+            ("watchdog.rs", include_str!("watchdog.rs")),
+        ];
+        const FORBIDDEN: &[char] = &[
+            '↑', '↓', '→', '←', '↔', '↕', '⇅', '⇵', '□', '▶', '◀', '✓', '✔', '✗', '✘', '●', '◆',
+            '▲', '▼', '■',
+        ];
+        for (name, source) in SOURCES {
+            let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+            for ch in production.chars() {
+                assert!(
+                    !FORBIDDEN.contains(&ch),
+                    "{name} uses unsupported UI glyph U+{:04X}; use ASCII, a vector painter, or a Phosphor icon",
+                    ch as u32
+                );
+            }
+        }
     }
 }
