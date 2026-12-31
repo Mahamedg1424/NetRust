@@ -78,6 +78,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -181,6 +182,10 @@ fun ProfilesScreen(
     var headerMenuOpen by remember { mutableStateOf(false) }
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    val snapshot by NetRustState.snapshot.collectAsState()
+    val activeProfileId by NetRustState.activeProfileId.collectAsState()
+    val switchingProfile by NetRustState.switchingProfile.collectAsState()
+    val switchFeedback by NetRustState.switchFeedback.collectAsState()
 
     suspend fun refresh() {
         val loaded = withContext(Dispatchers.IO) {
@@ -200,6 +205,36 @@ fun ProfilesScreen(
     fun report(text: String, error: Boolean) {
         message = text
         messageIsError = error
+    }
+
+    LaunchedEffect(switchFeedback?.eventId) {
+        val feedback = switchFeedback ?: return@LaunchedEffect
+        report(feedback.message, !feedback.success)
+        NetRustState.consumeProfileSwitchFeedback(feedback.eventId)
+    }
+
+    LaunchedEffect(switchingProfile?.id) {
+        val target = switchingProfile ?: return@LaunchedEffect
+        report("Switching to ${sanitizeDisplayName(target.name)}...", false)
+    }
+
+    fun switchProfile(profile: SavedProfile) {
+        if (busy) return
+        scope.launch {
+            val routingJson = withContext(Dispatchers.IO) {
+                RoutingStore.load(context).policy.toJson()
+            }
+            if (switchProfileLiveWithFeedback(
+                    context,
+                    profile.id,
+                    profile.name,
+                    profile.json,
+                    routingJson,
+                )
+            ) {
+                selectedId = profile.id
+            }
+        }
     }
 
     fun importText(raw: String) {
@@ -1012,6 +1047,9 @@ fun ProfilesScreen(
                         profile = profile,
                         selected = profile.id == selectedId,
                         busy = busy,
+                        connected = snapshot.connected,
+                        active = profile.id == activeProfileId,
+                        switching = switchingProfile != null,
                         onSelect = {
                             scope.launch {
                                 withContext(Dispatchers.IO) {
@@ -1021,6 +1059,7 @@ fun ProfilesScreen(
                             }
                         },
                         onPing = { testLatency(profile) },
+                        onSwitch = { switchProfile(profile) },
                         onQr = { qrProfile = profile },
                         onExport = { openExport(ProfileExportScope.Single(profile.id)) },
                         onEdit = { editing = profile },
@@ -2699,8 +2738,12 @@ private fun ProfileCard(
     profile: SavedProfile,
     selected: Boolean,
     busy: Boolean,
+    connected: Boolean,
+    active: Boolean,
+    switching: Boolean,
     onSelect: () -> Unit,
     onPing: () -> Unit,
+    onSwitch: () -> Unit,
     onQr: () -> Unit,
     onExport: () -> Unit,
     onEdit: () -> Unit,
@@ -2821,6 +2864,23 @@ private fun ProfileCard(
                     Text("Ping", fontSize = 11.sp, color = NetRustAccentLight, maxLines = 1)
                 }
                 Spacer(Modifier.weight(1f))
+                val switchState = profileSwitchRowState(connected, active, switching)
+                if (switchState != ProfileSwitchRowState.Hidden) {
+                    OutlinedButton(
+                        onClick = onSwitch,
+                        enabled = switchState == ProfileSwitchRowState.Enabled && !busy,
+                        modifier = Modifier.heightIn(min = 44.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            profileSwitchLabel(switching),
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    Spacer(Modifier.width(4.dp))
+                }
                 Box {
                     IconButton(
                         onClick = { menuOpen = true },

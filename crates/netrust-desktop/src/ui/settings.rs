@@ -697,7 +697,7 @@ fn split_dns_card(ui: &mut Ui, state: &mut AppState) {
                 if pattern.changed() {
                     changed = true;
                 }
-                ui.label(RichText::new("→").color(FAINT));
+                ui.label(RichText::new("to").size(10.0).color(FAINT));
                 let server = ui.add(
                     egui::TextEdit::singleline(&mut rule.server)
                         .hint_text("203.0.113.53")

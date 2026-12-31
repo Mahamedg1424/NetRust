@@ -3742,7 +3742,7 @@ dependencies = [
 
 [[package]]
 name = "netrust-core"
-version = "0.50.0-nightly.5"
+version = "0.50.0-nightly.6"
 dependencies = [
  "aes-gcm 0.10.3",
  "argon2",
@@ -3781,7 +3781,7 @@ dependencies = [
 
 [[package]]
 name = "netrust-desktop"
-version = "0.50.0-nightly.5"
+version = "0.50.0-nightly.6"
 dependencies = [
  "base64 0.22.1",
  "eframe",
@@ -3798,7 +3798,7 @@ dependencies = [
 
 [[package]]
 name = "netrust-ffi"
-version = "0.50.0-nightly.5"
+version = "0.50.0-nightly.6"
 dependencies = [
  "netrust-core",
  "serde",

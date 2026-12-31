@@ -718,6 +718,22 @@ impl EngineClient {
         }
     }
 
+    /// Register a callback invoked from the IPC reader thread as soon as the
+    /// daemon requests shutdown or the control transport disappears. Linux
+    /// UI processes use this to wake an idle eframe/winit event loop.
+    pub fn set_wake_callback<F>(&mut self, callback: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        match self {
+            Self::Local(_) => {
+                let _ = callback;
+            }
+            #[cfg(unix)]
+            Self::Remote(remote) => remote.set_wake_callback(callback),
+        }
+    }
+
     pub fn take_already_running(&mut self) -> bool {
         match self {
             Self::Local(_) => false,
@@ -773,6 +789,18 @@ mod remote {
         Command(DaemonCommand),
     }
 
+    type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+    fn notify_wake(wake: &Mutex<Option<WakeCallback>>) {
+        let callback = wake
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+
     /// Background connection manager for one UI process. Reconnects with
     /// bounded backoff if the daemon restarts, and queues a small bounded set
     /// of commands while disconnected.
@@ -783,7 +811,8 @@ mod remote {
         stop: Arc<AtomicBool>,
         manager: Option<JoinHandle<()>>,
         show_requested: bool,
-        shutdown_requested: bool,
+        shutdown_requested: Arc<AtomicBool>,
+        wake: Arc<Mutex<Option<WakeCallback>>>,
         already_running: bool,
     }
 
@@ -805,12 +834,24 @@ mod remote {
             let (event_tx, event_rx) = mpsc::channel();
             let snapshot = Arc::new(Mutex::new(RemoteSnapshot::default()));
             let stop = Arc::new(AtomicBool::new(false));
+            let shutdown_requested = Arc::new(AtomicBool::new(false));
+            let wake = Arc::new(Mutex::new(None));
             let snapshot_thread = Arc::clone(&snapshot);
             let stop_thread = Arc::clone(&stop);
+            let shutdown_thread = Arc::clone(&shutdown_requested);
+            let wake_thread = Arc::clone(&wake);
             let manager = std::thread::Builder::new()
                 .name(String::from("netrust-ipc-client"))
                 .spawn(move || {
-                    manager_loop(path, command_rx, event_tx, snapshot_thread, stop_thread);
+                    manager_loop(
+                        path,
+                        command_rx,
+                        event_tx,
+                        snapshot_thread,
+                        stop_thread,
+                        shutdown_thread,
+                        wake_thread,
+                    );
                 })
                 .map_err(|error| format!("Could not start IPC client thread: {error}"))?;
             Ok(Self {
@@ -820,9 +861,20 @@ mod remote {
                 stop,
                 manager: Some(manager),
                 show_requested: false,
-                shutdown_requested: false,
+                shutdown_requested,
+                wake,
                 already_running: false,
             })
+        }
+
+        pub fn set_wake_callback<F>(&mut self, callback: F)
+        where
+            F: Fn() + Send + Sync + 'static,
+        {
+            *self
+                .wake
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(callback));
         }
 
         fn send(&self, command: DaemonCommand) -> bool {
@@ -925,14 +977,14 @@ mod remote {
                     }
                     Ok(ClientEvent::Daemon(DaemonEvent::NoUiAttached)) => {}
                     Ok(ClientEvent::Daemon(DaemonEvent::Shutdown)) => {
-                        self.shutdown_requested = true;
+                        self.shutdown_requested.store(true, Ordering::SeqCst);
                     }
                     Ok(ClientEvent::TransportLost) => {
                         // The daemon owns the tray and engine on Linux. If its
                         // control socket disappears (Quit or crash), close this
                         // UI completely instead of leaving a ghost window or
                         // dock entry behind.
-                        self.shutdown_requested = true;
+                        self.shutdown_requested.store(true, Ordering::SeqCst);
                         return Some(EngineEvent::Log {
                             level: crate::models::LogLevel::Warn,
                             target: "DAEMON",
@@ -951,7 +1003,7 @@ mod remote {
         }
 
         pub fn take_shutdown_request(&mut self) -> bool {
-            std::mem::take(&mut self.shutdown_requested)
+            self.shutdown_requested.swap(false, Ordering::SeqCst)
         }
 
         pub fn take_already_running(&mut self) -> bool {
@@ -985,6 +1037,8 @@ mod remote {
         event_tx: mpsc::Sender<ClientEvent>,
         snapshot: Arc<Mutex<RemoteSnapshot>>,
         stop: Arc<AtomicBool>,
+        shutdown_requested: Arc<AtomicBool>,
+        wake: Arc<Mutex<Option<WakeCallback>>>,
     ) {
         let mut pending: VecDeque<DaemonCommand> = VecDeque::new();
         let mut backoff = Duration::from_millis(150);
@@ -1028,6 +1082,9 @@ mod remote {
             let (lost_tx, lost_rx) = mpsc::channel::<()>();
             let reader_events = event_tx.clone();
             let reader_snapshot = Arc::clone(&snapshot);
+            let reader_stop = Arc::clone(&stop);
+            let reader_shutdown = Arc::clone(&shutdown_requested);
+            let reader_wake = Arc::clone(&wake);
             let mut reader = std::thread::Builder::new()
                 .name(String::from("netrust-ipc-reader"))
                 .spawn(move || {
@@ -1040,12 +1097,20 @@ mod remote {
                                         .unwrap_or_else(|poisoned| poisoned.into_inner()) =
                                         snapshot.clone();
                                 }
+                                if matches!(event, DaemonEvent::Shutdown) {
+                                    reader_shutdown.store(true, Ordering::SeqCst);
+                                    notify_wake(&reader_wake);
+                                }
                                 if reader_events.send(ClientEvent::Daemon(event)).is_err() {
                                     break;
                                 }
                             }
                             Ok(None) | Err(_) => break,
                         }
+                    }
+                    if !reader_stop.load(Ordering::SeqCst) {
+                        reader_shutdown.store(true, Ordering::SeqCst);
+                        notify_wake(&reader_wake);
                     }
                     let _ = lost_tx.send(());
                 })
@@ -1097,6 +1162,10 @@ mod remote {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .running = false;
+            if !stop.load(Ordering::SeqCst) {
+                shutdown_requested.store(true, Ordering::SeqCst);
+                notify_wake(&wake);
+            }
             let _ = event_tx.send(ClientEvent::TransportLost);
             sleep_unless_stopped(&stop, backoff);
         }

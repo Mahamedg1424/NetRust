@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import org.json.JSONArray
@@ -116,6 +117,10 @@ private val uiJniExecutor = Executors.newFixedThreadPool(4) { runnable ->
 /** Hard upper bound for a UI-visible Disconnecting transition. */
 private const val DISCONNECT_WATCHDOG_MS = 2_500L
 
+/** Shared failure copy for synchronous and lifecycle-reported switch failures. */
+const val PROFILE_SWITCH_FAILURE_MESSAGE: String =
+    "Profile switch failed; previous upstream kept live"
+
 /** Group shown for profiles that are not assigned to a named group. */
 const val DEFAULT_PROFILE_GROUP = "Default"
 
@@ -179,6 +184,19 @@ data class HotspotBridgeState(
     val detail: String = "",
 )
 
+/** Target of an in-flight live profile switch, shared by all screens/service. */
+data class ProfileSwitchTarget(
+    val id: Long,
+    val name: String,
+)
+
+/** One-shot success/failure feedback published when a switch settles. */
+data class ProfileSwitchFeedback(
+    val eventId: Long,
+    val success: Boolean,
+    val message: String,
+)
+
 /** Process-wide observable state. Rust callbacks write; Compose collects. */
 object NetRustState {
     private val _snapshot = MutableStateFlow(VpnSnapshot())
@@ -186,6 +204,17 @@ object NetRustState {
 
     private val _hotspot = MutableStateFlow(HotspotBridgeState())
     val hotspot: StateFlow<HotspotBridgeState> = _hotspot.asStateFlow()
+
+    private val _switchingProfile = MutableStateFlow<ProfileSwitchTarget?>(null)
+    val switchingProfile: StateFlow<ProfileSwitchTarget?> = _switchingProfile.asStateFlow()
+
+    private val _switchFeedback = MutableStateFlow<ProfileSwitchFeedback?>(null)
+    val switchFeedback: StateFlow<ProfileSwitchFeedback?> = _switchFeedback.asStateFlow()
+
+    private val _activeProfileId = MutableStateFlow<Long?>(null)
+    val activeProfileId: StateFlow<Long?> = _activeProfileId.asStateFlow()
+
+    private var switchFeedbackSeq = 0L
 
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
@@ -264,6 +293,10 @@ object NetRustState {
         uptimeSeconds: Long? = null,
     ) {
         if (state != "disconnecting") clearDisconnectWatchdog()
+        if (state == "disconnected") {
+            _activeProfileId.value = null
+            _switchingProfile.value = null
+        }
         _snapshot.update { previous ->
             val connected = state == "connected"
             // An automatic upstream rebuild keeps the same session clock so
@@ -409,6 +442,56 @@ object NetRustState {
         _hotspot.value = HotspotBridgeState(active = active, detail = detail)
     }
 
+    /** Publish the profile id that currently owns the connected tunnel. */
+    fun setActiveProfile(profileId: Long?) {
+        _activeProfileId.value = profileId?.takeIf { it > 0L }
+    }
+
+    /** Mark the start of a live switch before the FFI request is queued. */
+    fun beginProfileSwitch(profileId: Long, name: String) {
+        val display = sanitizeDisplayName(name).ifBlank { "profile" }
+        _switchingProfile.value = ProfileSwitchTarget(profileId, display)
+        _switchFeedback.value = null
+    }
+
+    /** Settle a successful live switch and publish shared feedback. */
+    fun completeProfileSwitch(profileId: Long? = null, name: String? = null) {
+        val target = _switchingProfile.value
+        val resolvedId = profileId ?: target?.id
+        val resolvedName = sanitizeDisplayName(name ?: target?.name.orEmpty()).ifBlank { "profile" }
+        if (target == null || resolvedId == null || target.id == resolvedId) {
+            _switchingProfile.value = null
+        }
+        if (resolvedId != null && resolvedId > 0L) {
+            _activeProfileId.value = resolvedId
+        }
+        emitSwitchFeedback(true, "Switched to $resolvedName")
+    }
+
+    /** Settle a failed live switch; the previous upstream remains active. */
+    fun failProfileSwitch(
+        profileId: Long? = null,
+        message: String = PROFILE_SWITCH_FAILURE_MESSAGE,
+    ) {
+        val target = _switchingProfile.value
+        if (profileId == null || target == null || target.id == profileId) {
+            _switchingProfile.value = null
+        }
+        emitSwitchFeedback(false, message)
+    }
+
+    private fun emitSwitchFeedback(success: Boolean, message: String) {
+        switchFeedbackSeq += 1L
+        _switchFeedback.value = ProfileSwitchFeedback(switchFeedbackSeq, success, message)
+    }
+
+    /** Clear one displayed feedback event without disturbing a newer one. */
+    fun consumeProfileSwitchFeedback(eventId: Long) {
+        if (_switchFeedback.value?.eventId == eventId) {
+            _switchFeedback.value = null
+        }
+    }
+
     fun openProfileFile(uri: Uri?) {
         if (uri != null) _incomingProfileFile.value = uri
     }
@@ -449,9 +532,50 @@ object NetRustState {
     fun reset() {
         _snapshot.value = VpnSnapshot()
         _hotspot.value = HotspotBridgeState()
+        _activeProfileId.value = null
+        _switchingProfile.value = null
+        _switchFeedback.value = null
         clearDisconnectWatchdog()
     }
 }
+
+/**
+ * Single live-switch entry point for Home, Profiles, and Free Nodes.
+ * Queues the hot switch through the existing FFI call, never starts a new
+ * connection/reconnect, and publishes shared progress/failure feedback.
+ */
+suspend fun switchProfileLiveWithFeedback(
+    context: Context,
+    profileId: Long,
+    profileName: String,
+    profileJson: String,
+    routingJson: String,
+): Boolean {
+    NetRustState.beginProfileSwitch(profileId, profileName)
+    withContext(Dispatchers.IO) { ProfileStore.select(context, profileId) }
+    val outcome = runFfiIo(UI_JNI_TIMEOUT_MS) {
+        EngineHolder.engine().switchProfileLive(
+            profileId.toULong(),
+            profileJson,
+            routingJson,
+        )
+    }
+    if (outcome != null && outcome.isSuccess) return true
+    val reason = outcome?.exceptionOrNull()?.message ?: "timed out"
+    NetRustState.log("warn", "VPN", "Profile switch request failed: ${reason.take(160)}")
+    NetRustState.failProfileSwitch(profileId, PROFILE_SWITCH_FAILURE_MESSAGE)
+    return false
+}
+
+/** Match the persisted profile identity used by Free Nodes saved-state reuse. */
+fun profileIdentityMatches(firstJson: String, secondJson: String): Boolean = runCatching {
+    val first = JSONObject(firstJson)
+    val second = JSONObject(secondJson)
+    first.optString("protocol") == second.optString("protocol") &&
+        first.optString("address") == second.optString("address") &&
+        first.optInt("port") == second.optInt("port") &&
+        first.optString("credential") == second.optString("credential")
+}.getOrDefault(false)
 
 internal fun logRank(level: String): Int = when (level.lowercase(Locale.US)) {
     "debug" -> 0

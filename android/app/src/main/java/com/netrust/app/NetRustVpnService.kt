@@ -27,6 +27,7 @@ import androidx.core.app.NotificationManagerCompat
 import com.netrust.app.ui.EngineHolder
 import com.netrust.app.ui.HotspotStore
 import com.netrust.app.ui.NetRustState
+import com.netrust.app.ui.PROFILE_SWITCH_FAILURE_MESSAGE
 import com.netrust.app.ui.ProfileStore
 import com.netrust.app.ui.RoutingStore
 import com.netrust.app.ui.SettingsStore
@@ -1862,6 +1863,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                     lastNotificationAt = 0L
                     acquireSessionLocks(token)
                     ProfileStore.markConnected(this@NetRustVpnService, lastProfileId)
+                    NetRustState.setActiveProfile(lastProfileId)
                     updateNotification()
                     startMeter(token)
                     if (HotspotStore.enabled(this@NetRustVpnService)) {
@@ -2834,6 +2836,37 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         if (reason != "WakeClockJumpIgnored" && reason != "NetworkCallbackIgnored") {
             NetRustState.log("info", "VPN", "Lifecycle $reason: ${detail.take(160)}")
         }
+        when (reason) {
+            "ProfileSwitching" -> {
+                // The shared switching target was set by the UI before the
+                // FFI request; show it immediately in the ongoing shade entry.
+                updateNotification(force = true)
+            }
+            "ProfileSwitched" -> {
+                val target = NetRustState.switchingProfile.value
+                NetRustState.completeProfileSwitch(target?.id, target?.name)
+                if (target != null) {
+                    lastProfileId = target.id
+                    lastProfileName = target.name
+                    runCatching {
+                        ProfileStore.all(this@NetRustVpnService)
+                            .firstOrNull { it.id == target.id }
+                            ?.let { lastProfileJson = it.json }
+                    }
+                    ProfileStore.markConnected(this@NetRustVpnService, target.id)
+                    NetRustState.setActiveProfile(target.id)
+                }
+                updateNotification(force = true)
+            }
+            "ProfileSwitchFailed" -> {
+                val target = NetRustState.switchingProfile.value
+                NetRustState.failProfileSwitch(target?.id)
+                updateNotification(
+                    overrideText = PROFILE_SWITCH_FAILURE_MESSAGE,
+                    force = true,
+                )
+            }
+        }
     }
 
     // --- AndroidVpnHost -----------------------------------------------------
@@ -3045,6 +3078,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             "disconnected" -> {
                 isRunning = false
                 releaseSessionLocks()
+                NetRustState.setActiveProfile(null)
                 updateNotification()
                 NetRustTileService.requestTileRefresh(this)
             }
@@ -3076,6 +3110,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         overrideText: String? = null,
         speedUpdate: Boolean = false,
         allowWhileStopping: Boolean = false,
+        force: Boolean = false,
     ) {
         val snapshot = NetRustState.snapshot.value
         // A late meter tick must never resurrect the shade entry after the
@@ -3084,9 +3119,12 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         if (speedUpdate && (stopping || !isRunning || snapshot.state != "connected")) return
         if (stopping && !allowWhileStopping) return
         val now = SystemClock.elapsedRealtime()
-        if (!speedUpdate && overrideText == null && now - lastNotificationAt < 1_000L) return
+        if (!force && !speedUpdate && overrideText == null && now - lastNotificationAt < 1_000L) return
         lastNotificationAt = now
-        val title = when (snapshot.state) {
+        val switching = NetRustState.switchingProfile.value
+        val title = if (snapshot.state == "connected" && switching != null) {
+            "NetRust · Switching"
+        } else when (snapshot.state) {
             "connected" -> "NetRust · Connected"
             "connecting" -> "NetRust · Connecting"
             "reconnecting" -> "NetRust · Reconnecting"
@@ -3094,13 +3132,17 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             "error" -> "NetRust · Error"
             else -> "NetRust · Disconnected"
         }
-        val detail = overrideText ?: when (snapshot.state) {
-            "connected" -> connectedDetail()
+        val detail = overrideText ?: when {
+            snapshot.state == "connected" && switching != null ->
+                "Switching to ${sanitizeDisplayName(switching.name)}…"
+            snapshot.state == "connected" -> connectedDetail()
+            else -> when (snapshot.state) {
             "connecting" -> "Starting the tunnel"
             "reconnecting" -> "Rebuilding the upstream session"
             "disconnecting" -> "Closing the tunnel"
             "error" -> "The tunnel stopped unexpectedly"
             else -> "No active tunnel"
+            }
         }
         runCatching {
             NotificationManagerCompat.from(this).notify(

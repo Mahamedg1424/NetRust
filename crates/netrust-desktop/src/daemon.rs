@@ -70,6 +70,7 @@ struct Client {
     tx: Option<SyncSender<Vec<u8>>>,
     writer: Option<std::thread::JoinHandle<()>>,
     control: UnixStream,
+    pid: i32,
     role: Option<String>,
     is_ui: bool,
 }
@@ -933,8 +934,9 @@ impl DaemonState {
             self.send_to(existing, &DaemonEvent::ShowRequested);
             return;
         }
-        if let Ok(executable) = std::env::current_exe() {
-            let _ = std::process::Command::new(executable)
+        if let Ok(executable) = launch_executable() {
+            let mut command = prepare_self_command(executable);
+            let _ = command
                 .arg("--ui")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -1157,6 +1159,12 @@ impl DaemonState {
         // after the sender is dropped, so joining it guarantees delivery.
         let shutdown_frame = encode_frame(&DaemonEvent::Shutdown).ok();
         let clients = std::mem::take(&mut self.clients);
+        let ui_pids: Vec<i32> = clients
+            .values()
+            .filter(|client| client.is_ui)
+            .map(|client| client.pid)
+            .filter(|pid| *pid > 1 && *pid != std::process::id() as i32)
+            .collect();
         for (_, mut client) in clients {
             if let Some(frame) = shutdown_frame.clone()
                 && let Some(tx) = client.tx.as_ref()
@@ -1168,6 +1176,21 @@ impl DaemonState {
                 let _ = writer.join();
             }
             let _ = client.control.shutdown(std::net::Shutdown::Both);
+        }
+        // Give attached UI processes a brief chance to exit on their own, then
+        // terminate any tracked UI peer that is still wedged. The daemon is
+        // exiting, so leaving a ghost Wayland surface behind is never correct.
+        wait_for_processes_exit(&ui_pids, Duration::from_millis(250));
+        for pid in &ui_pids {
+            if process_exists(*pid) {
+                send_process_signal(*pid, 15);
+            }
+        }
+        wait_for_processes_exit(&ui_pids, Duration::from_millis(150));
+        for pid in &ui_pids {
+            if process_exists(*pid) {
+                send_process_signal(*pid, 9);
+            }
         }
         self.active_ui_id = None;
         self.engine.shutdown();
@@ -1209,6 +1232,14 @@ unsafe extern "C" {
 /// Peer user id of a connected Unix socket. Uses `SO_PEERCRED` directly so
 /// the daemon does not depend on the unstable `peer_cred` std API.
 fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    peer_credentials(stream).map(|cred| cred.uid)
+}
+
+fn peer_pid(stream: &UnixStream) -> Option<i32> {
+    peer_credentials(stream).map(|cred| cred.pid)
+}
+
+fn peer_credentials(stream: &UnixStream) -> Option<PeerUcred> {
     use std::os::unix::io::AsRawFd;
     const SOL_SOCKET: i32 = 1;
     const SO_PEERCRED: i32 = 17;
@@ -1229,7 +1260,75 @@ fn peer_uid(stream: &UnixStream) -> Option<u32> {
             &mut length,
         )
     };
-    (result == 0 && length as usize == std::mem::size_of::<PeerUcred>()).then_some(cred.uid)
+    (result == 0 && length as usize == std::mem::size_of::<PeerUcred>()).then_some(cred)
+}
+
+fn process_exists(pid: i32) -> bool {
+    pid > 1 && Path::new("/proc").join(pid.to_string()).exists()
+}
+
+fn wait_for_processes_exit(pids: &[i32], timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline && pids.iter().any(|pid| process_exists(*pid)) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+unsafe extern "C" {
+    fn kill(pid: i32, signal: i32) -> i32;
+}
+
+fn send_process_signal(pid: i32, signal: i32) {
+    if pid <= 1 || pid == std::process::id() as i32 {
+        return;
+    }
+    // SAFETY: kill(2) accepts any pid/signal integers and has no pointer
+    // preconditions. PIDs come from SO_PEERCRED of owner-authenticated UI
+    // clients and are filtered above to exclude this process and init.
+    unsafe {
+        let _ = kill(pid, signal);
+    }
+}
+
+fn choose_launch_executable(
+    appimage: Option<&std::ffi::OsStr>,
+    current_exe: &Path,
+) -> std::path::PathBuf {
+    appimage
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| current_exe.to_path_buf())
+}
+
+fn launch_executable() -> Result<std::path::PathBuf, String> {
+    let current = std::env::current_exe()
+        .map_err(|error| format!("Could not locate the NetRust executable: {error}"))?;
+    let appimage = std::env::var_os("APPIMAGE");
+    let target = choose_launch_executable(appimage.as_deref(), &current);
+    if target.is_file() {
+        Ok(target)
+    } else {
+        Err(format!(
+            "Could not locate the NetRust executable at {}",
+            target.display()
+        ))
+    }
+}
+
+fn prepare_self_command(executable: std::path::PathBuf) -> std::process::Command {
+    let mut command = std::process::Command::new(executable);
+    if std::env::var_os("APPIMAGE").is_some_and(|value| !value.is_empty()) {
+        // Launching the outer AppImage gives the child its own runtime and
+        // FUSE mount instead of running from the parent's mount, which is
+        // unmounted as soon as the parent UI wrapper exits. Strip inherited
+        // AppImage paths so the new runtime cannot resolve libraries from the
+        // parent's mount.
+        command
+            .env_remove("APPIMAGE")
+            .env_remove("APPDIR")
+            .env_remove("LD_LIBRARY_PATH");
+    }
+    command
 }
 
 fn accept_client(
@@ -1243,6 +1342,7 @@ fn accept_client(
     if peer_uid != owner_uid {
         return None;
     }
+    let pid = peer_pid(&stream).unwrap_or_default();
     let mut reader_stream = stream.try_clone().ok()?;
     let mut writer_stream = stream.try_clone().ok()?;
     let control = stream;
@@ -1287,6 +1387,7 @@ fn accept_client(
             tx: Some(tx),
             writer,
             control,
+            pid,
             role: None,
             is_ui: false,
         },
@@ -1402,9 +1503,9 @@ pub fn ensure_daemon_running() -> Result<(), String> {
     if path.exists() {
         let _ = std::fs::remove_file(&path);
     }
-    let executable = std::env::current_exe()
-        .map_err(|error| format!("Could not locate the NetRust executable: {error}"))?;
-    std::process::Command::new(executable)
+    let executable = launch_executable()?;
+    let mut command = prepare_self_command(executable);
+    command
         .arg("--daemon")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -1607,6 +1708,153 @@ mod tests {
         .expect("hello");
         let event: DaemonEvent = read_frame(&mut stream).expect("read").expect("frame");
         assert!(matches!(event, DaemonEvent::Snapshot(_)));
+        stop.store(true, Ordering::SeqCst);
+        handle.join().expect("join").expect("daemon");
+        let _ = std::fs::remove_dir_all(runtime_dir.parent().expect("base"));
+    }
+
+    #[test]
+    fn appimage_launch_prefers_the_outer_image_when_available() {
+        let current = Path::new("netrust");
+        assert_eq!(
+            choose_launch_executable(Some(std::ffi::OsStr::new("NetRust.AppImage")), current),
+            PathBuf::from("NetRust.AppImage")
+        );
+        assert_eq!(
+            choose_launch_executable(Some(std::ffi::OsStr::new("")), current),
+            PathBuf::from("netrust")
+        );
+        assert_eq!(
+            choose_launch_executable(None, current),
+            PathBuf::from("netrust")
+        );
+    }
+
+    #[test]
+    fn remote_shutdown_sets_flag_and_wakes_registered_callback_immediately() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (runtime_dir, socket) = test_socket_path("wake-shutdown");
+        let (stop, handle) = spawn_test_daemon(runtime_dir.clone(), socket.clone());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while UnixStream::connect(&socket).is_err() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut client =
+            crate::ipc::RemoteEngine::connect_at(socket.clone()).expect("remote client");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_callback = Arc::clone(&wakes);
+        client.set_wake_callback(move || {
+            wakes_callback.fetch_add(1, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(client.quit_daemon(), "quit command should queue");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while wakes.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // The callback must fire from the IPC thread before any UI polling.
+        assert!(
+            wakes.load(Ordering::SeqCst) > 0,
+            "shutdown must wake the UI immediately"
+        );
+        assert!(
+            client.take_shutdown_request(),
+            "shutdown flag must be set before try_event is polled"
+        );
+        drop(client);
+        stop.store(true, Ordering::SeqCst);
+        handle.join().expect("join").expect("daemon");
+        let _ = std::fs::remove_dir_all(runtime_dir.parent().expect("base"));
+    }
+
+    #[test]
+    fn remote_transport_eof_sets_flag_and_wakes_registered_callback() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (runtime_dir, socket) = test_socket_path("wake-eof");
+        let listener = UnixListener::bind(&socket).expect("bind");
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = read_frame::<DaemonCommand>(&mut stream);
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        });
+        let mut client =
+            crate::ipc::RemoteEngine::connect_at(socket.clone()).expect("remote client");
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_callback = Arc::clone(&wakes);
+        client.set_wake_callback(move || {
+            wakes_callback.fetch_add(1, Ordering::SeqCst);
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while wakes.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            wakes.load(Ordering::SeqCst) > 0,
+            "transport EOF must wake the UI immediately"
+        );
+        assert!(client.take_shutdown_request());
+        drop(client);
+        let _ = server.join();
+        let _ = std::fs::remove_file(&socket);
+        let _ = std::fs::remove_dir_all(runtime_dir.parent().expect("base"));
+    }
+
+    #[test]
+    fn close_to_tray_keeps_daemon_alive_while_quit_notifies_ui_and_exits() {
+        let (runtime_dir, socket) = test_socket_path("close-to-tray");
+        let (stop, handle) = spawn_test_daemon(runtime_dir.clone(), socket.clone());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while UnixStream::connect(&socket).is_err() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut ui = UnixStream::connect(&socket).expect("ui connect");
+        ui.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        write_frame(
+            &mut ui,
+            &DaemonCommand::Hello {
+                role: String::from("ui"),
+            },
+        )
+        .expect("ui hello");
+        let first: DaemonEvent = read_frame(&mut ui).expect("read").expect("frame");
+        assert!(matches!(first, DaemonEvent::Snapshot(_)));
+        // Closing the window (`X` close-to-tray) drops only the UI transport.
+        drop(ui);
+        std::thread::sleep(Duration::from_millis(120));
+        let mut ping = UnixStream::connect(&socket).expect("daemon must stay alive after UI close");
+        ping.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        write_frame(
+            &mut ping,
+            &DaemonCommand::Hello {
+                role: String::from("ping"),
+            },
+        )
+        .expect("ping hello");
+        let pong: DaemonEvent = read_frame(&mut ping).expect("read").expect("frame");
+        assert!(matches!(pong, DaemonEvent::Snapshot(_)));
+        drop(ping);
+
+        let mut ui = UnixStream::connect(&socket).expect("ui reconnect");
+        ui.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        write_frame(
+            &mut ui,
+            &DaemonCommand::Hello {
+                role: String::from("ui"),
+            },
+        )
+        .expect("ui hello");
+        let first: DaemonEvent = read_frame(&mut ui).expect("read").expect("frame");
+        assert!(matches!(first, DaemonEvent::Snapshot(_)));
+        write_frame(&mut ui, &DaemonCommand::Quit).expect("quit");
+        let shutdown: DaemonEvent = read_frame(&mut ui).expect("read").expect("frame");
+        assert!(matches!(shutdown, DaemonEvent::Shutdown));
         stop.store(true, Ordering::SeqCst);
         handle.join().expect("join").expect("daemon");
         let _ = std::fs::remove_dir_all(runtime_dir.parent().expect("base"));

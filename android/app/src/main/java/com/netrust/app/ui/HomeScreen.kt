@@ -89,9 +89,10 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit, onOpenProfiles: () -
     var pinging by remember { mutableStateOf(false) }
     var pingResult by remember { mutableStateOf<String?>(null) }
     var lanEndpoint by remember { mutableStateOf<String?>(null) }
-    var switchingName by remember { mutableStateOf<String?>(null) }
     var settings by remember { mutableStateOf(AppSettings()) }
     var routing by remember { mutableStateOf(RoutingSettings()) }
+    val switchingProfile by NetRustState.switchingProfile.collectAsState()
+    val switchFeedback by NetRustState.switchFeedback.collectAsState()
 
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) {
@@ -136,6 +137,12 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit, onOpenProfiles: () -
         } else {
             null
         }
+    }
+
+    LaunchedEffect(switchFeedback?.eventId) {
+        val feedback = switchFeedback ?: return@LaunchedEffect
+        delay(4_000L)
+        NetRustState.consumeProfileSwitchFeedback(feedback.eventId)
     }
 
     Column(
@@ -382,12 +389,20 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit, onOpenProfiles: () -
                             color = NetRustGreen,
                         )
                     }
-                    switchingName?.let { name ->
+                    switchingProfile?.let { target ->
                         Text(
-                            text = "Switching to ${sanitizeDisplayName(name)}...",
+                            text = "Switching to ${sanitizeDisplayName(target.name)}...",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = NetRustAmber,
+                        )
+                    }
+                    switchFeedback?.let { feedback ->
+                        Text(
+                            text = feedback.message,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (feedback.success) NetRustGreen else NetRustAmber,
                         )
                     }
                 }
@@ -418,26 +433,20 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit, onOpenProfiles: () -
                                 onClick = {
                                     val wasConnected = snapshot.connected
                                     scope.launch {
-                                        withContext(Dispatchers.IO) {
-                                            ProfileStore.select(context, profile.id)
-                                        }
                                         if (wasConnected) {
-                                            switchingName = profile.name
-                                            val outcome = runFfiIo(UI_JNI_TIMEOUT_MS) {
-                                                EngineHolder.engine().switchProfileLive(
-                                                    profile.id.toULong(),
-                                                    profile.json,
-                                                    routing.policy.toJson(),
-                                                )
+                                            val routingJson = withContext(Dispatchers.IO) {
+                                                RoutingStore.load(context).policy.toJson()
                                             }
-                                            switchingName = null
-                                            if (outcome?.isFailure == true) {
-                                                NetRustState.log(
-                                                    "warn",
-                                                    "VPN",
-                                                    "Profile switch failed: " +
-                                                        (outcome.exceptionOrNull()?.message ?: "unknown error"),
-                                                )
+                                            switchProfileLiveWithFeedback(
+                                                context,
+                                                profile.id,
+                                                profile.name,
+                                                profile.json,
+                                                routingJson,
+                                            )
+                                        } else {
+                                            withContext(Dispatchers.IO) {
+                                                ProfileStore.select(context, profile.id)
                                             }
                                         }
                                     }

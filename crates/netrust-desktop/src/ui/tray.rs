@@ -313,10 +313,10 @@ impl ksni::Tray for LinuxTray {
     }
 }
 
-/// Prefix the active mode with a check mark so the submenu shows the state.
+/// Mark the active mode so the submenu shows the current state.
 pub(crate) fn mode_entry(mode: &str, active: &str) -> String {
     if mode == active {
-        format!("{mode} ✓")
+        format!("{mode} (active)")
     } else {
         mode.to_owned()
     }

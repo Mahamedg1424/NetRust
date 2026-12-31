@@ -883,48 +883,18 @@ fn actions_zone(
     // The active row must offer the matching action: a connected profile shows
     // Disconnect, never Connect.
     if active {
-        if row_action(
-            ui,
-            POWER,
-            Some("Disconnect"),
-            "Stop the tunnel",
-            ButtonTone::Stop,
-        )
-        .clicked()
-        {
+        if disconnect_profile_button(ui).clicked() {
             state.stop_connection();
             ui.ctx().request_repaint();
         }
     } else if state.status == ConnectionStatus::Disconnected {
-        if row_action(
-            ui,
-            POWER,
-            Some("Connect"),
-            "Start this profile",
-            ButtonTone::Primary,
-        )
-        .clicked()
-        {
+        if connect_profile_button(ui).clicked() {
             state.select_profile(profile.id);
             state.page = Page::Home;
             state.start_connection();
             ui.ctx().request_repaint();
         }
-    } else if state.switching_profile_id.is_some() {
-        ui.add_enabled(
-            false,
-            action_button(POWER, Some("Switching..."), ButtonTone::Neutral),
-        )
-        .on_disabled_hover_text("A live profile switch is already in progress");
-    } else if row_action(
-        ui,
-        POWER,
-        Some("Switch"),
-        "Switch upstream live without dropping the tunnel",
-        ButtonTone::Primary,
-    )
-    .clicked()
-    {
+    } else if live_switch_button(ui, state.switching_profile_id.is_some()).clicked() {
         if state.switch_profile_live(profile.id) {
             state.notify(
                 crate::models::ToastKind::Success,
@@ -1019,6 +989,49 @@ fn actions_zone(
     if show_qr {
         open_qr(state, profile.id);
     }
+}
+
+/// Inline live-switch control shared by Profiles and Free Nodes rows. The
+/// same icon, label, tone, and disabled state guarantee the two pages expose
+/// an identical Switch affordance.
+pub(crate) fn live_switch_button(ui: &mut Ui, switching: bool) -> Response {
+    if switching {
+        ui.add_enabled(
+            false,
+            action_button(POWER, Some("Switching..."), ButtonTone::Neutral),
+        )
+        .on_disabled_hover_text("A live profile switch is already in progress")
+    } else {
+        row_action(
+            ui,
+            POWER,
+            Some("Switch"),
+            "Switch upstream live without dropping the tunnel",
+            ButtonTone::Primary,
+        )
+    }
+}
+
+/// Inline Connect control shared by Profiles and Free Nodes rows.
+pub(crate) fn connect_profile_button(ui: &mut Ui) -> Response {
+    row_action(
+        ui,
+        POWER,
+        Some("Connect"),
+        "Start this profile",
+        ButtonTone::Primary,
+    )
+}
+
+/// Inline Disconnect control shared by Profiles and Free Nodes rows.
+pub(crate) fn disconnect_profile_button(ui: &mut Ui) -> Response {
+    row_action(
+        ui,
+        POWER,
+        Some("Disconnect"),
+        "Stop the tunnel",
+        ButtonTone::Stop,
+    )
 }
 
 /// Fixed-height row action. `label` adds a short caption; without one the

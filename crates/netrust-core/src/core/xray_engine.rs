@@ -395,6 +395,22 @@ pub struct TrafficCounters {
     pub(crate) last_error_class: AtomicU64,
 }
 
+/// Compact, numeric-only snapshot emitted by a privileged TUN worker. The
+/// parent engine forwards these fields into its own [`TrafficCounters`] so
+/// dashboards show live bytes/flows instead of frozen parent-side totals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct WorkerStats {
+    pub up: u64,
+    pub down: u64,
+    pub active_tcp: u64,
+    pub active_udp: u64,
+    pub udp_errors: u64,
+    pub quic_drops: u64,
+    pub dropped_flows_full: u64,
+    pub stream_timeouts: u64,
+    pub half_open_resets: u64,
+}
+
 /// Bounded error-class slugs stored as small integers. No error text, host,
 /// or address is ever retained here.
 const ERR_NONE: u64 = 0;
@@ -793,6 +809,29 @@ impl TrafficCounters {
         )
     }
 
+    /// Snapshot the worker-owned counters for one `NETRUST_WORKER_STATS_V1`
+    /// line. Only numbers are exported; no addresses, hosts, or credentials.
+    pub(crate) fn worker_stats(&self) -> WorkerStats {
+        WorkerStats {
+            up: self.up.load(Ordering::Relaxed),
+            down: self.down.load(Ordering::Relaxed),
+            active_tcp: self.active_tcp.load(Ordering::Relaxed),
+            active_udp: self.active_udp.load(Ordering::Relaxed),
+            udp_errors: self.udp_errors.load(Ordering::Relaxed),
+            quic_drops: self.quic_drops.load(Ordering::Relaxed),
+            dropped_flows_full: self.dropped_flows_full.load(Ordering::Relaxed),
+            stream_timeouts: self.stream_timeouts.load(Ordering::Relaxed),
+            half_open_resets: self.half_open_resets.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Clear gauges that only the privileged worker owns when its stdout
+    /// reaches EOF or the runtime stops.
+    pub(crate) fn clear_worker_gauges(&self) {
+        self.active_tcp.store(0, Ordering::Relaxed);
+        self.active_udp.store(0, Ordering::Relaxed);
+    }
+
     /// Clear both counters when a new route starts.
     pub fn reset(&self) {
         self.up.store(0, Ordering::Relaxed);
@@ -1010,6 +1049,60 @@ impl TrafficCounters {
             self.last_rx_bytes_at.load(Ordering::Relaxed),
             self.upstream_failures.load(Ordering::Relaxed),
         )
+    }
+}
+
+/// Applies cumulative worker snapshots to the parent's counters as deltas.
+/// Byte deltas keep the parent activity clock fresh (so the watchdog sees
+/// worker RX progress); error-counter deltas never double count; flow gauges
+/// are absolute because only the privileged worker owns the Direct L3 bridge.
+#[derive(Debug, Default)]
+pub(crate) struct WorkerStatsForwarder {
+    last: WorkerStats,
+}
+
+impl WorkerStatsForwarder {
+    pub(crate) fn apply(&mut self, traffic: &TrafficCounters, stats: &WorkerStats) {
+        let delta = |previous: u64, current: u64| {
+            if current >= previous {
+                current - previous
+            } else {
+                current
+            }
+        };
+        traffic.note_tx(delta(self.last.up, stats.up));
+        traffic.note_rx(delta(self.last.down, stats.down));
+        traffic
+            .active_tcp
+            .store(stats.active_tcp, Ordering::Relaxed);
+        traffic
+            .active_udp
+            .store(stats.active_udp, Ordering::Relaxed);
+        let udp_delta = delta(self.last.udp_errors, stats.udp_errors);
+        let quic_delta = delta(self.last.quic_drops, stats.quic_drops);
+        let dropped_delta = delta(self.last.dropped_flows_full, stats.dropped_flows_full);
+        let timeout_delta = delta(self.last.stream_timeouts, stats.stream_timeouts);
+        let half_open_delta = delta(self.last.half_open_resets, stats.half_open_resets);
+        traffic.udp_errors.fetch_add(udp_delta, Ordering::Relaxed);
+        traffic.quic_drops.fetch_add(quic_delta, Ordering::Relaxed);
+        traffic
+            .dropped_flows_full
+            .fetch_add(dropped_delta, Ordering::Relaxed);
+        traffic
+            .stream_timeouts
+            .fetch_add(timeout_delta, Ordering::Relaxed);
+        traffic
+            .half_open_resets
+            .fetch_add(half_open_delta, Ordering::Relaxed);
+        if udp_delta > 0 {
+            traffic.last_error_class.store(ERR_UDP, Ordering::Relaxed);
+        }
+        if quic_delta > 0 {
+            traffic
+                .last_error_class
+                .store(ERR_QUIC_DROP, Ordering::Relaxed);
+        }
+        self.last = *stats;
     }
 }
 
@@ -4590,6 +4683,7 @@ async fn prepare_route(
                 &bridge_config,
                 password,
                 sink,
+                Arc::clone(&traffic),
             )
             .await
             .map(tun_mode::TunSession::Privileged)
