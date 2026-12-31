@@ -120,19 +120,15 @@ fn telemetry_and_quick_controls(
                 .probe_loss_pct()
                 .map(|pct| format!("{pct}%"))
                 .unwrap_or_else(|| String::from("—"));
-            let speed = format!(
-                "{}/{}",
-                format_speed_kbps(state.download_kbps),
-                format_speed_kbps(state.upload_kbps)
-            );
+            let speed = format_speed_kbps(state.download_kbps);
+            let upload_speed = format!("↑ {}", format_speed_kbps(state.upload_kbps));
             let uptime = format_duration(state.session_duration());
             let (backend, backend_detail, backend_color) = match (state.mode, health) {
                 (ConnectionMode::Tun, Some(snapshot)) => (
                     String::from("Direct L3"),
                     format!(
-                        "UDP {}/{} · drops {}",
+                        "UDP {} · d{}",
                         snapshot.active_udp,
-                        snapshot.max_active_udp_flows,
                         snapshot.udp_queue_drops.saturating_add(snapshot.dropped_flows_full)
                     ),
                     GREEN,
@@ -144,7 +140,7 @@ fn telemetry_and_quick_controls(
                 ),
                 (ConnectionMode::Proxy, _) => (
                     String::from("Mixed proxy"),
-                    String::from("SOCKS5 + HTTP"),
+                    String::from("SOCKS5+HTTP"),
                     ACCENT_BRIGHT,
                 ),
             };
@@ -170,7 +166,7 @@ fn telemetry_and_quick_controls(
                 theme::StatTile {
                     label: "SPEED",
                     value: speed,
-                    detail: String::from("down / up"),
+                    detail: upload_speed,
                     color: ACCENT_BRIGHT,
                 },
                 theme::StatTile {
