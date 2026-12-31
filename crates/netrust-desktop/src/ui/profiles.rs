@@ -215,11 +215,12 @@ fn show_inner(
                 vec2(search_width, 32.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    search_input(
+                    let search_response = search_input(
                         ui,
                         &mut state.profile_search,
                         "Search name, host, or protocol...",
                     );
+                    state.profile_search_focused = search_response.has_focus();
                 },
             );
             ui.add_space(8.0);

@@ -14,7 +14,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Pos2, Response,
     RichText, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2,
 };
-use egui_phosphor::regular::{GAUGE, WIFI_HIGH, WIFI_LOW, WIFI_MEDIUM, WIFI_SLASH};
+use egui_phosphor::regular::{GAUGE, GEAR, WIFI_HIGH, WIFI_LOW, WIFI_MEDIUM, WIFI_SLASH};
 
 use crate::core::xray_engine::StabilitySnapshot;
 use crate::models::{
@@ -33,7 +33,7 @@ use crate::ui::{
 /// three columns inside the card with the session orb at 64 px and 3 px
 /// row spacing (an active secondary listener adds its 24 px copy row,
 /// for ~212 px total).
-const STRIP_HEIGHT: f32 = 188.0;
+const STRIP_HEIGHT: f32 = 184.0;
 /// Height of the first-run card, which has no routing column to fill.
 const ONBOARDING_HEIGHT: f32 = 148.0;
 const STRIP_GAP: f32 = 12.0;
@@ -54,7 +54,7 @@ const CARD_STROKE_WIDTH: f32 = 1.0;
 
 /// Inner content width that makes the outer card exactly `card_outer_w` wide.
 fn card_inner_width(card_outer_w: f32) -> f32 {
-    (card_outer_w - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE_WIDTH)).max(580.0)
+    (card_outer_w - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE_WIDTH)).max(0.0)
 }
 
 #[cfg(test)]
@@ -99,6 +99,48 @@ fn telemetry_and_quick_controls(
     card_outer_w: f32,
 ) {
     let inner_w = card_inner_width(card_outer_w);
+    let selected_id = state.selected_profile_id;
+    let ping_testing = state.ping.in_progress && state.ping.profile_id == selected_id;
+    let outcome = state
+        .ping
+        .result
+        .as_ref()
+        .filter(|_| state.ping.profile_id == selected_id);
+    let ping_visual = PingVisual::from_state(ping_testing, outcome);
+    let ping_value = format!("{} {}", ping_visual.icon(), ping_visual.label())
+        .trim()
+        .to_owned();
+    let ping_tooltip = ping_visual.tooltip();
+    let ping_color = ping_visual.accent();
+    let ping = state
+        .latest_probe_latency_ms()
+        .map(|ms| format!("{ms} ms"))
+        .unwrap_or_else(|| String::from("—"));
+    let jitter = state
+        .probe_jitter_ms()
+        .map(|ms| format!("{ms} ms"))
+        .unwrap_or_else(|| String::from("—"));
+    let loss = state
+        .probe_loss_pct()
+        .map(|pct| format!("{pct}%"))
+        .unwrap_or_else(|| String::from("—"));
+    let speed = format_speed_kbps(state.download_kbps);
+    let upload_speed = format!("↑ {}", format_speed_kbps(state.upload_kbps));
+    let uptime = format_duration(state.session_duration());
+    let (backend, backend_color) = match (state.mode, health) {
+        (ConnectionMode::Tun, Some(snapshot)) => (
+            format!(
+                "Direct L3 · UDP {} · drops {}",
+                snapshot.active_udp,
+                snapshot
+                    .udp_queue_drops
+                    .saturating_add(snapshot.dropped_flows_full)
+            ),
+            GREEN,
+        ),
+        (ConnectionMode::Tun, None) => (String::from("Direct L3"), GREEN),
+        (ConnectionMode::Proxy, _) => (String::from("Mixed proxy"), ACCENT_BRIGHT),
+    };
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(CARD_STROKE_WIDTH, BORDER))
@@ -108,87 +150,56 @@ fn telemetry_and_quick_controls(
             ui.set_min_width(inner_w);
             ui.set_max_width(inner_w);
             ui.spacing_mut().item_spacing.y = 5.0;
-            let ping = state
-                .latest_probe_latency_ms()
-                .map(|ms| format!("{ms} ms"))
-                .unwrap_or_else(|| String::from("—"));
-            let jitter = state
-                .probe_jitter_ms()
-                .map(|ms| format!("{ms} ms"))
-                .unwrap_or_else(|| String::from("—"));
-            let loss = state
-                .probe_loss_pct()
-                .map(|pct| format!("{pct}%"))
-                .unwrap_or_else(|| String::from("—"));
-            let speed = format_speed_kbps(state.download_kbps);
-            let upload_speed = format!("↑ {}", format_speed_kbps(state.upload_kbps));
-            let uptime = format_duration(state.session_duration());
-            let (backend, backend_detail, backend_color) = match (state.mode, health) {
-                (ConnectionMode::Tun, Some(snapshot)) => (
-                    String::from("Direct L3"),
-                    format!(
-                        "UDP {} · d{}",
-                        snapshot.active_udp,
-                        snapshot.udp_queue_drops.saturating_add(snapshot.dropped_flows_full)
-                    ),
-                    GREEN,
-                ),
-                (ConnectionMode::Tun, None) => (
-                    String::from("Direct L3"),
-                    String::from("ipstack UDP live"),
-                    GREEN,
-                ),
-                (ConnectionMode::Proxy, _) => (
-                    String::from("Mixed proxy"),
-                    String::from("SOCKS5+HTTP"),
-                    ACCENT_BRIGHT,
-                ),
-            };
-            let tiles = [
-                theme::StatTile {
-                    label: "PING",
-                    value: ping,
-                    detail: String::from("profile"),
-                    color: latency_tier_color(state.latest_probe_latency_ms()),
-                },
-                theme::StatTile {
-                    label: "JITTER",
-                    value: jitter,
-                    detail: String::from("samples"),
-                    color: CYAN,
-                },
-                theme::StatTile {
-                    label: "LOSS",
-                    value: loss,
-                    detail: String::from("failures"),
-                    color: AMBER,
-                },
-                theme::StatTile {
-                    label: "SPEED",
-                    value: speed,
-                    detail: upload_speed,
-                    color: ACCENT_BRIGHT,
-                },
-                theme::StatTile {
-                    label: "UPTIME",
-                    value: uptime,
-                    detail: String::from("session"),
-                    color: TEXT,
-                },
-                theme::StatTile {
-                    label: "TUN BACKEND",
-                    value: backend,
-                    detail: backend_detail,
-                    color: backend_color,
-                },
-            ];
-            theme::stat_rows_spanning(ui, &tiles, inner_w);
-
-            // Two compact rows instead of one wide wrapping row: at the
-            // 1000 px minimum window each row stays well inside the card.
+            // Five live telemetry tiles: PING, JITTER, LOSS, SPEED, UPTIME.
+            // The PING tile doubles as the latency probe trigger so there is
+            // no redundant standalone Ping button. Widths are derived from
+            // the card inner budget so the right edge stays flush at 760 px.
+            const GAP: f32 = 6.0;
+            const CHROME: f32 = 22.0;
+            let row1_w = ((inner_w - 2.0 * GAP - 3.0 * CHROME) / 3.0).max(84.0).floor();
+            let row2_w = ((inner_w - GAP - 2.0 * CHROME) / 2.0).max(84.0).floor();
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                let response = theme::stat_tile(
+                    ui,
+                    row1_w,
+                    "PING",
+                    &ping_value,
+                    if ping_testing { "measuring…" } else { "click to probe" },
+                    ping_color,
+                )
+                .interact(Sense::click())
+                .on_hover_text(ping_tooltip);
+                if response.clicked() && !ping_testing {
+                    state.start_ping();
+                }
+                theme::stat_tile(
+                    ui,
+                    row1_w,
+                    "JITTER",
+                    &jitter,
+                    "probe samples",
+                    CYAN,
+                );
+                theme::stat_tile(
+                    ui,
+                    row1_w,
+                    "LOSS",
+                    &loss,
+                    "probe failures",
+                    AMBER,
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                theme::stat_tile(ui, row2_w, "SPEED", &speed, &upload_speed, ACCENT_BRIGHT);
+                theme::stat_tile(ui, row2_w, "UPTIME", &uptime, "session", TEXT);
+            });
+
+            // Compact quick controls wrap instead of overflowing the card.
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                field_label(ui, "QUICK CONTROLS");
+                chip(ui, backend.as_str(), backend_color);
                 let mut changed = false;
                 for mode in LatencyMode::ALL {
                     let selected = state.settings.latency_mode == mode;
@@ -223,7 +234,7 @@ fn telemetry_and_quick_controls(
                     state.set_block_quic_udp(!block_quic);
                     changed = true;
                 }
-                if theme::pill_button(ui, "Settings →", false, MUTED).clicked() {
+                if theme::pill_button(ui, icon_text(GEAR, "Settings"), false, MUTED).clicked() {
                     state.page = Page::Settings;
                 }
                 if changed {
@@ -231,13 +242,12 @@ fn telemetry_and_quick_controls(
                 }
             });
             if let Some(profile) = state.selected_profile_cloned() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                    field_label(ui, "PROFILE");
                     let mux = profile.mux_enabled;
                     if theme::pill_button(
                         ui,
-                        if mux { "Mux ON" } else { "Mux OFF" },
+                        if mux { "Mux · ON" } else { "Mux · OFF" },
                         mux,
                         CYAN,
                     )
@@ -254,7 +264,7 @@ fn telemetry_and_quick_controls(
                     let fragment = profile.tls_client_hello_fragment;
                     if theme::pill_button(
                         ui,
-                        if fragment { "TLS Fragment ON" } else { "TLS Fragment OFF" },
+                        if fragment { "TLS Fragment · ON" } else { "TLS Fragment · OFF" },
                         fragment,
                         PURPLE,
                     )
@@ -274,6 +284,7 @@ fn telemetry_and_quick_controls(
 }
 
 /// Green under 120 ms, amber through 300 ms, red above, faint with no sample.
+#[allow(dead_code)]
 fn latency_tier_color(latency: Option<u32>) -> Color32 {
     match latency {
         None => FAINT,
@@ -510,7 +521,8 @@ fn endpoint_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache
                 }
             }
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
                 compact_badge(
                     ui,
                     profile.protocol.label(),
@@ -524,78 +536,18 @@ fn endpoint_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache
                 );
             });
             ui.add_space(4.0);
-
-            // Ping state is read before any mutation so the latency pill can
-            // borrow the state mutably afterwards.
-            let testing = state.ping.in_progress && state.ping.profile_id == Some(profile.id);
-            let outcome = state
-                .ping
-                .result
-                .as_ref()
-                .filter(|_| state.ping.profile_id == Some(profile.id));
-            // Own the presentation state before the closure: `outcome` borrows
-            // `state`, while the click handler needs unique access to it.
-            let visual = PingVisual::from_state(testing, outcome);
-            ui.horizontal(|ui| {
-                let response = ping_button(ui, &visual);
-                if response.clicked() && !testing {
-                    state.start_ping();
-                }
-            });
-            ui.add_space(4.0);
-            // Compact info block filling the column remainder at the same
-            // visual density as the routing summary: selected endpoint,
-            // plus the local gateway with one-click copy.
-            let gateway = format!("127.0.0.1:{}", state.settings.listener_port());
-            let mut copy_gateway = false;
-            Frame::new()
-                .fill(CARD_ALT)
-                .stroke(Stroke::new(1.0, BORDER))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(8, 5))
-                .show(ui, |ui| {
-                    ui.set_max_width((col_w - 16.0).max(120.0));
-                    ui.horizontal(|ui| {
-                        field_label(ui, "ENDPOINT");
-                        ui.add_space(6.0);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(profile.endpoint.as_str())
-                                    .size(10.5)
-                                    .monospace()
-                                    .color(TEXT),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(profile.endpoint.as_str());
-                    });
-                    ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        field_label(ui, "LOCAL GATEWAY");
-                        ui.add_space(6.0);
-                        let response = ui.add(
-                            egui::Button::new(
-                                RichText::new(gateway.as_str())
-                                    .size(10.5)
-                                    .monospace()
-                                    .color(MUTED),
-                            )
-                            .frame(false)
-                            .sense(Sense::click()),
-                        );
-                        if response
-                            .on_hover_text("Click to copy the local gateway address")
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            copy_gateway = true;
-                        }
-                    });
-                });
-            if copy_gateway {
-                ui.ctx().copy_text(gateway);
-                state.notify(ToastKind::Success, "Local gateway address copied");
-            }
+            // One concise endpoint line; the local gateway belongs to the
+            // routing summary and is not duplicated here.
+            ui.add(
+                egui::Label::new(
+                    RichText::new(profile.endpoint.as_str())
+                        .size(10.5)
+                        .monospace()
+                        .color(TEXT),
+                )
+                .truncate(),
+            )
+            .on_hover_text(profile.endpoint.as_str());
         }
         None => {
             ui.label(
@@ -624,7 +576,7 @@ fn session_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache,
     // Vertically center the orb/readout/subtitle block in the column:
     // symmetric padding derived from the remaining column height so it
     // sits cleanly between the taller side columns (no dead zone below).
-    let content_h = 13.0 + ORB_SIZE + 2.0 + 20.0 + 2.0 + 14.0;
+    let content_h = 13.0 + ORB_SIZE + 2.0 + 20.0;
     let top_pad = ((col_h - 13.0 - content_h) / 2.0).max(0.0);
     ui.add_space(top_pad);
     ui.vertical_centered(|ui| {
@@ -636,65 +588,17 @@ fn session_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache,
             ui.ctx().request_repaint();
         }
         ui.add_space(2.0);
-        session_time_pill(ui, state.status.is_connected(), state.session_duration());
-        ui.add_space(2.0);
-        let endpoint = summary
-            .profile
-            .as_ref()
-            .map(|profile| profile.endpoint.as_str())
-            .unwrap_or("no profile selected");
-        // Truncate instead of letting a long IPv6 endpoint spill into the
-        // neighbouring routing column.
+        let (label, color) = match state.status {
+            ConnectionStatus::Disconnected => ("STANDBY", MUTED),
+            ConnectionStatus::Connecting => ("STARTING", AMBER),
+            ConnectionStatus::Connected => ("CONNECTED", GREEN),
+            ConnectionStatus::Disconnecting => ("STOPPING", AMBER),
+        };
+        let _ = summary;
         ui.add(
-            egui::Label::new(RichText::new(endpoint).monospace().size(10.0).color(FAINT))
-                .truncate(),
-        )
-        .on_hover_text(endpoint);
+            egui::Label::new(RichText::new(label).size(10.0).strong().color(color)).truncate(),
+        );
     });
-}
-
-/// Dedicated uptime slot under the orb. Label and monospace clock are painted
-/// into one fixed-height pill at opposite edges, so the clock can never be
-/// clipped by the neighbouring endpoint column at the minimum window width.
-fn session_time_pill(ui: &mut Ui, active: bool, duration: std::time::Duration) {
-    let width = ui.available_width().clamp(118.0, 190.0);
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 20.0), Sense::hover());
-    let _ = response.on_hover_text(format!(
-        "Session time {} — monotonic since this session first connected; soft route rebuilds keep it running",
-        format_duration(duration)
-    ));
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-    let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(7), CARD_ALT);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(7),
-        Stroke::new(
-            1.0,
-            if active {
-                GREEN.gamma_multiply(0.28)
-            } else {
-                BORDER
-            },
-        ),
-        StrokeKind::Inside,
-    );
-    painter.text(
-        pos2(rect.left() + 9.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        "SESSION",
-        FontId::proportional(9.0),
-        MUTED,
-    );
-    painter.text(
-        pos2(rect.right() - 9.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        format_duration(duration),
-        FontId::monospace(10.5),
-        if active { TEXT } else { MUTED },
-    );
 }
 
 /// Compact circular START / STOP control: breathing ring while connected and
@@ -983,20 +887,53 @@ fn second_proxy_block(
 ) {
     let active = secondary.status().active;
     let busy = secondary.is_busy();
-    // The selector below is budgeted from the explicit column width so
-    // long profile names ellipsize inside the box and can never widen
-    // the routing column or the control strip.
-    const TOGGLE_WIDTH: f32 = 54.0;
+    let expanded_id = Id::new("home_secondary_proxy_expanded");
+    let mut expanded = ui.data(|data| data.get_temp::<bool>(expanded_id)).unwrap_or(false);
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         field_label(ui, "2ND PROXY");
         chip(
             ui,
-            if active { "ACTIVE" } else { "STANDBY" },
+            if active { "ON" } else { "OFF" },
             if active { GREEN } else { FAINT },
         );
+        if ui
+            .add(
+                egui::Button::new(
+                    RichText::new(if expanded { "Hide" } else { "Configure" })
+                        .size(9.5)
+                        .color(MUTED),
+                )
+                .frame(false),
+            )
+            .on_hover_text("Secondary proxy listener on a separate profile")
+            .clicked()
+        {
+            expanded = !expanded;
+            ui.data_mut(|data| data.insert_temp(expanded_id, expanded));
+        }
     });
-    ui.add_space(2.0);
+    if !expanded {
+        if active {
+            let endpoint = format!("127.0.0.1:{}", state.secondary_proxy_port);
+            let label = ellipsize_label(&endpoint, col_w);
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(label).monospace().size(9.5).color(GREEN),
+                    )
+                    .frame(false),
+                )
+                .on_hover_text("Click to copy the secondary proxy address")
+                .clicked()
+            {
+                ui.ctx().copy_text(endpoint);
+                state.notify(ToastKind::Success, "Secondary proxy address copied");
+            }
+        }
+        return;
+    }
+    const TOGGLE_WIDTH: f32 = 50.0;
     let mut restart_with: Option<String> = None;
     let mut toggle: Option<bool> = None;
     ui.horizontal(|ui| {
@@ -1016,7 +953,7 @@ fn second_proxy_block(
         // narrowest routing column at the minimum window size.
         let spacing = ui.spacing().item_spacing.x;
         let spinner_reserve = if busy { 26.0 } else { 0.0 };
-        let combo_w = (col_w - TOGGLE_WIDTH - spacing - spinner_reserve).max(95.0);
+        let combo_w = (col_w - TOGGLE_WIDTH - spacing - spinner_reserve).max(80.0);
         let popup_w = combo_w.max(240.0);
         let combo_label = ellipsize_label(&label, combo_w);
         let mut next = selected.clone();
@@ -1062,25 +999,14 @@ fn second_proxy_block(
                 !busy && selected.is_some(),
                 egui::Button::new(
                     RichText::new(toggle_label)
-                        .size(11.0)
+                        .size(10.0)
                         .strong()
-                        .color(if active { RED } else { Color32::WHITE }),
+                        .color(if active { RED } else { TEXT }),
                 )
-                .fill(if active {
-                    RED.gamma_multiply(0.16)
-                } else {
-                    ACCENT
-                })
-                .stroke(Stroke::new(
-                    1.0,
-                    if active {
-                        RED.gamma_multiply(0.45)
-                    } else {
-                        ACCENT_BRIGHT
-                    },
-                ))
+                .fill(CARD_ALT)
+                .stroke(Stroke::new(1.0, BORDER))
                 .corner_radius(CornerRadius::same(6))
-                .min_size(vec2(TOGGLE_WIDTH, 28.0)),
+                .min_size(vec2(TOGGLE_WIDTH, 26.0)),
             )
             .on_hover_text(if active {
                 "Stop the secondary proxy listener"
@@ -1120,18 +1046,14 @@ fn second_proxy_block(
         let bounded = ellipsize_label(&label, col_w);
         let truncated = bounded != label;
         ui.add_space(2.0);
-        let text = RichText::new(bounded.as_str())
-            .monospace()
-            .size(9.5)
-            .color(GREEN);
+        let text = RichText::new(bounded.as_str()).monospace().size(9.5).color(GREEN);
         let response = ui
             .scope(|ui| {
                 ui.set_max_width(col_w);
                 ui.add(
                     egui::Button::new(text)
                         .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::new(1.0, GREEN.gamma_multiply(0.45)))
-                        .corner_radius(CornerRadius::same(6)),
+                        .frame(false),
                 )
             })
             .inner;
@@ -1192,13 +1114,13 @@ fn mode_button(ui: &mut Ui, width: f32, label: String, selected: bool) -> Respon
 // ---------------------------------------------------------------------------
 
 fn analytics_card(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) {
-    let height = (ui.available_height() - 4.0).max(200.0);
+    let height = (ui.available_height() - 4.0).max(176.0);
     // Same outer width budget as the control strip (captured in `show`):
     // header pill/legend right-align inside it and the sparkline allocates
     // exactly the remaining inner width, so the `now` axis label at the
     // plot's right edge stays inside the card at minimum window size.
     let inner_width = card_inner_width(card_outer_w);
-    let inner_height = (height - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE_WIDTH)).max(160.0);
+    let inner_height = (height - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE_WIDTH)).max(144.0);
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(CARD_STROKE_WIDTH, BORDER))
@@ -1214,7 +1136,7 @@ fn analytics_card(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) {
                 ui.label(RichText::new(CHART_LINE).size(12.0).color(CYAN));
                 field_label(ui, "LIVE TRAFFIC");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    chip(ui, "1 S SAMPLE", FAINT);
+                    chip(ui, "1s", FAINT);
                     ui.add_space(5.0);
                     let (status_text, status_color) = match state.status {
                         ConnectionStatus::Disconnected => ("OFFLINE", FAINT),
@@ -1235,7 +1157,7 @@ fn analytics_card(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) {
                     &labels.download_total,
                     GREEN,
                 );
-                ui.add_space(26.0);
+                ui.add_space(18.0);
                 traffic_metric(
                     ui,
                     ARROW_UP,
@@ -1244,11 +1166,6 @@ fn analytics_card(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) {
                     &labels.upload_total,
                     CYAN,
                 );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    legend_item(ui, CYAN, "UPLOAD");
-                    ui.add_space(10.0);
-                    legend_item(ui, GREEN, "DOWNLOAD");
-                });
             });
             ui.add_space(8.0);
 
@@ -1336,12 +1253,6 @@ fn traffic_metric(ui: &mut Ui, icon: &str, label: &str, speed: &str, total: &str
         );
         ui.label(RichText::new(total).monospace().size(9.5).color(FAINT));
     });
-}
-
-fn legend_item(ui: &mut Ui, color: Color32, text: &str) {
-    let (dot, _) = ui.allocate_exact_size(vec2(6.0, 6.0), Sense::hover());
-    ui.painter().circle_filled(dot.center(), 3.0, color);
-    ui.label(RichText::new(text).size(8.5).strong().color(MUTED));
 }
 
 /// Painter-drawn 60 second dual-series area chart with a hover crosshair and a
@@ -1691,86 +1602,6 @@ fn concise_probe_detail(raw: &str) -> Option<String> {
     Some(collapsed.chars().take(120).collect())
 }
 
-/// Compact latency pill: gauge while idle, rotating arc while probing, Wi-Fi
-/// signal glyph coloured by RTT, and a slashed signal on failure. Hover and
-/// colour transitions are eased over 150 ms; hidden/minimized windows never
-/// build the dashboard, so no animation timers run in the background.
-fn ping_button(ui: &mut Ui, visual: &PingVisual) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(98.0, 26.0), Sense::click());
-    let response = response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(visual.tooltip());
-    let hover_t = ui.ctx().animate_value_with_time(
-        Id::unique("home_ping_hover"),
-        if response.hovered() { 1.0 } else { 0.0 },
-        0.15,
-    );
-    let pressed = response.is_pointer_button_down_on();
-    let accent = visual.accent();
-    let idle = matches!(visual, PingVisual::Idle);
-    let fill = if idle {
-        CARD_ALT.gamma_multiply(1.0 + hover_t * 0.28 + if pressed { 0.12 } else { 0.0 })
-    } else {
-        accent.gamma_multiply(0.12 + hover_t * 0.08 + if pressed { 0.08 } else { 0.0 })
-    };
-    let stroke = if idle {
-        BORDER.gamma_multiply(1.0 + hover_t * 0.65)
-    } else {
-        accent.gamma_multiply(0.34 + hover_t * 0.30)
-    };
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(8), fill);
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(8),
-            Stroke::new(1.0, stroke),
-            StrokeKind::Inside,
-        );
-        let icon_center = pos2(rect.left() + 15.0, rect.center().y);
-        if matches!(visual, PingVisual::Testing) {
-            // Lightweight rotating arc in the icon slot. Repaints are only
-            // requested while the visible button is actually probing.
-            let time = ui.input(|input| input.time) as f32;
-            let pulse = 0.72 + 0.28 * (time * 5.2).sin().abs();
-            let radius = 5.2;
-            let start = time * 5.0;
-            let points = (0..=12)
-                .map(|index| {
-                    let angle = start + index as f32 / 12.0 * std::f32::consts::TAU * 0.72;
-                    icon_center + vec2(angle.cos(), angle.sin()) * radius
-                })
-                .collect::<Vec<_>>();
-            painter.add(Shape::line(
-                points,
-                Stroke::new(1.8, AMBER.gamma_multiply(pulse)),
-            ));
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(33));
-        } else {
-            painter.text(
-                icon_center,
-                Align2::CENTER_CENTER,
-                visual.icon(),
-                FontId::proportional(13.0),
-                accent,
-            );
-        }
-        painter.text(
-            pos2(rect.left() + 27.0, rect.center().y),
-            Align2::LEFT_CENTER,
-            visual.label(),
-            FontId::proportional(10.5),
-            if idle {
-                MUTED.gamma_multiply(1.0 + hover_t * 0.35)
-            } else {
-                accent
-            },
-        );
-    }
-    response
-}
-
 fn security_color(security: crate::models::Security) -> Color32 {
     match security {
         crate::models::Security::None => FAINT,
@@ -1992,6 +1823,27 @@ mod tests {
             window.y
         );
         assert!(!rail.state_text.intersects(rail.mode_pill));
+    }
+
+    #[test]
+    fn dashboard_fits_a_780px_narrow_window() {
+        for mode in [ConnectionMode::Proxy, ConnectionMode::Tun] {
+            let window = vec2(780.0, 640.0);
+            let (used, rail) = shell_used_rect_in_mode(window, true, mode);
+            assert!(
+                used.width() <= window.x + 1.0,
+                "{mode:?} dashboard width {} exceeds {} px",
+                used.width(),
+                window.x
+            );
+            assert!(
+                used.height() <= window.y + 1.0,
+                "{mode:?} dashboard height {} exceeds {} px",
+                used.height(),
+                window.y
+            );
+            assert!(rail.card.max.y <= window.y);
+        }
     }
 
     #[test]

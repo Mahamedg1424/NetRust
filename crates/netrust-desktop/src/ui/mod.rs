@@ -53,41 +53,41 @@ pub mod tools;
 pub mod tray;
 pub mod watchdog;
 
-/// Deep slate app background (#0E1219).
-pub const BG: Color32 = Color32::from_rgb(14, 18, 25);
+/// Obsidian app background: high-contrast neutral dark, no navy cast.
+pub const BG: Color32 = Color32::from_rgb(9, 9, 11);
 /// Top navigation bar surface.
-pub const NAV: Color32 = Color32::from_rgb(11, 15, 22);
-/// Elevated card surface (#151B24).
-pub const CARD: Color32 = Color32::from_rgb(21, 27, 36);
+pub const NAV: Color32 = Color32::from_rgb(6, 6, 8);
+/// Elevated card surface.
+pub const CARD: Color32 = Color32::from_rgb(20, 20, 23);
 /// Raised surface for hovered / selected rows.
-pub const CARD_ALT: Color32 = Color32::from_rgb(29, 38, 51);
+pub const CARD_ALT: Color32 = Color32::from_rgb(31, 31, 36);
 /// Text field and chart well surface.
-pub const INPUT: Color32 = Color32::from_rgb(11, 16, 24);
-/// 1px card border (#222B38).
-pub const BORDER: Color32 = Color32::from_rgb(34, 43, 56);
+pub const INPUT: Color32 = Color32::from_rgb(13, 13, 16);
+/// 1px card border.
+pub const BORDER: Color32 = Color32::from_rgb(45, 45, 52);
 /// Soft border for the top bar.
-pub const BORDER_SOFT: Color32 = Color32::from_rgb(26, 35, 47);
+pub const BORDER_SOFT: Color32 = Color32::from_rgb(32, 32, 38);
 /// Primary text.
-pub const TEXT: Color32 = Color32::from_rgb(235, 240, 248);
+pub const TEXT: Color32 = Color32::from_rgb(246, 246, 248);
 /// Muted text.
-pub const MUTED: Color32 = Color32::from_rgb(143, 155, 173);
-pub const FAINT: Color32 = Color32::from_rgb(89, 103, 123);
-/// Primary blue (#3B82F6).
-pub const ACCENT: Color32 = Color32::from_rgb(59, 130, 246);
-/// Bright blue for text on dark surfaces.
-pub const ACCENT_BRIGHT: Color32 = Color32::from_rgb(96, 165, 250);
+pub const MUTED: Color32 = Color32::from_rgb(164, 164, 174);
+pub const FAINT: Color32 = Color32::from_rgb(112, 112, 124);
+/// Primary electric teal accent.
+pub const ACCENT: Color32 = Color32::from_rgb(13, 148, 136);
+/// Bright teal for text on dark surfaces.
+pub const ACCENT_BRIGHT: Color32 = Color32::from_rgb(45, 212, 191);
 /// Upload cyan (#38BDF8).
 pub const CYAN: Color32 = Color32::from_rgb(56, 189, 248);
-/// Connected / download emerald (#10B981).
-pub const GREEN: Color32 = Color32::from_rgb(16, 185, 129);
-pub const AMBER: Color32 = Color32::from_rgb(251, 191, 36);
+/// Connected / download emerald.
+pub const GREEN: Color32 = Color32::from_rgb(34, 197, 94);
+pub const AMBER: Color32 = Color32::from_rgb(245, 158, 11);
 pub const RED: Color32 = Color32::from_rgb(248, 113, 113);
 pub const PURPLE: Color32 = Color32::from_rgb(167, 139, 250);
 /// Terminal surface.
-pub const TERMINAL: Color32 = Color32::from_rgb(10, 14, 20);
+pub const TERMINAL: Color32 = Color32::from_rgb(8, 8, 10);
 
 /// Consistent card geometry.
-pub const CARD_RADIUS: u8 = 10;
+pub const CARD_RADIUS: u8 = 14;
 pub const CARD_PADDING: i8 = 14;
 
 /// Fixed width of the left navigation rail.
@@ -201,14 +201,14 @@ pub struct NetrustApp {
 /// egui context.
 pub(crate) fn clipboard_shortcut_eligible(
     page: Page,
-    wants_keyboard_input: bool,
+    text_input_focused: bool,
     editor_open: bool,
     import_open: bool,
     sudo_prompt_open: bool,
     routing_editor_open: bool,
 ) -> bool {
     page == Page::Profiles
-        && !wants_keyboard_input
+        && !text_input_focused
         && !editor_open
         && !import_open
         && !sudo_prompt_open
@@ -786,12 +786,32 @@ impl NetrustApp {
     fn consume_clipboard_paste(&mut self, ctx: &egui::Context) {
         let eligible = clipboard_shortcut_eligible(
             self.state.page,
-            ctx.egui_wants_keyboard_input(),
+            self.state.profile_search_focused,
             self.state.editor.is_some(),
             self.state.import.open,
             self.state.sudo_prompt.is_some(),
             self.state.routing_editor.is_some(),
         );
+        if !eligible {
+            self.clipboard_fallback = None;
+            return;
+        }
+        // Wayland compositors may deliver a native paste event directly on
+        // Ctrl+V even when egui did not expose the shortcut key. Accept it on
+        // the Profiles page before requiring our pending-shortcut marker.
+        let pasted = ctx.input(|input| {
+            input.events.iter().find_map(|event| match event {
+                egui::Event::Paste(text) if !text.trim().is_empty() => Some(text.clone()),
+                _ => None,
+            })
+        });
+        if let Some(text) = pasted {
+            self.clipboard_fallback = None;
+            if self.state.complete_clipboard_import(&text) {
+                persist_profiles(&mut self.state);
+            }
+            return;
+        }
         let shortcut = eligible
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::V));
         if shortcut && self.state.begin_clipboard_import_shortcut() {
@@ -810,18 +830,6 @@ impl NetrustApp {
                 persist_profiles(&mut self.state);
             }
             return;
-        }
-        let pasted = ctx.input(|input| {
-            input.events.iter().find_map(|event| match event {
-                egui::Event::Paste(text) if !text.trim().is_empty() => Some(text.clone()),
-                _ => None,
-            })
-        });
-        if let Some(text) = pasted
-            && self.state.complete_clipboard_import(&text)
-        {
-            self.clipboard_fallback = None;
-            persist_profiles(&mut self.state);
         }
     }
 
@@ -1479,7 +1487,6 @@ impl eframe::App for NetrustApp {
         self.profile_files.poll(&mut self.state);
         self.state.tick();
         self.dispatch_pending();
-        self.consume_clipboard_paste(&ctx);
 
         let (show_requested, opened_files) = self
             .instance
@@ -1617,6 +1624,7 @@ impl eframe::App for NetrustApp {
         settings::show_sudo_modal(&ctx, &mut self.state);
         crate::updater::show_dialog(&ctx, &mut self.update);
         toast(&ctx, &self.state);
+        self.consume_clipboard_paste(&ctx);
 
         self.dispatch_pending();
         self.drain_engine_events(&ctx);

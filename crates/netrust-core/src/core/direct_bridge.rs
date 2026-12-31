@@ -109,6 +109,7 @@ impl DirectBridgeContext {
 }
 
 static ACTIVE_CONTEXT: OnceLock<Mutex<Option<Arc<DirectBridgeContext>>>> = OnceLock::new();
+static FLOW_RESET: OnceLock<watch::Sender<u64>> = OnceLock::new();
 
 fn active_slot() -> &'static Mutex<Option<Arc<DirectBridgeContext>>> {
     ACTIVE_CONTEXT.get_or_init(|| Mutex::new(None))
@@ -118,6 +119,21 @@ pub(crate) fn set_active_context(context: Arc<DirectBridgeContext>) {
     *active_slot()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(context);
+    notify_flow_reset();
+}
+
+/// Ask every active bridge and proxy listener to retire established flows.
+/// Hot switches keep the TUN device, VpnService descriptor, and listeners
+/// alive while forcing existing browser/application sockets to reconnect
+/// through the replacement upstream immediately.
+pub(crate) fn notify_flow_reset() {
+    FLOW_RESET
+        .get_or_init(|| watch::channel(0))
+        .send_modify(|generation| *generation = generation.wrapping_add(1));
+}
+
+pub(crate) fn subscribe_flow_reset() -> watch::Receiver<u64> {
+    FLOW_RESET.get_or_init(|| watch::channel(0)).subscribe()
 }
 
 pub(crate) fn active_context() -> Option<Arc<DirectBridgeContext>> {
@@ -198,7 +214,10 @@ where
                         } else {
                             Arc::clone(&context)
                         };
-                        tasks.spawn(async move { handle_tcp(stream, ctx, permit).await });
+                        let task_reset = subscribe_flow_reset();
+                        tasks.spawn(async move {
+                            handle_tcp(stream, ctx, permit, task_reset).await
+                        });
                     }
                     Ok(IpStackStream::Udp(stream)) => {
                         let Ok(permit) = Arc::clone(&udp_flow_limit).try_acquire_owned() else {
@@ -210,7 +229,10 @@ where
                         } else {
                             Arc::clone(&context)
                         };
-                        tasks.spawn(async move { handle_udp(stream, ctx, permit).await });
+                        let task_reset = subscribe_flow_reset();
+                        tasks.spawn(async move {
+                            handle_udp(stream, ctx, permit, task_reset).await
+                        });
                     }
                     Ok(_) => {}
                     Err(_) => break,
@@ -236,8 +258,33 @@ async fn wait_cancel(cancel: &mut watch::Receiver<bool>) {
     std::future::pending::<()>().await;
 }
 
+async fn wait_flow_reset(receiver: &mut watch::Receiver<u64>) {
+    if receiver.has_changed().unwrap_or(true) {
+        return;
+    }
+    let _ = receiver.changed().await;
+}
+
 async fn handle_tcp(
     mut stream: IpStackTcpStream,
+    ctx: Arc<DirectBridgeContext>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    mut reset: watch::Receiver<u64>,
+) {
+    let mut reset_hit = false;
+    tokio::select! {
+        _ = wait_flow_reset(&mut reset) => {
+            reset_hit = true;
+        }
+        _ = handle_tcp_inner(&mut stream, ctx, permit) => {}
+    }
+    if reset_hit {
+        let _ = stream.reset();
+    }
+}
+
+async fn handle_tcp_inner(
+    stream: &mut IpStackTcpStream,
     ctx: Arc<DirectBridgeContext>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
@@ -250,7 +297,7 @@ async fn handle_tcp(
         return;
     }
     if port == tun_dns::DNS_PORT {
-        let _ = tun_dns::serve_stream_io(&mut stream, &ctx.dns, &ctx.connector, &ctx.events).await;
+        let _ = tun_dns::serve_stream_io(stream, &ctx.dns, &ctx.connector, &ctx.events).await;
         return;
     }
 
@@ -319,6 +366,18 @@ async fn handle_tcp(
 
 async fn handle_udp(
     mut stream: IpStackUdpStream,
+    ctx: Arc<DirectBridgeContext>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    mut reset: watch::Receiver<u64>,
+) {
+    tokio::select! {
+        _ = wait_flow_reset(&mut reset) => {}
+        _ = handle_udp_inner(&mut stream, ctx, permit) => {}
+    }
+}
+
+async fn handle_udp_inner(
+    stream: &mut IpStackUdpStream,
     ctx: Arc<DirectBridgeContext>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
@@ -1121,5 +1180,14 @@ mod tests {
         drop(live.connect(&target).await.expect("second dial"));
         assert_eq!(*first.targets.lock().unwrap(), vec!["203.0.113.10"]);
         assert_eq!(*second.targets.lock().unwrap(), vec!["203.0.113.10"]);
+    }
+
+    #[test]
+    fn flow_reset_notifies_existing_subscribers() {
+        let mut receiver = subscribe_flow_reset();
+        let before = *receiver.borrow();
+        notify_flow_reset();
+        assert!(receiver.has_changed().expect("watch alive"));
+        assert_ne!(*receiver.borrow(), before);
     }
 }

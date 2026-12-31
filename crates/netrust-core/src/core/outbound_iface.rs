@@ -57,6 +57,7 @@ pub(crate) fn clear_pin() {
 
 /// Snapshot of the active physical-interface pin, used to roll back a failed
 /// hot-switch preflight without disturbing the live route.
+#[derive(Clone)]
 pub(crate) struct PinSnapshot {
     local_ipv4: u32,
     #[cfg(windows)]

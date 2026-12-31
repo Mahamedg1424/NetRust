@@ -67,7 +67,8 @@ enum DaemonInput {
 }
 
 struct Client {
-    tx: SyncSender<Vec<u8>>,
+    tx: Option<SyncSender<Vec<u8>>>,
+    writer: Option<std::thread::JoinHandle<()>>,
     control: UnixStream,
     role: Option<String>,
     is_ui: bool,
@@ -288,7 +289,11 @@ impl DaemonState {
             if !client.is_ui {
                 continue;
             }
-            if client.tx.try_send(bytes.clone()).is_err() {
+            if client
+                .tx
+                .as_ref()
+                .is_none_or(|tx| tx.try_send(bytes.clone()).is_err())
+            {
                 dead.push(*id);
             }
         }
@@ -304,7 +309,7 @@ impl DaemonState {
         let ok = self
             .clients
             .get(&id)
-            .is_some_and(|client| client.tx.try_send(bytes).is_ok());
+            .is_some_and(|client| client.tx.as_ref().is_some_and(|tx| tx.try_send(bytes).is_ok()));
         if !ok {
             self.remove_client(id);
         }
@@ -1142,16 +1147,29 @@ impl DaemonState {
         self.quitting = true;
         self.desired_connected = false;
         self.last_connect = None;
-        self.engine.shutdown();
-        self.proxy = None;
-        self.broadcast(&DaemonEvent::Shutdown);
         if let Some(handle) = self.tray.take() {
             handle.shutdown();
         }
-        let ids: Vec<u64> = self.clients.keys().copied().collect();
-        for id in ids {
-            self.remove_client(id);
+        // Notify every attached UI synchronously before stopping the engine or
+        // closing sockets. The writer thread drains the queued Shutdown frame
+        // after the sender is dropped, so joining it guarantees delivery.
+        let shutdown_frame = encode_frame(&DaemonEvent::Shutdown).ok();
+        let clients = std::mem::take(&mut self.clients);
+        for (_, mut client) in clients {
+            if let Some(frame) = shutdown_frame.clone()
+                && let Some(tx) = client.tx.as_ref()
+            {
+                let _ = tx.try_send(frame);
+            }
+            client.tx.take();
+            if let Some(writer) = client.writer.take() {
+                let _ = writer.join();
+            }
+            let _ = client.control.shutdown(std::net::Shutdown::Both);
         }
+        self.active_ui_id = None;
+        self.engine.shutdown();
+        self.proxy = None;
     }
 }
 
@@ -1229,15 +1247,17 @@ fn accept_client(
     let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(CLIENT_QUEUE_CAPACITY);
     let id = *next_id;
     *next_id = next_id.wrapping_add(1).max(1);
-    let _ = std::thread::Builder::new()
+    let writer = std::thread::Builder::new()
         .name(format!("netrust-ipc-writer-{id}"))
         .spawn(move || {
             while let Ok(bytes) = rx.recv() {
                 if writer_stream.write_all(&bytes).is_err() {
                     break;
                 }
+                let _ = writer_stream.flush();
             }
-        });
+        })
+        .ok();
     let _ = std::thread::Builder::new()
         .name(format!("netrust-ipc-reader-{id}"))
         .spawn(move || {
@@ -1262,7 +1282,8 @@ fn accept_client(
     Some((
         id,
         Client {
-            tx,
+            tx: Some(tx),
+            writer,
             control,
             role: None,
             is_ui: false,

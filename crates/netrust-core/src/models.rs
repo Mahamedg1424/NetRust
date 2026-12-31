@@ -2672,6 +2672,10 @@ pub struct AppState {
     pub probe_attempts: u32,
     pub probe_failures: u32,
     pub profile_search: String,
+    /// True while the Profiles page search field owns keyboard focus. The
+    /// global Ctrl+V importer must not steal paste from an active TextEdit,
+    /// while still working when only a button or tab has focus.
+    pub profile_search_focused: bool,
     /// Optional protocol filter applied to the Profiles list.
     pub profile_protocol_filter: Option<Protocol>,
     /// Multi-line bulk import modal and its last result.
@@ -2799,6 +2803,7 @@ impl AppState {
             probe_attempts: 0,
             probe_failures: 0,
             profile_search: String::new(),
+            profile_search_focused: false,
             profile_protocol_filter: None,
             import: BulkImportForm::default(),
             collapsed_groups: BTreeSet::new(),
@@ -3448,9 +3453,17 @@ impl AppState {
                 if let Some(previous) = self.ping.profile_id {
                     self.ping_all.probing.remove(&previous);
                 }
-                self.ping = PingState::default();
+                self.reset_probe_telemetry();
             }
         }
+    }
+
+    fn reset_probe_telemetry(&mut self) {
+        self.ping = PingState::default();
+        self.ping_batch = None;
+        self.recent_latency_ms.clear();
+        self.probe_attempts = 0;
+        self.probe_failures = 0;
     }
 
     /// Monotonic change counter for the profile list and its searchable
@@ -4654,6 +4667,9 @@ impl AppState {
         if let Some(id) = self.switching_profile_id.take() {
             self.running_profile_id = Some(id);
         }
+        // Telemetry belongs to the previous upstream; clear stale PING /
+        // JITTER / LOSS values so the new profile starts from a clean state.
+        self.reset_probe_telemetry();
         self.hot_switch_previous_running = None;
         self.hot_switch_previous_selected = None;
     }

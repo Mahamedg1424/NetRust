@@ -330,6 +330,7 @@ pub(crate) async fn serve_listeners(
     let activity = Arc::new(ConnectionActivity::default());
     let mut tasks = JoinSet::new();
     let mut capacity_log = CapacityLogLimiter::new();
+    let mut flow_reset = crate::core::direct_bridge::subscribe_flow_reset();
     loop {
         if *shutdown.borrow() {
             break;
@@ -340,6 +341,13 @@ pub(crate) async fn serve_listeners(
                 if changed.is_err() || *shutdown.borrow() {
                     break;
                 }
+            }
+            changed = flow_reset.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
             }
             _ = ticker.tick() => {
                 let (uploaded, downloaded, upload_kbps, download_kbps) =

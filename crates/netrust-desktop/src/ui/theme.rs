@@ -4,8 +4,8 @@
 //! `Components.kt`). Some are adopted page by page, so the module keeps the
 //! complete vocabulary available instead of deleting unused helpers.
 //!
-//! The palette mirrors Android's Material3 `Theme.kt` (same navy surfaces,
-//! electric-blue accent, green/amber/red status tones). Cards, badges, stat
+//! The palette mirrors Android's Material3 `Theme.kt` (same obsidian surfaces,
+//! electric-teal accent, green/amber/red status tones). Cards, badges, stat
 //! tiles, setting rows, toggle rows, and pill buttons are layout-driven and
 //! never depend on manual `clip_rect` arithmetic.
 

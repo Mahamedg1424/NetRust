@@ -3083,7 +3083,10 @@ async fn hot_switch_upstream(
                 return Err(error);
             }
         };
-    let preflight_target = Target::new(profile.address.clone(), profile.port);
+    // Preflight through a neutral endpoint rather than the proxy server's own
+    // host:port. REALITY and gRPC TLS profiles expect a normal destination
+    // (typically HTTPS/80 through the tunnel) and may reject a self-target.
+    let preflight_target = Target::new(LATENCY_PROBE_HOST, LATENCY_PROBE_PORT);
     let mut added_bypass = None;
     if spec.mode == ConnectionMode::Tun
         && let Some(server_ip) = server_ip
@@ -3121,43 +3124,30 @@ async fn hot_switch_upstream(
         outbound_iface::restore_pin(previous_pin);
         return Err(message);
     }
+    let health_target = match Target::new(profile.address.clone(), profile.port) {
+        Ok(target) => target,
+        Err(error) => {
+            if let Some(server_ip) = added_bypass
+                && let Some(tun) = route.tun.as_mut()
+            {
+                let _ = tun.remove_bypass(server_ip).await;
+            }
+            outbound_iface::restore_pin(previous_pin);
+            return Err(error.message);
+        }
+    };
 
-    spec.failover_profiles = failover_profiles;
-    spec.failover_index = 0;
-    spec.routing.replace(routing_plan);
-    spec.dns_cache.clear();
-    dns::clear_resolution_cache();
     let routed = wrap_with_routing(
         Arc::clone(&raw_connector),
-        spec.routing.clone(),
+        RoutingPolicyHandle::new(Arc::clone(&routing_plan)),
         outbound_bind,
         events.clone(),
     );
-    route.live_connector.replace(routed);
-    route.health_connector = Arc::clone(&raw_connector);
-    route.health_target =
-        Target::new(profile.address.clone(), profile.port).map_err(|error| error.message);
-    if let Some((_, probe)) = route.health_probe.take() {
-        probe.abort();
-    }
-    if let Some(probe) = route.probe_task.take() {
-        probe.abort();
-    }
-    route.health_seq = 0;
-    spec.traffic.reset();
-    let (tx, rx, _last_tx, _last_rx, failures) = spec.traffic.activity_snapshot();
-    *watchdog = Some(UpstreamWatchdog::new(Instant::now(), tx, rx, failures));
-
-    let probe_endpoint = profile.endpoint();
-    route.probe_task = Some(spawn_preflight_probe(
-        Arc::clone(&raw_connector),
-        Target::new(profile.address.clone(), profile.port),
-        probe_endpoint,
-        events.clone(),
-    ));
+    let previous_connector = route.live_connector.replace(routed);
 
     if spec.mode == ConnectionMode::Tun {
         let Some(server_ip) = server_ip else {
+            route.live_connector.replace(previous_connector);
             return Err(String::from("hot-switch server address is unavailable"));
         };
         let dns = route
@@ -3173,11 +3163,9 @@ async fn hot_switch_upstream(
             spec.network.block_quic,
             spec.network.block_ipv6_in_tun,
         ));
-        direct_bridge::set_active_context(Arc::clone(&new_context));
-        route.bridge_context = Some(new_context);
         let bridge_config = DirectBridgeConfig {
             profile: profile.clone(),
-            routing: spec.routing.current().source().clone(),
+            routing: routing_plan.source().clone(),
             dns_server: spec.network.tun_dns,
             dns_server_secondary: spec.network.tun_dns_secondary,
             block_quic: spec.network.block_quic,
@@ -3188,9 +3176,20 @@ async fn hot_switch_upstream(
             split_dns_rules: spec.network.split_dns_rules.clone(),
             server_ip: Some(server_ip),
         };
-        if let Some(tun) = route.tun.as_mut() {
-            tun.hot_switch(&bridge_config).await?;
+        if let Some(tun) = route.tun.as_mut()
+            && let Err(error) = tun.hot_switch(&bridge_config).await
+        {
+            route.live_connector.replace(previous_connector);
+            if let Some(server_ip) = added_bypass
+                && let Some(tun) = route.tun.as_mut()
+            {
+                let _ = tun.remove_bypass(server_ip).await;
+            }
+            outbound_iface::restore_pin(previous_pin.clone());
+            return Err(error);
         }
+        direct_bridge::set_active_context(Arc::clone(&new_context));
+        route.bridge_context = Some(new_context);
         if let Some(old_server_ip) = old_server_ip
             && old_server_ip != server_ip
             && let Some(tun) = route.tun.as_mut()
@@ -3215,6 +3214,36 @@ async fn hot_switch_upstream(
         direct_bridge::set_active_context(Arc::clone(&new_context));
         route.bridge_context = Some(new_context);
     }
+    route.health_connector = Arc::clone(&raw_connector);
+    route.health_target = health_target;
+    if let Some((_, probe)) = route.health_probe.take() {
+        probe.abort();
+    }
+    if let Some(probe) = route.probe_task.take() {
+        probe.abort();
+    }
+    route.health_seq = 0;
+    // Commit session state only after every fallible step succeeded so a
+    // failed switch leaves the previous profile, routing, and counters intact.
+    spec.failover_profiles = failover_profiles;
+    spec.failover_index = 0;
+    spec.routing.replace(routing_plan);
+    spec.dns_cache.clear();
+    dns::clear_resolution_cache();
+    spec.traffic.reset();
+    let (tx, rx, _last_tx, _last_rx, failures) = spec.traffic.activity_snapshot();
+    *watchdog = Some(UpstreamWatchdog::new(Instant::now(), tx, rx, failures));
+    let probe_endpoint = profile.endpoint();
+    route.probe_task = Some(spawn_preflight_probe(
+        Arc::clone(&raw_connector),
+        Target::new(LATENCY_PROBE_HOST, LATENCY_PROBE_PORT).unwrap_or_else(|_| {
+            Target::new(profile.address.clone(), profile.port)
+                .unwrap_or_else(|_| Target::new("example.com", 80).expect("static target"))
+        }),
+        probe_endpoint,
+        events.clone(),
+    ));
+    direct_bridge::notify_flow_reset();
     spec.profile = profile;
     spec.dns_cache.clear();
     dns::clear_resolution_cache();

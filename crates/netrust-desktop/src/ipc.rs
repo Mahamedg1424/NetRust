@@ -928,10 +928,15 @@ mod remote {
                         self.shutdown_requested = true;
                     }
                     Ok(ClientEvent::TransportLost) => {
+                        // The daemon owns the tray and engine on Linux. If its
+                        // control socket disappears (Quit or crash), close this
+                        // UI completely instead of leaving a ghost window or
+                        // dock entry behind.
+                        self.shutdown_requested = true;
                         return Some(EngineEvent::Log {
                             level: crate::models::LogLevel::Warn,
                             target: "DAEMON",
-                            message: String::from("Control daemon connection lost; reconnecting"),
+                            message: String::from("Control daemon connection lost; closing UI"),
                         });
                     }
                     Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => {
