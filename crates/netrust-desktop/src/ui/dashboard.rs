@@ -595,9 +595,7 @@ fn session_column(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache,
             ConnectionStatus::Disconnecting => ("STOPPING", AMBER),
         };
         let _ = summary;
-        ui.add(
-            egui::Label::new(RichText::new(label).size(10.0).strong().color(color)).truncate(),
-        );
+        ui.add(egui::Label::new(RichText::new(label).size(10.0).strong().color(color)).truncate());
     });
 }
 
@@ -888,7 +886,9 @@ fn second_proxy_block(
     let active = secondary.status().active;
     let busy = secondary.is_busy();
     let expanded_id = Id::new("home_secondary_proxy_expanded");
-    let mut expanded = ui.data(|data| data.get_temp::<bool>(expanded_id)).unwrap_or(false);
+    let mut expanded = ui
+        .data(|data| data.get_temp::<bool>(expanded_id))
+        .unwrap_or(false);
     ui.add_space(2.0);
     ui.horizontal(|ui| {
         field_label(ui, "2ND PROXY");
@@ -919,10 +919,8 @@ fn second_proxy_block(
             let label = ellipsize_label(&endpoint, col_w);
             if ui
                 .add(
-                    egui::Button::new(
-                        RichText::new(label).monospace().size(9.5).color(GREEN),
-                    )
-                    .frame(false),
+                    egui::Button::new(RichText::new(label).monospace().size(9.5).color(GREEN))
+                        .frame(false),
                 )
                 .on_hover_text("Click to copy the secondary proxy address")
                 .clicked()
@@ -1046,7 +1044,10 @@ fn second_proxy_block(
         let bounded = ellipsize_label(&label, col_w);
         let truncated = bounded != label;
         ui.add_space(2.0);
-        let text = RichText::new(bounded.as_str()).monospace().size(9.5).color(GREEN);
+        let text = RichText::new(bounded.as_str())
+            .monospace()
+            .size(9.5)
+            .color(GREEN);
         let response = ui
             .scope(|ui| {
                 ui.set_max_width(col_w);

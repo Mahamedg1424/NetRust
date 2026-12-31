@@ -101,10 +101,7 @@ fn install_fonts(ctx: &egui::Context) {
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     // Ensure Phosphor glyphs are also a fallback in the proportional family:
     // nav-rail icons and quick-control buttons paint with proportional text.
-    let proportional = fonts
-        .families
-        .entry(FontFamily::Proportional)
-        .or_default();
+    let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
     if !proportional
         .iter()
         .any(|family| family.as_str() == "phosphor")

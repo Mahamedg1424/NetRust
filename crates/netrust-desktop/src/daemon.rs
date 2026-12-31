@@ -306,10 +306,12 @@ impl DaemonState {
         let Ok(bytes) = encode_frame(event) else {
             return false;
         };
-        let ok = self
-            .clients
-            .get(&id)
-            .is_some_and(|client| client.tx.as_ref().is_some_and(|tx| tx.try_send(bytes).is_ok()));
+        let ok = self.clients.get(&id).is_some_and(|client| {
+            client
+                .tx
+                .as_ref()
+                .is_some_and(|tx| tx.try_send(bytes).is_ok())
+        });
         if !ok {
             self.remove_client(id);
         }
