@@ -124,17 +124,21 @@ pub struct StatTile {
     pub color: Color32,
 }
 
-/// Lay tiles out in rows that span the full available width, at most six per
-/// row. The row is never wider than the caller's budget, so a narrow window
-/// gets a second row instead of an overflowing card.
-pub fn stat_rows_spanning(ui: &mut Ui, tiles: &[StatTile]) {
+/// Lay tiles out in rows that span `total_width`, at most six per row. The
+/// budget includes each tile's 10 px inner margin and 1 px stroke on both
+/// sides, so the rendered row can never exceed the caller's card inner width.
+pub fn stat_rows_spanning(ui: &mut Ui, tiles: &[StatTile], total_width: f32) {
     const GAP: f32 = 6.0;
+    // Horizontal padding plus stroke on both sides of `stat_tile`.
+    const TILE_CHROME: f32 = 22.0;
+    let max_columns = (((total_width + GAP) / (84.0 + TILE_CHROME + GAP)).floor() as usize)
+        .clamp(1, 6);
     let mut remaining = tiles;
     while !remaining.is_empty() {
-        let columns = remaining.len().min(6);
+        let columns = remaining.len().min(max_columns);
         let columns_f = columns as f32;
-        let usable = ui.available_width() - GAP * (columns_f - 1.0);
-        let width = (usable / columns_f).floor();
+        let usable = total_width - GAP * (columns_f - 1.0) - TILE_CHROME * columns_f;
+        let width = (usable / columns_f).max(84.0).floor();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = GAP;
             for tile in &remaining[..columns] {

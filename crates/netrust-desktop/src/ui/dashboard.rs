@@ -186,7 +186,7 @@ fn telemetry_and_quick_controls(
                     color: backend_color,
                 },
             ];
-            theme::stat_rows_spanning(ui, &tiles);
+            theme::stat_rows_spanning(ui, &tiles, inner_w);
 
             // Wrap instead of widening: at the 1000 px minimum window the
             // profile toggles move to a second line inside the same card.
@@ -2039,12 +2039,12 @@ mod tests {
         // budget without forcing a seventh column or an overflowing card.
         let window = vec2(1000.0, 640.0);
         let inner = card_inner_width(window.x - crate::ui::NAV_RAIL_WIDTH);
-        let tile_width = ((inner - 6.0 * 5.0) / 6.0).floor();
-        assert!(tile_width >= 84.0, "tile width {tile_width} below minimum");
+        let tile_inner = ((inner - 6.0 * 5.0 - 6.0 * 22.0) / 6.0).floor();
+        assert!(tile_inner >= 84.0, "tile width {tile_inner} below minimum");
         assert!(
-            tile_width * 6.0 + 6.0 * 5.0 <= inner,
+            6.0 * (tile_inner + 22.0) + 6.0 * 5.0 <= inner,
             "tile row {} px exceeds inner width {inner}",
-            tile_width * 6.0 + 6.0 * 5.0
+            6.0 * (tile_inner + 22.0) + 6.0 * 5.0
         );
     }
 
