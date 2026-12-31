@@ -3013,7 +3013,10 @@ async fn hot_switch_upstream(
     let old_server_ip = spec.profile.address.parse::<Ipv4Addr>().ok();
 
     let mut outbound_bind = None;
+    #[cfg(target_os = "linux")]
     let mut bridge_interface_name = None;
+    #[cfg(not(target_os = "linux"))]
+    let bridge_interface_name: Option<String> = None;
     let mut server_ip = None;
     if spec.mode == ConnectionMode::Tun {
         let resolved = tun_mode::resolve_server_ipv4(&profile).await?;

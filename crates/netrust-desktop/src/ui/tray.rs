@@ -21,6 +21,7 @@ pub enum TrayAction {
     SetProxyMode,
     SetTunMode,
     /// Live-switch the connected upstream to a saved profile id.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     SwitchProfile(u64),
     Quit,
 }
