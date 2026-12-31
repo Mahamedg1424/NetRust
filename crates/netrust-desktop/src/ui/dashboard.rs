@@ -112,10 +112,6 @@ fn telemetry_and_quick_controls(
         .to_owned();
     let ping_tooltip = ping_visual.tooltip();
     let ping_color = ping_visual.accent();
-    let ping = state
-        .latest_probe_latency_ms()
-        .map(|ms| format!("{ms} ms"))
-        .unwrap_or_else(|| String::from("—"));
     let jitter = state
         .probe_jitter_ms()
         .map(|ms| format!("{ms} ms"))
@@ -885,7 +881,7 @@ fn second_proxy_block(
 ) {
     let active = secondary.status().active;
     let busy = secondary.is_busy();
-    let expanded_id = Id::new("home_secondary_proxy_expanded");
+    let expanded_id = Id::unique("home_secondary_proxy_expanded");
     let mut expanded = ui
         .data(|data| data.get_temp::<bool>(expanded_id))
         .unwrap_or(false);
@@ -1416,7 +1412,6 @@ fn area_mesh(points: &[Pos2], baseline: f32, color: Color32) -> egui::Mesh {
 /// the snapshot is rebuilt only when the selection or the store changes.
 #[derive(Clone)]
 struct DashboardProfile {
-    id: u64,
     title: String,
     endpoint: String,
     protocol: crate::models::Protocol,
@@ -1442,7 +1437,6 @@ fn selected_profile_summary(ui: &Ui, state: &AppState) -> Arc<ProfileCardCache> 
             let profile = state.selected_profile().map(|profile| {
                 let endpoint = profile.endpoint();
                 DashboardProfile {
-                    id: profile.id,
                     title: safe_display_name(&profile.name, &endpoint),
                     endpoint,
                     protocol: profile.protocol,
