@@ -200,7 +200,11 @@ impl SessionWatchdog {
 
     /// An armed session received `Disconnected` without a user stop.
     pub fn on_disconnected(&mut self, state: &mut AppState, engine: &mut EngineClient) -> bool {
-        if engine.is_remote() || !self.armed || self.request.is_none() || !state.session_recovery_allowed() {
+        if engine.is_remote()
+            || !self.armed
+            || self.request.is_none()
+            || !state.session_recovery_allowed()
+        {
             return false;
         }
         self.begin_recovery(

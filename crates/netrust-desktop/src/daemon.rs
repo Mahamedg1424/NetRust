@@ -16,22 +16,22 @@ use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::core::lifecycle::LifecycleReason;
 use crate::core::system_proxy::{SystemProxyAction, SystemProxyController, SystemProxyEvent};
 use crate::core::xray_engine::{EngineEvent, EngineHandle};
 use crate::ipc::{
-    ensure_runtime_dir, read_frame, restrict_socket, socket_path, write_frame, DaemonCommand,
-    DaemonEvent, RemoteEngineEvent, RemoteSnapshot, RemoteStability,
+    DaemonCommand, DaemonEvent, RemoteEngineEvent, RemoteSnapshot, RemoteStability,
+    ensure_runtime_dir, read_frame, restrict_socket, socket_path, write_frame,
 };
 use crate::models::{
     AppSettings, CompiledRoutingPolicy, ConnectionMode, NetworkOptions, Profile, RoutingPolicy,
 };
-use crate::ui::tray::{mode_entry, TrayAction, TraySnapshot};
+use crate::ui::tray::{TrayAction, TraySnapshot, mode_entry};
 
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(250);
 const STARTUP_CONNECT_GRACE: Duration = Duration::from_millis(1_500);
@@ -57,8 +57,13 @@ struct SavedConnect {
 
 enum DaemonInput {
     Tray(TrayAction),
-    ClientCommand { client_id: u64, command: DaemonCommand },
-    ClientGone { client_id: u64 },
+    ClientCommand {
+        client_id: u64,
+        command: DaemonCommand,
+    },
+    ClientGone {
+        client_id: u64,
+    },
 }
 
 struct Client {
@@ -471,16 +476,14 @@ impl DaemonState {
         if self.reconnect_attempts >= MAX_RECONNECT_ATTEMPTS {
             self.emit_log(
                 crate::models::LogLevel::Error,
-                format!(
-                    "Daemon watchdog stopped after {MAX_RECONNECT_ATTEMPTS} attempts ({why})"
-                ),
+                format!("Daemon watchdog stopped after {MAX_RECONNECT_ATTEMPTS} attempts ({why})"),
             );
             self.desired_connected = false;
             self.last_connect = None;
             return;
         }
-        let delay = RECONNECT_DELAYS
-            [(self.reconnect_attempts as usize).min(RECONNECT_DELAYS.len() - 1)];
+        let delay =
+            RECONNECT_DELAYS[(self.reconnect_attempts as usize).min(RECONNECT_DELAYS.len() - 1)];
         self.next_reconnect_at = Some(Instant::now() + delay);
         self.emit_log(
             crate::models::LogLevel::Warn,
@@ -1048,10 +1051,9 @@ impl DaemonState {
     fn handle_input(&mut self, input: DaemonInput) {
         match input {
             DaemonInput::Tray(action) => self.handle_tray_action(action),
-            DaemonInput::ClientCommand {
-                client_id,
-                command,
-            } => self.handle_client_command(client_id, command),
+            DaemonInput::ClientCommand { client_id, command } => {
+                self.handle_client_command(client_id, command)
+            }
             DaemonInput::ClientGone { client_id } => self.remove_client(client_id),
         }
     }
@@ -1163,7 +1165,10 @@ fn accept_client(
                 match read_frame::<DaemonCommand>(&mut reader_stream) {
                     Ok(Some(command)) => {
                         if input_tx
-                            .send(DaemonInput::ClientCommand { client_id: id, command })
+                            .send(DaemonInput::ClientCommand {
+                                client_id: id,
+                                command,
+                            })
                             .is_err()
                         {
                             break;
@@ -1238,9 +1243,12 @@ fn run_loop_with_sender(
         loop {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    if let Some((id, client)) =
-                        accept_client(stream, runtime_dir, input_tx.clone(), &mut state.next_client_id)
-                    {
+                    if let Some((id, client)) = accept_client(
+                        stream,
+                        runtime_dir,
+                        input_tx.clone(),
+                        &mut state.next_client_id,
+                    ) {
                         state.clients.insert(id, client);
                     }
                 }
@@ -1410,7 +1418,10 @@ mod tests {
             let _ = client.try_event();
             std::thread::sleep(Duration::from_millis(30));
         }
-        assert!(client.is_running(), "client should reconnect to the new daemon");
+        assert!(
+            client.is_running(),
+            "client should reconnect to the new daemon"
+        );
         drop(client);
         stop2.store(true, Ordering::SeqCst);
         handle2.join().expect("join").expect("second daemon");
@@ -1426,7 +1437,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let mut probe = UnixStream::connect(&socket).expect("probe connect");
-        probe.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        probe
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
         write_frame(
             &mut probe,
             &DaemonCommand::Hello {
@@ -1438,7 +1451,8 @@ mod tests {
         assert!(matches!(reply, DaemonEvent::NoUiAttached));
 
         let mut ui = UnixStream::connect(&socket).expect("ui connect");
-        ui.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        ui.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
         write_frame(
             &mut ui,
             &DaemonCommand::Hello {
@@ -1450,7 +1464,9 @@ mod tests {
         assert!(matches!(first, DaemonEvent::Snapshot(_)));
 
         let mut second = UnixStream::connect(&socket).expect("show connect");
-        second.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        second
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
         write_frame(
             &mut second,
             &DaemonCommand::Hello {

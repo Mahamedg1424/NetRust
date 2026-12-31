@@ -101,7 +101,10 @@ async fn read_ip_packet(stream: &mut DuplexStream) -> Vec<u8> {
     let version = first[0] >> 4;
     if version == 4 {
         let mut header = [0u8; 19];
-        stream.read_exact(&mut header).await.expect("read IPv4 header");
+        stream
+            .read_exact(&mut header)
+            .await
+            .expect("read IPv4 header");
         let total = u16::from_be_bytes([header[1], header[2]]) as usize;
         let mut packet = Vec::with_capacity(total);
         packet.push(first[0]);
@@ -118,7 +121,10 @@ async fn read_ip_packet(stream: &mut DuplexStream) -> Vec<u8> {
     } else {
         assert_eq!(version, 6, "unexpected IP version");
         let mut header = [0u8; 39];
-        stream.read_exact(&mut header).await.expect("read IPv6 header");
+        stream
+            .read_exact(&mut header)
+            .await
+            .expect("read IPv6 header");
         let payload_len = u16::from_be_bytes([header[3], header[4]]) as usize;
         let mut packet = Vec::with_capacity(40 + payload_len);
         packet.push(first[0]);
@@ -167,7 +173,16 @@ async fn establish_ipv4_tcp() -> (IpStack, DuplexStream, IpStackTcpStream, u32) 
     let (stack_seq, _, flags) = tcp_fields(&syn_ack);
     assert_eq!(flags & (SYN | ACK), SYN | ACK, "expected SYN|ACK");
     client
-        .write_all(&ipv4_tcp(src, dst, 40_000, 80, 1001, stack_seq + 1, ACK, &[]))
+        .write_all(&ipv4_tcp(
+            src,
+            dst,
+            40_000,
+            80,
+            1001,
+            stack_seq + 1,
+            ACK,
+            &[],
+        ))
         .await
         .expect("write handshake ACK");
     // Let the TCP task process the final ACK before the test drives the
@@ -365,12 +380,21 @@ async fn ipv6_udp_and_tcp_generate_reverse_packets() {
     assert_eq!(flags & (SYN | ACK), SYN | ACK);
     client
         .write_all(&ipv6_tcp(
-            src, dst, 40_000, 80, 1001, stack_seq + 1, ACK, &[],
+            src,
+            dst,
+            40_000,
+            80,
+            1001,
+            stack_seq + 1,
+            ACK,
+            &[],
         ))
         .await
         .expect("write IPv6 ACK");
     tokio::time::sleep(Duration::from_millis(50)).await;
-    tcp.write_all(b"hello").await.expect("write IPv6 TCP payload");
+    tcp.write_all(b"hello")
+        .await
+        .expect("write IPv6 TCP payload");
     let data = read_ip_packet(&mut client).await;
     assert_eq!(data[0] >> 4, 6);
     assert_eq!(data[6], 6);

@@ -1366,18 +1366,19 @@ impl NetRustEngine {
 
     /// Replace the Split DNS suffix rules applied to the next Android start.
     pub fn set_split_dns_rules(&self, rules_json: String) -> Result<(), FfiError> {
-        let mut rules: Vec<SplitDnsRule> = serde_json::from_str(&rules_json).map_err(|error| {
-            FfiError::InvalidArgument {
+        let mut rules: Vec<SplitDnsRule> =
+            serde_json::from_str(&rules_json).map_err(|error| FfiError::InvalidArgument {
                 message: format!("split DNS rules JSON is invalid: {error}"),
-            }
-        })?;
+            })?;
         rules.retain(|rule| {
             !rule.pattern.trim().is_empty()
                 && (rule.resolver().is_some() || rule.server.trim().is_empty())
         });
         rules.truncate(64);
         let store = FFI_SPLIT_DNS_RULES.get_or_init(|| Mutex::new(Vec::new()));
-        *store.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = rules;
+        *store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = rules;
         Ok(())
     }
 
@@ -1388,7 +1389,9 @@ impl NetRustEngine {
             parsed.push(parse_profile(&raw)?);
         }
         let store = FFI_FAILOVER_PROFILES.get_or_init(|| Mutex::new(Vec::new()));
-        *store.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = parsed;
+        *store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = parsed;
         Ok(())
     }
 

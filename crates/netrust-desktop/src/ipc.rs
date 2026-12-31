@@ -11,9 +11,7 @@
 use std::sync::Arc;
 
 use crate::core::lifecycle::LifecycleReason;
-use crate::core::xray_engine::{
-    EngineEvent, EngineHandle, StabilitySnapshot,
-};
+use crate::core::xray_engine::{EngineEvent, EngineHandle, StabilitySnapshot};
 use crate::models::{
     CompiledRoutingPolicy, ConnectionMode, HostCheckResult, LogLevel, NetworkOptions, ProbeKind,
     ProbeOutcome, ProbeRequest, Profile, RoutingPolicy,
@@ -28,7 +26,9 @@ pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum DaemonCommand {
     /// First frame on every connection. `role` is `"ui"` or `"ping"`.
-    Hello { role: String },
+    Hello {
+        role: String,
+    },
     Connect {
         profile: Profile,
         failover_profiles: Vec<Profile>,
@@ -202,9 +202,17 @@ pub struct RemoteSnapshot {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum RemoteEngineEvent {
     Connecting,
-    Connected { local_port: u16 },
-    Reconnecting { reason: LifecycleReason, detail: String },
-    Lifecycle { reason: LifecycleReason, detail: String },
+    Connected {
+        local_port: u16,
+    },
+    Reconnecting {
+        reason: LifecycleReason,
+        detail: String,
+    },
+    Lifecycle {
+        reason: LifecycleReason,
+        detail: String,
+    },
     Disconnected,
     Log {
         level: LogLevel,
@@ -274,9 +282,7 @@ impl From<EngineEvent> for RemoteEngineEvent {
         match event {
             EngineEvent::Connecting => Self::Connecting,
             EngineEvent::Connected { local_port } => Self::Connected { local_port },
-            EngineEvent::Reconnecting { reason, detail } => {
-                Self::Reconnecting { reason, detail }
-            }
+            EngineEvent::Reconnecting { reason, detail } => Self::Reconnecting { reason, detail },
             EngineEvent::Lifecycle { reason, detail } => Self::Lifecycle { reason, detail },
             EngineEvent::Disconnected => Self::Disconnected,
             EngineEvent::Log {
@@ -428,9 +434,8 @@ pub fn write_frame<T: serde::Serialize>(
             "IPC frame exceeds maximum size",
         ));
     }
-    let len = u32::try_from(payload.len()).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "IPC frame too large")
-    })?;
+    let len = u32::try_from(payload.len())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "IPC frame too large"))?;
     writer.write_all(&len.to_be_bytes())?;
     writer.write_all(&payload)?;
     writer.flush()
@@ -536,7 +541,7 @@ mod unix_paths {
 }
 
 #[cfg(unix)]
-pub use unix_paths::{ensure_dir as ensure_runtime_dir, runtime_dir, restrict_socket, socket_path};
+pub use unix_paths::{ensure_dir as ensure_runtime_dir, restrict_socket, runtime_dir, socket_path};
 
 /// UI-side engine facade: either the in-process engine (Windows/macOS and
 /// Linux fallback) or a remote connection to the Linux daemon.
@@ -722,14 +727,10 @@ mod remote {
     use std::thread::JoinHandle;
     use std::time::Duration;
 
-    use super::{
-        read_frame, socket_path, write_frame, DaemonCommand, DaemonEvent, RemoteSnapshot,
-    };
+    use super::{DaemonCommand, DaemonEvent, RemoteSnapshot, read_frame, socket_path, write_frame};
     use crate::core::lifecycle::LifecycleReason;
     use crate::core::xray_engine::{EngineEvent, StabilitySnapshot};
-    use crate::models::{
-        ConnectionMode, NetworkOptions, ProbeRequest, Profile, RoutingPolicy,
-    };
+    use crate::models::{ConnectionMode, NetworkOptions, ProbeRequest, Profile, RoutingPolicy};
 
     enum ClientEvent {
         Daemon(DaemonEvent),
@@ -777,13 +778,7 @@ mod remote {
             let manager = std::thread::Builder::new()
                 .name(String::from("netrust-ipc-client"))
                 .spawn(move || {
-                    manager_loop(
-                        path,
-                        command_rx,
-                        event_tx,
-                        snapshot_thread,
-                        stop_thread,
-                    );
+                    manager_loop(path, command_rx, event_tx, snapshot_thread, stop_thread);
                 })
                 .map_err(|error| format!("Could not start IPC client thread: {error}"))?;
             Ok(Self {
@@ -891,9 +886,7 @@ mod remote {
                         return Some(EngineEvent::Log {
                             level: crate::models::LogLevel::Warn,
                             target: "DAEMON",
-                            message: String::from(
-                                "Control daemon connection lost; reconnecting",
-                            ),
+                            message: String::from("Control daemon connection lost; reconnecting"),
                         });
                     }
                     Err(mpsc::TryRecvError::Empty | mpsc::TryRecvError::Disconnected) => {
@@ -929,7 +922,10 @@ mod remote {
     fn sleep_unless_stopped(stop: &AtomicBool, duration: Duration) {
         let deadline = std::time::Instant::now() + duration;
         while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(25).min(deadline.saturating_duration_since(std::time::Instant::now())));
+            std::thread::sleep(
+                Duration::from_millis(25)
+                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
+            );
         }
     }
 
@@ -1157,12 +1153,17 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
-        assert!(read_frame::<DaemonCommand>(&mut cursor).expect("eof").is_none());
+        assert!(
+            read_frame::<DaemonCommand>(&mut cursor)
+                .expect("eof")
+                .is_none()
+        );
     }
 
     #[test]
     fn oversize_or_zero_frame_length_is_rejected() {
-        let mut cursor = std::io::Cursor::new(((MAX_FRAME_BYTES as u32) + 1).to_be_bytes().to_vec());
+        let mut cursor =
+            std::io::Cursor::new(((MAX_FRAME_BYTES as u32) + 1).to_be_bytes().to_vec());
         assert!(read_frame::<DaemonCommand>(&mut cursor).is_err());
         let mut cursor = std::io::Cursor::new(0u32.to_be_bytes().to_vec());
         assert!(read_frame::<DaemonCommand>(&mut cursor).is_err());
@@ -1234,12 +1235,20 @@ mod tests {
         ));
         let dir = base.join("netrust");
         ensure_runtime_dir(&dir).expect("ensure dir");
-        let mode = std::fs::metadata(&dir).expect("metadata").permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&dir)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o700);
         let socket = dir.join("daemon.sock");
         std::fs::write(&socket, b"x").expect("create");
         restrict_socket(&socket).expect("chmod");
-        let mode = std::fs::metadata(&socket).expect("metadata").permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&socket)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o600);
         let _ = std::fs::remove_dir_all(&base);
     }

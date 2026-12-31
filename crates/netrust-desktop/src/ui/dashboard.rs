@@ -25,8 +25,8 @@ use crate::ui::theme;
 use crate::ui::{
     ACCENT, ACCENT_BRIGHT, AMBER, ARROW_DOWN, ARROW_UP, BORDER, CARD, CARD_ALT, CARD_PADDING,
     CARD_RADIUS, CHART_LINE, CYAN, FAINT, GLOBE, GREEN, MUTED, PURPLE, RED, SHIELD_CHECK, TEXT,
-    chip, detected_lan_addresses, field_label, icon_text, persist_settings, protocol_color,
-    persist_profiles, tun_driver_label, tun_privilege_hint, tun_privilege_label,
+    chip, detected_lan_addresses, field_label, icon_text, persist_profiles, persist_settings,
+    protocol_color, tun_driver_label, tun_privilege_hint, tun_privilege_label,
 };
 
 /// Fixed height of the top control strip: ~188 px standby, keeping the

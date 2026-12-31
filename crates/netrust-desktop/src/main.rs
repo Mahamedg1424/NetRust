@@ -199,18 +199,19 @@ fn main() -> eframe::Result<()> {
         None
     } else {
         match crate::storage::config_dir() {
-            Ok(dir) => match crate::core::instance::claim_in_with_file(&dir, open_file.as_deref())
-            {
-                crate::core::instance::Claim::Primary(guard) => Some(guard),
-                crate::core::instance::Claim::Secondary => {
-                    println!("netrust: already running; asked the existing window to show");
-                    return Ok(());
+            Ok(dir) => {
+                match crate::core::instance::claim_in_with_file(&dir, open_file.as_deref()) {
+                    crate::core::instance::Claim::Primary(guard) => Some(guard),
+                    crate::core::instance::Claim::Secondary => {
+                        println!("netrust: already running; asked the existing window to show");
+                        return Ok(());
+                    }
+                    crate::core::instance::Claim::Unavailable(error) => {
+                        eprintln!("netrust: single-instance guard unavailable: {error}");
+                        None
+                    }
                 }
-                crate::core::instance::Claim::Unavailable(error) => {
-                    eprintln!("netrust: single-instance guard unavailable: {error}");
-                    None
-                }
-            },
+            }
             Err(error) => {
                 eprintln!("netrust: {error}");
                 None
@@ -235,7 +236,9 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
-            Ok(Box::new(ui::NetrustApp::new(cc, instance, open_file, remote)))
+            Ok(Box::new(ui::NetrustApp::new(
+                cc, instance, open_file, remote,
+            )))
         }),
     );
     if let Err(error) = &result {

@@ -56,7 +56,12 @@ pub fn status_badge(ui: &mut Ui, text: impl Into<String>, color: Color32) -> Res
         .corner_radius(CornerRadius::same(RADIUS_SM))
         .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.label(RichText::new(text.into()).size(FONT_CAPTION).strong().color(color));
+            ui.label(
+                RichText::new(text.into())
+                    .size(FONT_CAPTION)
+                    .strong()
+                    .color(color),
+            );
         })
         .response
 }
@@ -93,12 +98,7 @@ pub fn stat_tile(
 }
 
 /// One labelled setting row with a right-aligned control closure.
-pub fn setting_row<R>(
-    ui: &mut Ui,
-    label: &str,
-    hint: &str,
-    add: impl FnOnce(&mut Ui) -> R,
-) -> R {
+pub fn setting_row<R>(ui: &mut Ui, label: &str, hint: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.label(RichText::new(label).size(FONT_BODY).strong().color(TEXT));
@@ -106,7 +106,8 @@ pub fn setting_row<R>(
                 ui.label(RichText::new(hint).size(FONT_CAPTION).color(MUTED));
             }
         });
-        ui.with_layout(Layout::right_to_left(Align::Center), add).inner
+        ui.with_layout(Layout::right_to_left(Align::Center), add)
+            .inner
     })
     .inner
 }
@@ -156,7 +157,12 @@ pub fn stat_rows_spanning(ui: &mut Ui, tiles: &[StatTile], total_width: f32) {
 }
 
 /// Small rounded pill button used for quick controls and filter chips.
-pub fn pill_button(ui: &mut Ui, text: impl Into<String>, selected: bool, color: Color32) -> Response {
+pub fn pill_button(
+    ui: &mut Ui,
+    text: impl Into<String>,
+    selected: bool,
+    color: Color32,
+) -> Response {
     let (fill, stroke, text_color) = if selected {
         (
             color.gamma_multiply(0.20),
