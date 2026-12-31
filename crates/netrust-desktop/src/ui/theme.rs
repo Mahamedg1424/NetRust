@@ -79,10 +79,14 @@ pub fn stat_tile(
             ui.set_min_width(width.max(84.0));
             ui.set_max_width(width.max(84.0));
             ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(label).size(9.0).strong().color(FAINT));
-            ui.label(RichText::new(value).size(14.0).strong().color(color));
+            ui.add(
+                egui::Label::new(RichText::new(label).size(9.0).strong().color(FAINT)).truncate(),
+            );
+            ui.add(
+                egui::Label::new(RichText::new(value).size(14.0).strong().color(color)).truncate(),
+            );
             if !detail.is_empty() {
-                ui.label(RichText::new(detail).size(9.0).color(MUTED));
+                ui.add(egui::Label::new(RichText::new(detail).size(9.0).color(MUTED)).truncate());
             }
         })
         .response

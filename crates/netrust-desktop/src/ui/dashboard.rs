@@ -74,8 +74,6 @@ pub fn show_with_health(
     // this width, so their right edges align flush and never exceed the
     // central panel.
     let card_outer_w = ui.available_width();
-    #[cfg(test)]
-    eprintln!("DEBUG show available_rect={:?} card_outer_w={}", ui.available_rect_before_wrap(), card_outer_w);
     if state.profiles.is_empty() {
         onboarding_card(ui, state, card_outer_w);
     } else {
@@ -101,8 +99,6 @@ fn telemetry_and_quick_controls(
     card_outer_w: f32,
 ) {
     let inner_w = card_inner_width(card_outer_w);
-    #[cfg(test)]
-    eprintln!("DEBUG telemetry start rect={:?} inner_w={}", ui.available_rect_before_wrap(), inner_w);
     Frame::new()
         .fill(CARD)
         .stroke(Stroke::new(CARD_STROKE_WIDTH, BORDER))
@@ -125,7 +121,7 @@ fn telemetry_and_quick_controls(
                 .map(|pct| format!("{pct}%"))
                 .unwrap_or_else(|| String::from("—"));
             let speed = format!(
-                "{} / {}",
+                "{}/{}",
                 format_speed_kbps(state.download_kbps),
                 format_speed_kbps(state.upload_kbps)
             );
@@ -191,8 +187,6 @@ fn telemetry_and_quick_controls(
                 },
             ];
             theme::stat_rows_spanning(ui, &tiles, inner_w);
-            #[cfg(test)]
-            eprintln!("DEBUG after tiles rect={:?} min_rect={:?}", ui.available_rect_before_wrap(), ui.min_rect());
 
             // Wrap instead of widening: at the 1000 px minimum window the
             // profile toggles move to a second line inside the same card.
@@ -276,8 +270,6 @@ fn telemetry_and_quick_controls(
                     persist_settings(state);
                 }
             });
-            #[cfg(test)]
-            eprintln!("DEBUG after quick rect={:?} min_rect={:?}", ui.available_rect_before_wrap(), ui.min_rect());
         });
 }
 
@@ -1947,10 +1939,9 @@ mod tests {
         );
         assert!(
             used.width() <= window.x + 1.0,
-            "dashboard used {} px of {} available (rect {:?})",
+            "dashboard used {} px of {} available",
             used.width(),
-            window.x,
-            used
+            window.x
         );
     }
 
