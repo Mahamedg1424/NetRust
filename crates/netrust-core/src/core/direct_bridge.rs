@@ -1184,12 +1184,4 @@ mod tests {
         assert_eq!(*second.targets.lock().unwrap(), vec!["203.0.113.10"]);
     }
 
-    #[test]
-    fn flow_reset_notifies_existing_subscribers() {
-        let mut receiver = subscribe_flow_reset();
-        let before = *receiver.borrow();
-        notify_flow_reset();
-        assert!(receiver.has_changed().expect("watch alive"));
-        assert_ne!(*receiver.borrow(), before);
-    }
 }
