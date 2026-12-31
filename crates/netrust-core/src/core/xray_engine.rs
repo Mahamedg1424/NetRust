@@ -1386,11 +1386,12 @@ impl LiveConnector {
         }
     }
 
-    pub(crate) fn replace(&self, inner: Arc<dyn OutboundConnector>) {
-        *self
+    pub(crate) fn replace(&self, inner: Arc<dyn OutboundConnector>) -> Arc<dyn OutboundConnector> {
+        let mut slot = self
             .inner
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = inner;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::replace(&mut *slot, inner)
     }
 
     fn current(&self) -> Arc<dyn OutboundConnector> {
@@ -3147,7 +3148,7 @@ async fn hot_switch_upstream(
 
     if spec.mode == ConnectionMode::Tun {
         let Some(server_ip) = server_ip else {
-            route.live_connector.replace(previous_connector);
+            let _ = route.live_connector.replace(previous_connector);
             return Err(String::from("hot-switch server address is unavailable"));
         };
         let dns = route
@@ -3179,7 +3180,7 @@ async fn hot_switch_upstream(
         if let Some(tun) = route.tun.as_mut()
             && let Err(error) = tun.hot_switch(&bridge_config).await
         {
-            route.live_connector.replace(previous_connector);
+            let _ = route.live_connector.replace(previous_connector);
             if let Some(server_ip) = added_bypass
                 && let Some(tun) = route.tun.as_mut()
             {
@@ -3215,7 +3216,7 @@ async fn hot_switch_upstream(
         route.bridge_context = Some(new_context);
     }
     route.health_connector = Arc::clone(&raw_connector);
-    route.health_target = health_target;
+    route.health_target = Ok(health_target);
     if let Some((_, probe)) = route.health_probe.take() {
         probe.abort();
     }
@@ -3236,10 +3237,7 @@ async fn hot_switch_upstream(
     let probe_endpoint = profile.endpoint();
     route.probe_task = Some(spawn_preflight_probe(
         Arc::clone(&raw_connector),
-        Target::new(LATENCY_PROBE_HOST, LATENCY_PROBE_PORT).unwrap_or_else(|_| {
-            Target::new(profile.address.clone(), profile.port)
-                .unwrap_or_else(|_| Target::new("example.com", 80).expect("static target"))
-        }),
+        Target::new(LATENCY_PROBE_HOST, LATENCY_PROBE_PORT),
         probe_endpoint,
         events.clone(),
     ));

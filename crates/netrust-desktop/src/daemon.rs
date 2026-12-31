@@ -1161,7 +1161,7 @@ impl DaemonState {
             {
                 let _ = tx.try_send(frame);
             }
-            client.tx.take();
+            let _ = client.tx.take();
             if let Some(writer) = client.writer.take() {
                 let _ = writer.join();
             }

@@ -128,12 +128,14 @@ pub(crate) fn set_active_context(context: Arc<DirectBridgeContext>) {
 /// through the replacement upstream immediately.
 pub(crate) fn notify_flow_reset() {
     FLOW_RESET
-        .get_or_init(|| watch::channel(0))
+        .get_or_init(|| watch::channel::<u64>(0).0)
         .send_modify(|generation| *generation = generation.wrapping_add(1));
 }
 
 pub(crate) fn subscribe_flow_reset() -> watch::Receiver<u64> {
-    FLOW_RESET.get_or_init(|| watch::channel(0)).subscribe()
+    FLOW_RESET
+        .get_or_init(|| watch::channel::<u64>(0).0)
+        .subscribe()
 }
 
 pub(crate) fn active_context() -> Option<Arc<DirectBridgeContext>> {
@@ -1176,7 +1178,7 @@ mod tests {
         let live = LiveConnector::new(first.clone() as Arc<dyn OutboundConnector>);
         let target = Target::new("203.0.113.10", 443).expect("target");
         drop(live.connect(&target).await.expect("first dial"));
-        live.replace(second.clone() as Arc<dyn OutboundConnector>);
+        let _ = live.replace(second.clone() as Arc<dyn OutboundConnector>);
         drop(live.connect(&target).await.expect("second dial"));
         assert_eq!(*first.targets.lock().unwrap(), vec!["203.0.113.10"]);
         assert_eq!(*second.targets.lock().unwrap(), vec!["203.0.113.10"]);

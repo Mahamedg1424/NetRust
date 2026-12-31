@@ -105,7 +105,10 @@ fn install_fonts(ctx: &egui::Context) {
         .families
         .entry(FontFamily::Proportional)
         .or_default();
-    if !proportional.iter().any(|family| family == "phosphor") {
+    if !proportional
+        .iter()
+        .any(|family| family.as_str() == "phosphor")
+    {
         proportional.push("phosphor".to_owned());
     }
     fonts
