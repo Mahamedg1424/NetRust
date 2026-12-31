@@ -20,9 +20,11 @@ use crate::models::{
 /// Hard cap on one IPC JSON frame. Large profile imports are not sent over
 /// IPC; a single profile, routing policy, or stability snapshot is far below
 /// this ceiling.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 /// Commands sent from a UI (or a launcher probe) to the daemon.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum DaemonCommand {
     /// First frame on every connection. `role` is `"ui"` or `"ping"`.
@@ -190,6 +192,7 @@ impl From<&RemoteStability> for StabilitySnapshot {
 }
 
 /// Periodic daemon-to-UI state snapshot.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct RemoteSnapshot {
     pub stability: RemoteStability,
@@ -406,6 +409,7 @@ impl From<RemoteEngineEvent> for EngineEvent {
 }
 
 /// Events sent from the daemon to an attached UI.
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum DaemonEvent {
     Engine(RemoteEngineEvent),
@@ -422,6 +426,7 @@ pub enum DaemonEvent {
 }
 
 /// Write one length-prefixed JSON frame.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn write_frame<T: serde::Serialize>(
     writer: &mut impl std::io::Write,
     value: &T,
@@ -443,6 +448,7 @@ pub fn write_frame<T: serde::Serialize>(
 
 /// Read one length-prefixed JSON frame. Returns `Ok(None)` on a clean EOF
 /// before any length bytes arrive.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn read_frame<T: serde::de::DeserializeOwned>(
     reader: &mut impl std::io::Read,
 ) -> std::io::Result<Option<T>> {
@@ -665,6 +671,8 @@ impl EngineClient {
     }
 
     pub fn set_system_proxy(&mut self, enabled: bool, port: u16) -> bool {
+        #[cfg(not(unix))]
+        let _ = (enabled, port);
         match self {
             Self::Local(_) => false,
             #[cfg(unix)]
@@ -711,8 +719,10 @@ impl EngineClient {
 
     /// Replace a dead in-process engine handle (local watchdog recovery).
     pub fn replace_local_engine(&mut self) {
-        if let Self::Local(handle) = self {
-            *handle = EngineHandle::spawn();
+        match self {
+            Self::Local(handle) => *handle = EngineHandle::spawn(),
+            #[cfg(unix)]
+            Self::Remote(_) => {}
         }
     }
 }
@@ -1128,6 +1138,7 @@ pub fn request_show_ui() -> bool {
 }
 
 #[cfg(not(unix))]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn request_show_ui() -> bool {
     false
 }
