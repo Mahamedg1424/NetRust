@@ -184,9 +184,9 @@ fn telemetry_and_quick_controls(
             ];
             theme::stat_rows_spanning(ui, &tiles, inner_w);
 
-            // Wrap instead of widening: at the 1000 px minimum window the
-            // profile toggles move to a second line inside the same card.
-            ui.horizontal_wrapped(|ui| {
+            // Two compact rows instead of one wide wrapping row: at the
+            // 1000 px minimum window each row stays well inside the card.
+            ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
                 field_label(ui, "QUICK CONTROLS");
                 let mut changed = false;
@@ -223,7 +223,17 @@ fn telemetry_and_quick_controls(
                     state.set_block_quic_udp(!block_quic);
                     changed = true;
                 }
-                if let Some(profile) = state.selected_profile_cloned() {
+                if theme::pill_button(ui, "Settings →", false, MUTED).clicked() {
+                    state.page = Page::Settings;
+                }
+                if changed {
+                    persist_settings(state);
+                }
+            });
+            if let Some(profile) = state.selected_profile_cloned() {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    field_label(ui, "PROFILE");
                     let mux = profile.mux_enabled;
                     if theme::pill_button(
                         ui,
@@ -258,14 +268,8 @@ fn telemetry_and_quick_controls(
                         }
                         persist_profiles(state);
                     }
-                }
-                if theme::pill_button(ui, "Settings →", false, MUTED).clicked() {
-                    state.page = Page::Settings;
-                }
-                if changed {
-                    persist_settings(state);
-                }
-            });
+                });
+            }
         });
 }
 

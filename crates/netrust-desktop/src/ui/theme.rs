@@ -135,8 +135,10 @@ pub fn stat_rows_spanning(ui: &mut Ui, tiles: &[StatTile], total_width: f32) {
     const GAP: f32 = 6.0;
     // Horizontal padding plus stroke on both sides of `stat_tile`.
     const TILE_CHROME: f32 = 22.0;
-    let max_columns = (((total_width + GAP) / (84.0 + TILE_CHROME + GAP)).floor() as usize)
-        .clamp(1, 6);
+    // Keep room for labels such as "Mixed proxy" before dropping a column.
+    const MIN_TILE_INNER: f32 = 118.0;
+    let columns_available = (total_width + GAP) / (MIN_TILE_INNER + TILE_CHROME + GAP);
+    let max_columns = (columns_available.floor() as usize).clamp(1, 6);
     let mut remaining = tiles;
     while !remaining.is_empty() {
         let columns = remaining.len().min(max_columns);
