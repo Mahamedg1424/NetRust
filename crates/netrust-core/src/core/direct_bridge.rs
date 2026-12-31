@@ -1183,5 +1183,4 @@ mod tests {
         assert_eq!(*first.targets.lock().unwrap(), vec!["203.0.113.10"]);
         assert_eq!(*second.targets.lock().unwrap(), vec!["203.0.113.10"]);
     }
-
 }
