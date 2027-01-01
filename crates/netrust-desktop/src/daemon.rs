@@ -1777,8 +1777,16 @@ mod tests {
         .expect("show hello");
         let reply: DaemonEvent = read_frame(&mut second).expect("read").expect("frame");
         assert!(matches!(reply, DaemonEvent::UiAlreadyRunning));
-        let notification: DaemonEvent = read_frame(&mut ui).expect("read").expect("frame");
-        assert!(matches!(notification, DaemonEvent::ShowRequested));
+        // Periodic snapshots can be queued ahead of the show notification.
+        let mut notified = false;
+        for _ in 0..8 {
+            let notification: DaemonEvent = read_frame(&mut ui).expect("read").expect("frame");
+            if matches!(notification, DaemonEvent::ShowRequested) {
+                notified = true;
+                break;
+            }
+        }
+        assert!(notified, "existing UI should receive ShowRequested");
 
         drop(ui);
         stop.store(true, Ordering::SeqCst);
