@@ -36,24 +36,48 @@ const ONBOARDING_HEIGHT: f32 = 132.0;
 /// Below this page content width the Hero columns stack instead of clipping.
 const HERO_WRAP_WIDTH: f32 = 780.0;
 /// Narrow Hero Card rows: profile + mode on top, centered START / STOP below.
-const HERO_NARROW_TOP_HEIGHT: f32 = 84.0;
+const HERO_NARROW_TOP_HEIGHT: f32 = 96.0;
 const HERO_NARROW_GAP: f32 = 8.0;
 const HERO_NARROW_SESSION_HEIGHT: f32 = 104.0;
 const HERO_NARROW_INNER_HEIGHT: f32 =
     HERO_NARROW_TOP_HEIGHT + HERO_NARROW_GAP + HERO_NARROW_SESSION_HEIGHT;
 const SECTION_GAP: f32 = 10.0;
 /// Diameter of the prominent START / STOP button.
-const ORB_SIZE: f32 = 88.0;
+const ORB_SIZE: f32 = 86.0;
+const ORB_STATUS_GAP: f32 = 4.0;
+const ORB_STATUS_HEIGHT: f32 = 14.0;
+const ORB_STACK_HEIGHT: f32 = ORB_SIZE + ORB_STATUS_GAP + ORB_STATUS_HEIGHT;
+/// Symmetric desktop Hero columns around a compact center action column.
+const HERO_CENTER_WIDTH: f32 = 140.0;
+const HERO_COLUMN_GAP: f32 = 16.0;
+/// Fixed vertical rhythm shared by the left profile and right mode columns.
+const HERO_LABEL_ROW_HEIGHT: f32 = 14.0;
+const HERO_LABEL_GAP: f32 = 6.0;
+const HERO_DROPDOWN_HEIGHT: f32 = 30.0;
+const HERO_SECTION_GAP: f32 = 5.0;
+const HERO_BADGE_ROW_HEIGHT: f32 = 18.0;
+const HERO_ENDPOINT_ROW_HEIGHT: f32 = 16.0;
+const HERO_PROFILE_STACK_HEIGHT: f32 = HERO_LABEL_ROW_HEIGHT
+    + HERO_LABEL_GAP
+    + HERO_DROPDOWN_HEIGHT
+    + HERO_SECTION_GAP
+    + HERO_BADGE_ROW_HEIGHT
+    + HERO_SECTION_GAP
+    + HERO_ENDPOINT_ROW_HEIGHT;
 /// Tight row spacing inside a control-strip column.
 const COLUMN_SPACING: f32 = 1.0;
 /// The KPI strip wraps 2x2 only below this page content width.
 const KPI_WRAP_WIDTH: f32 = 680.0;
 const KPI_CARD_PAD_X: i8 = 10;
-const KPI_CARD_PAD_Y: i8 = 6;
+const KPI_CARD_PAD_Y: i8 = 3;
 const KPI_TILE_PAD_X: i8 = 10;
-const KPI_TILE_PAD_Y: i8 = 5;
-/// Tile border-box height; 46 px + 2*(6 + 1) chrome = 60 px strip height.
-const KPI_TILE_HEIGHT: f32 = 46.0;
+const KPI_TILE_PAD_Y: i8 = 10;
+/// All four KPI tiles share this fixed outer height, with identical 17 px
+/// header and 20 px value rows inside; no widget padding can grow the tile.
+const KPI_TILE_HEIGHT: f32 = 64.0;
+const KPI_HEADER_HEIGHT: f32 = 17.0;
+const KPI_HEADER_GAP: f32 = 5.0;
+const KPI_VALUE_HEIGHT: f32 = 20.0;
 const KPI_GAP: f32 = 8.0;
 /// Height of the single-row Quick Controls strip (outer border box).
 const QUICK_CONTROLS_HEIGHT: f32 = 36.0;
@@ -109,6 +133,12 @@ struct DashboardMetrics {
     chart_canvas_rect: Rect,
     connect_button_rect: Rect,
     kpi_columns: u8,
+    kpi_tile_rects: [Rect; 4],
+    ping_icon_rect: Rect,
+    profile_label_rect: Rect,
+    mode_label_rect: Rect,
+    hero_left_column_rect: Rect,
+    hero_right_column_rect: Rect,
 }
 
 impl Default for DashboardMetrics {
@@ -121,6 +151,35 @@ impl Default for DashboardMetrics {
             chart_canvas_rect: Rect::NOTHING,
             connect_button_rect: Rect::NOTHING,
             kpi_columns: 0,
+            kpi_tile_rects: [Rect::NOTHING; 4],
+            ping_icon_rect: Rect::NOTHING,
+            profile_label_rect: Rect::NOTHING,
+            mode_label_rect: Rect::NOTHING,
+            hero_left_column_rect: Rect::NOTHING,
+            hero_right_column_rect: Rect::NOTHING,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HeroGeometry {
+    card: Rect,
+    orb: Rect,
+    left_column: Rect,
+    right_column: Rect,
+    profile_label: Rect,
+    mode_label: Rect,
+}
+
+impl Default for HeroGeometry {
+    fn default() -> Self {
+        Self {
+            card: Rect::NOTHING,
+            orb: Rect::NOTHING,
+            left_column: Rect::NOTHING,
+            right_column: Rect::NOTHING,
+            profile_label: Rect::NOTHING,
+            mode_label: Rect::NOTHING,
         }
     }
 }
@@ -135,16 +194,17 @@ fn render_dashboard(
     // this width, so their right edges align flush and never exceed the
     // central panel.
     let card_outer_w = ui.available_width();
-    let (hero_rect, connect_button_rect) = if state.profiles.is_empty() {
-        (
-            onboarding_card(ui, state, card_outer_w),
-            Rect::NOTHING,
-        )
+    let hero = if state.profiles.is_empty() {
+        HeroGeometry {
+            card: onboarding_card(ui, state, card_outer_w),
+            ..HeroGeometry::default()
+        }
     } else {
         hero_card(ui, state, card_outer_w)
     };
     ui.add_space(SECTION_GAP);
-    let (kpi_rect, kpi_columns) = kpi_strip(ui, state, card_outer_w);
+    let (kpi_rect, kpi_columns, kpi_tile_rects, ping_icon_rect) =
+        kpi_strip(ui, state, card_outer_w);
     ui.add_space(SECTION_GAP);
     let controls_rect = quick_controls_band(ui, state, card_outer_w);
     ui.add_space(SECTION_GAP);
@@ -154,13 +214,19 @@ fn render_dashboard(
     let (chart_rect, chart_canvas_rect) =
         analytics_card(ui, state, card_outer_w, remaining);
     let metrics = DashboardMetrics {
-        hero_rect,
+        hero_rect: hero.card,
         kpi_rect,
         controls_rect,
         chart_rect,
         chart_canvas_rect,
-        connect_button_rect,
+        connect_button_rect: hero.orb,
         kpi_columns,
+        kpi_tile_rects,
+        ping_icon_rect,
+        profile_label_rect: hero.profile_label,
+        mode_label_rect: hero.mode_label,
+        hero_left_column_rect: hero.left_column,
+        hero_right_column_rect: hero.right_column,
     };
     if details_open(ui) {
         let ctx = ui.ctx().clone();
@@ -169,13 +235,13 @@ fn render_dashboard(
     metrics
 }
 
-/// Second band: four equal-width KPI tiles in one compact 60 px row at normal
+/// Second band: four equal-width KPI tiles in one compact 72 px row at normal
 /// desktop width, wrapping to 2x2 only below 680 px of page content width.
 fn kpi_strip(
     ui: &mut Ui,
     state: &mut AppState,
     card_outer_w: f32,
-) -> (Rect, u8) {
+) -> (Rect, u8, [Rect; 4], Rect) {
     let inner_w =
         (card_outer_w - 2.0 * (f32::from(KPI_CARD_PAD_X) + CARD_STROKE_WIDTH)).max(0.0);
     let selected_id = state.selected_profile_id;
@@ -219,43 +285,60 @@ fn kpi_strip(
                 .floor()
                 .max(0.0);
             if wrap {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = KPI_GAP;
-                    ping_tile(
-                        ui,
-                        state,
-                        tile_w,
-                        &ping_visual,
-                        ping_color,
-                        ping_tooltip.as_str(),
-                        ping_testing,
-                    );
-                    metric_tile(ui, tile_w, "JITTER", &jitter, EMERALD);
-                });
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = KPI_GAP;
-                    metric_tile(ui, tile_w, "LOSS", &loss, AMBER);
-                    traffic_tile(ui, tile_w, state);
-                });
+                let ((ping_rect, ping_icon_rect), jitter_rect) = ui
+                    .horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = KPI_GAP;
+                        let ping = ping_tile(
+                            ui,
+                            state,
+                            tile_w,
+                            &ping_visual,
+                            ping_color,
+                            ping_tooltip.as_str(),
+                            ping_testing,
+                        );
+                        let jitter = metric_tile(ui, tile_w, "JITTER", &jitter, EMERALD);
+                        (ping, jitter)
+                    })
+                    .inner;
+                let (loss_rect, traffic_rect) = ui
+                    .horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = KPI_GAP;
+                        let loss = metric_tile(ui, tile_w, "LOSS", &loss, AMBER);
+                        let traffic = traffic_tile(ui, tile_w, state);
+                        (loss, traffic)
+                    })
+                    .inner;
+                (ping_rect, ping_icon_rect, jitter_rect, loss_rect, traffic_rect)
             } else {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = KPI_GAP;
-                    ping_tile(
-                        ui,
-                        state,
-                        tile_w,
-                        &ping_visual,
-                        ping_color,
-                        ping_tooltip.as_str(),
-                        ping_testing,
-                    );
-                    metric_tile(ui, tile_w, "JITTER", &jitter, EMERALD);
-                    metric_tile(ui, tile_w, "LOSS", &loss, AMBER);
-                    traffic_tile(ui, tile_w, state);
-                });
+                let ((ping_rect, ping_icon_rect), jitter_rect, loss_rect, traffic_rect) = ui
+                    .horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = KPI_GAP;
+                        let ping = ping_tile(
+                            ui,
+                            state,
+                            tile_w,
+                            &ping_visual,
+                            ping_color,
+                            ping_tooltip.as_str(),
+                            ping_testing,
+                        );
+                        let jitter = metric_tile(ui, tile_w, "JITTER", &jitter, EMERALD);
+                        let loss = metric_tile(ui, tile_w, "LOSS", &loss, AMBER);
+                        let traffic = traffic_tile(ui, tile_w, state);
+                        (ping, jitter, loss, traffic)
+                    })
+                    .inner;
+                (ping_rect, ping_icon_rect, jitter_rect, loss_rect, traffic_rect)
             }
         });
-    (response.response.rect, columns)
+    let (ping_rect, ping_icon_rect, jitter_rect, loss_rect, traffic_rect) = response.inner;
+    (
+        response.response.rect,
+        columns,
+        [ping_rect, jitter_rect, loss_rect, traffic_rect],
+        ping_icon_rect,
+    )
 }
 
 fn ping_tile(
@@ -266,41 +349,48 @@ fn ping_tile(
     ping_color: Color32,
     ping_tooltip: &str,
     ping_testing: bool,
-) {
+) -> (Rect, Rect) {
     let mut icon_clicked = false;
+    let mut icon_rect = Rect::NOTHING;
     let content_width =
         (tile_w - 2.0 * (f32::from(KPI_TILE_PAD_X) + CARD_STROKE_WIDTH)).max(0.0);
     let (tile_response, ()) = kpi_shell_with_response(ui, tile_w, KPI_TILE_HEIGHT, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
+        kpi_header_row(ui, content_width, |ui| {
             let label = ui.label(RichText::new("PING").size(9.0).strong().color(FAINT));
             let button_w = 20.0;
             let gap_w = (content_width - label.rect.width() - button_w).max(0.0);
-            let _ = ui.allocate_space(vec2(gap_w, 14.0));
+            ui.add_space(gap_w);
             let icon = ping_visual.icon();
             let icon = if icon.is_empty() { GAUGE } else { icon };
-            if ui
-                .add_sized(
-                    vec2(button_w, 14.0),
-                    egui::Button::new(RichText::new(icon).size(11.0).color(ping_color))
-                        .frame(false)
-                        .min_size(vec2(button_w, 14.0)),
-                )
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(button_w, KPI_HEADER_HEIGHT), Sense::click());
+            icon_rect = rect;
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                icon,
+                FontId::proportional(11.0),
+                ping_color,
+            );
+            let response = response
                 .on_hover_text(ping_tooltip)
-                .clicked()
-            {
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.clicked() {
                 icon_clicked = true;
             }
         });
-        ui.add(
-            egui::Label::new(
-                RichText::new(ping_visual.label())
-                    .size(14.0)
-                    .strong()
-                    .color(ping_color),
-            )
-            .truncate(),
-        );
+        ui.add_space(KPI_HEADER_GAP);
+        kpi_value_row(ui, content_width, |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(ping_visual.label())
+                        .size(14.0)
+                        .strong()
+                        .color(ping_color),
+                )
+                .truncate(),
+            );
+        });
     });
     // The whole tile is a probe target, not just the tiny top-right icon.
     let tile_click = ui
@@ -313,6 +403,7 @@ fn ping_tile(
     if (tile_click.clicked() || icon_clicked) && !ping_testing {
         state.start_ping();
     }
+    (tile_response.rect, icon_rect)
 }
 
 fn quick_controls_bar(ui: &mut Ui, state: &mut AppState) {
@@ -428,26 +519,57 @@ fn kpi_shell_with_response<R>(
             ui.set_max_width(content_width);
             ui.set_min_height(content_height);
             ui.set_max_height(content_height);
-            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.spacing_mut().item_spacing.y = 0.0;
             ui.with_layout(Layout::top_down(Align::Min), add).inner
         });
     (response.response, response.inner)
 }
 
-fn kpi_shell<R>(
-    ui: &mut Ui,
-    width: f32,
-    height: f32,
-    add: impl FnOnce(&mut Ui) -> R,
-) -> R {
-    kpi_shell_with_response(ui, width, height, add).1
+fn kpi_header_row(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        vec2(width, KPI_HEADER_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            ui.set_max_width(width);
+            ui.set_min_height(KPI_HEADER_HEIGHT);
+            ui.set_max_height(KPI_HEADER_HEIGHT);
+            ui.spacing_mut().item_spacing.x = 0.0;
+            add(ui);
+        },
+    );
 }
 
-fn metric_tile(ui: &mut Ui, width: f32, label: &str, value: &str, color: Color32) {
-    kpi_shell(ui, width, KPI_TILE_HEIGHT, |ui| {
-        ui.add(egui::Label::new(RichText::new(label).size(9.0).strong().color(FAINT)).truncate());
-        ui.add(egui::Label::new(RichText::new(value).size(14.0).strong().color(color)).truncate());
+fn kpi_value_row(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
+    ui.allocate_ui_with_layout(
+        vec2(width, KPI_VALUE_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            ui.set_max_width(width);
+            ui.set_min_height(KPI_VALUE_HEIGHT);
+            ui.set_max_height(KPI_VALUE_HEIGHT);
+            ui.spacing_mut().item_spacing.x = 0.0;
+            add(ui);
+        },
+    );
+}
+
+fn metric_tile(ui: &mut Ui, width: f32, label: &str, value: &str, color: Color32) -> Rect {
+    let content_width =
+        (width - 2.0 * (f32::from(KPI_TILE_PAD_X) + CARD_STROKE_WIDTH)).max(0.0);
+    let (response, ()) = kpi_shell_with_response(ui, width, KPI_TILE_HEIGHT, |ui| {
+        kpi_header_row(ui, content_width, |ui| {
+            ui.label(RichText::new(label).size(9.0).strong().color(FAINT));
+        });
+        ui.add_space(KPI_HEADER_GAP);
+        kpi_value_row(ui, content_width, |ui| {
+            ui.add(
+                egui::Label::new(RichText::new(value).size(14.0).strong().color(color)).truncate(),
+            );
+        });
     });
+    response.rect
 }
 
 fn paint_traffic_arrow(ui: &mut Ui, up: bool, color: Color32) {
@@ -479,19 +601,21 @@ fn paint_traffic_arrow(ui: &mut Ui, up: bool, color: Color32) {
     }
 }
 
-fn traffic_tile(ui: &mut Ui, width: f32, state: &AppState) {
+fn traffic_tile(ui: &mut Ui, width: f32, state: &AppState) -> Rect {
     let content_width =
         (width - 2.0 * (f32::from(KPI_TILE_PAD_X) + CARD_STROKE_WIDTH)).max(0.0);
-    kpi_shell(ui, width, KPI_TILE_HEIGHT, |ui| {
-        ui.label(RichText::new("TRAFFIC").size(9.0).strong().color(FAINT));
-        ui.horizontal(|ui| {
-            ui.set_max_width(content_width);
+    let (response, ()) = kpi_shell_with_response(ui, width, KPI_TILE_HEIGHT, |ui| {
+        kpi_header_row(ui, content_width, |ui| {
+            ui.label(RichText::new("TRAFFIC").size(9.0).strong().color(FAINT));
+        });
+        ui.add_space(KPI_HEADER_GAP);
+        kpi_value_row(ui, content_width, |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             paint_traffic_arrow(ui, false, GREEN);
             ui.add(
                 egui::Label::new(
                     RichText::new(format_speed_kbps(state.download_kbps))
-                        .size(12.0)
+                        .size(14.0)
                         .strong()
                         .color(GREEN),
                 )
@@ -502,7 +626,7 @@ fn traffic_tile(ui: &mut Ui, width: f32, state: &AppState) {
             ui.add(
                 egui::Label::new(
                     RichText::new(format_speed_kbps(state.upload_kbps))
-                        .size(12.0)
+                        .size(14.0)
                         .strong()
                         .color(CYAN),
                 )
@@ -510,6 +634,7 @@ fn traffic_tile(ui: &mut Ui, width: f32, state: &AppState) {
             );
         });
     });
+    response.rect
 }
 
 fn readonly_pill(ui: &mut Ui, text: &str, active: bool) {
@@ -646,57 +771,72 @@ fn fixed_card<R>(
     (response.response.rect, response.inner)
 }
 
-fn hero_card(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) -> (Rect, Rect) {
+fn hero_card(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) -> HeroGeometry {
     let summary = selected_profile_summary(ui, state);
     let inner_w = card_inner_width(card_outer_w);
     let inner_h = (HERO_HEIGHT - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE_WIDTH)).max(0.0);
-    let mut orb_rect = Rect::NOTHING;
+    let mut geometry = HeroGeometry::default();
     if card_outer_w >= HERO_WRAP_WIDTH {
-        // Balanced 36.5% / 25% / 36.5% columns with equal gaps. The center
-        // column is symmetric inside the card, so the START / STOP button
-        // lands on the Hero Card's exact horizontal center.
-        let side_w = (inner_w * 0.365).floor();
-        let center_w = (inner_w * 0.25).floor();
-        let gap = ((inner_w - side_w * 2.0 - center_w) * 0.5).max(0.0);
+        // Equal-width side columns around a compact centered action column.
+        let side_w =
+            ((inner_w - HERO_CENTER_WIDTH - 2.0 * HERO_COLUMN_GAP) * 0.5).max(0.0);
+        let top_inset = ((inner_h - HERO_PROFILE_STACK_HEIGHT) * 0.5).max(0.0);
         let (rect, ()) = fixed_card(ui, card_outer_w, HERO_HEIGHT, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            ui.horizontal(|ui| {
+            ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
-                ui.allocate_ui_with_layout(
+                let left = ui.allocate_ui_with_layout(
                     vec2(side_w, inner_h),
                     Layout::top_down(Align::Min),
                     |ui| {
                         ui.set_min_width(side_w);
                         ui.set_max_width(side_w);
-                        profile_zone(ui, state, &summary, side_w);
+                        ui.set_min_height(inner_h);
+                        ui.set_max_height(inner_h);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        ui.add_space(top_inset);
+                        profile_zone(ui, state, &summary, side_w)
                     },
                 );
-                ui.add_space(gap);
-                ui.allocate_ui_with_layout(
-                    vec2(center_w, inner_h),
+                geometry.left_column = left.response.rect;
+                geometry.profile_label = left.inner;
+                ui.add_space(HERO_COLUMN_GAP);
+                let center = ui.allocate_ui_with_layout(
+                    vec2(HERO_CENTER_WIDTH, inner_h),
                     Layout::top_down(Align::Center),
                     |ui| {
-                        ui.set_min_width(center_w);
-                        ui.set_max_width(center_w);
-                        orb_rect = session_zone(ui, state, inner_h);
+                        ui.set_min_width(HERO_CENTER_WIDTH);
+                        ui.set_max_width(HERO_CENTER_WIDTH);
+                        ui.set_min_height(inner_h);
+                        ui.set_max_height(inner_h);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        session_zone(ui, state, inner_h)
                     },
                 );
-                ui.add_space(gap);
-                ui.allocate_ui_with_layout(
+                geometry.orb = center.inner;
+                ui.add_space(HERO_COLUMN_GAP);
+                let right = ui.allocate_ui_with_layout(
                     vec2(side_w, inner_h),
-                    Layout::top_down(Align::Max),
+                    Layout::top_down(Align::Min),
                     |ui| {
                         ui.set_min_width(side_w);
                         ui.set_max_width(side_w);
-                        mode_zone(ui, state, side_w);
+                        ui.set_min_height(inner_h);
+                        ui.set_max_height(inner_h);
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        ui.add_space(top_inset);
+                        mode_zone(ui, state, side_w)
                     },
                 );
+                geometry.right_column = right.response.rect;
+                geometry.mode_label = right.inner;
             });
         });
-        (rect, orb_rect)
+        geometry.card = rect;
     } else {
         // Narrow content: profile and mode share the top row, then the
         // START / STOP action gets its own centered row underneath.
+        let top_inset = ((HERO_NARROW_TOP_HEIGHT - HERO_PROFILE_STACK_HEIGHT) * 0.5).max(0.0);
         let response = Frame::new()
             .fill(CARD)
             .stroke(Stroke::new(CARD_STROKE_WIDTH, BORDER))
@@ -718,56 +858,96 @@ fn hero_card(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) -> (Rect, Rec
                         ui.set_min_width(inner_w);
                         ui.set_max_width(inner_w);
                         ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.allocate_ui_with_layout(
+                        let left = ui.allocate_ui_with_layout(
                             vec2(left_w, HERO_NARROW_TOP_HEIGHT),
                             Layout::top_down(Align::Min),
                             |ui| {
                                 ui.set_min_width(left_w);
                                 ui.set_max_width(left_w);
-                                profile_zone(ui, state, &summary, left_w);
+                                ui.set_min_height(HERO_NARROW_TOP_HEIGHT);
+                                ui.set_max_height(HERO_NARROW_TOP_HEIGHT);
+                                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                ui.add_space(top_inset);
+                                profile_zone(ui, state, &summary, left_w)
                             },
                         );
+                        geometry.left_column = left.response.rect;
+                        geometry.profile_label = left.inner;
                         ui.add_space(gap);
-                        ui.allocate_ui_with_layout(
+                        let right = ui.allocate_ui_with_layout(
                             vec2(mode_w, HERO_NARROW_TOP_HEIGHT),
-                            Layout::top_down(Align::Max),
+                            Layout::top_down(Align::Min),
                             |ui| {
                                 ui.set_min_width(mode_w);
                                 ui.set_max_width(mode_w);
-                                mode_zone(ui, state, mode_w);
+                                ui.set_min_height(HERO_NARROW_TOP_HEIGHT);
+                                ui.set_max_height(HERO_NARROW_TOP_HEIGHT);
+                                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                ui.add_space(top_inset);
+                                mode_zone(ui, state, mode_w)
                             },
                         );
+                        geometry.right_column = right.response.rect;
+                        geometry.mode_label = right.inner;
                     },
                 );
                 ui.add_space(HERO_NARROW_GAP);
-                ui.allocate_ui_with_layout(
+                let session = ui.allocate_ui_with_layout(
                     vec2(inner_w, HERO_NARROW_SESSION_HEIGHT),
                     Layout::top_down(Align::Center),
                     |ui| {
                         ui.set_min_width(inner_w);
                         ui.set_max_width(inner_w);
-                        orb_rect = session_zone(ui, state, HERO_NARROW_SESSION_HEIGHT);
+                        ui.set_min_height(HERO_NARROW_SESSION_HEIGHT);
+                        ui.set_max_height(HERO_NARROW_SESSION_HEIGHT);
+                        session_zone(ui, state, HERO_NARROW_SESSION_HEIGHT)
                     },
                 );
+                geometry.orb = session.inner;
             });
-        (response.response.rect, orb_rect)
+        geometry.card = response.response.rect;
     }
+    geometry
 }
 
-fn profile_zone(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache, col_w: f32) {
-    ui.spacing_mut().item_spacing.y = COLUMN_SPACING;
-    field_label(ui, "PROFILE");
+fn hero_field_label(ui: &mut Ui, width: f32, text: &str) -> Rect {
+    ui.allocate_ui_with_layout(
+        vec2(width, HERO_LABEL_ROW_HEIGHT),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            ui.set_max_width(width);
+            ui.set_min_height(HERO_LABEL_ROW_HEIGHT);
+            ui.set_max_height(HERO_LABEL_ROW_HEIGHT);
+            ui.label(RichText::new(text).size(11.0).strong().color(MUTED)).rect
+        },
+    )
+    .inner
+}
+
+fn profile_zone(
+    ui: &mut Ui,
+    state: &mut AppState,
+    summary: &ProfileCardCache,
+    col_w: f32,
+) -> Rect {
+    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+    let label_rect = hero_field_label(ui, col_w, "PROFILE");
     match summary.profile.as_ref() {
         Some(profile) => {
             let mut next_id = state.selected_profile_id;
             let combo_w = (col_w - 4.0).max(120.0);
             let popup_w = combo_w.max(240.0);
             let combo_label = ellipsize_label(profile.title.as_str(), combo_w);
+            ui.add_space(HERO_LABEL_GAP);
             ui.allocate_ui_with_layout(
-                vec2(combo_w, 24.0),
+                vec2(combo_w, HERO_DROPDOWN_HEIGHT),
                 Layout::left_to_right(Align::Center),
                 |ui| {
+                    ui.set_min_height(HERO_DROPDOWN_HEIGHT);
+                    ui.set_max_height(HERO_DROPDOWN_HEIGHT);
                     ui.set_max_width(combo_w);
+                    ui.spacing_mut().button_padding = vec2(10.0, 5.0);
                     egui::ComboBox::from_id_salt("home_profile")
                         .selected_text(combo_label.as_str())
                         .width(combo_w)
@@ -808,23 +988,36 @@ fn profile_zone(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache, c
                     );
                 }
             }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                compact_badge(ui, profile.protocol.label(), EMERALD);
-                compact_badge(ui, profile.transport.display(), MUTED);
-                compact_badge(
-                    ui,
-                    profile.security.display(),
-                    security_color(profile.security),
-                );
-            });
-            // Dedicated one-line endpoint with explicit breathing room below;
-            // the old stacked layout clipped this line under the mode toggle.
+            ui.add_space(HERO_SECTION_GAP);
             ui.allocate_ui_with_layout(
-                vec2(col_w, 15.0),
+                vec2(col_w, HERO_BADGE_ROW_HEIGHT),
                 Layout::left_to_right(Align::Center),
                 |ui| {
+                    ui.set_min_width(col_w);
                     ui.set_max_width(col_w);
+                    ui.set_min_height(HERO_BADGE_ROW_HEIGHT);
+                    ui.set_max_height(HERO_BADGE_ROW_HEIGHT);
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    compact_badge(ui, profile.protocol.label(), EMERALD);
+                    compact_badge(ui, profile.transport.display(), MUTED);
+                    compact_badge(
+                        ui,
+                        profile.security.display(),
+                        security_color(profile.security),
+                    );
+                },
+            );
+            ui.add_space(HERO_SECTION_GAP);
+            // Dedicated one-line endpoint; the fixed row height keeps the
+            // Hero Card's bottom padding identical to its top padding.
+            ui.allocate_ui_with_layout(
+                vec2(col_w, HERO_ENDPOINT_ROW_HEIGHT),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_width(col_w);
+                    ui.set_max_width(col_w);
+                    ui.set_min_height(HERO_ENDPOINT_ROW_HEIGHT);
+                    ui.set_max_height(HERO_ENDPOINT_ROW_HEIGHT);
                     ui.add(
                         egui::Label::new(
                             RichText::new(profile.endpoint.as_str())
@@ -837,7 +1030,6 @@ fn profile_zone(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache, c
                     .on_hover_text(profile.endpoint.as_str());
                 },
             );
-            ui.add_space(4.0);
         }
         None => {
             ui.label(
@@ -853,21 +1045,22 @@ fn profile_zone(ui: &mut Ui, state: &mut AppState, summary: &ProfileCardCache, c
             );
         }
     }
+    label_rect
 }
 
 /// Hero right column: compact Proxy | TUN segmented toggle sized to the
 /// column, plus a subtle Details pill that opens the centered modal.
-fn mode_zone(ui: &mut Ui, state: &mut AppState, col_w: f32) {
-    ui.spacing_mut().item_spacing.y = 2.0;
-    field_label(ui, "MODE");
-    ui.add_space(2.0);
+fn mode_zone(ui: &mut Ui, state: &mut AppState, col_w: f32) -> Rect {
+    ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+    let label_rect = hero_field_label(ui, col_w, "MODE");
+    ui.add_space(HERO_LABEL_GAP);
     let can_switch = state.status == ConnectionStatus::Disconnected && state.sudo_prompt.is_none();
     let switch_hint = if state.sudo_prompt.is_some() {
         "Finish the administrator prompt before changing the routing mode"
     } else {
         "Stop the connection before changing the routing mode"
     };
-    let toggle_w = (col_w * 0.72).clamp(140.0, 184.0);
+    let toggle_w = (col_w - 4.0).clamp(180.0, 320.0);
     let mode_btn_w = ((toggle_w - 6.0) * 0.5).floor();
     let mut next_mode = state.mode;
     ui.add_enabled_ui(can_switch, |ui| {
@@ -875,8 +1068,12 @@ fn mode_zone(ui: &mut Ui, state: &mut AppState, col_w: f32) {
             vec2(toggle_w, 24.0),
             Layout::left_to_right(Align::Center),
             |ui| {
+                ui.set_min_width(toggle_w);
                 ui.set_max_width(toggle_w);
+                ui.set_min_height(24.0);
+                ui.set_max_height(24.0);
                 ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().button_padding = vec2(8.0, 3.0);
                 let proxy = mode_button_compact(
                     ui,
                     mode_btn_w,
@@ -912,19 +1109,24 @@ fn mode_zone(ui: &mut Ui, state: &mut AppState, col_w: f32) {
         state.set_mode(next_mode);
         persist_settings(state);
     }
-    ui.add_space(4.0);
-    let details = ui.add(
-        egui::Button::new(
-            RichText::new(format!("{CARET_RIGHT} Details"))
-                .size(10.0)
-                .strong()
-                .color(MUTED),
-        )
-        .fill(CARD_ALT)
-        .stroke(Stroke::new(1.0, BORDER_SOFT))
-        .corner_radius(CornerRadius::same(7))
-        .min_size(vec2(0.0, 22.0)),
-    );
+    ui.add_space(6.0);
+    let details = ui
+        .scope(|ui| {
+            ui.spacing_mut().button_padding = vec2(10.0, 4.0);
+            ui.add(
+                egui::Button::new(
+                    RichText::new(format!("{CARET_RIGHT} Details"))
+                        .size(10.0)
+                        .strong()
+                        .color(MUTED),
+                )
+                .fill(CARD_ALT)
+                .stroke(Stroke::new(1.0, BORDER_SOFT))
+                .corner_radius(CornerRadius::same(7))
+                .min_size(vec2(0.0, 22.0)),
+            )
+        })
+        .inner;
     if details
         .on_hover_text("Open tunnel, DNS, privilege and secondary proxy details")
         .clicked()
@@ -932,6 +1134,7 @@ fn mode_zone(ui: &mut Ui, state: &mut AppState, col_w: f32) {
         ui.data_mut(|data| data.insert_temp(Id::unique(DETAILS_OPEN_ID), true));
         ui.ctx().request_repaint();
     }
+    label_rect
 }
 
 fn mode_button_compact(ui: &mut Ui, width: f32, label: String, selected: bool) -> Response {
@@ -943,7 +1146,7 @@ fn mode_button_compact(ui: &mut Ui, width: f32, label: String, selected: bool) -
         Stroke::new(1.0, BORDER)
     };
     ui.add_sized(
-        vec2(width, 22.0),
+        vec2(width, 24.0),
         egui::Button::new(RichText::new(label).size(10.0).strong().color(color))
             .fill(fill)
             .stroke(stroke)
@@ -952,21 +1155,31 @@ fn mode_button_compact(ui: &mut Ui, width: f32, label: String, selected: bool) -
 }
 
 fn session_zone(ui: &mut Ui, state: &mut AppState, col_h: f32) -> Rect {
-    let content_h = ORB_SIZE + 3.0 + 13.0;
-    ui.add_space(((col_h - content_h) / 2.0).max(0.0));
+    ui.add_space(((col_h - ORB_STACK_HEIGHT) / 2.0).max(0.0));
     let orb = connect_orb(ui, state.status);
     if orb.clicked() {
         state.toggle_connection();
         ui.ctx().request_repaint();
     }
-    ui.add_space(3.0);
+    ui.add_space(ORB_STATUS_GAP);
     let (text, color) = match state.status {
         ConnectionStatus::Disconnected => (String::from("Standby"), MUTED),
         ConnectionStatus::Connecting => (String::from("Starting"), AMBER),
         ConnectionStatus::Connected => (format_duration(state.session_duration()), EMERALD),
         ConnectionStatus::Disconnecting => (String::from("Stopping"), AMBER),
     };
-    ui.add(egui::Label::new(RichText::new(text).size(10.5).strong().color(color)).truncate());
+    let status_w = ui.available_width().max(ORB_SIZE);
+    ui.allocate_ui_with_layout(
+        vec2(status_w, ORB_STATUS_HEIGHT),
+        Layout::top_down(Align::Center),
+        |ui| {
+            ui.set_min_width(status_w);
+            ui.set_max_width(status_w);
+            ui.set_min_height(ORB_STATUS_HEIGHT);
+            ui.set_max_height(ORB_STATUS_HEIGHT);
+            ui.add(egui::Label::new(RichText::new(text).size(10.5).strong().color(color)).truncate());
+        },
+    );
     orb.rect
 }
 
@@ -1058,21 +1271,33 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
         );
     }
 
-    let icon_center = center + vec2(0.0, -7.0);
+    // Center the [icon + gap + label] group mathematically around the circle
+    // center. Both the triangle and the stop square share the same 14 px
+    // height, so every state keeps the icon on the same optical axis.
+    let icon_h = match status {
+        ConnectionStatus::Connecting | ConnectionStatus::Disconnecting => 16.0,
+        _ => 14.0,
+    };
+    let icon_gap = 4.0;
+    let label_galley =
+        painter.layout_no_wrap(label.to_owned(), FontId::proportional(11.0), foreground);
+    let total_h = icon_h + icon_gap + label_galley.size().y;
+    let group_top = center.y - total_h * 0.5;
+    let icon_center = pos2(center.x, group_top + icon_h * 0.5);
     match status {
         ConnectionStatus::Disconnected => {
             painter.add(Shape::convex_polygon(
                 vec![
-                    icon_center + vec2(-5.0, -7.0),
-                    icon_center + vec2(9.0, 0.0),
-                    icon_center + vec2(-5.0, 7.0),
+                    icon_center + vec2(-6.0, -7.0),
+                    icon_center + vec2(8.0, 0.0),
+                    icon_center + vec2(-6.0, 7.0),
                 ],
                 foreground,
                 Stroke::NONE,
             ));
         }
         ConnectionStatus::Connected => {
-            let square = egui::Rect::from_center_size(icon_center, vec2(15.0, 15.0));
+            let square = egui::Rect::from_center_size(icon_center, vec2(14.0, 14.0));
             painter.rect_filled(square, CornerRadius::same(3), foreground);
         }
         ConnectionStatus::Connecting | ConnectionStatus::Disconnecting => {
@@ -1080,18 +1305,20 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
             let points = (0..=16)
                 .map(|index| {
                     let angle = start + index as f32 / 16.0 * std::f32::consts::TAU * 0.72;
-                    icon_center + vec2(angle.cos(), angle.sin()) * 9.0
+                    icon_center + vec2(angle.cos(), angle.sin()) * 8.0
                 })
                 .collect::<Vec<_>>();
             painter.add(Shape::line(points, Stroke::new(2.0, AMBER)));
         }
     }
 
-    painter.text(
-        center + vec2(0.0, radius * 0.50),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(11.0),
+    let label_pos = pos2(
+        center.x - label_galley.size().x * 0.5,
+        group_top + icon_h + icon_gap,
+    );
+    painter.galley(
+        label_pos,
+        label_galley,
         foreground,
     );
     response
@@ -2450,17 +2677,29 @@ mod tests {
             }
             if outer < KPI_WRAP_WIDTH {
                 assert_eq!(metrics.kpi_columns, 2, "KPI should wrap 2x2 at {width}");
+                let expected_kpi_h = KPI_TILE_HEIGHT * 2.0
+                    + KPI_GAP
+                    + 2.0 * (f32::from(KPI_CARD_PAD_Y) + CARD_STROKE_WIDTH);
                 assert!(
-                    (100.0..=125.0).contains(&metrics.kpi_rect.height()),
-                    "2x2 KPI height {} out of range at width {width}",
-                    metrics.kpi_rect.height()
+                    (metrics.kpi_rect.height() - expected_kpi_h).abs() <= 1.0,
+                    "2x2 KPI height {} expected {expected_kpi_h} at width {width}",
+                    metrics.kpi_rect.height(),
                 );
             } else {
                 assert_eq!(metrics.kpi_columns, 4, "KPI should stay 1x4 at {width}");
+                let expected_kpi_h = KPI_TILE_HEIGHT
+                    + 2.0 * (f32::from(KPI_CARD_PAD_Y) + CARD_STROKE_WIDTH);
                 assert!(
-                    (58.0..=66.0).contains(&metrics.kpi_rect.height()),
-                    "1x4 KPI height {} out of range at width {width}",
-                    metrics.kpi_rect.height()
+                    (metrics.kpi_rect.height() - expected_kpi_h).abs() <= 1.0,
+                    "1x4 KPI height {} expected {expected_kpi_h} at width {width}",
+                    metrics.kpi_rect.height(),
+                );
+            }
+            for (index, tile) in metrics.kpi_tile_rects.iter().enumerate() {
+                assert!(
+                    (tile.height() - KPI_TILE_HEIGHT).abs() <= 0.5,
+                    "KPI tile {index} height {} differs from fixed {KPI_TILE_HEIGHT} at width {width}",
+                    tile.height()
                 );
             }
             for (text, rect) in &snapshot.painted {
@@ -2492,9 +2731,13 @@ mod tests {
                 metrics.hero_rect.height()
             );
             assert!(
-                (58.0..=66.0).contains(&metrics.kpi_rect.height()),
-                "KPI strip height {} out of range at {window:?}",
-                metrics.kpi_rect.height()
+                (metrics.kpi_rect.height()
+                    - (KPI_TILE_HEIGHT
+                        + 2.0 * (f32::from(KPI_CARD_PAD_Y) + CARD_STROKE_WIDTH)))
+                    .abs()
+                    <= 1.0,
+                "KPI strip height {} differs from fixed 72 px at {window:?}",
+                metrics.kpi_rect.height(),
             );
             assert!(
                 (34.0..=38.5).contains(&metrics.controls_rect.height()),
@@ -2561,7 +2804,11 @@ mod tests {
     fn home_layout_metrics_report_exact_rendered_geometry() {
         use std::io::Write as _;
 
-        for window in [vec2(1200.0, 760.0), vec2(1280.0, 800.0)] {
+        for window in [
+            vec2(1000.0, 800.0),
+            vec2(1200.0, 760.0),
+            vec2(1280.0, 800.0),
+        ] {
             let snapshot = render_home_snapshot(window, true, ConnectionMode::Proxy, false, None);
             let metrics = snapshot.metrics;
             let button_offset =
@@ -2571,11 +2818,12 @@ mod tests {
                 "START / STOP button center offset {button_offset} px"
             );
             let line = format!(
-                "HOME_LAYOUT_METRICS {}x{} hero={:.2} kpi={:.2} controls={:.2} chart={:.2} canvas={:.2} hero_cx={:.2} button_cx={:.2} button_offset={:.2} kpi_columns={}\n",
+                "HOME_LAYOUT_METRICS {}x{} hero={:.2} kpi={:.2} kpi_tile_h={:.2} controls={:.2} chart={:.2} canvas={:.2} hero_cx={:.2} button_cx={:.2} button_offset={:.2} kpi_columns={} profile_label_top={:.2} mode_label_top={:.2} left_col_w={:.2} right_col_w={:.2} kpi_tile_tops=[{:.2},{:.2},{:.2},{:.2}] ping_icon_top={:.2} ping_icon_right={:.2}\n",
                 window.x,
                 window.y,
                 metrics.hero_rect.height(),
                 metrics.kpi_rect.height(),
+                metrics.kpi_tile_rects[0].height(),
                 metrics.controls_rect.height(),
                 metrics.chart_rect.height(),
                 metrics.chart_canvas_rect.height(),
@@ -2583,6 +2831,16 @@ mod tests {
                 metrics.connect_button_rect.center().x,
                 button_offset,
                 metrics.kpi_columns,
+                metrics.profile_label_rect.top(),
+                metrics.mode_label_rect.top(),
+                metrics.hero_left_column_rect.width(),
+                metrics.hero_right_column_rect.width(),
+                metrics.kpi_tile_rects[0].top(),
+                metrics.kpi_tile_rects[1].top(),
+                metrics.kpi_tile_rects[2].top(),
+                metrics.kpi_tile_rects[3].top(),
+                metrics.ping_icon_rect.top(),
+                metrics.ping_icon_rect.right(),
             );
             let mut stderr = std::io::stderr();
             let _ = stderr.write_all(line.as_bytes());
@@ -2591,14 +2849,18 @@ mod tests {
 
     #[test]
     fn start_stop_button_is_large_and_centered_in_the_hero_card() {
-        for window in [vec2(1200.0, 760.0), vec2(1280.0, 800.0)] {
+        for window in [
+            vec2(1000.0, 800.0),
+            vec2(1200.0, 760.0),
+            vec2(1280.0, 800.0),
+        ] {
             let snapshot = render_home_snapshot(window, true, ConnectionMode::Proxy, false, None);
             let metrics = snapshot.metrics;
             let offset = (metrics.connect_button_rect.center().x
                 - metrics.hero_rect.center().x)
                 .abs();
             assert!(
-                offset <= 4.0,
+                offset <= 1.0,
                 "START / STOP center x {:.2} is {:.2} px from hero center x {:.2} at {window:?}",
                 metrics.connect_button_rect.center().x,
                 offset,
@@ -2616,6 +2878,78 @@ mod tests {
                 metrics.connect_button_rect,
                 metrics.hero_rect
             );
+            let left = metrics.hero_left_column_rect;
+            let right = metrics.hero_right_column_rect;
+            assert!(
+                left.width() > 0.0 && right.width() > 0.0,
+                "Hero columns were not laid out: left {left:?}, right {right:?}"
+            );
+            assert!(
+                (left.width() - right.width()).abs() <= 1.0,
+                "Hero columns must have equal widths: left {:.2}, right {:.2} at {window:?}",
+                left.width(),
+                right.width()
+            );
+            let inner_top =
+                metrics.hero_rect.top() + f32::from(CARD_PADDING) + CARD_STROKE_WIDTH;
+            let inner_h = metrics.hero_rect.height()
+                - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE_WIDTH);
+            let expected_inset = ((inner_h - HERO_PROFILE_STACK_HEIGHT) * 0.5).max(0.0);
+            assert!(
+                (metrics.profile_label_rect.top() - inner_top - expected_inset).abs() <= 1.0,
+                "PROFILE top padding from inner top {:.2} expected {:.2} at {window:?}",
+                metrics.profile_label_rect.top() - inner_top,
+                expected_inset
+            );
+            assert!(
+                metrics.profile_label_rect.top() - inner_top >= 4.0,
+                "PROFILE needs breathing room below the Hero inner top border at {window:?}"
+            );
+            assert!(
+                (metrics.profile_label_rect.top() - metrics.mode_label_rect.top()).abs() <= 0.5,
+                "PROFILE top {:.2} and MODE top {:.2} must share one baseline at {window:?}",
+                metrics.profile_label_rect.top(),
+                metrics.mode_label_rect.top()
+            );
+            assert!(
+                (metrics.profile_label_rect.left() - left.left()).abs() <= 1.0
+                    && (metrics.mode_label_rect.left() - right.left()).abs() <= 1.0,
+                "PROFILE and MODE must be left-aligned with their columns at {window:?}: left col {left:?}, profile {:?}, right col {right:?}, mode {:?}",
+                metrics.profile_label_rect,
+                metrics.mode_label_rect
+            );
+            let stack_top = metrics.connect_button_rect.top();
+            let stack_bottom =
+                metrics.connect_button_rect.bottom() + ORB_STATUS_GAP + ORB_STATUS_HEIGHT;
+            let stack_center = (stack_top + stack_bottom) * 0.5;
+            assert!(
+                (stack_center - metrics.hero_rect.center().y).abs() <= 1.0,
+                "circle + status stack center y {:.2} differs from hero center y {:.2} at {window:?}",
+                stack_center,
+                metrics.hero_rect.center().y
+            );
+            let start = snapshot
+                .painted
+                .iter()
+                .find(|(text, rect)| {
+                    text.as_str() == "START"
+                        && metrics.connect_button_rect.contains_rect(*rect)
+                })
+                .expect("START label should be painted inside the orb");
+            assert!(
+                (start.1.center().x - metrics.connect_button_rect.center().x).abs() <= 0.75,
+                "START label center x {:.2} differs from orb center x {:.2} at {window:?}",
+                start.1.center().x,
+                metrics.connect_button_rect.center().x
+            );
+            let group_top = start.1.top() - 14.0 - 4.0;
+            let group_center = (group_top + start.1.bottom()) * 0.5;
+            assert!(
+                (group_center - metrics.connect_button_rect.center().y).abs() <= 0.75,
+                "icon + START group center y {:.2} differs from circle center y {:.2} at {window:?}",
+                group_center,
+                metrics.connect_button_rect.center().y
+            );
             let standby = snapshot
                 .painted
                 .iter()
@@ -2626,7 +2960,7 @@ mod tests {
                 "status line should sit directly below the START / STOP button"
             );
             assert!(
-                (standby.1.center().x - metrics.hero_rect.center().x).abs() <= 6.0,
+                (standby.1.center().x - metrics.hero_rect.center().x).abs() <= 1.0,
                 "status line center x {:.2} is not centered under hero center {:.2}",
                 standby.1.center().x,
                 metrics.hero_rect.center().x
@@ -2643,6 +2977,156 @@ mod tests {
                 "Details trigger should live in the hero right column: {:?}",
                 details.1
             );
+        }
+    }
+
+    #[test]
+    fn kpi_tiles_share_identical_height_header_row_and_value_baseline() {
+        for (window, desktop_row) in [
+            (vec2(1000.0, 800.0), true),
+            (vec2(1200.0, 760.0), true),
+            (vec2(1280.0, 800.0), true),
+            (vec2(780.0, 800.0), false),
+        ] {
+            let snapshot = render_home_snapshot(window, true, ConnectionMode::Proxy, false, None);
+            let metrics = snapshot.metrics;
+            let tiles = metrics.kpi_tile_rects;
+            let first_h = tiles[0].height();
+            for (index, tile) in tiles.iter().enumerate() {
+                assert!(
+                    (tile.height() - first_h).abs() <= 0.5,
+                    "KPI tile {index} height {:.2} differs from PING tile height {:.2} at {window:?}",
+                    tile.height(),
+                    first_h
+                );
+                assert!(
+                    (tile.height() - KPI_TILE_HEIGHT).abs() <= 0.5,
+                    "KPI tile {index} height {:.2} differs from fixed {KPI_TILE_HEIGHT} at {window:?}",
+                    tile.height()
+                );
+                assert!(
+                    metrics.kpi_rect.contains_rect(*tile),
+                    "KPI tile {index} {tile:?} escaped the strip {:?} at {window:?}",
+                    metrics.kpi_rect
+                );
+            }
+            if desktop_row {
+                for index in 1..4 {
+                    assert!(
+                        (tiles[index].top() - tiles[0].top()).abs() <= 0.5,
+                        "KPI tile {index} top {:.2} differs from PING top {:.2} at {window:?}",
+                        tiles[index].top(),
+                        tiles[0].top()
+                    );
+                }
+            } else {
+                for pair in [(0, 1), (2, 3)] {
+                    assert!(
+                        (tiles[pair.0].top() - tiles[pair.1].top()).abs() <= 0.5,
+                        "2x2 KPI row tops differ at {window:?}: {:?}",
+                        tiles
+                    );
+                }
+            }
+            let headers = ["PING", "JITTER", "LOSS", "TRAFFIC"];
+            let mut header_rects = Vec::new();
+            for (index, label) in headers.iter().enumerate() {
+                let (_, rect) = snapshot
+                    .painted
+                    .iter()
+                    .find(|(text, rect)| {
+                        text.as_str() == *label && tiles[index].contains_rect(*rect)
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("missing header {label:?} inside KPI tile {index} at {window:?}")
+                    });
+                let content_top =
+                    tiles[index].top() + f32::from(KPI_TILE_PAD_Y) + CARD_STROKE_WIDTH;
+                assert!(
+                    rect.top() >= content_top - 0.5
+                        && rect.bottom() <= content_top + KPI_HEADER_HEIGHT + 0.5,
+                    "header {label:?} at {rect:?} escaped the 17 px header row of tile {index} at {window:?}"
+                );
+                header_rects.push(*rect);
+            }
+            if desktop_row {
+                for index in 1..4 {
+                    assert!(
+                        (header_rects[index].top() - header_rects[0].top()).abs() <= 0.5
+                            && (header_rects[index].center().y - header_rects[0].center().y).abs()
+                                <= 0.5,
+                        "header baselines differ at {window:?}: {:?}",
+                        header_rects
+                    );
+                }
+            }
+            let icon = metrics.ping_icon_rect;
+            let ping_content_top =
+                tiles[0].top() + f32::from(KPI_TILE_PAD_Y) + CARD_STROKE_WIDTH;
+            let ping_content_right =
+                tiles[0].right() - f32::from(KPI_TILE_PAD_X) - CARD_STROKE_WIDTH;
+            assert!(
+                (icon.top() - ping_content_top).abs() <= 0.5
+                    && (icon.bottom() - (ping_content_top + KPI_HEADER_HEIGHT)).abs() <= 0.5,
+                "PING probe icon {icon:?} must stay on the 17 px header row at {window:?}"
+            );
+            assert!(
+                (icon.right() - ping_content_right).abs() <= 0.5,
+                "PING probe icon right edge {:.2} should align to content right {:.2} at {window:?}",
+                icon.right(),
+                ping_content_right
+            );
+            let values: Vec<(String, Rect)> = snapshot
+                .painted
+                .iter()
+                .filter(|(text, rect)| {
+                    metrics.kpi_rect.contains_rect(*rect)
+                        && (text.as_str() == "—" || text.ends_with("KB/s"))
+                })
+                .cloned()
+                .collect();
+            assert!(
+                values.len() >= 5,
+                "expected 3 placeholders + 2 traffic speeds, found {:?} at {window:?}",
+                values
+            );
+            for (text, rect) in &values {
+                let tile_index = tiles
+                    .iter()
+                    .position(|tile| tile.contains_rect(*rect))
+                    .unwrap_or_else(|| {
+                        panic!("value {text:?} at {rect:?} escaped every KPI tile at {window:?}")
+                    });
+                assert!(
+                    rect.top() >= header_rects[tile_index].bottom() + 2.0,
+                    "value {text:?} at {rect:?} sits too close to its header {:?} at {window:?}",
+                    header_rects[tile_index]
+                );
+                assert!(
+                    rect.top() > icon.bottom(),
+                    "value {text:?} at {rect:?} must sit below the PING icon {icon:?} at {window:?}"
+                );
+            }
+            if desktop_row {
+                let baseline = values[0].1.center().y;
+                for (text, rect) in &values {
+                    assert!(
+                        (rect.center().y - baseline).abs() <= 0.5,
+                        "value {text:?} center y {:.2} differs from shared baseline {:.2} at {window:?}",
+                        rect.center().y,
+                        baseline
+                    );
+                }
+            } else {
+                for pair in [(0usize, 1usize), (2, 3)] {
+                    let top_baseline = values[pair.0].1.center().y;
+                    assert!(
+                        (values[pair.1].1.center().y - top_baseline).abs() <= 0.5,
+                        "2x2 KPI row value baselines differ at {window:?}: {:?}",
+                        values
+                    );
+                }
+            }
         }
     }
 
