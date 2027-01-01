@@ -2126,10 +2126,20 @@ mod tests {
 
     fn collect_painted_text(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
         match shape {
-            egui::Shape::Text(text) => out.push((
-                text.galley.text().to_owned(),
-                Rect::from_min_size(text.pos, text.galley.size()),
-            )),
+            egui::Shape::Text(text) => {
+                let size = text.galley.size();
+                // Labels painted in a centered/right-aligned layout store the
+                // galley anchor position, not its top-left corner.
+                let min = match text.galley.job.halign {
+                    Align::Center => pos2(text.pos.x - size.x * 0.5, text.pos.y),
+                    Align::Max => pos2(text.pos.x - size.x, text.pos.y),
+                    _ => text.pos,
+                };
+                out.push((
+                    text.galley.text().to_owned(),
+                    Rect::from_min_size(min, size),
+                ));
+            }
             egui::Shape::Vec(shapes) => {
                 for shape in shapes {
                     collect_painted_text(shape, out);
@@ -2175,28 +2185,35 @@ mod tests {
         let mut page = Rect::NOTHING;
         let mut rail = crate::ui::RailStatusLayout::default();
         let mut metrics = DashboardMetrics::default();
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window)),
-            ..Default::default()
-        };
-        let output = ctx.run_ui(input, |ctx| {
-            egui::CentralPanel::default()
-                .frame(Frame::NONE)
-                .show(ctx, |ui| {
-                    rail = crate::ui::nav_rail(ui, &mut state, false);
-                    let mut secondary = SecondaryProxyUi::default();
-                    if details_open {
-                        ui.data_mut(|data| {
-                            data.insert_temp(Id::unique(DETAILS_OPEN_ID), true);
-                        });
-                    }
-                    metrics = render_dashboard(ui, &mut state, &mut secondary, health);
-                    page = ui.min_rect();
-                });
-        });
-        let mut textures = output.textures_delta;
-        textures.clear();
-        let painted = painted_texts(&output.shapes);
+        let mut painted = Vec::new();
+        // Two frames: egui Areas (including Modal) perform an invisible sizing
+        // pass on their first frame and paint their contents on the second.
+        for frame in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, window)),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        rail = crate::ui::nav_rail(ui, &mut state, false);
+                        let mut secondary = SecondaryProxyUi::default();
+                        if details_open {
+                            ui.data_mut(|data| {
+                                data.insert_temp(Id::unique(DETAILS_OPEN_ID), true);
+                            });
+                        }
+                        metrics = render_dashboard(ui, &mut state, &mut secondary, health);
+                        page = ui.min_rect();
+                    });
+            });
+            let mut textures = output.textures_delta;
+            textures.clear();
+            if frame == 1 {
+                painted = painted_texts(&output.shapes);
+            }
+        }
         HomeSnapshot {
             page,
             rail,
