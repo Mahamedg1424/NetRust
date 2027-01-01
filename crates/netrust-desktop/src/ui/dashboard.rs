@@ -23,10 +23,10 @@ use crate::models::{
 use crate::ui::routing::SecondaryProxyUi;
 use crate::ui::theme;
 use crate::ui::{
-    ACCENT, ACCENT_BRIGHT, AMBER, ARROW_DOWN, ARROW_UP, BORDER, BORDER_SOFT, CARD, CARD_ALT,
-    CARD_PADDING, CARD_RADIUS, CHART_LINE, CYAN, EMERALD, FAINT, GLOBE, GREEN, MUTED, PURPLE, RED,
-    SHIELD_CHECK, TEXT, chip, detected_lan_addresses, field_label, icon_text, persist_settings,
-    tun_driver_label, tun_privilege_hint, tun_privilege_label,
+    AMBER, ARROW_DOWN, ARROW_UP, BORDER, BORDER_SOFT, CARD, CARD_ALT, CARD_PADDING, CARD_RADIUS,
+    CHART_LINE, CYAN, EMERALD, FAINT, GLOBE, GREEN, MUTED, PURPLE, RED, SHIELD_CHECK, TEXT, chip,
+    detected_lan_addresses, field_label, icon_text, persist_settings, tun_driver_label,
+    tun_privilege_hint, tun_privilege_label,
 };
 
 /// Fixed height of the three-column desktop Hero Card (outer border box).
@@ -36,47 +36,66 @@ const ONBOARDING_HEIGHT: f32 = 132.0;
 /// Below this page content width the Hero columns stack instead of clipping.
 const HERO_WRAP_WIDTH: f32 = 780.0;
 /// Narrow Hero Card rows: profile + mode on top, centered START / STOP below.
-const HERO_NARROW_TOP_HEIGHT: f32 = 96.0;
+const HERO_NARROW_TOP_HEIGHT: f32 = 100.0;
 const HERO_NARROW_GAP: f32 = 8.0;
 const HERO_NARROW_SESSION_HEIGHT: f32 = 104.0;
 const HERO_NARROW_INNER_HEIGHT: f32 =
     HERO_NARROW_TOP_HEIGHT + HERO_NARROW_GAP + HERO_NARROW_SESSION_HEIGHT;
 const SECTION_GAP: f32 = 10.0;
 /// Diameter of the prominent START / STOP button.
-const ORB_SIZE: f32 = 86.0;
+const ORB_SIZE: f32 = 78.0;
+/// Base painted disc radius; the disc is 70 px across inside the 78 px hit rect.
+const ORB_BASE_RADIUS: f32 = ORB_SIZE * 0.5 - 4.0;
 const ORB_STATUS_GAP: f32 = 4.0;
 const ORB_STATUS_HEIGHT: f32 = 14.0;
 const ORB_STACK_HEIGHT: f32 = ORB_SIZE + ORB_STATUS_GAP + ORB_STATUS_HEIGHT;
+const ORB_TEXT: Color32 = Color32::from_rgb(244, 244, 246);
+const ORB_EMERALD_DARK: Color32 = Color32::from_rgb(8, 47, 42);
+const ORB_EMERALD_RIM: Color32 = Color32::from_rgb(6, 95, 70);
+const ORB_EMERALD_MID: Color32 = Color32::from_rgb(15, 118, 110);
+const ORB_CRIMSON_DARK: Color32 = Color32::from_rgb(43, 15, 22);
+const ORB_CRIMSON_RIM: Color32 = Color32::from_rgb(88, 28, 36);
+const ORB_CRIMSON_MID: Color32 = Color32::from_rgb(127, 29, 29);
+const ORB_SLATE_DARK: Color32 = Color32::from_rgb(25, 29, 37);
+const ORB_SLATE_RIM: Color32 = Color32::from_rgb(42, 48, 59);
+const ORB_SLATE_MID: Color32 = Color32::from_rgb(52, 59, 72);
+const ORB_AMBER_BRIGHT: Color32 = Color32::from_rgb(251, 191, 36);
 /// Symmetric desktop Hero columns around a compact center action column.
 const HERO_CENTER_WIDTH: f32 = 140.0;
 const HERO_COLUMN_GAP: f32 = 16.0;
 /// Fixed vertical rhythm shared by the left profile and right mode columns.
 const HERO_LABEL_ROW_HEIGHT: f32 = 14.0;
 const HERO_LABEL_GAP: f32 = 6.0;
-const HERO_DROPDOWN_HEIGHT: f32 = 30.0;
-const HERO_SECTION_GAP: f32 = 5.0;
+const HERO_CONTROL_HEIGHT: f32 = 36.0;
+const HERO_SECTION_GAP: f32 = 4.0;
 const HERO_BADGE_ROW_HEIGHT: f32 = 18.0;
 const HERO_ENDPOINT_ROW_HEIGHT: f32 = 16.0;
 const HERO_PROFILE_STACK_HEIGHT: f32 = HERO_LABEL_ROW_HEIGHT
     + HERO_LABEL_GAP
-    + HERO_DROPDOWN_HEIGHT
+    + HERO_CONTROL_HEIGHT
     + HERO_SECTION_GAP
     + HERO_BADGE_ROW_HEIGHT
     + HERO_SECTION_GAP
     + HERO_ENDPOINT_ROW_HEIGHT;
+const MODE_TRACK_FILL: Color32 = Color32::from_rgb(16, 16, 20);
+const MODE_TRACK_BORDER: Color32 = Color32::from_rgb(38, 38, 47);
+const MODE_TRACK_RADIUS: u8 = 8;
+const MODE_SEGMENT_RADIUS: u8 = 6;
+const MODE_TRACK_PADDING: f32 = 3.0;
+const MODE_TRACK_BORDER_WIDTH: f32 = 1.0;
 /// Tight row spacing inside a control-strip column.
 const COLUMN_SPACING: f32 = 1.0;
 /// The KPI strip wraps 2x2 only below this page content width.
 const KPI_WRAP_WIDTH: f32 = 680.0;
 const KPI_CARD_PAD_X: i8 = 10;
-const KPI_CARD_PAD_Y: i8 = 3;
+const KPI_CARD_PAD_Y: i8 = 1;
 const KPI_TILE_PAD_X: i8 = 10;
-const KPI_TILE_PAD_Y: i8 = 10;
+const KPI_TILE_PAD_Y: i8 = 4;
 /// All four KPI tiles share this fixed outer height, with identical 17 px
 /// header and 20 px value rows inside; no widget padding can grow the tile.
-const KPI_TILE_HEIGHT: f32 = 64.0;
+const KPI_TILE_HEIGHT: f32 = 50.0;
 const KPI_HEADER_HEIGHT: f32 = 17.0;
-const KPI_HEADER_GAP: f32 = 5.0;
+const KPI_HEADER_GAP: f32 = 3.0;
 const KPI_VALUE_HEIGHT: f32 = 20.0;
 const KPI_GAP: f32 = 8.0;
 /// Height of the single-row Quick Controls strip (outer border box).
@@ -139,6 +158,10 @@ struct DashboardMetrics {
     mode_label_rect: Rect,
     hero_left_column_rect: Rect,
     hero_right_column_rect: Rect,
+    profile_dropdown_rect: Rect,
+    mode_track_rect: Rect,
+    proxy_segment_rect: Rect,
+    tun_segment_rect: Rect,
 }
 
 impl Default for DashboardMetrics {
@@ -157,6 +180,10 @@ impl Default for DashboardMetrics {
             mode_label_rect: Rect::NOTHING,
             hero_left_column_rect: Rect::NOTHING,
             hero_right_column_rect: Rect::NOTHING,
+            profile_dropdown_rect: Rect::NOTHING,
+            mode_track_rect: Rect::NOTHING,
+            proxy_segment_rect: Rect::NOTHING,
+            tun_segment_rect: Rect::NOTHING,
         }
     }
 }
@@ -169,6 +196,10 @@ struct HeroGeometry {
     right_column: Rect,
     profile_label: Rect,
     mode_label: Rect,
+    profile_dropdown: Rect,
+    mode_track: Rect,
+    proxy_segment: Rect,
+    tun_segment: Rect,
 }
 
 impl Default for HeroGeometry {
@@ -180,6 +211,29 @@ impl Default for HeroGeometry {
             right_column: Rect::NOTHING,
             profile_label: Rect::NOTHING,
             mode_label: Rect::NOTHING,
+            profile_dropdown: Rect::NOTHING,
+            mode_track: Rect::NOTHING,
+            proxy_segment: Rect::NOTHING,
+            tun_segment: Rect::NOTHING,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ModeZoneGeometry {
+    label: Rect,
+    track: Rect,
+    proxy: Rect,
+    tun: Rect,
+}
+
+impl Default for ModeZoneGeometry {
+    fn default() -> Self {
+        Self {
+            label: Rect::NOTHING,
+            track: Rect::NOTHING,
+            proxy: Rect::NOTHING,
+            tun: Rect::NOTHING,
         }
     }
 }
@@ -227,6 +281,10 @@ fn render_dashboard(
         mode_label_rect: hero.mode_label,
         hero_left_column_rect: hero.left_column,
         hero_right_column_rect: hero.right_column,
+        profile_dropdown_rect: hero.profile_dropdown,
+        mode_track_rect: hero.mode_track,
+        proxy_segment_rect: hero.proxy_segment,
+        tun_segment_rect: hero.tun_segment,
     };
     if details_open(ui) {
         let ctx = ui.ctx().clone();
@@ -235,7 +293,7 @@ fn render_dashboard(
     metrics
 }
 
-/// Second band: four equal-width KPI tiles in one compact 72 px row at normal
+/// Second band: four equal-width KPI tiles in one compact 54 px row at normal
 /// desktop width, wrapping to 2x2 only below 680 px of page content width.
 fn kpi_strip(
     ui: &mut Ui,
@@ -799,7 +857,8 @@ fn hero_card(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) -> HeroGeomet
                     },
                 );
                 geometry.left_column = left.response.rect;
-                geometry.profile_label = left.inner;
+                geometry.profile_label = left.inner.0;
+                geometry.profile_dropdown = left.inner.1;
                 ui.add_space(HERO_COLUMN_GAP);
                 let center = ui.allocate_ui_with_layout(
                     vec2(HERO_CENTER_WIDTH, inner_h),
@@ -829,7 +888,10 @@ fn hero_card(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) -> HeroGeomet
                     },
                 );
                 geometry.right_column = right.response.rect;
-                geometry.mode_label = right.inner;
+                geometry.mode_label = right.inner.label;
+                geometry.mode_track = right.inner.track;
+                geometry.proxy_segment = right.inner.proxy;
+                geometry.tun_segment = right.inner.tun;
             });
         });
         geometry.card = rect;
@@ -872,7 +934,8 @@ fn hero_card(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) -> HeroGeomet
                             },
                         );
                         geometry.left_column = left.response.rect;
-                        geometry.profile_label = left.inner;
+                        geometry.profile_label = left.inner.0;
+                        geometry.profile_dropdown = left.inner.1;
                         ui.add_space(gap);
                         let right = ui.allocate_ui_with_layout(
                             vec2(mode_w, HERO_NARROW_TOP_HEIGHT),
@@ -888,7 +951,10 @@ fn hero_card(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) -> HeroGeomet
                             },
                         );
                         geometry.right_column = right.response.rect;
-                        geometry.mode_label = right.inner;
+                        geometry.mode_label = right.inner.label;
+                        geometry.mode_track = right.inner.track;
+                        geometry.proxy_segment = right.inner.proxy;
+                        geometry.tun_segment = right.inner.tun;
                     },
                 );
                 ui.add_space(HERO_NARROW_GAP);
@@ -930,9 +996,10 @@ fn profile_zone(
     state: &mut AppState,
     summary: &ProfileCardCache,
     col_w: f32,
-) -> Rect {
+) -> (Rect, Rect) {
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     let label_rect = hero_field_label(ui, col_w, "PROFILE");
+    let mut profile_dropdown_rect = Rect::NOTHING;
     match summary.profile.as_ref() {
         Some(profile) => {
             let mut next_id = state.selected_profile_id;
@@ -941,14 +1008,15 @@ fn profile_zone(
             let combo_label = ellipsize_label(profile.title.as_str(), combo_w);
             ui.add_space(HERO_LABEL_GAP);
             ui.allocate_ui_with_layout(
-                vec2(combo_w, HERO_DROPDOWN_HEIGHT),
+                vec2(combo_w, HERO_CONTROL_HEIGHT),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    ui.set_min_height(HERO_DROPDOWN_HEIGHT);
-                    ui.set_max_height(HERO_DROPDOWN_HEIGHT);
+                    ui.set_min_height(HERO_CONTROL_HEIGHT);
+                    ui.set_max_height(HERO_CONTROL_HEIGHT);
                     ui.set_max_width(combo_w);
+                    ui.spacing_mut().interact_size.y = HERO_CONTROL_HEIGHT;
                     ui.spacing_mut().button_padding = vec2(10.0, 5.0);
-                    egui::ComboBox::from_id_salt("home_profile")
+                    let combo_response = egui::ComboBox::from_id_salt("home_profile")
                         .selected_text(combo_label.as_str())
                         .width(combo_w)
                         .truncate()
@@ -965,6 +1033,7 @@ fn profile_zone(
                                 ui.selectable_value(&mut next_id, Some(candidate.id), label);
                             }
                         });
+                    profile_dropdown_rect = combo_response.response.rect;
                 },
             );
             if let Some(next_id) = next_id
@@ -1045,12 +1114,12 @@ fn profile_zone(
             );
         }
     }
-    label_rect
+    (label_rect, profile_dropdown_rect)
 }
 
-/// Hero right column: compact Proxy | TUN segmented toggle sized to the
-/// column, plus a subtle Details pill that opens the centered modal.
-fn mode_zone(ui: &mut Ui, state: &mut AppState, col_w: f32) -> Rect {
+/// Hero right column: one recessed Proxy | TUN segmented track with two
+/// mathematically equal inset segments, plus the Details pill below.
+fn mode_zone(ui: &mut Ui, state: &mut AppState, col_w: f32) -> ModeZoneGeometry {
     ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
     let label_rect = hero_field_label(ui, col_w, "MODE");
     ui.add_space(HERO_LABEL_GAP);
@@ -1060,51 +1129,130 @@ fn mode_zone(ui: &mut Ui, state: &mut AppState, col_w: f32) -> Rect {
     } else {
         "Stop the connection before changing the routing mode"
     };
-    let toggle_w = (col_w - 4.0).clamp(180.0, 320.0);
-    let mode_btn_w = ((toggle_w - 6.0) * 0.5).floor();
+    let track_w = (col_w - 4.0).clamp(140.0, 360.0).min(col_w).max(0.0);
+    let (track_rect, _) =
+        ui.allocate_exact_size(vec2(track_w, HERO_CONTROL_HEIGHT), Sense::hover());
+    let inset = MODE_TRACK_PADDING + MODE_TRACK_BORDER_WIDTH;
+    let inner_rect = track_rect.shrink(inset);
+    let segment_w = inner_rect.width() * 0.5;
+    let proxy_rect = Rect::from_min_size(inner_rect.min, vec2(segment_w, inner_rect.height()));
+    let tun_rect = Rect::from_min_size(
+        pos2(inner_rect.left() + segment_w, inner_rect.top()),
+        vec2(segment_w, inner_rect.height()),
+    );
+    let sense = if can_switch {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let proxy_response = ui.interact(
+        proxy_rect,
+        ui.scope_id().with("home_mode_proxy_segment"),
+        sense,
+    );
+    let tun_response = ui.interact(
+        tun_rect,
+        ui.scope_id().with("home_mode_tun_segment"),
+        sense,
+    );
+    let proxy_hover = proxy_response.hovered();
+    let tun_hover = tun_response.hovered();
+    let cursor = if can_switch {
+        egui::CursorIcon::PointingHand
+    } else {
+        egui::CursorIcon::Default
+    };
+    let proxy_response = proxy_response.on_hover_cursor(cursor).on_hover_text(
+        if can_switch {
+            "Route traffic through the local SOCKS5 / HTTP listener"
+        } else {
+            switch_hint
+        },
+    );
+    let tun_response = tun_response.on_hover_cursor(cursor).on_hover_text(
+        if can_switch {
+            "Route every system flow through a virtual network adapter"
+        } else {
+            switch_hint
+        },
+    );
     let mut next_mode = state.mode;
-    ui.add_enabled_ui(can_switch, |ui| {
-        ui.allocate_ui_with_layout(
-            vec2(toggle_w, 24.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.set_min_width(toggle_w);
-                ui.set_max_width(toggle_w);
-                ui.set_min_height(24.0);
-                ui.set_max_height(24.0);
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.spacing_mut().button_padding = vec2(8.0, 3.0);
-                let proxy = mode_button_compact(
-                    ui,
-                    mode_btn_w,
-                    icon_text(GLOBE, "Proxy"),
-                    state.mode == ConnectionMode::Proxy,
-                );
-                let proxy = if can_switch {
-                    proxy.on_hover_text("Route traffic through the local SOCKS5 / HTTP listener")
-                } else {
-                    proxy.on_disabled_hover_text(switch_hint)
-                };
-                if proxy.clicked() {
-                    next_mode = ConnectionMode::Proxy;
-                }
-                let tun = mode_button_compact(
-                    ui,
-                    mode_btn_w,
-                    icon_text(SHIELD_CHECK, "TUN"),
-                    state.mode == ConnectionMode::Tun,
-                );
-                let tun = if can_switch {
-                    tun.on_hover_text("Route every system flow through a virtual network adapter")
-                } else {
-                    tun.on_disabled_hover_text(switch_hint)
-                };
-                if tun.clicked() {
-                    next_mode = ConnectionMode::Tun;
-                }
-            },
+    if proxy_response.clicked() {
+        next_mode = ConnectionMode::Proxy;
+    }
+    if tun_response.clicked() {
+        next_mode = ConnectionMode::Tun;
+    }
+    let painter = ui.painter();
+    painter.rect_filled(
+        track_rect,
+        CornerRadius::same(MODE_TRACK_RADIUS),
+        MODE_TRACK_FILL,
+    );
+    painter.rect_stroke(
+        track_rect,
+        CornerRadius::same(MODE_TRACK_RADIUS),
+        Stroke::new(MODE_TRACK_BORDER_WIDTH, MODE_TRACK_BORDER),
+        StrokeKind::Inside,
+    );
+    let segments = [
+        (
+            proxy_rect,
+            proxy_hover,
+            state.mode == ConnectionMode::Proxy,
+            icon_text(GLOBE, "Proxy"),
+        ),
+        (
+            tun_rect,
+            tun_hover,
+            state.mode == ConnectionMode::Tun,
+            icon_text(SHIELD_CHECK, "TUN"),
+        ),
+    ];
+    for (rect, hovered, selected, label) in segments {
+        if selected {
+            let fill_alpha = if can_switch { 46 } else { 28 };
+            let border_alpha = if can_switch { 170 } else { 90 };
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(MODE_SEGMENT_RADIUS),
+                Color32::from_rgba_unmultiplied(16, 185, 129, fill_alpha),
+            );
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(MODE_SEGMENT_RADIUS),
+                Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(52, 211, 153, border_alpha),
+                ),
+                StrokeKind::Inside,
+            );
+        } else if can_switch && hovered {
+            painter.rect_filled(
+                rect,
+                CornerRadius::same(MODE_SEGMENT_RADIUS),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 10),
+            );
+        }
+        let text_color = if selected {
+            if can_switch {
+                ORB_TEXT
+            } else {
+                Color32::from_rgba_unmultiplied(244, 244, 246, 130)
+            }
+        } else if can_switch {
+            MUTED
+        } else {
+            FAINT
+        };
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(10.0),
+            text_color,
         );
-    });
+    }
     if next_mode != state.mode {
         state.set_mode(next_mode);
         persist_settings(state);
@@ -1134,24 +1282,12 @@ fn mode_zone(ui: &mut Ui, state: &mut AppState, col_w: f32) -> Rect {
         ui.data_mut(|data| data.insert_temp(Id::unique(DETAILS_OPEN_ID), true));
         ui.ctx().request_repaint();
     }
-    label_rect
-}
-
-fn mode_button_compact(ui: &mut Ui, width: f32, label: String, selected: bool) -> Response {
-    let fill = if selected { ACCENT } else { CARD_ALT };
-    let color = if selected { Color32::WHITE } else { MUTED };
-    let stroke = if selected {
-        Stroke::new(1.0, ACCENT_BRIGHT)
-    } else {
-        Stroke::new(1.0, BORDER)
-    };
-    ui.add_sized(
-        vec2(width, 24.0),
-        egui::Button::new(RichText::new(label).size(10.0).strong().color(color))
-            .fill(fill)
-            .stroke(stroke)
-            .corner_radius(CornerRadius::same(6)),
-    )
+    ModeZoneGeometry {
+        label: label_rect,
+        track: track_rect,
+        proxy: proxy_rect,
+        tun: tun_rect,
+    }
 }
 
 fn session_zone(ui: &mut Ui, state: &mut AppState, col_h: f32) -> Rect {
@@ -1183,8 +1319,46 @@ fn session_zone(ui: &mut Ui, state: &mut AppState, col_h: f32) -> Rect {
     orb.rect
 }
 
-/// Compact circular START / STOP control: breathing ring while connected and
-/// a rotating arc while the tunnel negotiates.
+struct OrbLayers {
+    base: Color32,
+    rim: Color32,
+    mid: Color32,
+    sheen: Color32,
+    highlight: Color32,
+    arc: Color32,
+    ring: Color32,
+}
+
+/// Paint the dark glass orb body: a deep rim, a raised teal/crimson core,
+/// translucent upper sheen, a soft inner highlight, a thin top glass arc and
+/// a crisp 1.5 px outer ring. All layers stay inside `radius`.
+fn paint_layered_orb(painter: &egui::Painter, center: Pos2, radius: f32, layers: OrbLayers) {
+    painter.circle_filled(center, radius, layers.base);
+    painter.circle_filled(center, (radius - 1.2).max(0.0), layers.rim);
+    let mid_center = center + vec2(0.0, -radius * 0.08);
+    painter.circle_filled(mid_center, radius * 0.88, layers.mid);
+    let sheen_center = center + vec2(0.0, -radius * 0.20);
+    painter.circle_filled(sheen_center, radius * 0.68, layers.sheen);
+    painter.circle_filled(
+        center + vec2(-radius * 0.10, -radius * 0.28),
+        radius * 0.38,
+        layers.highlight,
+    );
+    let arc_radius = (radius - 4.0).max(0.0);
+    let points = (0..=20)
+        .map(|index| {
+            let t = index as f32 / 20.0;
+            let angle = -std::f32::consts::FRAC_PI_2 - 0.9 + t * 1.8;
+            center + vec2(angle.cos(), angle.sin()) * arc_radius
+        })
+        .collect::<Vec<_>>();
+    painter.add(Shape::line(points, Stroke::new(1.3, layers.arc)));
+    painter.circle_stroke(center, radius, Stroke::new(1.5, layers.ring));
+}
+
+/// Compact layered START / STOP control: dark glass emerald while idle,
+/// obsidian crimson with a breathing halo while connected, and a restrained
+/// slate/amber pulse ring while the tunnel negotiates.
 fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ORB_SIZE, ORB_SIZE), Sense::click());
     let response = response
@@ -1213,62 +1387,195 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
         },
         0.20,
     );
-
-    let (fill, ring, foreground, label) = match status {
-        ConnectionStatus::Disconnected => {
-            let fill = if pressed || hovered {
-                ACCENT_BRIGHT
-            } else {
-                ACCENT
-            };
-            (fill, ACCENT_BRIGHT, Color32::WHITE, "START")
-        }
-        ConnectionStatus::Connecting => (Color32::from_rgb(39, 32, 20), AMBER, AMBER, "CANCEL"),
-        ConnectionStatus::Connected => (Color32::from_rgb(43, 21, 27), RED, RED, "STOP"),
-        ConnectionStatus::Disconnecting => {
-            (Color32::from_rgb(39, 32, 20), AMBER, AMBER, "STOPPING")
-        }
+    let label = match status {
+        ConnectionStatus::Disconnected => "START",
+        ConnectionStatus::Connecting => "CANCEL",
+        ConnectionStatus::Connected => "STOP",
+        ConnectionStatus::Disconnecting => "STOPPING",
     };
-
-    let radius = ORB_SIZE * 0.5 - 5.0 + hover_t * 0.8 + active_t * 0.5;
+    let foreground = ORB_TEXT;
+    let hover = hover_t.clamp(0.0, 1.0);
+    let energy = (hover + if pressed { 0.3 } else { 0.0 }).clamp(0.0, 1.0);
+    let radius = ORB_BASE_RADIUS + hover * 0.6 + active_t * 0.4;
     let painter = ui.painter();
     match status {
+        ConnectionStatus::Disconnected => {
+            let halo_outer = (9.0 + energy * 8.0) as u8;
+            let halo_inner = (15.0 + energy * 11.0) as u8;
+            painter.circle_filled(
+                center,
+                radius + 9.0 + hover * 2.0,
+                Color32::from_rgba_unmultiplied(16, 185, 129, halo_outer),
+            );
+            painter.circle_filled(
+                center,
+                radius + 5.0 + hover * 1.2,
+                Color32::from_rgba_unmultiplied(16, 185, 129, halo_inner),
+            );
+            paint_layered_orb(
+                painter,
+                center,
+                radius,
+                OrbLayers {
+                    base: ORB_EMERALD_DARK,
+                    rim: ORB_EMERALD_RIM,
+                    mid: ORB_EMERALD_MID,
+                    sheen: Color32::from_rgba_unmultiplied(
+                        16,
+                        185,
+                        129,
+                        (128.0 + energy * 36.0) as u8,
+                    ),
+                    highlight: Color32::from_rgba_unmultiplied(
+                        52,
+                        211,
+                        153,
+                        (46.0 + energy * 24.0) as u8,
+                    ),
+                    arc: Color32::from_rgba_unmultiplied(
+                        167,
+                        243,
+                        208,
+                        (88.0 + energy * 40.0) as u8,
+                    ),
+                    ring: Color32::from_rgba_unmultiplied(
+                        52,
+                        211,
+                        153,
+                        (166.0 + energy * 38.0).min(235.0) as u8,
+                    ),
+                },
+            );
+        }
         ConnectionStatus::Connected => {
             let breath = 0.5 + 0.5 * (time * 2.1).sin();
             painter.circle_filled(
                 center,
-                radius + 4.5 + breath * 1.5 + hover_t * 0.8,
-                RED.gamma_multiply(0.06),
+                radius + 9.0 + breath * 2.0 + hover * 1.5,
+                Color32::from_rgba_unmultiplied(
+                    239,
+                    68,
+                    68,
+                    (10.0 + breath * 7.0 + energy * 4.0) as u8,
+                ),
+            );
+            painter.circle_filled(
+                center,
+                radius + 5.0 + breath * 1.2 + hover,
+                Color32::from_rgba_unmultiplied(
+                    244,
+                    63,
+                    94,
+                    (16.0 + breath * 8.0 + energy * 4.0) as u8,
+                ),
             );
             painter.circle_stroke(
                 center,
-                radius + 2.8 + breath * 1.5 + hover_t * 0.8,
-                Stroke::new(1.0, RED.gamma_multiply(0.18 + 0.12 * breath)),
+                radius + 4.5 + breath * 1.5 + hover * 0.8,
+                Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(
+                        251,
+                        113,
+                        133,
+                        (46.0 + breath * 24.0 + energy * 10.0) as u8,
+                    ),
+                ),
+            );
+            paint_layered_orb(
+                painter,
+                center,
+                radius,
+                OrbLayers {
+                    base: ORB_CRIMSON_DARK,
+                    rim: ORB_CRIMSON_RIM,
+                    mid: ORB_CRIMSON_MID,
+                    sheen: Color32::from_rgba_unmultiplied(
+                        239,
+                        68,
+                        68,
+                        (118.0 + breath * 22.0 + energy * 20.0) as u8,
+                    ),
+                    highlight: Color32::from_rgba_unmultiplied(
+                        251,
+                        113,
+                        133,
+                        (44.0 + energy * 18.0) as u8,
+                    ),
+                    arc: Color32::from_rgba_unmultiplied(
+                        254,
+                        205,
+                        211,
+                        (78.0 + breath * 22.0) as u8,
+                    ),
+                    ring: Color32::from_rgba_unmultiplied(
+                        251,
+                        113,
+                        133,
+                        (170.0 + energy * 40.0) as u8,
+                    ),
+                },
             );
         }
         ConnectionStatus::Connecting | ConnectionStatus::Disconnecting => {
-            painter.circle_stroke(center, radius + 3.5, Stroke::new(1.0, BORDER));
+            let pulse = 0.5 + 0.5 * (time * 2.6).sin();
+            painter.circle_filled(
+                center,
+                radius + 8.5 + pulse * 1.2,
+                Color32::from_rgba_unmultiplied(148, 163, 184, (10.0 + pulse * 5.0) as u8),
+            );
+            painter.circle_filled(
+                center,
+                radius + 5.0,
+                Color32::from_rgba_unmultiplied(245, 158, 11, (9.0 + pulse * 4.0) as u8),
+            );
+            painter.circle_stroke(
+                center,
+                radius + 4.0,
+                Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(
+                        148,
+                        163,
+                        184,
+                        (70.0 + pulse * 30.0) as u8,
+                    ),
+                ),
+            );
             let start = time * 4.2;
             let points = (0..=24)
                 .map(|index| {
                     let angle = start + index as f32 / 24.0 * std::f32::consts::TAU * 0.68;
-                    center + vec2(angle.cos(), angle.sin()) * (radius + 3.5)
+                    center + vec2(angle.cos(), angle.sin()) * (radius + 4.0)
                 })
                 .collect::<Vec<_>>();
-            painter.add(Shape::line(points, Stroke::new(2.0, AMBER)));
+            painter.add(Shape::line(
+                points,
+                Stroke::new(
+                    2.0,
+                    Color32::from_rgba_unmultiplied(
+                        251,
+                        191,
+                        36,
+                        (180.0 + pulse * 45.0).min(240.0) as u8,
+                    ),
+                ),
+            ));
+            paint_layered_orb(
+                painter,
+                center,
+                radius,
+                OrbLayers {
+                    base: ORB_SLATE_DARK,
+                    rim: ORB_SLATE_RIM,
+                    mid: ORB_SLATE_MID,
+                    sheen: Color32::from_rgba_unmultiplied(148, 163, 184, 60),
+                    highlight: Color32::from_rgba_unmultiplied(251, 191, 36, 32),
+                    arc: Color32::from_rgba_unmultiplied(203, 213, 225, 70),
+                    ring: Color32::from_rgba_unmultiplied(148, 163, 184, 155),
+                },
+            );
         }
-        ConnectionStatus::Disconnected => {
-            painter.circle_filled(center, radius + 3.5, ACCENT.gamma_multiply(0.055));
-        }
-    }
-    painter.circle_filled(center, radius, fill);
-    painter.circle_stroke(center, radius, Stroke::new(1.0, ring.gamma_multiply(0.45)));
-    if hover_t > 0.001 && status == ConnectionStatus::Disconnected {
-        painter.circle_stroke(
-            center,
-            radius + 2.0 + hover_t * 1.2,
-            Stroke::new(1.0, ACCENT_BRIGHT.gamma_multiply(0.22 * hover_t)),
-        );
     }
 
     // Center the [icon + gap + label] group mathematically around the circle
@@ -1308,7 +1615,10 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
                     icon_center + vec2(angle.cos(), angle.sin()) * 8.0
                 })
                 .collect::<Vec<_>>();
-            painter.add(Shape::line(points, Stroke::new(2.0, AMBER)));
+            painter.add(Shape::line(
+                points,
+                Stroke::new(2.0, ORB_AMBER_BRIGHT),
+            ));
         }
     }
 
@@ -1316,11 +1626,7 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
         center.x - label_galley.size().x * 0.5,
         group_top + icon_h + icon_gap,
     );
-    painter.galley(
-        label_pos,
-        label_galley,
-        foreground,
-    );
+    painter.galley(label_pos, label_galley, foreground);
     response
 }
 
@@ -2736,7 +3042,7 @@ mod tests {
                         + 2.0 * (f32::from(KPI_CARD_PAD_Y) + CARD_STROKE_WIDTH)))
                     .abs()
                     <= 1.0,
-                "KPI strip height {} differs from fixed 72 px at {window:?}",
+                "KPI strip height {} differs from fixed 54 px at {window:?}",
                 metrics.kpi_rect.height(),
             );
             assert!(
@@ -2818,7 +3124,7 @@ mod tests {
                 "START / STOP button center offset {button_offset} px"
             );
             let line = format!(
-                "HOME_LAYOUT_METRICS {}x{} hero={:.2} kpi={:.2} kpi_tile_h={:.2} controls={:.2} chart={:.2} canvas={:.2} hero_cx={:.2} button_cx={:.2} button_offset={:.2} kpi_columns={} profile_label_top={:.2} mode_label_top={:.2} left_col_w={:.2} right_col_w={:.2} kpi_tile_tops=[{:.2},{:.2},{:.2},{:.2}] ping_icon_top={:.2} ping_icon_right={:.2}\n",
+                "HOME_LAYOUT_METRICS {}x{} hero={:.2} kpi={:.2} kpi_tile_h={:.2} controls={:.2} chart={:.2} canvas={:.2} hero_cx={:.2} button_cx={:.2} button_offset={:.2} kpi_columns={} profile_label_top={:.2} mode_label_top={:.2} profile_dropdown_top={:.2} mode_track_top={:.2} profile_dropdown_h={:.2} mode_track_h={:.2} left_col_w={:.2} right_col_w={:.2} orb_d={:.2} orb_painted_d={:.2} proxy_rect=[{:.2},{:.2},{:.2},{:.2}] tun_rect=[{:.2},{:.2},{:.2},{:.2}] kpi_tile_tops=[{:.2},{:.2},{:.2},{:.2}] ping_icon_top={:.2} ping_icon_right={:.2}\n",
                 window.x,
                 window.y,
                 metrics.hero_rect.height(),
@@ -2833,8 +3139,22 @@ mod tests {
                 metrics.kpi_columns,
                 metrics.profile_label_rect.top(),
                 metrics.mode_label_rect.top(),
+                metrics.profile_dropdown_rect.top(),
+                metrics.mode_track_rect.top(),
+                metrics.profile_dropdown_rect.height(),
+                metrics.mode_track_rect.height(),
                 metrics.hero_left_column_rect.width(),
                 metrics.hero_right_column_rect.width(),
+                metrics.connect_button_rect.width(),
+                ORB_BASE_RADIUS * 2.0,
+                metrics.proxy_segment_rect.left(),
+                metrics.proxy_segment_rect.top(),
+                metrics.proxy_segment_rect.width(),
+                metrics.proxy_segment_rect.height(),
+                metrics.tun_segment_rect.left(),
+                metrics.tun_segment_rect.top(),
+                metrics.tun_segment_rect.width(),
+                metrics.tun_segment_rect.height(),
                 metrics.kpi_tile_rects[0].top(),
                 metrics.kpi_tile_rects[1].top(),
                 metrics.kpi_tile_rects[2].top(),
@@ -2866,11 +3186,20 @@ mod tests {
                 offset,
                 metrics.hero_rect.center().x
             );
+            let orb = metrics.connect_button_rect;
             assert!(
-                metrics.connect_button_rect.width() >= 84.0
-                    && metrics.connect_button_rect.height() >= 84.0,
-                "START / STOP button should be at least 84 px: {:?}",
-                metrics.connect_button_rect
+                (orb.width() - ORB_SIZE).abs() <= 0.5
+                    && (orb.height() - ORB_SIZE).abs() <= 0.5,
+                "START / STOP button should be {ORB_SIZE} px square: {orb:?}"
+            );
+            assert!(
+                (76.0..=80.0).contains(&orb.width()),
+                "START / STOP button should be 6-8 px smaller than the previous 86 px: {orb:?}"
+            );
+            assert!(
+                (ORB_BASE_RADIUS * 2.0 - 70.0).abs() <= 0.01,
+                "painted orb disc should be 70 px across: {}",
+                ORB_BASE_RADIUS * 2.0
             );
             assert!(
                 metrics.hero_rect.contains_rect(metrics.connect_button_rect),
@@ -2902,7 +3231,12 @@ mod tests {
                 expected_inset
             );
             assert!(
-                metrics.profile_label_rect.top() - inner_top >= 4.0,
+                metrics.profile_label_rect.top() - metrics.hero_rect.top() >= 16.0,
+                "PROFILE needs comfortable top padding from the Hero Card top at {window:?}: {:.2}",
+                metrics.profile_label_rect.top() - metrics.hero_rect.top()
+            );
+            assert!(
+                metrics.profile_label_rect.top() - inner_top >= 2.0,
                 "PROFILE needs breathing room below the Hero inner top border at {window:?}"
             );
             assert!(
@@ -2917,6 +3251,71 @@ mod tests {
                 "PROFILE and MODE must be left-aligned with their columns at {window:?}: left col {left:?}, profile {:?}, right col {right:?}, mode {:?}",
                 metrics.profile_label_rect,
                 metrics.mode_label_rect
+            );
+            let profile_dropdown = metrics.profile_dropdown_rect;
+            let mode_track = metrics.mode_track_rect;
+            let proxy = metrics.proxy_segment_rect;
+            let tun = metrics.tun_segment_rect;
+            assert!(
+                profile_dropdown.width() > 0.0 && profile_dropdown.height() > 0.0,
+                "profile dropdown rect was not captured at {window:?}: {profile_dropdown:?}"
+            );
+            assert!(
+                (mode_track.top() - profile_dropdown.top()).abs() <= 1.0,
+                "Proxy | TUN track top {:.2} must align with profile dropdown top {:.2} at {window:?}",
+                mode_track.top(),
+                profile_dropdown.top()
+            );
+            assert!(
+                (mode_track.height() - profile_dropdown.height()).abs() <= 1.0,
+                "Proxy | TUN track height {:.2} must match profile dropdown height {:.2} at {window:?}",
+                mode_track.height(),
+                profile_dropdown.height()
+            );
+            assert!(
+                (mode_track.height() - HERO_CONTROL_HEIGHT).abs() <= 0.5
+                    && (profile_dropdown.height() - HERO_CONTROL_HEIGHT).abs() <= 1.0,
+                "track and dropdown should be {HERO_CONTROL_HEIGHT} px tall: track {mode_track:?}, dropdown {profile_dropdown:?} at {window:?}"
+            );
+            assert!(
+                (34.0..=37.0).contains(&profile_dropdown.height()),
+                "profile dropdown height {:.2} should be about 34-36 px at {window:?}",
+                profile_dropdown.height()
+            );
+            assert!(
+                proxy.width() > 0.0 && tun.width() > 0.0 && proxy.height() > 0.0 && tun.height() > 0.0,
+                "Proxy and TUN segment rects were not captured at {window:?}: {proxy:?}, {tun:?}"
+            );
+            assert!(
+                (proxy.width() - tun.width()).abs() <= 0.5,
+                "Proxy width {:.2} and TUN width {:.2} must be identical within 0.5 px at {window:?}",
+                proxy.width(),
+                tun.width()
+            );
+            assert!(
+                (proxy.height() - tun.height()).abs() <= 0.5,
+                "Proxy height {:.2} and TUN height {:.2} must be identical within 0.5 px at {window:?}",
+                proxy.height(),
+                tun.height()
+            );
+            let expected_segment_h =
+                HERO_CONTROL_HEIGHT - 2.0 * (MODE_TRACK_PADDING + MODE_TRACK_BORDER_WIDTH);
+            assert!(
+                (proxy.height() - expected_segment_h).abs() <= 0.5,
+                "Proxy/TUN inner segments should be {expected_segment_h} px tall: {proxy:?}, {tun:?} at {window:?}"
+            );
+            assert!(
+                mode_track.contains_rect(proxy) && mode_track.contains_rect(tun),
+                "segments must stay inside the unified track: track {mode_track:?}, proxy {proxy:?}, tun {tun:?} at {window:?}"
+            );
+            assert!(
+                (proxy.right() - tun.left()).abs() <= 0.01,
+                "Proxy and TUN segments must meet without a gap or overlap: proxy {proxy:?}, tun {tun:?} at {window:?}"
+            );
+            assert!(
+                (profile_dropdown.left() - metrics.profile_label_rect.left()).abs() <= 1.0
+                    && (mode_track.left() - metrics.mode_label_rect.left()).abs() <= 1.0,
+                "controls should start at their column label left edge at {window:?}: profile {profile_dropdown:?}, track {mode_track:?}"
             );
             let stack_top = metrics.connect_button_rect.top();
             let stack_bottom =
