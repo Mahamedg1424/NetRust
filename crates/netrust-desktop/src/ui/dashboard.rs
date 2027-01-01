@@ -309,7 +309,7 @@ fn kpi_shell<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
             ui.set_min_height(44.0);
             ui.set_max_height(44.0);
             ui.spacing_mut().item_spacing.y = 1.0;
-            add(ui)
+            ui.with_layout(Layout::top_down(Align::Min), add).inner
         })
         .inner
 }
@@ -1835,99 +1835,6 @@ mod tests {
         );
         assert!(rail.card.max.y <= window.y);
         assert!(!rail.state_text.intersects(rail.mode_pill));
-    }
-
-    #[test]
-    fn diag_section_widths() {
-        for window_w in [824.0_f32, 1000.0] {
-            let inner_w = card_inner_width(window_w);
-            let columns = if window_w < 840.0 { 2.0 } else { 4.0 };
-            let tile_w = ((inner_w - 8.0 * (columns - 1.0)) / columns)
-                .floor()
-                .max(90.0);
-            for name in [
-                "onboarding",
-                "hero",
-                "middle",
-                "analytics",
-                "details",
-                "quick",
-                "metric",
-                "traffic",
-                "ping",
-                "shell",
-            ] {
-                let ctx = egui::Context::default();
-                let mut state = AppState::new();
-                state.apply_settings(AppSettings::default());
-                if name == "hero" {
-                    let mut profile = crate::models::Profile::new(
-                        1,
-                        crate::models::Protocol::Vless,
-                        "Test",
-                        "example.com",
-                        443,
-                    );
-                    profile.credential = String::from("00000000-0000-4000-8000-000000000002");
-                    state.profiles.push(profile);
-                    state.selected_profile_id = Some(1);
-                }
-                let mut avail = 0.0;
-                let mut minw = 0.0;
-                let mut right = 0.0;
-                let input = egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        vec2(window_w, 700.0),
-                    )),
-                    ..Default::default()
-                };
-                let output = ctx.run_ui(input, |ctx| {
-                    egui::CentralPanel::default()
-                        .frame(Frame::NONE)
-                        .show(ctx, |ui| {
-                            let w = ui.available_width();
-                            avail = w;
-                            let mut secondary = SecondaryProxyUi::default();
-                            match name {
-                                "onboarding" => onboarding_card(ui, &mut state, w),
-                                "hero" => hero_card(ui, &mut state, w),
-                                "middle" => kpi_and_quick_controls(ui, &mut state, None, w),
-                                "analytics" => analytics_card(ui, &mut state, w, 300.0),
-                                "details" => {
-                                    details_bar(ui, &mut state, &mut secondary, None, w, false)
-                                }
-                                "quick" => quick_controls_bar(ui, &mut state),
-                                "metric" => {
-                                    metric_tile(ui, tile_w, "JITTER", "—", EMERALD);
-                                }
-                                "traffic" => traffic_tile(ui, tile_w, &state),
-                                "ping" => ping_tile(
-                                    ui,
-                                    &mut state,
-                                    tile_w,
-                                    &PingVisual::Idle,
-                                    EMERALD,
-                                    "tip",
-                                    false,
-                                ),
-                                _ => {
-                                    kpi_shell(ui, tile_w, |ui| {
-                                        ui.label("X");
-                                    });
-                                }
-                            }
-                            let rect = ui.min_rect();
-                            minw = rect.width();
-                            right = rect.right();
-                        });
-                });
-                let mut textures = output.textures_delta;
-                textures.clear();
-                eprintln!("DIAG w={window_w} {name}: avail={avail} min={minw} right={right}");
-            }
-        }
-        panic!("DIAG DONE");
     }
 
     #[test]
