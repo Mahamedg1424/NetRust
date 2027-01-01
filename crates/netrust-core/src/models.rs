@@ -73,7 +73,7 @@ impl LatencyMode {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Balanced => "Balanced",
-            Self::LowLatency => "Low latency",
+            Self::LowLatency => "Low Latency",
         }
     }
 

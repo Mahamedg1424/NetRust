@@ -223,7 +223,7 @@ fn network_card(ui: &mut Ui, state: &mut AppState) {
             }
         });
         ui.label(
-            RichText::new("Balanced keeps proxy-sized H2 windows; Low latency uses smaller windows for games and calls.")
+            RichText::new("Balanced keeps proxy-sized H2 windows; Low Latency uses smaller windows for games and calls.")
                 .size(10.0)
                 .color(FAINT),
         );
