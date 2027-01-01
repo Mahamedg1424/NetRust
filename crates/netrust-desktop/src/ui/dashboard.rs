@@ -593,7 +593,7 @@ pub(crate) fn mux_chip_tooltip(
         )
     };
     if connected {
-        text.push_str("\nConnected: reconnect to apply.");
+        text.push_str("\nConnected: Reconnect to apply.");
     }
     text
 }
@@ -619,7 +619,7 @@ pub(crate) fn tls_fragment_chip_tooltip(
         )
     };
     if connected {
-        text.push_str("\nConnected: reconnect to apply.");
+        text.push_str("\nConnected: Reconnect to apply.");
     }
     text
 }
@@ -4094,13 +4094,16 @@ mod tests {
             "Quick Controls should wrap at 780 px, got height {}",
             narrow.metrics.controls_rect.height()
         );
-        let ys: Vec<f32> = labels
+        let controls = narrow.metrics.controls_rect;
+        let ys: Vec<f32> = narrow
+            .painted
             .iter()
-            .map(|label| narrow.text_rect(label).center().y)
+            .filter(|(_, rect)| controls.contains_rect(*rect))
+            .map(|(_, rect)| rect.center().y)
             .collect();
         assert!(
             ys.iter().any(|y| (y - ys[0]).abs() > 4.0),
-            "expected multiple chip rows at 780 px, got {ys:?}"
+            "expected wrapped chip rows at 780 px, got {ys:?}"
         );
         assert!(narrow.page.width() <= 781.0);
         for (text, rect) in &narrow.painted {

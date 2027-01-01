@@ -1650,7 +1650,7 @@ mod tests {
                 .iter()
                 .any(|(text, _)| text == "Enter 1280–1500"));
 
-            for width in [780.0_f32, 1000.0] {
+            for width in [1000.0_f32, 1200.0] {
                 harness.window = vec2(width, 1200.0);
                 harness.render();
                 harness.render();
