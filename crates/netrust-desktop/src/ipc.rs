@@ -205,6 +205,9 @@ pub struct RemoteSnapshot {
     pub uploaded: u64,
     pub downloaded: u64,
     pub running: bool,
+    /// Version of the daemon answering this connection. Empty for daemons
+    /// older than this field so a new UI can detect a stale pre-update daemon.
+    pub daemon_version: String,
     /// App-lifetime traffic owned by the daemon/core so closing the UI to the
     /// tray and reopening `--ui` preserves the exact cumulative total.
     pub lifetime: LifetimeTrafficSnapshot,
@@ -768,6 +771,20 @@ impl EngineClient {
         }
     }
 
+    /// Send `Quit` and wait briefly until the frame is on the daemon socket.
+    /// Used when the UI is about to exit and must not drop the request during
+    /// teardown; the daemon then shuts down and restores the system proxy.
+    pub fn quit_daemon_and_flush(&mut self) -> bool {
+        match self {
+            Self::Local(handle) => {
+                handle.shutdown();
+                true
+            }
+            #[cfg(unix)]
+            Self::Remote(remote) => remote.quit_daemon_and_flush(),
+        }
+    }
+
     /// Replace a dead in-process engine handle (local watchdog recovery).
     ///
     /// The replacement shares the existing `TrafficCounters` so the
@@ -809,6 +826,9 @@ mod remote {
 
     enum ManagerRequest {
         Command(DaemonCommand),
+        /// Write `Quit` immediately and report whether the frame reached the
+        /// daemon socket, so an exiting UI does not drop the request.
+        QuitAndFlush(SyncSender<bool>),
     }
 
     type WakeCallback = Arc<dyn Fn() + Send + Sync>;
@@ -903,6 +923,19 @@ mod remote {
             self.commands
                 .as_ref()
                 .is_some_and(|sender| sender.try_send(ManagerRequest::Command(command)).is_ok())
+        }
+
+        pub fn quit_daemon_and_flush(&mut self) -> bool {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            let Some(sender) = self.commands.as_ref() else {
+                return false;
+            };
+            if sender.try_send(ManagerRequest::QuitAndFlush(ack_tx)).is_err() {
+                return false;
+            }
+            ack_rx
+                .recv_timeout(Duration::from_millis(750))
+                .unwrap_or(false)
         }
 
         pub fn disconnect(&mut self) -> bool {
@@ -1082,6 +1115,9 @@ mod remote {
                         }
                         pending.push_back(command);
                     }
+                    Ok(ManagerRequest::QuitAndFlush(ack)) => {
+                        let _ = ack.try_send(false);
+                    }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => return,
                 }
@@ -1171,6 +1207,17 @@ mod remote {
                         }
                         pending.push_back(command);
                     }
+                    Ok(ManagerRequest::QuitAndFlush(ack)) => {
+                        match write_frame(&mut stream, &DaemonCommand::Quit) {
+                            Ok(()) => {
+                                let _ = ack.try_send(true);
+                            }
+                            Err(_) => {
+                                let _ = ack.try_send(false);
+                                connected = false;
+                            }
+                        }
+                    }
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => {
                         let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -1247,6 +1294,56 @@ pub fn ping_daemon() -> bool {
     }
     // A live daemon replies with an initial Snapshot frame.
     matches!(read_frame::<DaemonEvent>(&mut stream), Ok(Some(_)))
+}
+
+#[cfg(unix)]
+pub fn ping_daemon_version() -> Option<String> {
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(socket_path()).ok()?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+    write_frame(
+        &mut stream,
+        &DaemonCommand::Hello {
+            role: String::from("ping"),
+        },
+    )
+    .ok()?;
+    match read_frame::<DaemonEvent>(&mut stream).ok()?? {
+        DaemonEvent::Snapshot(snapshot) => Some(snapshot.daemon_version),
+        _ => None,
+    }
+}
+
+/// Ask a daemon that has no UI attached to quit. Used by a newly installed
+/// binary to cleanly stop the previous AppImage's daemon. This runs in a
+/// short-lived helper process because an older daemon may signal attached UI
+/// peers while shutting down.
+#[cfg(unix)]
+pub fn quit_daemon_as_ui() -> Result<(), String> {
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(socket_path())
+        .map_err(|error| format!("could not connect to the old daemon: {error}"))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(750)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(750)));
+    write_frame(
+        &mut stream,
+        &DaemonCommand::Hello {
+            role: String::from("ui"),
+        },
+    )
+    .map_err(|error| format!("could not greet the old daemon: {error}"))?;
+    let reply: DaemonEvent = read_frame(&mut stream)
+        .map_err(|error| format!("could not read the old daemon reply: {error}"))?
+        .ok_or_else(|| String::from("the old daemon closed without replying"))?;
+    match reply {
+        DaemonEvent::Snapshot(_) => write_frame(&mut stream, &DaemonCommand::Quit)
+            .map_err(|error| format!("could not ask the old daemon to quit: {error}")),
+        DaemonEvent::UiAlreadyRunning => Err(String::from(
+            "another NetRust window is still attached to the old daemon",
+        )),
+        other => Err(format!("unexpected old daemon reply: {other:?}")),
+    }
 }
 
 /// Ask a live daemon to show its attached UI. Returns `true` when an existing
@@ -1366,6 +1463,7 @@ mod tests {
             uploaded: 64_100_000,
             downloaded: 70_100_000,
             running: true,
+            daemon_version: String::from("0.50.0-nightly.9"),
             lifetime: LifetimeTrafficSnapshot {
                 rx_bytes: 70_100_000,
                 tx_bytes: 64_100_000,
@@ -1403,6 +1501,8 @@ mod tests {
         let legacy = r#"{"stability":{},"uploaded":0,"downloaded":0,"running":false}"#;
         let decoded: RemoteSnapshot = serde_json::from_str(legacy).expect("legacy decode");
         assert_eq!(decoded.lifetime, LifetimeTrafficSnapshot::default());
+        assert!(decoded.daemon_version.is_empty());
+        assert_eq!(frame.daemon_version, "0.50.0-nightly.9");
     }
 
     #[test]

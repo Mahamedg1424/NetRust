@@ -368,6 +368,7 @@ impl DaemonState {
             uploaded,
             downloaded,
             running: self.engine.is_running(),
+            daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
             lifetime: self.engine.lifetime_traffic_snapshot(),
         }
     }
@@ -1317,9 +1318,65 @@ fn launch_executable() -> Result<std::path::PathBuf, String> {
     }
 }
 
-fn prepare_self_command(executable: std::path::PathBuf) -> std::process::Command {
+/// True when the updater launched this process to take over from an old daemon.
+pub(crate) fn post_update_restart_requested(args: &[String]) -> bool {
+    args.iter().any(|argument| argument == "--post-update-restart")
+}
+
+/// Wait for a pre-update daemon to finish shutting down before spawning the
+/// replacement daemon from the newly installed AppImage.
+pub fn wait_for_previous_daemon_exit() -> Result<(), String> {
+    let exited = wait_for_daemon_exit_until(
+        || crate::ipc::ping_daemon(),
+        Duration::from_secs(8),
+        Duration::from_millis(50),
+    );
+    if exited {
+        Ok(())
+    } else {
+        Err(String::from(
+            "Timed out waiting for the previous NetRust daemon to exit",
+        ))
+    }
+}
+
+fn wait_for_daemon_exit_until(
+    mut running: impl FnMut() -> bool,
+    timeout: Duration,
+    step: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !running() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep(step.min(deadline.saturating_duration_since(now)));
+    }
+}
+
+fn request_old_daemon_quit() -> Result<(), String> {
+    let executable = std::env::current_exe()
+        .map_err(|error| format!("Could not locate the running executable: {error}"))?;
+    std::process::Command::new(executable)
+        .arg("--quit-daemon")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|error| format!("Could not start the daemon shutdown helper: {error}"))?;
+    Ok(())
+}
+
+fn prepare_self_command_for(
+    executable: std::path::PathBuf,
+    appimage_active: bool,
+) -> std::process::Command {
     let mut command = std::process::Command::new(executable);
-    if std::env::var_os("APPIMAGE").is_some_and(|value| !value.is_empty()) {
+    if appimage_active {
         // Launching the outer AppImage gives the child its own runtime and
         // FUSE mount instead of running from the parent's mount, which is
         // unmounted as soon as the parent UI wrapper exits. Strip inherited
@@ -1331,6 +1388,11 @@ fn prepare_self_command(executable: std::path::PathBuf) -> std::process::Command
             .env_remove("LD_LIBRARY_PATH");
     }
     command
+}
+
+fn prepare_self_command(executable: std::path::PathBuf) -> std::process::Command {
+    let appimage_active = std::env::var_os("APPIMAGE").is_some_and(|value| !value.is_empty());
+    prepare_self_command_for(executable, appimage_active)
 }
 
 fn accept_client(
@@ -1506,8 +1568,34 @@ pub fn ensure_daemon_running() -> Result<(), String> {
     ensure_runtime_dir(&runtime_dir)
         .map_err(|error| format!("Could not prepare daemon runtime directory: {error}"))?;
     let path = socket_path();
-    if crate::ipc::ping_daemon() {
-        return Ok(());
+    if let Some(version) = crate::ipc::ping_daemon_version() {
+        if version == env!("CARGO_PKG_VERSION") {
+            return Ok(());
+        }
+        // The target AppImage may have been replaced while the old daemon is
+        // still shutting down. Give it a moment, then ask it to quit cleanly
+        // via a short-lived helper so the replacement daemon is this build.
+        if !wait_for_daemon_exit_until(
+            || crate::ipc::ping_daemon(),
+            Duration::from_millis(400),
+            Duration::from_millis(25),
+        ) {
+            request_old_daemon_quit()?;
+            if !wait_for_daemon_exit_until(
+                || crate::ipc::ping_daemon(),
+                Duration::from_secs(6),
+                Duration::from_millis(50),
+            ) {
+                let label = if version.is_empty() {
+                    "unknown version"
+                } else {
+                    version.as_str()
+                };
+                return Err(format!(
+                    "An older NetRust daemon ({label}) is still running; close its window and try again"
+                ));
+            }
+        }
     }
     if path.exists() {
         let _ = std::fs::remove_file(&path);
@@ -1867,5 +1955,47 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         handle.join().expect("join").expect("daemon");
         let _ = std::fs::remove_dir_all(runtime_dir.parent().expect("base"));
+    }
+
+    #[test]
+    fn post_update_restart_handoff_waits_for_previous_daemon_exit() {
+        assert!(post_update_restart_requested(&[
+            String::from("netrust"),
+            String::from("--post-update-restart"),
+        ]));
+        assert!(!post_update_restart_requested(&[String::from("netrust")]));
+
+        let mut probes = 0;
+        let exited = wait_for_daemon_exit_until(
+            || {
+                probes += 1;
+                probes >= 3
+            },
+            Duration::from_millis(250),
+            Duration::from_millis(5),
+        );
+        assert!(exited);
+        assert_eq!(probes, 3);
+        assert!(!wait_for_daemon_exit_until(
+            || true,
+            Duration::from_millis(15),
+            Duration::from_millis(5),
+        ));
+    }
+
+    #[test]
+    fn appimage_restart_command_strips_parent_runtime_env() {
+        let command = prepare_self_command_for(PathBuf::from("/home/user/NetRust.AppImage"), true);
+        let removed: Vec<String> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+        for key in ["APPIMAGE", "APPDIR", "LD_LIBRARY_PATH"] {
+            assert!(
+                removed.iter().any(|removed| removed.as_str() == key),
+                "{key} not removed"
+            );
+        }
     }
 }

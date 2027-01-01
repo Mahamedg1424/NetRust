@@ -5,6 +5,8 @@
 //! cancellation is a shared atomic polled between download chunks. An active
 //! tunnel is never touched until the user confirms installation.
 
+use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::Arc;
@@ -32,6 +34,10 @@ pub use netrust_core::updater::{
 const CHECK_INTERVAL: Duration = Duration::from_secs(updater::UPDATE_CHECK_INTERVAL_SECS);
 /// Folder under the user's temp directory for verified downloads.
 const UPDATE_FOLDER: &str = "netrust-updates";
+/// Hidden sibling filename used while an AppImage update is staged.
+const APPIMAGE_STAGING_PREFIX: &str = ".netrust-appimage-update-";
+const APPIMAGE_STAGING_SUFFIX: &str = ".AppImage";
+const APPIMAGE_MOUNT_PREFIX: &str = "/tmp/.mount_";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallKind {
@@ -91,14 +97,41 @@ fn detect_install_kind() -> InstallKind {
 fn appimage_path() -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
-        std::env::var_os("APPIMAGE")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
+        let current = std::env::current_exe().ok();
+        let appimage = std::env::var_os("APPIMAGE");
+        resolve_appimage_target(appimage.as_deref(), current.as_deref())
     }
     #[cfg(not(target_os = "linux"))]
     {
         None
     }
+}
+
+fn is_appimage_mount_path(path: &Path) -> bool {
+    path.starts_with(APPIMAGE_MOUNT_PREFIX)
+}
+
+/// Resolve the outer AppImage path instead of the ephemeral `/tmp/.mount_*`
+/// directory that the AppImage runtime reports as `current_exe()`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn resolve_appimage_target(
+    appimage: Option<&OsStr>,
+    current_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(value) = appimage.filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(value);
+        if !is_appimage_mount_path(&path) {
+            return Some(path);
+        }
+    }
+    current_exe
+        .filter(|path| !is_appimage_mount_path(path))
+        .filter(|path| {
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("AppImage"))
+        })
+        .map(Path::to_path_buf)
 }
 
 #[cfg(target_os = "linux")]
@@ -120,6 +153,176 @@ fn directory_writable(directory: &Path) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn directory_writable(_directory: &Path) -> bool {
     false
+}
+
+fn validate_appimage_header(path: &Path) -> Result<(), String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| format!("Could not open the staged AppImage: {error}"))?;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).map_err(|_| {
+        String::from("The update file is not a valid AppImage (truncated ELF header)")
+    })?;
+    if &header[..4] != &b"\x7fELF"[..] {
+        return Err(String::from("The update file is not a valid ELF AppImage"));
+    }
+    let magic = &header[8..11];
+    if magic != &b"AI\x01"[..] && magic != &b"AI\x02"[..] {
+        return Err(String::from(
+            "The update file is missing the AppImage type header",
+        ));
+    }
+    Ok(())
+}
+
+fn chmod_appimage_0755(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .map_err(|error| format!("Could not mark the new AppImage as executable: {error}"))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+fn backup_appimage_path(target: &Path) -> Result<PathBuf, String> {
+    let mut backup_name = target
+        .file_name()
+        .ok_or_else(|| String::from("The AppImage has no file name"))?
+        .to_os_string();
+    backup_name.push(".old");
+    Ok(target.with_file_name(backup_name))
+}
+
+/// Remove hidden AppImage staging leftovers from a directory. Only files with
+/// the updater's exact prefix/suffix are touched; unrelated user files and
+/// directories are left alone.
+pub(crate) fn cleanup_stale_appimage_staging(directory: &Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let is_staging = name.starts_with(APPIMAGE_STAGING_PREFIX)
+            && (name.ends_with(APPIMAGE_STAGING_SUFFIX) || name.ends_with(".AppImage.part"));
+        if !is_staging {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.is_file() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// Atomically replace the target AppImage with an already verified sibling.
+/// The old inode is kept at `<target>.old` as a rollback point until the
+/// replacement process has been spawned successfully.
+fn atomic_replace_appimage(staged: &Path, target: &Path) -> Result<PathBuf, String> {
+    let staged_parent = staged
+        .parent()
+        .ok_or_else(|| String::from("The update file has no parent directory"))?;
+    let target_parent = target
+        .parent()
+        .ok_or_else(|| String::from("The AppImage has no parent directory"))?;
+    if staged_parent != target_parent {
+        return Err(String::from(
+            "The AppImage must be replaced from its own folder",
+        ));
+    }
+    let backup = backup_appimage_path(target)?;
+    if target.exists() {
+        let _ = std::fs::remove_file(&backup);
+        if std::fs::hard_link(target, &backup).is_err() {
+            std::fs::copy(target, &backup)
+                .map_err(|error| format!("Could not back up the AppImage: {error}"))?;
+        }
+    }
+    if let Err(error) = std::fs::rename(staged, target) {
+        let _ = std::fs::remove_file(&backup);
+        return Err(format!("Could not replace the AppImage: {error}"));
+    }
+    Ok(backup)
+}
+
+fn rollback_appimage(target: &Path, backup: &Path) {
+    if backup.exists() {
+        let _ = std::fs::remove_file(target);
+        let _ = std::fs::rename(backup, target);
+    }
+}
+
+/// Verify, chmod, and atomically install a downloaded AppImage into `target`.
+///
+/// The target is never modified unless the staged file is non-empty, within
+/// the accepted size bound, matches the manifest SHA-256, and carries an ELF
+/// AppImage header. On failure the bad staging file is removed so it cannot
+/// be mistaken for a ready update on the next launch.
+pub(crate) fn install_verified_appimage(
+    staged: &Path,
+    target: &Path,
+    expected_sha256: &str,
+) -> Result<PathBuf, String> {
+    let parent = target.parent().map(Path::to_path_buf);
+    let result = (|| -> Result<PathBuf, String> {
+        updater::verify_update_file(staged, expected_sha256)?;
+        validate_appimage_header(staged)?;
+        chmod_appimage_0755(staged)?;
+        atomic_replace_appimage(staged, target)?;
+        Ok(target.to_path_buf())
+    })();
+    match result {
+        Ok(installed) => {
+            if let Some(parent) = parent.as_deref() {
+                cleanup_stale_appimage_staging(parent);
+            }
+            Ok(installed)
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(staged);
+            if let Some(parent) = parent.as_deref() {
+                cleanup_stale_appimage_staging(parent);
+            }
+            Err(format!("Could not install the AppImage update: {error}"))
+        }
+    }
+}
+
+fn launch_updated_appimage(target: &Path, post_update_restart: bool) -> Result<(), String> {
+    let backup = backup_appimage_path(target)?;
+    let mut command = ProcessCommand::new(target);
+    // Launching the outer AppImage gives the child its own runtime and FUSE
+    // mount instead of running from the parent's mount, which is unmounted as
+    // soon as this process exits.
+    command
+        .env_remove("APPIMAGE")
+        .env_remove("APPDIR")
+        .env_remove("LD_LIBRARY_PATH");
+    if post_update_restart {
+        command.arg("--post-update-restart");
+    }
+    if let Err(error) = command.spawn() {
+        rollback_appimage(target, &backup);
+        return Err(format!("Could not start the updated NetRust: {error}"));
+    }
+    let _ = std::fs::remove_file(&backup);
+    Ok(())
+}
+
+/// Launch the already-installed AppImage after asking the old daemon to stop.
+/// The new process waits for the old daemon socket to disappear before it
+/// starts a fresh daemon and UI.
+pub(crate) fn launch_restart_appimage(target: &Path) -> Result<(), String> {
+    launch_updated_appimage(target, true)
 }
 
 enum Command {
@@ -144,8 +347,12 @@ enum Event {
     Ready {
         path: PathBuf,
         manual: bool,
+        installed: bool,
+        sha256: String,
+        size: u64,
     },
     Failed(String),
+    InstallFailed(String),
 }
 
 struct WorkerState {
@@ -164,6 +371,11 @@ pub struct UpdateUi {
     pub release_url: String,
     pub progress: Option<(u64, Option<u64>)>,
     pub ready: Option<PathBuf>,
+    pub ready_sha256: Option<String>,
+    pub ready_size: Option<u64>,
+    pub ready_name: Option<String>,
+    /// True once the Linux AppImage in place has already been replaced.
+    pub appimage_installed: bool,
     pub manual_install: Option<PathBuf>,
     pub error: Option<String>,
     pub dialog_open: bool,
@@ -190,6 +402,10 @@ impl Default for UpdateUi {
             release_url: updater::GITHUB_RELEASES_URL.to_owned(),
             progress: None,
             ready: None,
+            ready_sha256: None,
+            ready_size: None,
+            ready_name: None,
+            appimage_installed: false,
             manual_install: None,
             error: None,
             dialog_open: false,
@@ -313,27 +529,69 @@ impl UpdateUi {
                 Event::Progress(downloaded, total) => {
                     self.progress = Some((downloaded, total));
                 }
-                Event::Ready { path, manual } => {
+                Event::Ready {
+                    path,
+                    manual,
+                    installed,
+                    sha256,
+                    size,
+                } => {
                     self.progress = None;
                     self.error = None;
+                    self.ready_sha256 = Some(sha256);
+                    self.ready_size = Some(size);
+                    self.ready_name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned());
                     if manual {
                         self.manual_install = Some(path.clone());
                         self.ready = Some(path);
+                        self.appimage_installed = false;
                         self.status_message = String::from(
                             "Update verified. The app folder is read-only; open it to install manually.",
                         );
                     } else {
                         self.manual_install = None;
                         self.ready = Some(path);
-                        self.status_message =
-                            String::from("Update downloaded and verified. Restart to install.");
+                        if installed {
+                            self.appimage_installed = true;
+                            self.status_message = String::from(
+                                "Update installed and verified. Restart to finish.",
+                            );
+                        } else {
+                            self.appimage_installed = false;
+                            self.status_message =
+                                String::from("Update downloaded and verified. Restart to install.");
+                        }
                     }
                     self.dialog_open = true;
+                    let message = if self.appimage_installed {
+                        format!(
+                            "Update installed and verified ({}); restart to finish",
+                            human_size(size)
+                        )
+                    } else {
+                        String::from("Update downloaded and verified; restart to install")
+                    };
                     state.push_log(
                         LogLevel::Info,
                         "UPDATE",
-                        "Update downloaded and verified; restart to install",
+                        message,
                     );
+                }
+                Event::InstallFailed(message) => {
+                    self.progress = None;
+                    self.ready = None;
+                    self.manual_install = None;
+                    self.ready_sha256 = None;
+                    self.ready_size = None;
+                    self.ready_name = None;
+                    self.appimage_installed = false;
+                    self.error = Some(message.clone());
+                    self.status_message = String::from("Update install failed");
+                    state.push_log(LogLevel::Error, "UPDATE", message);
+                    state.notify(ToastKind::Error, "Update install failed");
+                    self.dialog_open = true;
                 }
                 Event::Failed(message) => {
                     self.progress = None;
@@ -391,6 +649,10 @@ impl UpdateUi {
         self.error = None;
         self.up_to_date = false;
         self.ready = None;
+        self.ready_sha256 = None;
+        self.ready_size = None;
+        self.ready_name = None;
+        self.appimage_installed = false;
         self.manual_install = None;
         self.progress = None;
         self.available = None;
@@ -446,6 +708,11 @@ impl UpdateUi {
         }
         self.error = None;
         self.progress = Some((0, None));
+        self.ready = None;
+        self.ready_sha256 = None;
+        self.ready_size = None;
+        self.ready_name = None;
+        self.appimage_installed = false;
         self.manual_install = None;
         self.send(Command::Download {
             url: check.download_url.clone(),
@@ -478,6 +745,10 @@ impl UpdateUi {
     pub fn fail_install(&mut self, message: String) {
         self.error = Some(message);
         self.ready = None;
+        self.ready_sha256 = None;
+        self.ready_size = None;
+        self.ready_name = None;
+        self.appimage_installed = false;
         self.pending_install_cleared();
     }
 
@@ -563,28 +834,61 @@ fn worker(commands: Receiver<Command>, events: Sender<Event>, cancel: Arc<Atomic
                     || cancel_flag.load(Ordering::SeqCst),
                 );
                 if let Err(message) = result {
+                    if kind == InstallKind::LinuxAppImage
+                        && !plan.manual
+                        && let Some(parent) = plan.path.parent()
+                    {
+                        cleanup_stale_appimage_staging(parent);
+                    }
                     let _ = events.send(Event::Failed(message));
                     continue;
                 }
-                if kind == InstallKind::LinuxAppImage && !plan.manual {
-                    #[cfg(target_os = "linux")]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        if let Err(error) = std::fs::set_permissions(
-                            &plan.path,
-                            std::fs::Permissions::from_mode(0o755),
-                        ) {
+                let mut ready_path = plan.path.clone();
+                let mut installed = false;
+                if kind == InstallKind::LinuxAppImage {
+                    if plan.manual {
+                        let prepared = updater::verify_update_file(&plan.path, &sha256)
+                            .and_then(|_| validate_appimage_header(&plan.path))
+                            .and_then(|_| chmod_appimage_0755(&plan.path));
+                        if let Err(message) = prepared {
                             let _ = std::fs::remove_file(&plan.path);
-                            let _ = events.send(Event::Failed(format!(
-                                "Could not mark the AppImage as executable: {error}"
+                            let _ = events.send(Event::InstallFailed(format!(
+                                "Could not prepare the manual AppImage update: {message}"
                             )));
                             continue;
                         }
+                    } else {
+                        let Some(target) = appimage_path() else {
+                            let _ = std::fs::remove_file(&plan.path);
+                            if let Some(parent) = plan.path.parent() {
+                                cleanup_stale_appimage_staging(parent);
+                            }
+                            let _ = events.send(Event::InstallFailed(String::from(
+                                "Could not install the AppImage update: the AppImage path is no longer available",
+                            )));
+                            continue;
+                        };
+                        match install_verified_appimage(&plan.path, &target, &sha256) {
+                            Ok(path) => {
+                                ready_path = path;
+                                installed = true;
+                            }
+                            Err(message) => {
+                                let _ = events.send(Event::InstallFailed(message));
+                                continue;
+                            }
+                        }
                     }
                 }
+                let size = std::fs::metadata(&ready_path)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
                 let _ = events.send(Event::Ready {
-                    path: plan.path,
+                    path: ready_path,
                     manual: plan.manual,
+                    installed,
+                    sha256,
+                    size,
                 });
             }
         }
@@ -716,7 +1020,16 @@ fn update_archive_name(url: &str) -> String {
 
 /// Remove the old/new images left behind by a previous self-update.
 pub fn cleanup_previous_update() -> Result<(), String> {
-    updater::cleanup_previous_update()
+    let result = updater::cleanup_previous_update();
+    if let Some(appimage) = appimage_path()
+        && let Some(parent) = appimage.parent()
+    {
+        cleanup_stale_appimage_staging(parent);
+        if let Ok(backup) = backup_appimage_path(&appimage) {
+            let _ = std::fs::remove_file(backup);
+        }
+    }
+    result
 }
 
 /// Reject zip-slip entries, absolute paths, drive prefixes, and symlinks
@@ -955,10 +1268,24 @@ fn replace_executable(new_executable: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Format a byte count as a short human-readable download size.
+pub(crate) fn human_size(bytes: u64) -> String {
+    const MIB: f64 = 1_048_576.0;
+    const KIB: f64 = 1024.0;
+    let bytes_f = bytes as f64;
+    if bytes_f >= MIB {
+        format!("{:.1} MB", bytes_f / MIB)
+    } else if bytes_f >= KIB {
+        format!("{:.1} KB", bytes_f / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Install a verified update artifact. The caller has already stopped the
 /// tunnel and desktop proxy, and the user confirmed the restart dialog.
 #[cfg(any(windows, target_os = "linux"))]
-pub fn install_update(downloaded: &Path) -> Result<(), String> {
+pub fn install_update(downloaded: &Path, expected_sha256: Option<&str>) -> Result<(), String> {
     let kind = detect_install_kind();
     match kind {
         InstallKind::WindowsSetup => {
@@ -973,45 +1300,14 @@ pub fn install_update(downloaded: &Path) -> Result<(), String> {
         InstallKind::LinuxAppImage => {
             let target = appimage_path()
                 .ok_or_else(|| String::from("The AppImage path is no longer available"))?;
-            #[cfg(target_os = "linux")]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(downloaded, std::fs::Permissions::from_mode(0o755))
-                    .map_err(|error| {
-                        format!("Could not make the new AppImage runnable: {error}")
-                    })?;
+            if downloaded == target {
+                return launch_updated_appimage(&target, false);
             }
-            let parent = downloaded
-                .parent()
-                .ok_or_else(|| String::from("The update file has no parent directory"))?;
-            let target_parent = target
-                .parent()
-                .ok_or_else(|| String::from("The AppImage has no parent directory"))?;
-            if parent != target_parent {
-                return Err(String::from(
-                    "The AppImage must be replaced from its own folder",
-                ));
-            }
-            let mut backup_name = target
-                .file_name()
-                .ok_or_else(|| String::from("The AppImage has no file name"))?
-                .to_os_string();
-            backup_name.push(".old");
-            let backup = target.with_file_name(backup_name);
-            let _ = std::fs::remove_file(&backup);
-            std::fs::rename(&target, &backup)
-                .map_err(|error| format!("Could not back up the AppImage: {error}"))?;
-            if let Err(error) = std::fs::rename(downloaded, &target) {
-                let _ = std::fs::rename(&backup, &target);
-                return Err(format!("Could not replace the AppImage: {error}"));
-            }
-            if let Err(error) = ProcessCommand::new(&target).spawn() {
-                let _ = std::fs::remove_file(&target);
-                let _ = std::fs::rename(&backup, &target);
-                return Err(format!("Could not start the updated NetRust: {error}"));
-            }
-            let _ = std::fs::remove_file(&backup);
-            Ok(())
+            let expected = expected_sha256.ok_or_else(|| {
+                String::from("The update checksum is unavailable; download the update again")
+            })?;
+            install_verified_appimage(downloaded, &target, expected)?;
+            launch_updated_appimage(&target, false)
         }
         InstallKind::WindowsPortable | InstallKind::LinuxPortable => {
             let directory = update_temp_directory()?;
@@ -1022,7 +1318,7 @@ pub fn install_update(downloaded: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-pub fn install_update(_downloaded: &Path) -> Result<(), String> {
+pub fn install_update(_downloaded: &Path, _expected_sha256: Option<&str>) -> Result<(), String> {
     Err(String::from(
         "Automatic updates are supported on Windows and Linux only",
     ))
@@ -1250,6 +1546,19 @@ pub fn show_update_status(ui: &mut Ui, state: &mut AppState, update: &mut Update
                 .desired_width(ui.available_width()),
         );
     }
+    if update.ready.is_some()
+        && let Some(name) = update.ready_name.as_deref()
+    {
+        let size = update
+            .ready_size
+            .map(human_size)
+            .unwrap_or_else(|| String::from("0 B"));
+        ui.label(
+            RichText::new(format!("{name}  ({size})"))
+                .size(11.0)
+                .color(MUTED),
+        );
+    }
 
     ui.horizontal_wrapped(|ui| {
         let check_label = if update.checking {
@@ -1375,13 +1684,23 @@ pub fn show_dialog(ctx: &egui::Context, update: &mut UpdateUi) {
                     .color(MUTED),
                 );
             } else if update.ready.is_some() {
-                ui.label(
-                    RichText::new(
-                        "Installing closes NetRust and stops any active tunnel or system proxy first. The update was verified with SHA-256.",
-                    )
-                    .size(11.0)
-                    .color(MUTED),
-                );
+                let note = if update.appimage_installed {
+                    "The updated AppImage is already in place. Restarting stops any active tunnel or system proxy and launches the new version."
+                } else {
+                    "Installing closes NetRust and stops any active tunnel or system proxy first. The update was verified with SHA-256."
+                };
+                ui.label(RichText::new(note).size(11.0).color(MUTED));
+                if let Some(name) = update.ready_name.as_deref() {
+                    let size = update
+                        .ready_size
+                        .map(human_size)
+                        .unwrap_or_else(|| String::from("0 B"));
+                    ui.label(
+                        RichText::new(format!("{name}  ({size})"))
+                            .size(11.0)
+                            .color(MUTED),
+                    );
+                }
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -1570,5 +1889,143 @@ mod tests {
     fn external_links_reject_non_https() {
         assert!(open_external_url("http://github.com/Mahamedg1424/NetRust").is_err());
         assert!(open_external_url("file:///etc/passwd").is_err());
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "netrust-updater-test-{tag}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).expect("temp dir");
+        base
+    }
+
+    fn mock_appimage(tag: &str) -> Vec<u8> {
+        let mut bytes = vec![0u8; 16];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes[8..11].copy_from_slice(b"AI\x02");
+        bytes.extend_from_slice(tag.as_bytes());
+        bytes
+    }
+
+    #[test]
+    fn appimage_target_resolution_prefers_appimage_env_over_mount_path() {
+        let outer = OsStr::new("/home/user/Applications/NetRust.AppImage");
+        let mount = Path::new("/tmp/.mount_NetRustAbC/usr/bin/netrust");
+        assert_eq!(
+            resolve_appimage_target(Some(outer), Some(mount)),
+            Some(PathBuf::from(outer))
+        );
+        assert_eq!(
+            resolve_appimage_target(Some(OsStr::new("")), Some(mount)),
+            None
+        );
+        assert_eq!(
+            resolve_appimage_target(None, Some(Path::new("/usr/bin/netrust"))),
+            None
+        );
+        assert_eq!(
+            resolve_appimage_target(None, Some(Path::new("/home/user/NetRust.AppImage"))),
+            Some(PathBuf::from("/home/user/NetRust.AppImage"))
+        );
+    }
+
+    #[test]
+    fn human_size_formats_download_sizes() {
+        assert_eq!(human_size(11_114_906), "10.6 MB");
+        assert_eq!(human_size(1536), "1.5 KB");
+        assert_eq!(human_size(512), "512 B");
+    }
+
+    #[test]
+    fn install_failure_is_surfaced_and_not_ready() {
+        let mut update = UpdateUi::default();
+        update.ready = Some(PathBuf::from("/tmp/staged.AppImage"));
+        update.ready_name = Some(String::from("staged.AppImage"));
+        update.ready_size = Some(42);
+        update.appimage_installed = true;
+        update.fail_install(String::from("disk full"));
+        assert_eq!(update.error.as_deref(), Some("disk full"));
+        assert!(update.ready.is_none());
+        assert!(!update.appimage_installed);
+        assert_eq!(update.status_message, "Update install failed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_update_replaces_atomically_with_0755_and_cleans_staging() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = temp_test_dir("atomic");
+        let target = directory.join("netrust-0.45.3-desktop-linux-x86_64.AppImage");
+        let staged = directory.join(".netrust-appimage-update-0.50.0-nightly.9.AppImage");
+        let stale = directory.join(".netrust-appimage-update-0.50.0-nightly.8.AppImage");
+        let stale_part = directory.join(".netrust-appimage-update-0.50.0-nightly.7.AppImage.part");
+        std::fs::write(&target, b"old-nightly-7").expect("old target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))
+            .expect("old mode");
+        let new_bytes = mock_appimage("nightly-9");
+        std::fs::write(&staged, &new_bytes).expect("staged");
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))
+            .expect("staged mode");
+        std::fs::write(&stale, b"stale").expect("stale");
+        std::fs::write(&stale_part, b"partial").expect("stale part");
+
+        let sha = updater::sha256_hex(&new_bytes);
+        let installed = install_verified_appimage(&staged, &target, &sha).expect("install");
+        assert_eq!(installed, target);
+        assert_eq!(std::fs::read(&target).expect("target bytes"), new_bytes);
+        assert_eq!(
+            std::fs::metadata(&target)
+                .expect("target metadata")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert!(!staged.exists());
+        assert!(!stale.exists());
+        assert!(!stale_part.exists());
+        let backup = backup_appimage_path(&target).expect("backup path");
+        assert_eq!(std::fs::read(&backup).expect("backup"), &b"old-nightly-7"[..]);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_update_rejects_bad_checksum_and_corrupt_staged_file() {
+        let directory = temp_test_dir("reject");
+        let target = directory.join("NetRust.AppImage");
+        let staged = directory.join(".netrust-appimage-update-0.50.0-nightly.9.AppImage");
+        let original = b"old-nightly-7".to_vec();
+        std::fs::write(&target, &original).expect("old target");
+
+        let new_bytes = mock_appimage("nightly-9");
+        std::fs::write(&staged, &new_bytes).expect("staged");
+        let wrong_sha = "0".repeat(64);
+        let error = install_verified_appimage(&staged, &target, &wrong_sha).expect_err("mismatch");
+        assert!(error.contains("SHA-256"), "{error}");
+        assert_eq!(std::fs::read(&target).expect("target bytes"), original);
+        assert!(!staged.exists());
+
+        let corrupt = b"\x7fELF-not-an-appimage".to_vec();
+        std::fs::write(&staged, &corrupt).expect("corrupt staged");
+        let corrupt_sha = updater::sha256_hex(&corrupt);
+        let error =
+            install_verified_appimage(&staged, &target, &corrupt_sha).expect_err("corrupt header");
+        assert!(error.contains("AppImage"), "{error}");
+        assert_eq!(std::fs::read(&target).expect("target bytes"), original);
+        assert!(!staged.exists());
+
+        std::fs::write(&staged, b"").expect("empty staged");
+        let empty_sha = updater::sha256_hex(b"");
+        let error = install_verified_appimage(&staged, &target, &empty_sha).expect_err("empty");
+        assert!(error.contains("empty"), "{error}");
+        assert_eq!(std::fs::read(&target).expect("target bytes"), original);
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

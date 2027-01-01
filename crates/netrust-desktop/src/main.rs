@@ -134,6 +134,16 @@ fn main() -> eframe::Result<()> {
             std::process::exit(2);
         }
     }
+    #[cfg(target_os = "linux")]
+    if std::env::args().skip(1).any(|argument| argument == "--quit-daemon") {
+        return match ipc::quit_daemon_as_ui() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                eprintln!("netrust: {error}");
+                std::process::exit(1);
+            }
+        };
+    }
 
     // A previous self-update can leave the old image behind while the new
     // process starts. Remove it before the window opens.
@@ -150,6 +160,12 @@ fn main() -> eframe::Result<()> {
             Ui,
         }
         let args: Vec<String> = std::env::args().skip(1).collect();
+        if daemon::post_update_restart_requested(&args)
+            && let Err(error) = daemon::wait_for_previous_daemon_exit()
+        {
+            eprintln!("netrust: {error}");
+            std::process::exit(1);
+        }
         let launch = if args.iter().any(|argument| argument == "--daemon") {
             Launch::Daemon
         } else if args

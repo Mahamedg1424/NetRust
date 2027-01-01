@@ -1036,6 +1036,66 @@ pub fn download_verified_update_cancellable(
     Ok(written)
 }
 
+/// Lowercase hex SHA-256 of an in-memory byte slice.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+/// Re-verify a staged update file immediately before it is applied.
+///
+/// The download path hashes the stream while writing, but the installer must
+/// not trust a file that could have been truncated, replaced, or corrupted
+/// between download completion and the atomic rename. Returns the verified
+/// file size after checking the non-empty bound, maximum size, and SHA-256.
+pub fn verify_update_file(path: &Path, expected_sha256: &str) -> Result<u64, String> {
+    let expected = normalize_sha256(expected_sha256)?;
+    let metadata = fs::metadata(path)
+        .map_err(|error| format!("could not inspect the update file: {error}"))?;
+    if !metadata.is_file() {
+        return Err(String::from("the update file is not a regular file"));
+    }
+    let size = metadata.len();
+    if size == 0 {
+        return Err(String::from("the update file is empty"));
+    }
+    if !ensure_update_size(size) {
+        return Err(String::from("update exceeds the maximum accepted size"));
+    }
+    let mut file = fs::File::open(path)
+        .map_err(|error| format!("could not open the update file: {error}"))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut read_total = 0u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("could not read the update file: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        read_total = read_total
+            .checked_add(read as u64)
+            .ok_or_else(|| String::from("update is too large"))?;
+        if !ensure_update_size(read_total) {
+            return Err(String::from("update exceeds the maximum accepted size"));
+        }
+        hasher.update(&buffer[..read]);
+    }
+    if read_total == 0 {
+        return Err(String::from("the update file is empty"));
+    }
+    if read_total != size {
+        return Err(String::from("the update file changed while it was verified"));
+    }
+    let digest = hasher.finalize();
+    if format!("{digest:x}") != expected {
+        return Err(String::from("update SHA-256 verification failed"));
+    }
+    Ok(read_total)
+}
+
 fn ensure_update_size(written: u64) -> bool {
     written <= MAX_UPDATE_BYTES
 }

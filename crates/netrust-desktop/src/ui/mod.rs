@@ -553,6 +553,27 @@ impl NetrustApp {
 
     /// Replace the executable after the tunnel has fully stopped.
     fn finish_update_install(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.engine.is_remote() && self.update.appimage_installed {
+            match crate::updater::launch_restart_appimage(&path) {
+                Ok(()) => {
+                    // The replacement process waits for this daemon to exit.
+                    // Deliver Quit before closing this UI so the daemon shuts
+                    // down cleanly and the new process starts a fresh one.
+                    let _ = self.engine.quit_daemon_and_flush();
+                    self.update.appimage_installed = false;
+                    self.pending_install = None;
+                    self.quit_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(error) => {
+                    self.pending_install = None;
+                    self.update.fail_install(error.clone());
+                    self.state.push_log(LogLevel::Error, "UPDATE", error);
+                    self.state.notify(ToastKind::Error, "Update install failed");
+                }
+            }
+            return;
+        }
         // Release the single-instance endpoint before the replacement starts:
         // otherwise the new process sees the old port file, signals this
         // window, and exits as a secondary instance.
@@ -567,7 +588,8 @@ impl NetrustApp {
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
-        match crate::updater::install_update(&path) {
+        let sha256 = self.update.ready_sha256.clone();
+        match crate::updater::install_update(&path, sha256.as_deref()) {
             Ok(()) => {
                 self.quit_requested = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -582,7 +604,9 @@ impl NetrustApp {
                     self.instance = Some(guard);
                 }
                 self.pending_install = None;
-                self.update.fail_install(error);
+                self.update.fail_install(error.clone());
+                self.state.push_log(LogLevel::Error, "UPDATE", error);
+                self.state.notify(ToastKind::Error, "Update install failed");
             }
         }
     }
@@ -1717,6 +1741,13 @@ impl eframe::App for NetrustApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.update.appimage_installed && self.engine.is_remote() && !self.daemon_shutdown {
+            // The target AppImage is already the new build. Stop the old
+            // daemon cleanly on Quit/window close so the next launch starts
+            // the replacement daemon instead of attaching to the old image.
+            let _ = self.engine.quit_daemon_and_flush();
+            self.update.appimage_installed = false;
+        }
         // Dropping the controller sends a shutdown request, joins its worker,
         // and lets the guard restore the desktop snapshot before exit.
         crate::core::power::set_system_required(false);
