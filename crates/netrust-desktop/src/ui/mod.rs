@@ -1454,6 +1454,10 @@ impl eframe::App for NetrustApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             ctx.request_repaint();
         }
+        // The daemon/core owns the app-lifetime accumulator; mirror its latest
+        // snapshot so closing to tray and reopening `--ui` preserves TOTAL.
+        self.state
+            .apply_lifetime_traffic(self.engine.lifetime_traffic_snapshot());
         self.watchdog.tick(&mut self.state, &mut self.engine);
         let recovering = self.watchdog.is_recovering();
         if recovering && !self.diag_watchdog_recovering {

@@ -15,6 +15,7 @@ pub mod hotspot;
 pub mod instance;
 pub mod lan;
 pub mod lifecycle;
+pub mod lifetime_traffic;
 pub mod outbound_iface;
 pub mod power;
 pub mod profile_file;

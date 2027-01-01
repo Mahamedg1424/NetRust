@@ -13,8 +13,8 @@ use std::sync::Arc;
 use crate::core::lifecycle::LifecycleReason;
 use crate::core::xray_engine::{EngineEvent, EngineHandle, StabilitySnapshot};
 use crate::models::{
-    CompiledRoutingPolicy, ConnectionMode, HostCheckResult, LogLevel, NetworkOptions, ProbeKind,
-    ProbeOutcome, ProbeRequest, Profile, RoutingPolicy,
+    CompiledRoutingPolicy, ConnectionMode, HostCheckResult, LifetimeTrafficSnapshot, LogLevel,
+    NetworkOptions, ProbeKind, ProbeOutcome, ProbeRequest, Profile, RoutingPolicy,
 };
 
 /// Hard cap on one IPC JSON frame. Large profile imports are not sent over
@@ -199,11 +199,15 @@ impl From<&RemoteStability> for StabilitySnapshot {
 /// Periodic daemon-to-UI state snapshot.
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct RemoteSnapshot {
     pub stability: RemoteStability,
     pub uploaded: u64,
     pub downloaded: u64,
     pub running: bool,
+    /// App-lifetime traffic owned by the daemon/core so closing the UI to the
+    /// tray and reopening `--ui` preserves the exact cumulative total.
+    pub lifetime: LifetimeTrafficSnapshot,
 }
 
 /// Engine event with owned log target so it can cross the IPC boundary.
@@ -682,6 +686,15 @@ impl EngineClient {
         }
     }
 
+    /// App-lifetime RX/TX totals plus the per-profile breakdown.
+    pub fn lifetime_traffic_snapshot(&self) -> LifetimeTrafficSnapshot {
+        match self {
+            Self::Local(handle) => handle.lifetime_traffic_snapshot(),
+            #[cfg(unix)]
+            Self::Remote(remote) => remote.lifetime_traffic_snapshot(),
+        }
+    }
+
     /// Close the UI connection. For a remote client this leaves the daemon
     /// and tunnel running; for a local engine it performs the full shutdown.
     pub fn shutdown(&mut self) {
@@ -756,9 +769,15 @@ impl EngineClient {
     }
 
     /// Replace a dead in-process engine handle (local watchdog recovery).
+    ///
+    /// The replacement shares the existing `TrafficCounters` so the
+    /// app-lifetime `TOTAL` tile survives an engine-thread recovery.
     pub fn replace_local_engine(&mut self) {
         match self {
-            Self::Local(handle) => *handle = EngineHandle::spawn(),
+            Self::Local(handle) => {
+                let traffic = handle.traffic_counters();
+                *handle = EngineHandle::spawn_with_traffic(traffic);
+            }
             #[cfg(unix)]
             Self::Remote(_) => {}
         }
@@ -775,7 +794,10 @@ mod remote {
     use std::thread::JoinHandle;
     use std::time::Duration;
 
-    use super::{DaemonCommand, DaemonEvent, RemoteSnapshot, read_frame, socket_path, write_frame};
+    use super::{
+        DaemonCommand, DaemonEvent, LifetimeTrafficSnapshot, RemoteSnapshot, read_frame,
+        socket_path, write_frame,
+    };
     use crate::core::lifecycle::LifecycleReason;
     use crate::core::xray_engine::{EngineEvent, StabilitySnapshot};
     use crate::models::{ConnectionMode, NetworkOptions, ProbeRequest, Profile, RoutingPolicy};
@@ -955,6 +977,14 @@ mod remote {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             StabilitySnapshot::from(&snapshot.stability)
+        }
+
+        pub fn lifetime_traffic_snapshot(&self) -> LifetimeTrafficSnapshot {
+            self.snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .lifetime
+                .clone()
         }
 
         pub fn try_event(&mut self) -> Option<EngineEvent> {
@@ -1326,6 +1356,53 @@ mod tests {
         assert_eq!(back.max_active_tcp_flows, 2048);
         assert_eq!(back.tcp_read_buffer_bytes, 16384);
         assert_eq!(back.tcp_max_unacked_bytes, 16384);
+    }
+
+    #[test]
+    fn remote_snapshot_roundtrip_preserves_lifetime_totals() {
+        use crate::models::{LifetimeTrafficSnapshot, ProfileTraffic};
+
+        let snapshot = RemoteSnapshot {
+            uploaded: 64_100_000,
+            downloaded: 70_100_000,
+            running: true,
+            lifetime: LifetimeTrafficSnapshot {
+                rx_bytes: 70_100_000,
+                tx_bytes: 64_100_000,
+                profiles: vec![
+                    ProfileTraffic {
+                        profile_id: 1,
+                        rx_bytes: 40_000_000,
+                        tx_bytes: 34_000_000,
+                    },
+                    ProfileTraffic {
+                        profile_id: 2,
+                        rx_bytes: 30_100_000,
+                        tx_bytes: 30_100_000,
+                    },
+                ],
+            },
+            ..RemoteSnapshot::default()
+        };
+        let frame = {
+            let mut buffer = Vec::new();
+            write_frame(&mut buffer, &DaemonEvent::Snapshot(snapshot.clone())).expect("write");
+            let mut cursor = std::io::Cursor::new(buffer);
+            match read_frame::<DaemonEvent>(&mut cursor)
+                .expect("read")
+                .expect("frame")
+            {
+                DaemonEvent::Snapshot(decoded) => decoded,
+                other => panic!("unexpected event: {other:?}"),
+            }
+        };
+        assert_eq!(frame.lifetime, snapshot.lifetime);
+        assert_eq!(frame.lifetime.combined_bytes(), 134_200_000);
+        assert_eq!(frame.lifetime.profiles.len(), 2);
+        // An older daemon frame without a lifetime field still decodes.
+        let legacy = r#"{"stability":{},"uploaded":0,"downloaded":0,"running":false}"#;
+        let decoded: RemoteSnapshot = serde_json::from_str(legacy).expect("legacy decode");
+        assert_eq!(decoded.lifetime, LifetimeTrafficSnapshot::default());
     }
 
     #[test]

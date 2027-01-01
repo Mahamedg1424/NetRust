@@ -3248,6 +3248,9 @@ impl TrafficMonitor {
     fn sample(&mut self, now: Instant) -> (u64, u64, f32, f32) {
         let up = self.counters.up.load(Ordering::Relaxed);
         let down = self.counters.down.load(Ordering::Relaxed);
+        // App-lifetime accounting runs on this exact telemetry tick; zero
+        // extra polling threads or timers are introduced.
+        self.counters.observe_lifetime_sample(down, up);
         self.sampled_up = up;
         self.sampled_down = down;
 

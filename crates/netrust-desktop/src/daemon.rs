@@ -368,6 +368,7 @@ impl DaemonState {
             uploaded,
             downloaded,
             running: self.engine.is_running(),
+            lifetime: self.engine.lifetime_traffic_snapshot(),
         }
     }
 
@@ -530,7 +531,8 @@ impl DaemonState {
             return;
         }
         if !self.engine.is_running() {
-            self.engine = EngineHandle::spawn();
+            let traffic = self.engine.traffic_counters();
+            self.engine = EngineHandle::spawn_with_traffic(traffic);
             if self.engine_connected {
                 self.engine_connected = false;
                 self.listener_port = 0;

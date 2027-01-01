@@ -2643,6 +2643,37 @@ pub struct BulkImportSummary {
     pub skipped: usize,
 }
 
+/// App-lifetime traffic attributed to one profile since the process started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ProfileTraffic {
+    pub profile_id: u64,
+    /// Bytes downloaded from the tunnel (RX).
+    pub rx_bytes: u64,
+    /// Bytes uploaded into the tunnel (TX).
+    pub tx_bytes: u64,
+}
+
+/// App-lifetime cumulative traffic across every server, reconnect, and
+/// hot-switch since the process started. Only a full process exit resets it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct LifetimeTrafficSnapshot {
+    /// Cumulative downloaded bytes across the whole app lifetime (RX).
+    pub rx_bytes: u64,
+    /// Cumulative uploaded bytes across the whole app lifetime (TX).
+    pub tx_bytes: u64,
+    /// Per-profile lifetime bytes, sorted by `profile_id`.
+    pub profiles: Vec<ProfileTraffic>,
+}
+
+impl LifetimeTrafficSnapshot {
+    /// Combined download + upload bytes for the `TOTAL` tile and tooltip.
+    pub fn combined_bytes(&self) -> u64 {
+        self.rx_bytes.saturating_add(self.tx_bytes)
+    }
+}
+
 pub struct AppState {
     pub page: Page,
     pub profiles: Vec<Profile>,
@@ -2655,6 +2686,10 @@ pub struct AppState {
     pub connected_since: Option<Instant>,
     pub session_uploaded: u64,
     pub session_downloaded: u64,
+    /// Monotonic app-lifetime totals owned by the daemon/core, mirrored here
+    /// for the Home `TOTAL` tile. Disconnect, reconnect, and hot-switch never
+    /// clear these values; closing/reopening the UI reattaches to the daemon.
+    pub lifetime: LifetimeTrafficSnapshot,
     pub upload_kbps: f32,
     pub download_kbps: f32,
     pub logs: VecDeque<LogEntry>,
@@ -2788,6 +2823,7 @@ impl AppState {
             connected_since: None,
             session_uploaded: 0,
             session_downloaded: 0,
+            lifetime: LifetimeTrafficSnapshot::default(),
             upload_kbps: 0.0,
             download_kbps: 0.0,
             logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
@@ -4770,6 +4806,15 @@ impl AppState {
         self.mark_disconnected_preserving_session();
         self.push_log(LogLevel::Error, "CORE", message.clone());
         self.notify(ToastKind::Warning, "Tunnel interrupted; recovering session");
+    }
+
+    /// Mirror the core/daemon app-lifetime traffic snapshot into the UI.
+    ///
+    /// The daemon owns the accumulator, so a reopened `--ui` window receives
+    /// the exact totals accumulated while the window was closed. This never
+    /// resets the values: only a full Quit/process exit starts them from zero.
+    pub fn apply_lifetime_traffic(&mut self, snapshot: LifetimeTrafficSnapshot) {
+        self.lifetime = snapshot;
     }
 
     pub fn apply_traffic(

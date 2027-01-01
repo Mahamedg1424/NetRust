@@ -13,7 +13,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -45,6 +45,7 @@ use crate::core::dns;
 use crate::core::dns_cache::{DNS_CACHE_CAPACITY, DnsCache};
 use crate::core::host_checker;
 use crate::core::lifecycle::LifecycleReason;
+use crate::core::lifetime_traffic::LifetimeTrafficAccumulator;
 use crate::core::outbound_iface;
 use crate::core::proxy_server;
 use crate::core::socket_config;
@@ -54,8 +55,9 @@ use crate::core::tls_fragment::ClientHelloFragmentStream;
 use crate::core::tun_dns;
 use crate::core::tun_mode;
 use crate::models::{
-    CompiledRoutingPolicy, ConnectionMode, HostCheckResult, LogLevel, NetworkOptions,
-    PROBE_CONCURRENCY, ProbeKind, ProbeOutcome, ProbeRequest, Profile, Protocol, RouteAction,
+    CompiledRoutingPolicy, ConnectionMode, HostCheckResult, LifetimeTrafficSnapshot, LogLevel,
+    NetworkOptions, PROBE_CONCURRENCY, ProbeKind, ProbeOutcome, ProbeRequest, Profile, Protocol,
+    RouteAction,
     RoutingPolicyHandle, Security, Transport, normalize_connection_id, normalize_vless_flow,
     standard_uuid_bytes,
 };
@@ -393,6 +395,9 @@ pub struct TrafficCounters {
     pub(crate) quic_drops: AtomicU64,
     pub(crate) route_rebuilds: AtomicU64,
     pub(crate) last_error_class: AtomicU64,
+    /// App-lifetime totals and per-profile usage. Updated on the existing
+    /// traffic telemetry tick; never cleared by route resets.
+    lifetime: Mutex<LifetimeTrafficAccumulator>,
 }
 
 /// Compact, numeric-only snapshot emitted by a privileged TUN worker. The
@@ -832,6 +837,46 @@ impl TrafficCounters {
         self.active_udp.store(0, Ordering::Relaxed);
     }
 
+    /// Feed one telemetry sample from the active route counters into the
+    /// app-lifetime accumulator. Called on the existing 250 ms traffic tick.
+    pub(crate) fn observe_lifetime_sample(&self, rx_bytes: u64, tx_bytes: u64) {
+        let mut lifetime = self
+            .lifetime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lifetime.observe(rx_bytes, tx_bytes);
+    }
+
+    /// Bind the lifetime accumulator to the profile whose route is starting.
+    pub(crate) fn begin_lifetime_session(&self, profile_id: u64) {
+        let mut lifetime = self
+            .lifetime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lifetime.start_session(profile_id);
+    }
+
+    /// Flush the final active-route counters into the lifetime total before a
+    /// route teardown or reset. The lifetime totals themselves are preserved.
+    pub(crate) fn end_lifetime_session(&self) {
+        let rx_bytes = self.down.load(Ordering::Relaxed);
+        let tx_bytes = self.up.load(Ordering::Relaxed);
+        let mut lifetime = self
+            .lifetime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lifetime.observe(rx_bytes, tx_bytes);
+        lifetime.end_session();
+    }
+
+    /// App-lifetime RX/TX totals plus the per-profile breakdown.
+    pub fn lifetime_snapshot(&self) -> LifetimeTrafficSnapshot {
+        self.lifetime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .snapshot()
+    }
+
     /// Clear both counters when a new route starts.
     pub fn reset(&self) {
         self.up.store(0, Ordering::Relaxed);
@@ -862,6 +907,12 @@ impl TrafficCounters {
         crate::core::tun_mode::reset_session_counters();
         crate::core::socket_protect::reset_session_counters();
         meow_transport::ws::reset_ping_timeout_count();
+        // A fresh route resets the delta baseline; app-lifetime totals and
+        // per-profile history remain intact.
+        self.lifetime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .reset_baseline();
     }
 
     /// Account one host-supplied traffic sample on the shared lock-free
@@ -1844,6 +1895,11 @@ impl EngineHandle {
         self.traffic.snapshot()
     }
 
+    /// App-lifetime RX/TX totals plus the per-profile breakdown.
+    pub fn lifetime_traffic_snapshot(&self) -> LifetimeTrafficSnapshot {
+        self.traffic.lifetime_snapshot()
+    }
+
     /// Lock-free stability counters for host diagnostics. Reads only atomics
     /// and never waits on the engine command queue or route locks.
     pub fn stability_snapshot(&self) -> StabilitySnapshot {
@@ -2024,6 +2080,7 @@ struct ActiveRoute {
     shutdown: tokio::sync::watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
     live_connector: Arc<LiveConnector>,
+    traffic: Arc<TrafficCounters>,
     /// Advisory preflight probe that runs once after the route is ready.
     probe_task: Option<tokio::task::JoinHandle<()>>,
     /// End-to-end watchdog probe through the active loopback listener.
@@ -2077,6 +2134,8 @@ impl ActiveRoute {
             }
         };
         tokio::join!(stop_proxy, stop_tun, stop_probe);
+        // Flush the final route bytes before clearing the session baseline.
+        self.traffic.end_lifetime_session();
         // Session boundary: the TUN is gone, so are its DNS answers.
         self.dns_cache.clear();
         dns::clear_resolution_cache();
@@ -2098,6 +2157,7 @@ impl Drop for ActiveRoute {
         if let Some(context) = &self.bridge_context {
             direct_bridge::clear_active_context(context);
         }
+        self.traffic.end_lifetime_session();
         self.dns_cache.clear();
         dns::clear_resolution_cache();
     }
@@ -3327,7 +3387,11 @@ async fn hot_switch_upstream(
     spec.routing.replace(routing_plan);
     spec.dns_cache.clear();
     dns::clear_resolution_cache();
+    // Attribute every byte accrued before the switch to the previous profile,
+    // then bind the fresh route counters to the replacement profile.
+    spec.traffic.end_lifetime_session();
     spec.traffic.reset();
+    spec.traffic.begin_lifetime_session(profile.id);
     let (tx, rx, _last_tx, _last_rx, failures) = spec.traffic.activity_snapshot();
     *watchdog = Some(UpstreamWatchdog::new(Instant::now(), tx, rx, failures));
     let probe_endpoint = profile.endpoint();
@@ -3850,6 +3914,7 @@ async fn run_engine(
                             bridge_context,
                         } = prepared;
                         tun_failure = failure;
+                        let route_traffic = Arc::clone(&traffic);
                         let task_events = events.clone();
                         let task = tokio::spawn(async move {
                             proxy_server::serve_listeners(
@@ -3866,6 +3931,7 @@ async fn run_engine(
                             shutdown,
                             task,
                             live_connector,
+                            traffic: route_traffic,
                             probe_task: None,
                             health_probe: None,
                             health_seq: 0,
@@ -4443,8 +4509,11 @@ async fn prepare_route(
         }
     }
     // A new route starts a new session meter even when the same host-owned
-    // counters are reused across reconnects.
+    // counters are reused across reconnects. Flush the previous route's
+    // final bytes into the app-lifetime total first, then bind this profile.
+    traffic.end_lifetime_session();
     traffic.reset();
+    traffic.begin_lifetime_session(profile.id);
     // The SSH route reports into the UI log through this sink.
     let tunnel_log_target = match profile.protocol {
         Protocol::Ssh => Some("SSH"),
@@ -10217,6 +10286,7 @@ mod tests {
             shutdown,
             task,
             live_connector: Arc::new(LiveConnector::new(Arc::new(TunnelNeverUsed))),
+            traffic: Arc::new(TrafficCounters::default()),
             probe_task: None,
             health_probe: None,
             health_seq: 0,

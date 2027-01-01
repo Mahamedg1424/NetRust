@@ -330,17 +330,17 @@ fn kpi_strip(
                     (ping, jitter)
                 })
                 .inner;
-            let (loss_rect, traffic_rect) = ui
+            let (loss_rect, total_rect) = ui
                 .horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = KPI_GAP;
                     let loss = metric_tile(ui, tile_w, "LOSS", &loss, AMBER);
-                    let traffic = traffic_tile(ui, tile_w, state);
-                    (loss, traffic)
+                    let total = total_tile(ui, tile_w, state);
+                    (loss, total)
                 })
                 .inner;
-            (ping_rect, ping_icon_rect, jitter_rect, loss_rect, traffic_rect)
+            (ping_rect, ping_icon_rect, jitter_rect, loss_rect, total_rect)
         } else {
-            let ((ping_rect, ping_icon_rect), jitter_rect, loss_rect, traffic_rect) = ui
+            let ((ping_rect, ping_icon_rect), jitter_rect, loss_rect, total_rect) = ui
                 .horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = KPI_GAP;
                     let ping = ping_tile(
@@ -354,15 +354,15 @@ fn kpi_strip(
                     );
                     let jitter = metric_tile(ui, tile_w, "JITTER", &jitter, EMERALD);
                     let loss = metric_tile(ui, tile_w, "LOSS", &loss, AMBER);
-                    let traffic = traffic_tile(ui, tile_w, state);
-                    (ping, jitter, loss, traffic)
+                    let total = total_tile(ui, tile_w, state);
+                    (ping, jitter, loss, total)
                 })
                 .inner;
-            (ping_rect, ping_icon_rect, jitter_rect, loss_rect, traffic_rect)
+            (ping_rect, ping_icon_rect, jitter_rect, loss_rect, total_rect)
         }
     });
-    let (ping_rect, ping_icon_rect, jitter_rect, loss_rect, traffic_rect) = response.inner;
-    let tiles = [ping_rect, jitter_rect, loss_rect, traffic_rect];
+    let (ping_rect, ping_icon_rect, jitter_rect, loss_rect, total_rect) = response.inner;
+    let tiles = [ping_rect, jitter_rect, loss_rect, total_rect];
     let strip_rect = tiles
         .iter()
         .skip(1)
@@ -601,61 +601,67 @@ fn metric_tile(ui: &mut Ui, width: f32, label: &str, value: &str, color: Color32
     response.rect
 }
 
-fn paint_traffic_arrow(ui: &mut Ui, up: bool, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(8.0, 11.0), Sense::hover());
-    let painter = ui.painter();
-    let cx = rect.center().x;
-    let top = rect.top() + 1.0;
-    let bottom = rect.bottom() - 1.0;
-    if up {
-        painter.line_segment([pos2(cx, bottom), pos2(cx, top)], Stroke::new(1.4, color));
-        painter.line_segment(
-            [pos2(cx, top), pos2(cx - 3.0, top + 3.5)],
-            Stroke::new(1.4, color),
-        );
-        painter.line_segment(
-            [pos2(cx, top), pos2(cx + 3.0, top + 3.5)],
-            Stroke::new(1.4, color),
-        );
-    } else {
-        painter.line_segment([pos2(cx, top), pos2(cx, bottom)], Stroke::new(1.4, color));
-        painter.line_segment(
-            [pos2(cx, bottom), pos2(cx - 3.0, bottom - 3.5)],
-            Stroke::new(1.4, color),
-        );
-        painter.line_segment(
-            [pos2(cx, bottom), pos2(cx + 3.0, bottom - 3.5)],
-            Stroke::new(1.4, color),
-        );
+fn lifetime_tooltip(state: &AppState) -> String {
+    let lifetime = &state.lifetime;
+    let mut lines = vec![format!(
+        "App lifetime total: {} (Download {} / Upload {})",
+        format_bytes(lifetime.combined_bytes()),
+        format_bytes(lifetime.rx_bytes),
+        format_bytes(lifetime.tx_bytes)
+    )];
+    if lifetime.profiles.is_empty() {
+        lines.push(String::from("No profile traffic recorded yet"));
+        return lines.join("\n");
     }
+    lines.push(String::from("Per profile since app launch:"));
+    for entry in lifetime.profiles.iter().take(8) {
+        let name = state
+            .profiles
+            .iter()
+            .find(|profile| profile.id == entry.profile_id)
+            .map(|profile| safe_display_name(&profile.name, "Unnamed profile"))
+            .unwrap_or_else(|| format!("Profile #{}", entry.profile_id));
+        lines.push(format!(
+            "{name}: Download {} / Upload {}",
+            format_bytes(entry.rx_bytes),
+            format_bytes(entry.tx_bytes)
+        ));
+    }
+    if lifetime.profiles.len() > 8 {
+        lines.push(format!(
+            "... and {} more profiles",
+            lifetime.profiles.len().saturating_sub(8)
+        ));
+    }
+    lines.join("\n")
 }
 
-fn traffic_tile(ui: &mut Ui, width: f32, state: &AppState) -> Rect {
+fn total_tile(ui: &mut Ui, width: f32, state: &AppState) -> Rect {
     let content_width =
         (width - 2.0 * (f32::from(KPI_TILE_PAD_X) + CARD_STROKE_WIDTH)).max(0.0);
     let (response, ()) = kpi_shell_with_response(ui, width, KPI_TILE_HEIGHT, |ui| {
         kpi_header_row(ui, content_width, |ui| {
-            ui.label(RichText::new("TRAFFIC").size(9.0).strong().color(FAINT));
+            ui.label(RichText::new("TOTAL").size(9.0).strong().color(FAINT));
         });
         ui.add_space(KPI_HEADER_GAP);
         kpi_value_row(ui, content_width, |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            paint_traffic_arrow(ui, false, GREEN);
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.label(RichText::new(ARROW_DOWN).size(11.0).color(GREEN));
             ui.add(
                 egui::Label::new(
-                    RichText::new(format_speed_kbps(state.download_kbps))
-                        .size(14.0)
+                    RichText::new(format_bytes(state.lifetime.rx_bytes))
+                        .size(12.0)
                         .strong()
                         .color(GREEN),
                 )
                 .truncate(),
             );
-            ui.add_space(4.0);
-            paint_traffic_arrow(ui, true, CYAN);
+            ui.add_space(2.0);
+            ui.label(RichText::new(ARROW_UP).size(11.0).color(CYAN));
             ui.add(
                 egui::Label::new(
-                    RichText::new(format_speed_kbps(state.upload_kbps))
-                        .size(14.0)
+                    RichText::new(format_bytes(state.lifetime.tx_bytes))
+                        .size(12.0)
                         .strong()
                         .color(CYAN),
                 )
@@ -663,7 +669,7 @@ fn traffic_tile(ui: &mut Ui, width: f32, state: &AppState) -> Rect {
             );
         });
     });
-    response.rect
+    response.on_hover_text(lifetime_tooltip(state)).rect
 }
 
 fn readonly_pill(ui: &mut Ui, text: &str, active: bool) {
@@ -696,14 +702,6 @@ fn latency_tier_color(latency: Option<u32>) -> Color32 {
             LatencyTier::Fair => AMBER,
             LatencyTier::Poor => RED,
         },
-    }
-}
-
-fn format_speed_kbps(kbps: f32) -> String {
-    if kbps >= 1024.0 {
-        format!("{:.1} MB/s", kbps / 1024.0)
-    } else {
-        format!("{kbps:.0} KB/s")
     }
 }
 
@@ -1850,14 +1848,8 @@ fn traffic_header(ui: &mut Ui, state: &AppState, labels: &TrafficLabels, inner_w
                 ui.add_space(6.0);
                 chip(ui, status_text, status_color);
                 ui.add_space(10.0);
-                // Right-to-left: add each metric's pieces in reverse so the
-                // visual order is icon, speed, total.
-                ui.label(
-                    RichText::new(labels.upload_total.as_str())
-                        .monospace()
-                        .size(9.5)
-                        .color(FAINT),
-                );
+                // Right-to-left: add each rate's pieces in reverse so the
+                // visual order is icon, speed.
                 ui.label(
                     RichText::new(labels.upload_speed.as_str())
                         .monospace()
@@ -1867,12 +1859,6 @@ fn traffic_header(ui: &mut Ui, state: &AppState, labels: &TrafficLabels, inner_w
                 );
                 ui.label(RichText::new(ARROW_UP).size(11.0).color(CYAN));
                 ui.add_space(10.0);
-                ui.label(
-                    RichText::new(labels.download_total.as_str())
-                        .monospace()
-                        .size(9.5)
-                        .color(FAINT),
-                );
                 ui.label(
                     RichText::new(labels.download_speed.as_str())
                         .monospace()
@@ -1897,12 +1883,6 @@ fn traffic_header(ui: &mut Ui, state: &AppState, labels: &TrafficLabels, inner_w
                     .strong()
                     .color(GREEN),
             );
-            ui.label(
-                RichText::new(labels.download_total.as_str())
-                    .monospace()
-                    .size(9.5)
-                    .color(FAINT),
-            );
             ui.add_space(8.0);
             ui.label(RichText::new(ARROW_UP).size(11.0).color(CYAN));
             ui.label(
@@ -1911,12 +1891,6 @@ fn traffic_header(ui: &mut Ui, state: &AppState, labels: &TrafficLabels, inner_w
                     .size(11.0)
                     .strong()
                     .color(CYAN),
-            );
-            ui.label(
-                RichText::new(labels.upload_total.as_str())
-                    .monospace()
-                    .size(9.5)
-                    .color(FAINT),
             );
             ui.add_space(8.0);
             chip(ui, status_text, status_color);
@@ -1929,12 +1903,8 @@ fn traffic_header(ui: &mut Ui, state: &AppState, labels: &TrafficLabels, inner_w
 struct TrafficLabels {
     download_kbps: f32,
     upload_kbps: f32,
-    downloaded: u64,
-    uploaded: u64,
     download_speed: String,
-    download_total: String,
     upload_speed: String,
-    upload_total: String,
 }
 
 impl Default for TrafficLabels {
@@ -1942,37 +1912,27 @@ impl Default for TrafficLabels {
         Self {
             download_kbps: f32::NAN,
             upload_kbps: f32::NAN,
-            downloaded: u64::MAX,
-            uploaded: u64::MAX,
             download_speed: String::new(),
-            download_total: String::new(),
             upload_speed: String::new(),
-            upload_total: String::new(),
         }
     }
 }
 
 /// Format traffic values only when the engine publishes a new sample. The
 /// Home page repaints faster than the 250 ms traffic cadence, so formatting
-/// every frame would allocate four strings per frame for identical values.
+/// every frame would allocate strings per frame for identical values.
 fn traffic_labels(ui: &Ui, state: &AppState) -> Arc<TrafficLabels> {
     let id = Id::unique("dashboard_traffic_labels");
     ui.data_mut(|data| {
         let cache = data.get_temp_mut_or_insert_with(id, || Arc::new(TrafficLabels::default()));
         if cache.download_kbps.to_bits() != state.download_kbps.to_bits()
             || cache.upload_kbps.to_bits() != state.upload_kbps.to_bits()
-            || cache.downloaded != state.session_downloaded
-            || cache.uploaded != state.session_uploaded
         {
             *cache = Arc::new(TrafficLabels {
                 download_kbps: state.download_kbps,
                 upload_kbps: state.upload_kbps,
-                downloaded: state.session_downloaded,
-                uploaded: state.session_uploaded,
                 download_speed: format_speed(state.download_kbps),
-                download_total: format!("Total {}", format_bytes(state.session_downloaded)),
                 upload_speed: format_speed(state.upload_kbps),
-                upload_total: format!("Total {}", format_bytes(state.session_uploaded)),
             });
         }
         Arc::clone(cache)
@@ -2486,9 +2446,28 @@ mod tests {
         details_open: bool,
         health: Option<&StabilitySnapshot>,
     ) -> HomeSnapshot {
+        render_home_snapshot_with_lifetime(
+            window,
+            with_profile,
+            mode,
+            details_open,
+            health,
+            crate::models::LifetimeTrafficSnapshot::default(),
+        )
+    }
+
+    fn render_home_snapshot_with_lifetime(
+        window: egui::Vec2,
+        with_profile: bool,
+        mode: ConnectionMode,
+        details_open: bool,
+        health: Option<&StabilitySnapshot>,
+        lifetime: crate::models::LifetimeTrafficSnapshot,
+    ) -> HomeSnapshot {
         let ctx = egui::Context::default();
         let mut state = AppState::new();
         state.apply_settings(AppSettings::default());
+        state.lifetime = lifetime;
         if with_profile {
             let mut profile = crate::models::Profile::new(
                 1,
@@ -3265,7 +3244,7 @@ mod tests {
                     );
                 }
             }
-            let headers = ["PING", "JITTER", "LOSS", "TRAFFIC"];
+            let headers = ["PING", "JITTER", "LOSS", "TOTAL"];
             let mut header_rects = Vec::new();
             for (index, label) in headers.iter().enumerate() {
                 let (_, rect) = snapshot
@@ -3313,18 +3292,26 @@ mod tests {
                 icon.right(),
                 ping_content_right
             );
+            let is_kpi_value = |text: &str| {
+                text == "—"
+                    || text.ends_with(" ms")
+                    || text.ends_with('%')
+                    || text.ends_with(" B")
+                    || text.ends_with(" KB")
+                    || text.ends_with(" MB")
+                    || text.ends_with(" GB")
+            };
             let values: Vec<(String, Rect)> = snapshot
                 .painted
                 .iter()
                 .filter(|(text, rect)| {
-                    metrics.kpi_rect.contains_rect(*rect)
-                        && (text.as_str() == "—" || text.ends_with("KB/s"))
+                    metrics.kpi_rect.contains_rect(*rect) && is_kpi_value(text.as_str())
                 })
                 .cloned()
                 .collect();
             assert!(
                 values.len() >= 5,
-                "expected 3 placeholders + 2 traffic speeds, found {:?} at {window:?}",
+                "expected 3 placeholders + 2 lifetime totals, found {:?} at {window:?}",
                 values
             );
             for (text, rect) in &values {
@@ -3568,6 +3555,169 @@ mod tests {
         let narrow_tile = (narrow_outer - KPI_GAP) / 2.0;
         assert!(narrow_tile >= 90.0);
         assert!((2.0 * narrow_tile + KPI_GAP - narrow_outer).abs() <= 0.01);
+    }
+
+    #[test]
+    fn total_tile_replaces_traffic_header_and_live_header_has_no_session_totals() {
+        let snapshot = render_home_snapshot_with_lifetime(
+            vec2(1200.0, 760.0),
+            true,
+            ConnectionMode::Proxy,
+            false,
+            None,
+            crate::models::LifetimeTrafficSnapshot {
+                rx_bytes: 701 * (1024 * 1024) / 10,
+                tx_bytes: 641 * (1024 * 1024) / 10,
+                profiles: vec![
+                    crate::models::ProfileTraffic {
+                        profile_id: 1,
+                        rx_bytes: 400 * (1024 * 1024) / 10,
+                        tx_bytes: 340 * (1024 * 1024) / 10,
+                    },
+                    crate::models::ProfileTraffic {
+                        profile_id: 2,
+                        rx_bytes: 301 * (1024 * 1024) / 10,
+                        tx_bytes: 301 * (1024 * 1024) / 10,
+                    },
+                ],
+            },
+        );
+        assert!(has_text(&snapshot.painted, "TOTAL"));
+        assert!(!has_text(&snapshot.painted, "TRAFFIC"));
+        assert!(has_text(&snapshot.painted, "LIVE TRAFFIC"));
+        assert!(
+            !snapshot
+                .painted
+                .iter()
+                .any(|(text, _)| text.contains("Total")),
+            "LIVE TRAFFIC header must not paint Total <rx>/<tx> text"
+        );
+        let tile = snapshot.metrics.kpi_tile_rects[3];
+        assert!(snapshot.painted.iter().any(|(text, rect)| {
+            text.as_str() == "TOTAL" && tile.contains_rect(*rect)
+        }));
+        for expected in ["70.1 MB", "64.1 MB"] {
+            assert!(
+                has_text(&snapshot.painted, expected),
+                "TOTAL tile missing {expected:?}"
+            );
+        }
+        for (text, rect) in &snapshot.painted {
+            assert!(rect.left() >= -1.0 && rect.right() <= 1201.0);
+            assert!(!text.contains('□'), "tofu glyph in painted text {text:?}");
+        }
+    }
+
+    #[test]
+    fn total_tile_large_values_fit_without_overflow_at_every_width() {
+        let mib = 1024u64 * 1024;
+        let gib = mib * 1024;
+        let cases = [
+            ((9_999 * mib) / 10, (9_999 * mib) / 10),
+            ((124 * gib) / 10, (82 * gib) / 10),
+        ];
+        for width in [780.0_f32, 1000.0, 1024.0, 1200.0, 1280.0] {
+            for (rx_bytes, tx_bytes) in cases {
+                let rx_text = format_bytes(rx_bytes);
+                let tx_text = format_bytes(tx_bytes);
+                let snapshot = render_home_snapshot_with_lifetime(
+                    vec2(width, 800.0),
+                    true,
+                    ConnectionMode::Proxy,
+                    false,
+                    None,
+                    crate::models::LifetimeTrafficSnapshot {
+                        rx_bytes,
+                        tx_bytes,
+                        profiles: vec![crate::models::ProfileTraffic {
+                            profile_id: 1,
+                            rx_bytes,
+                            tx_bytes,
+                        }],
+                    },
+                );
+                let tile = snapshot.metrics.kpi_tile_rects[3];
+                assert!(
+                    (tile.height() - KPI_TILE_HEIGHT).abs() <= 0.5,
+                    "TOTAL tile height {} differs from {KPI_TILE_HEIGHT} at width {width}",
+                    tile.height()
+                );
+                let content_left =
+                    tile.left() + f32::from(KPI_TILE_PAD_X) + CARD_STROKE_WIDTH;
+                let content_right =
+                    tile.right() - f32::from(KPI_TILE_PAD_X) - CARD_STROKE_WIDTH;
+                assert!(
+                    has_text(&snapshot.painted, &rx_text)
+                        && has_text(&snapshot.painted, &tx_text),
+                    "TOTAL tile clipped {rx_text:?}/{tx_text:?} at width {width}: {:?}",
+                    snapshot.painted
+                        .iter()
+                        .filter(|(_, rect)| tile.contains_rect(*rect))
+                        .map(|(text, rect)| (text.clone(), *rect))
+                        .collect::<Vec<_>>()
+                );
+                for (text, rect) in &snapshot.painted {
+                    if text == &rx_text || text == &tx_text {
+                        assert!(
+                            tile.contains_rect(*rect),
+                            "TOTAL value {text:?} at {rect:?} escaped tile {tile:?} at {width} px"
+                        );
+                        assert!(
+                            rect.left() >= content_left - 0.5
+                                && rect.right() <= content_right + 0.5,
+                            "TOTAL value {text:?} at {rect:?} overflowed content {content_left:.2}..{content_right:.2} at {width} px"
+                        );
+                    }
+                }
+                assert!(
+                    snapshot.page.width() <= width + 1.0,
+                    "page width {} exceeded {width} at large values",
+                    snapshot.page.width()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn total_tile_tooltip_reports_combined_total_and_profile_breakdown() {
+        let mut state = AppState::new();
+        for (id, name) in [(1, "Profile A"), (2, "Profile B")] {
+            let mut profile = crate::models::Profile::new(
+                id,
+                crate::models::Protocol::Vless,
+                name,
+                "example.com",
+                443,
+            );
+            profile.credential =
+                String::from("00000000-0000-4000-8000-000000000002");
+            state.profiles.push(profile);
+        }
+        let rx_bytes = 70_100_000;
+        let tx_bytes = 64_100_000;
+        state.lifetime = crate::models::LifetimeTrafficSnapshot {
+            rx_bytes,
+            tx_bytes,
+            profiles: vec![
+                crate::models::ProfileTraffic {
+                    profile_id: 1,
+                    rx_bytes: 40_000_000,
+                    tx_bytes: 34_000_000,
+                },
+                crate::models::ProfileTraffic {
+                    profile_id: 2,
+                    rx_bytes: 30_100_000,
+                    tx_bytes: 30_100_000,
+                },
+            ],
+        };
+        let tooltip = lifetime_tooltip(&state);
+        assert!(tooltip.contains("App lifetime total:"));
+        assert!(tooltip.contains(&format_bytes(rx_bytes + tx_bytes)));
+        assert!(tooltip.contains("Profile A"));
+        assert!(tooltip.contains("Profile B"));
+        assert!(tooltip.contains(&format_bytes(40_000_000)));
+        assert!(tooltip.contains(&format_bytes(30_100_000)));
     }
 
     #[test]
