@@ -140,49 +140,18 @@ fn kpi_and_quick_controls(
             let tile_w = ((inner_w - gap * (columns - 1.0)) / columns)
                 .floor()
                 .max(90.0);
-            let draw_ping = |ui: &mut Ui, state: &mut AppState| {
-                let mut probe = false;
-                let content_width = (tile_w - 22.0).max(0.0);
-                kpi_shell(ui, tile_w, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        let label = ui.label(RichText::new("PING").size(9.0).strong().color(FAINT));
-                        let button_w = 20.0;
-                        let gap_w = (content_width - label.rect.width() - button_w).max(0.0);
-                        let _ = ui.allocate_space(vec2(gap_w, 14.0));
-                        if ui
-                            .add_sized(
-                                vec2(button_w, 14.0),
-                                egui::Button::new(
-                                    RichText::new(GAUGE).size(11.0).color(ping_color),
-                                )
-                                .frame(false)
-                                .min_size(vec2(button_w, 14.0)),
-                            )
-                            .on_hover_text(ping_tooltip.as_str())
-                            .clicked()
-                        {
-                            probe = true;
-                        }
-                    });
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(ping_visual.label())
-                                .size(14.0)
-                                .strong()
-                                .color(ping_color),
-                        )
-                        .truncate(),
-                    );
-                });
-                if probe && !ping_testing {
-                    state.start_ping();
-                }
-            };
             if wrap {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    draw_ping(ui, state);
+                    ping_tile(
+                        ui,
+                        state,
+                        tile_w,
+                        &ping_visual,
+                        ping_color,
+                        ping_tooltip.as_str(),
+                        ping_testing,
+                    );
                     metric_tile(ui, tile_w, "JITTER", &jitter, EMERALD);
                 });
                 ui.horizontal(|ui| {
@@ -193,7 +162,15 @@ fn kpi_and_quick_controls(
             } else {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
-                    draw_ping(ui, state);
+                    ping_tile(
+                        ui,
+                        state,
+                        tile_w,
+                        &ping_visual,
+                        ping_color,
+                        ping_tooltip.as_str(),
+                        ping_testing,
+                    );
                     metric_tile(ui, tile_w, "JITTER", &jitter, EMERALD);
                     metric_tile(ui, tile_w, "LOSS", &loss, AMBER);
                     traffic_tile(ui, tile_w, state);
@@ -202,72 +179,120 @@ fn kpi_and_quick_controls(
 
             // One aligned, consistently styled Quick Controls bar.
             ui.add_space(1.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
-                let mut changed = false;
-                for mode in LatencyMode::ALL {
-                    let selected = state.settings.latency_mode == mode;
-                    if theme::pill_button(ui, mode.label(), selected, EMERALD).clicked()
-                        && !selected
-                    {
-                        state.settings.latency_mode = mode;
-                        changed = true;
-                    }
-                }
-                let failover = state.settings.auto_failover_enabled;
-                if theme::pill_button(
-                    ui,
-                    if failover {
-                        "Auto-Failover On"
-                    } else {
-                        "Auto-Failover Off"
-                    },
-                    failover,
-                    EMERALD,
-                )
-                .clicked()
-                {
-                    state.settings.auto_failover_enabled = !failover;
-                    changed = true;
-                }
-                let block_quic = state.settings.block_quic_udp;
-                if theme::pill_button(
-                    ui,
-                    if block_quic {
-                        "Block QUIC On"
-                    } else {
-                        "Block QUIC Off"
-                    },
-                    block_quic,
-                    EMERALD,
-                )
-                .clicked()
-                {
-                    state.set_block_quic_udp(!block_quic);
-                    changed = true;
-                }
-                let (mux, fragment) = state
-                    .selected_profile()
-                    .map(|profile| (profile.mux_enabled, profile.tls_client_hello_fragment))
-                    .unwrap_or((false, false));
-                readonly_pill(ui, if mux { "Mux On" } else { "Mux Off" }, mux);
-                readonly_pill(
-                    ui,
-                    if fragment {
-                        "TLS Fragment On"
-                    } else {
-                        "TLS Fragment Off"
-                    },
-                    fragment,
-                );
-                if theme::pill_button(ui, icon_text(GEAR, "Settings"), false, MUTED).clicked() {
-                    state.page = Page::Settings;
-                }
-                if changed {
-                    persist_settings(state);
-                }
-            });
+            quick_controls_bar(ui, state);
         });
+}
+
+fn ping_tile(
+    ui: &mut Ui,
+    state: &mut AppState,
+    tile_w: f32,
+    ping_visual: &PingVisual,
+    ping_color: Color32,
+    ping_tooltip: &str,
+    ping_testing: bool,
+) {
+    let mut probe = false;
+    let content_width = (tile_w - 22.0).max(0.0);
+    kpi_shell(ui, tile_w, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let label = ui.label(RichText::new("PING").size(9.0).strong().color(FAINT));
+            let button_w = 20.0;
+            let gap_w = (content_width - label.rect.width() - button_w).max(0.0);
+            let _ = ui.allocate_space(vec2(gap_w, 14.0));
+            if ui
+                .add_sized(
+                    vec2(button_w, 14.0),
+                    egui::Button::new(RichText::new(GAUGE).size(11.0).color(ping_color))
+                        .frame(false)
+                        .min_size(vec2(button_w, 14.0)),
+                )
+                .on_hover_text(ping_tooltip)
+                .clicked()
+            {
+                probe = true;
+            }
+        });
+        ui.add(
+            egui::Label::new(
+                RichText::new(ping_visual.label())
+                    .size(14.0)
+                    .strong()
+                    .color(ping_color),
+            )
+            .truncate(),
+        );
+    });
+    if probe && !ping_testing {
+        state.start_ping();
+    }
+}
+
+fn quick_controls_bar(ui: &mut Ui, state: &mut AppState) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+        let mut changed = false;
+        for mode in LatencyMode::ALL {
+            let selected = state.settings.latency_mode == mode;
+            if theme::pill_button(ui, mode.label(), selected, EMERALD).clicked() && !selected {
+                state.settings.latency_mode = mode;
+                changed = true;
+            }
+        }
+        let failover = state.settings.auto_failover_enabled;
+        if theme::pill_button(
+            ui,
+            if failover {
+                "Auto-Failover On"
+            } else {
+                "Auto-Failover Off"
+            },
+            failover,
+            EMERALD,
+        )
+        .clicked()
+        {
+            state.settings.auto_failover_enabled = !failover;
+            changed = true;
+        }
+        let block_quic = state.settings.block_quic_udp;
+        if theme::pill_button(
+            ui,
+            if block_quic {
+                "Block QUIC On"
+            } else {
+                "Block QUIC Off"
+            },
+            block_quic,
+            EMERALD,
+        )
+        .clicked()
+        {
+            state.set_block_quic_udp(!block_quic);
+            changed = true;
+        }
+        let (mux, fragment) = state
+            .selected_profile()
+            .map(|profile| (profile.mux_enabled, profile.tls_client_hello_fragment))
+            .unwrap_or((false, false));
+        readonly_pill(ui, if mux { "Mux On" } else { "Mux Off" }, mux);
+        readonly_pill(
+            ui,
+            if fragment {
+                "TLS Fragment On"
+            } else {
+                "TLS Fragment Off"
+            },
+            fragment,
+        );
+        if theme::pill_button(ui, icon_text(GEAR, "Settings"), false, MUTED).clicked() {
+            state.page = Page::Settings;
+        }
+        if changed {
+            persist_settings(state);
+        }
+    });
 }
 
 fn kpi_shell<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -1815,7 +1840,23 @@ mod tests {
     #[test]
     fn diag_section_widths() {
         for window_w in [824.0_f32, 1000.0] {
-            for name in ["onboarding", "hero", "middle", "analytics", "details"] {
+            let inner_w = card_inner_width(window_w);
+            let columns = if window_w < 840.0 { 2.0 } else { 4.0 };
+            let tile_w = ((inner_w - 8.0 * (columns - 1.0)) / columns)
+                .floor()
+                .max(90.0);
+            for name in [
+                "onboarding",
+                "hero",
+                "middle",
+                "analytics",
+                "details",
+                "quick",
+                "metric",
+                "traffic",
+                "ping",
+                "shell",
+            ] {
                 let ctx = egui::Context::default();
                 let mut state = AppState::new();
                 state.apply_settings(AppSettings::default());
@@ -1853,7 +1894,28 @@ mod tests {
                                 "hero" => hero_card(ui, &mut state, w),
                                 "middle" => kpi_and_quick_controls(ui, &mut state, None, w),
                                 "analytics" => analytics_card(ui, &mut state, w, 300.0),
-                                _ => details_bar(ui, &mut state, &mut secondary, None, w, false),
+                                "details" => {
+                                    details_bar(ui, &mut state, &mut secondary, None, w, false)
+                                }
+                                "quick" => quick_controls_bar(ui, &mut state),
+                                "metric" => {
+                                    metric_tile(ui, tile_w, "JITTER", "—", EMERALD);
+                                }
+                                "traffic" => traffic_tile(ui, tile_w, &state),
+                                "ping" => ping_tile(
+                                    ui,
+                                    &mut state,
+                                    tile_w,
+                                    &PingVisual::Idle,
+                                    EMERALD,
+                                    "tip",
+                                    false,
+                                ),
+                                _ => {
+                                    kpi_shell(ui, tile_w, |ui| {
+                                        ui.label("X");
+                                    });
+                                }
                             }
                             let rect = ui.min_rect();
                             minw = rect.width();
