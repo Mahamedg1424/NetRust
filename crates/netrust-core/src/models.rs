@@ -7000,7 +7000,8 @@ mod tests {
 
         window.record(Some(52));
         window.record(Some(46));
-        assert_eq!(window.jitter_ms(), Some(9));
+        // |52-42| = 10, |46-52| = 6, mean = 8 ms.
+        assert_eq!(window.jitter_ms(), Some(8));
         assert_eq!(window.loss_pct(), Some(0));
 
         window.record(None);
