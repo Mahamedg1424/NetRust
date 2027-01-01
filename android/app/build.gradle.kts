@@ -123,6 +123,50 @@ androidComponents {
     }
 }
 
+// Compatibility aliases for CI workflows that predate the edition flavors.
+// They keep the existing Build Android APK workflow working while the new
+// nightly/release workflow calls the flavor-specific tasks directly.
+afterEvaluate {
+    val standardDebugTest = tasks.findByName("testStandardDebugUnitTest")
+    val legacyDebugTest = tasks.findByName("testLegacyDebugUnitTest")
+    if (standardDebugTest != null && legacyDebugTest != null) {
+        val compatTest = tasks.findByName("testDebugUnitTest")
+            ?: tasks.create("testDebugUnitTest")
+        compatTest.dependsOn(standardDebugTest, legacyDebugTest)
+        compatTest.doLast {
+            val results = layout.buildDirectory.dir("test-results").get().asFile
+            val compatDir = results.resolve("testDebugUnitTest")
+            compatDir.mkdirs()
+            for (name in listOf("testStandardDebugUnitTest", "testLegacyDebugUnitTest")) {
+                val dir = results.resolve(name)
+                if (dir.isDirectory) {
+                    dir.listFiles()?.filter { it.extension == "xml" }?.forEach { file ->
+                        file.copyTo(
+                            File(compatDir, "$name-${file.name}"),
+                            overwrite = true,
+                        )
+                    }
+                }
+            }
+        }
+    }
+    val standardDebugAssemble = tasks.findByName("assembleStandardDebug")
+    if (standardDebugAssemble != null) {
+        val compatAssemble = tasks.findByName("assembleDebug")
+            ?: tasks.create("assembleDebug")
+        compatAssemble.dependsOn(standardDebugAssemble)
+        compatAssemble.doLast {
+            val out = layout.buildDirectory.dir("outputs/apk").get().asFile
+            val src = File(out, "standard/debug/app-standard-debug.apk")
+            if (src.isFile) {
+                val dst = File(out, "debug/app-debug.apk")
+                dst.parentFile.mkdirs()
+                src.copyTo(dst, overwrite = true)
+            }
+        }
+    }
+}
+
 kotlin {
     compilerOptions {
         jvmTarget.set(JvmTarget.JVM_17)
