@@ -1091,6 +1091,26 @@ fun SettingsScreen() {
                         color = NetRustMuted,
                     )
                 }
+                if (BuildConfig.LEGACY_EDITION) {
+                    Text(
+                        UpdatePolicy.LEGACY_MANUAL_UPDATE_NOTE,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = NetRustMuted,
+                    )
+                    Text(
+                        "Automatic update checks are disabled in the legacy edition. Download newer legacy APKs manually from GitHub Releases.",
+                        fontSize = 11.sp,
+                        color = NetRustMuted,
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            UpdateManager.openExternal(context, UpdateManager.releasesUrl())
+                        },
+                    ) {
+                        Text("Open Releases")
+                    }
+                } else {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
                         onClick = {
@@ -1166,6 +1186,7 @@ fun SettingsScreen() {
                     ) {
                         Text(updateError, fontSize = 11.sp, color = Color(0xFFFCA5A5))
                     }
+                }
                 }
             }
         }

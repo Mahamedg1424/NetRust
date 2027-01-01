@@ -1636,6 +1636,67 @@ mod tests {
     }
 
     #[test]
+    fn manifest_ignores_additive_legacy_fields_and_keeps_standard_assets() {
+        let manifest = parse_manifest(
+            br#"{
+                "version": "0.50.0-nightly.9",
+                "channel": "nightly",
+                "prerelease": true,
+                "tag": "v0.50.0-nightly.9",
+                "android_version_code": 4909,
+                "mandatory": false,
+                "changelog": "nightly",
+                "android": {
+                    "url": "https://github.com/Mahamedg1424/NetRust/releases/download/v0.50.0-nightly.9/netrust-0.50.0-nightly.9-android-arm64.apk",
+                    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                },
+                "android_armv7": {
+                    "url": "https://github.com/Mahamedg1424/NetRust/releases/download/v0.50.0-nightly.9/netrust-0.50.0-nightly.9-android-armv7.apk",
+                    "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                },
+                "android_legacy": {
+                    "application_id": "com.netrust.app.legacy",
+                    "version_code": 104909,
+                    "min_sdk": 24,
+                    "target_sdk": 35,
+                    "manual_updates_only": true,
+                    "arm64": {
+                        "url": "https://github.com/Mahamedg1424/NetRust/releases/download/v0.50.0-nightly.9/netrust-legacy-0.50.0-nightly.9-android-arm64-v8a.apk",
+                        "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+                    },
+                    "armv7": {
+                        "url": "https://github.com/Mahamedg1424/NetRust/releases/download/v0.50.0-nightly.9/netrust-legacy-0.50.0-nightly.9-android-armeabi-v7a.apk",
+                        "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+                    }
+                }
+            }"#,
+        )
+        .expect("additive legacy metadata must parse");
+        assert_eq!(manifest.android_version_code, 4909);
+        assert_eq!(manifest.all_assets().len(), 2);
+        assert!(
+            manifest
+                .all_assets()
+                .iter()
+                .all(|asset| !asset.kind.contains("legacy") && !asset.url.contains("legacy"))
+        );
+        let arm64 = manifest
+            .asset_for_target("android-arm64")
+            .expect("standard arm64 asset");
+        assert!(arm64.url.ends_with("-android-arm64.apk"), "{}", arm64.url);
+        assert_eq!(arm64.sha256, "b".repeat(64));
+        let armv7 = manifest
+            .asset_for_target("android-armv7")
+            .expect("standard armv7 asset");
+        assert!(armv7.url.ends_with("-android-armv7.apk"), "{}", armv7.url);
+        assert_eq!(armv7.sha256, "f".repeat(64));
+        assert_eq!(
+            manifest.asset_for_target("android-x86_64").map(|a| a.url.as_str()),
+            Some(arm64.url.as_str())
+        );
+    }
+
+    #[test]
     fn release_url_rejects_unsafe_manifest_tags() {
         let manifest = parse_manifest(
             br#"{

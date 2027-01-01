@@ -52,7 +52,8 @@ data class UpdateUiState(
     val dialogVisible: Boolean = false,
     val bannerDismissed: Boolean = false,
     val skippedVersion: String? = null,
-    val receiveNightly: Boolean = UpdatePolicy.defaultReceiveNightly(BuildConfig.VERSION_NAME),
+    val receiveNightly: Boolean =
+        !BuildConfig.LEGACY_EDITION && UpdatePolicy.defaultReceiveNightly(BuildConfig.VERSION_NAME),
 ) {
     val downloading: Boolean get() = progress != null
     val upToDate: Boolean
@@ -129,15 +130,22 @@ object UpdateManager {
     }
 
     private fun effectiveNightly(context: Context): Boolean =
-        UpdatePolicy.effectiveReceiveNightly(BuildConfig.VERSION_NAME, storedNightly(context))
+        !BuildConfig.LEGACY_EDITION &&
+            UpdatePolicy.effectiveReceiveNightly(BuildConfig.VERSION_NAME, storedNightly(context))
 
     /** Restore persisted toggle, skipped version, and throttle timestamp. */
     fun restore(context: Context) {
         val prefs = prefs(context)
+        val legacy = BuildConfig.LEGACY_EDITION
         _state.update {
             it.copy(
-                receiveNightly = effectiveNightly(context),
+                receiveNightly = if (legacy) false else effectiveNightly(context),
                 skippedVersion = prefs.getString(KEY_SKIPPED, null)?.takeIf(String::isNotBlank),
+                statusMessage = if (legacy) {
+                    UpdatePolicy.LEGACY_MANUAL_UPDATE_NOTE
+                } else {
+                    it.statusMessage
+                },
             )
         }
     }
@@ -145,6 +153,7 @@ object UpdateManager {
     /** Run the launch check at most once per process and once per six hours. */
     suspend fun ensureAutoCheck(context: Context) {
         restore(context)
+        if (!UpdatePolicy.supportsInAppUpdates(BuildConfig.LEGACY_EDITION)) return
         if (!autoCheckStarted.compareAndSet(false, true)) return
         val lastCheck = prefs(context).getLong(KEY_LAST_CHECK, 0L)
         if (!UpdatePolicy.shouldAutoCheck(System.currentTimeMillis(), lastCheck)) {
@@ -160,8 +169,21 @@ object UpdateManager {
      * nightly installation without ever downgrading.
      */
     suspend fun check(context: Context, manual: Boolean = false) {
+        if (!UpdatePolicy.supportsInAppUpdates(BuildConfig.LEGACY_EDITION)) {
+            restore(context)
+            return
+        }
         if (_state.value.checking || _state.value.downloading) return
-        val receiveNightly = effectiveNightly(context)
+        val receiveNightly = when (
+            UpdatePolicy.updateChannelFor(BuildConfig.LEGACY_EDITION, effectiveNightly(context))
+        ) {
+            "nightly" -> true
+            "stable" -> false
+            else -> {
+                restore(context)
+                return
+            }
+        }
         val skipped = prefs(context).getString(KEY_SKIPPED, null)
         _state.update {
             it.copy(
@@ -255,6 +277,7 @@ object UpdateManager {
      * an already-set choice is never replaced by the build's smart default.
      */
     fun setReceiveNightly(context: Context, enabled: Boolean) {
+        if (!UpdatePolicy.supportsInAppUpdates(BuildConfig.LEGACY_EDITION)) return
         prefs(context).edit()
             .putBoolean(KEY_NIGHTLY_SET, true)
             .putBoolean(KEY_NIGHTLY, enabled)
@@ -289,6 +312,7 @@ object UpdateManager {
 
     /** Download the APK with live progress and verify it through Rust. */
     suspend fun download(context: Context) {
+        if (!UpdatePolicy.supportsInAppUpdates(BuildConfig.LEGACY_EDITION)) return
         val snapshot = _state.value
         if (!snapshot.available || snapshot.downloading || snapshot.readyPath != null) {
             return
@@ -409,6 +433,7 @@ object UpdateManager {
      * once the user returns. A digest mismatch never reaches the installer.
      */
     fun install(context: Context, apk: File, expectedSha256: String) {
+        if (!UpdatePolicy.supportsInAppUpdates(BuildConfig.LEGACY_EDITION)) return
         val cached = verifiedDigest
         val digest = if (apk.isFile) {
             if (cached != null && cached.equals(expectedSha256, ignoreCase = true)) {
@@ -452,16 +477,18 @@ object UpdateManager {
                         error = "Allow NetRust to install unknown apps, then return to install.",
                     )
                 }
-                val intent = Intent(
-                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                    Uri.parse("package:" + context.packageName),
-                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                runCatching { context.startActivity(intent) }
-                    .onFailure {
-                        _state.update {
-                            it.copy(error = "Open Settings and allow installs from NetRust.")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    val intent = Intent(
+                        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                        Uri.parse("package:" + context.packageName),
+                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    runCatching { context.startActivity(intent) }
+                        .onFailure {
+                            _state.update {
+                                it.copy(error = "Open Settings and allow installs from NetRust.")
+                            }
                         }
-                    }
+                }
             }
             UpdateInstallGate.READY -> {
                 pendingInstallPath = null
@@ -472,6 +499,7 @@ object UpdateManager {
 
     /** Retry a pending install after returning from the permission settings page. */
     fun resumePendingInstall(context: Context) {
+        if (!UpdatePolicy.supportsInAppUpdates(BuildConfig.LEGACY_EDITION)) return
         val path = pendingInstallPath ?: return
         val apk = File(path)
         val expected = _state.value.sha256

@@ -6,12 +6,11 @@ import org.junit.Test
 class ReachabilityCompatTest {
     @Test
     fun keepAliveHandlesNullAndNonNullOnPreApi28Path() {
-        ReachabilityCompat.keepAlive(null, 26)
-        ReachabilityCompat.keepAlive(null, 27)
-
         val ref = Any()
-        ReachabilityCompat.keepAlive(ref, 26)
-        ReachabilityCompat.keepAlive(ref, 27)
+        for (sdk in listOf(24, 25, 26, 27)) {
+            ReachabilityCompat.keepAlive(null, sdk)
+            ReachabilityCompat.keepAlive(ref, sdk)
+        }
 
         ReachabilityCompat.keepAlive(null)
         ReachabilityCompat.keepAlive(ref)
@@ -20,11 +19,11 @@ class ReachabilityCompatTest {
 
     @Test
     fun keepAliveHandlesNullAndNonNullOnApi28Path() {
-        ReachabilityCompat.keepAlive(null, 28)
-
         val ref = Any()
-        ReachabilityCompat.keepAlive(ref, 28)
-        ReachabilityCompat.keepAlive(ref, 35)
+        for (sdk in listOf(28, 35)) {
+            ReachabilityCompat.keepAlive(null, sdk)
+            ReachabilityCompat.keepAlive(ref, sdk)
+        }
         assertNotNull(ref)
     }
 }

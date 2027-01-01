@@ -1,5 +1,6 @@
 package com.netrust.app
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -7,6 +8,7 @@ import android.content.ActivityNotFoundException
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
@@ -375,6 +377,12 @@ object BootNotifications {
                 .setAutoCancel(true)
                 .setContentIntent(open)
                 .build()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(app, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                return@runCatching
+            }
             NotificationManagerCompat.from(app).notify(NOTIFICATION_ID, notification)
         }.onFailure { error ->
             LifecycleDiag.record(

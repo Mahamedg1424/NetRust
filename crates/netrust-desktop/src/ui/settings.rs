@@ -9,13 +9,14 @@ use eframe::egui::{
 };
 
 use crate::models::{
-    AppState, LatencyMode, LogLevel, MIN_LOCAL_PORT, SplitDnsRule, TUN_MTU_PRESETS, ToastKind,
+    AppState, ConnectionStatus, DEFAULT_TUN_MTU, LatencyMode, LogLevel, MIN_LOCAL_PORT,
+    SplitDnsRule, ToastKind, parse_tun_mtu,
 };
 use crate::ui::{
     ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, BORDER, CARD, CHECK, COPY, CYAN, FAINT, GEAR, GLOBE,
-    GREEN, MAGNIFYING_GLASS, MUTED, RED, SHIELD_CHECK, TEXT, TRASH, X, card, chip,
-    detected_lan_addresses, field_label, icon_text, page_heading_with_icon, persist_settings,
-    primary_button, secondary_button, secret_input, text_input,
+    EMERALD, GREEN, MAGNIFYING_GLASS, MUTED, RED, SHIELD_CHECK, TEXT, TRASH, X, card, chip,
+    detected_lan_addresses, field_label, icon_text, page_heading_with_icon, persist_profiles,
+    persist_settings, primary_button, secondary_button, secret_input, text_input,
 };
 
 /// Quick-pick resolver pairs offered next to the TUN DNS fields.
@@ -60,6 +61,8 @@ pub fn show(ui: &mut Ui, state: &mut AppState, update: &mut crate::updater::Upda
             } else {
                 elevation_card(ui);
             }
+            ui.add_space(14.0);
+            profile_tuning_card(ui, state);
             ui.add_space(14.0);
             behavior_card(ui, state);
             ui.add_space(14.0);
@@ -187,23 +190,7 @@ fn network_card(ui: &mut Ui, state: &mut AppState) {
         );
 
         ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            field_label(ui, "TUN MTU");
-            ui.add_space(8.0);
-            let current = state.settings.tun_mtu;
-            for preset in TUN_MTU_PRESETS {
-                let selected = current == preset;
-                if ui.selectable_label(selected, preset.to_string()).clicked() && !selected {
-                    state.set_tun_mtu(preset);
-                    persist_settings(state);
-                }
-            }
-        });
-        ui.label(
-            RichText::new("Safe presets 1280-1500; default 1380. Applied on the next TUN start.")
-                .size(10.0)
-                .color(FAINT),
-        );
+        tun_mtu_row(ui, state);
 
         ui.add_space(12.0);
         ui.horizontal_wrapped(|ui| {
@@ -314,6 +301,176 @@ fn network_card(ui: &mut Ui, state: &mut AppState) {
                 }
             });
         }
+    });
+}
+
+#[derive(Clone)]
+struct MtuDraft {
+    text: String,
+    synced_value: u16,
+    error: Option<String>,
+}
+
+impl MtuDraft {
+    fn for_value(value: u16) -> Self {
+        Self {
+            text: value.to_string(),
+            synced_value: value,
+            error: None,
+        }
+    }
+}
+
+/// Numeric TUN MTU editor. Invalid drafts stay local to the widget: only a
+/// complete value in 1280..=1500 is written to the shared settings state.
+fn tun_mtu_row(ui: &mut Ui, state: &mut AppState) {
+    const MTU_HELP: &str = "Default 1380. Try 1280 on unstable, PPPoE, or cellular links if packets drop or stall; 1420–1500 on clean Ethernet links.";
+    let input_id = Id::new("settings_tun_mtu_input");
+    let draft_id = input_id.with("draft");
+    let current = state.settings.tun_mtu;
+    let mut draft = ui
+        .data(|data| data.get_temp::<MtuDraft>(draft_id))
+        .unwrap_or_else(|| MtuDraft::for_value(current));
+    if draft.synced_value != current {
+        draft = MtuDraft::for_value(current);
+    }
+    let mut changed = false;
+    let mut apply = false;
+    let mut reset = false;
+    ui.horizontal(|ui| {
+        field_label(ui, "TUN MTU");
+        ui.add_space(8.0);
+        let response = ui
+            .add(
+                egui::TextEdit::singleline(&mut draft.text)
+                    .id(input_id)
+                    .hint_text(DEFAULT_TUN_MTU.to_string())
+                    .desired_width(62.0)
+                    .font(egui::TextStyle::Monospace),
+            )
+            .on_hover_text(MTU_HELP);
+        changed = response.changed();
+        ui.data_mut(|data| data.insert_temp(input_id.with("rect"), response.rect));
+        if primary_button(ui, "Apply").clicked() {
+            apply = true;
+        }
+        if secondary_button(ui, "Reset (1380)").clicked() {
+            reset = true;
+        }
+    });
+    if changed || apply {
+        match parse_tun_mtu(&draft.text) {
+            Ok(mtu) => {
+                draft.error = None;
+                draft.text = mtu.to_string();
+                draft.synced_value = mtu;
+                if mtu != current {
+                    state.set_tun_mtu(mtu);
+                    persist_settings(state);
+                    state.notify(ToastKind::Success, format!("TUN MTU set to {mtu}"));
+                }
+            }
+            Err(message) => {
+                draft.error = Some(message.clone());
+                if apply {
+                    state.notify(ToastKind::Warning, message);
+                }
+            }
+        }
+    }
+    if reset {
+        state.set_tun_mtu(DEFAULT_TUN_MTU);
+        persist_settings(state);
+        draft = MtuDraft::for_value(DEFAULT_TUN_MTU);
+        state.notify(ToastKind::Success, "TUN MTU reset to 1380");
+    }
+    ui.horizontal_wrapped(|ui| {
+        if let Some(error) = &draft.error {
+            ui.label(RichText::new(error).size(10.5).strong().color(RED));
+        }
+        ui.label(RichText::new(MTU_HELP).size(10.0).color(FAINT));
+    });
+    if state.status != ConnectionStatus::Disconnected && state.mode == crate::models::ConnectionMode::Tun
+    {
+        ui.label(
+            RichText::new("Reconnect to apply new MTU")
+                .size(10.0)
+                .color(AMBER),
+        );
+    }
+    ui.data_mut(|data| data.insert_temp(draft_id, draft));
+}
+
+fn profile_tuning_card(ui: &mut Ui, state: &mut AppState) {
+    card(ui, |ui| {
+        card_header(ui, SHIELD_CHECK, "ACTIVE PROFILE TUNING", Some(("HOME QUICK CONTROLS", FAINT)));
+        let selected = state.selected_profile();
+        let Some(profile) = selected else {
+            ui.label(
+                RichText::new("Select a profile to configure Mux and TLS Fragment.")
+                    .size(11.0)
+                    .color(MUTED),
+            );
+            return;
+        };
+        let profile_name = profile.display_name();
+        let mux = profile.mux_enabled;
+        let fragment = profile.tls_client_hello_fragment;
+        let connected = state.status != ConnectionStatus::Disconnected;
+        let mux_tooltip = crate::ui::dashboard::mux_chip_tooltip(Some(profile), mux, connected);
+        let fragment_tooltip =
+            crate::ui::dashboard::tls_fragment_chip_tooltip(Some(profile), fragment, connected);
+        ui.label(
+            RichText::new(format!("{profile_name} · {} / {}", profile.transport.display(), profile.security.label()))
+                .size(11.0)
+                .strong()
+                .color(TEXT),
+        );
+        ui.label(
+            RichText::new("Stored on this profile; Home reads the same Mux and TLS Fragment flags.")
+                .size(10.0)
+                .color(FAINT),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            if crate::ui::theme::pill_button(
+                ui,
+                if mux { "Mux On" } else { "Mux Off" },
+                mux,
+                EMERALD,
+            )
+            .on_hover_text(mux_tooltip)
+            .clicked()
+            {
+                if let Some(enabled) = state.toggle_selected_profile_mux() {
+                    persist_profiles(state);
+                    crate::ui::dashboard::notify_profile_toggle(state, "Mux", enabled, connected);
+                }
+            }
+            if crate::ui::theme::pill_button(
+                ui,
+                if fragment {
+                    "TLS Fragment On"
+                } else {
+                    "TLS Fragment Off"
+                },
+                fragment,
+                EMERALD,
+            )
+            .on_hover_text(fragment_tooltip)
+            .clicked()
+            {
+                if let Some(enabled) = state.toggle_selected_profile_tls_fragment() {
+                    persist_profiles(state);
+                    crate::ui::dashboard::notify_profile_toggle(
+                        state,
+                        "TLS Fragment",
+                        enabled,
+                        connected,
+                    );
+                }
+            }
+        });
     });
 }
 
@@ -1232,4 +1389,279 @@ fn sudo_backdrop(ctx: &egui::Context) {
             ui.painter()
                 .rect_filled(rect, 0.0, Color32::from_black_alpha(140));
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SettingsHarness {
+        ctx: egui::Context,
+        state: AppState,
+        window: egui::Vec2,
+        painted: Vec<(String, Rect)>,
+        page: Rect,
+    }
+
+    impl SettingsHarness {
+        fn new(window: egui::Vec2) -> Self {
+            let mut state = AppState::new();
+            state.apply_settings(crate::models::AppSettings::default());
+            let mut profile = crate::models::Profile::new(
+                1,
+                crate::models::Protocol::Vless,
+                "Profile A",
+                "example.com",
+                443,
+            );
+            profile.credential = String::from("00000000-0000-4000-8000-000000000002");
+            state.profiles.push(profile);
+            state.selected_profile_id = Some(1);
+            let mut harness = Self {
+                ctx: egui::Context::default(),
+                state,
+                window,
+                painted: Vec::new(),
+                page: Rect::NOTHING,
+            };
+            harness.render();
+            harness.render();
+            harness
+        }
+
+        fn render(&mut self) {
+            self.render_events(Vec::new());
+        }
+
+        fn render_events(&mut self, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.window)),
+                events,
+                ..Default::default()
+            };
+            let mut update = crate::updater::UpdateUi::default();
+            let mut painted = Vec::new();
+            let mut page = Rect::NOTHING;
+            let output = self.ctx.run_ui(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        let _ = crate::ui::nav_rail(ui, &mut self.state, false);
+                        show(ui, &mut self.state, &mut update);
+                        page = ui.min_rect();
+                    });
+            });
+            let mut textures = output.textures_delta;
+            textures.clear();
+            collect_clipped(&output.shapes, &mut painted);
+            self.painted = painted;
+            self.page = page;
+        }
+
+        fn text_rect(&self, text: &str) -> Rect {
+            self.painted
+                .iter()
+                .find(|(painted, _)| painted == text)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing painted text {text:?}; painted: {:?}",
+                        self.painted.iter().map(|(text, _)| text).collect::<Vec<_>>()
+                    )
+                })
+        }
+
+        fn input_rect(&self) -> Rect {
+            self.ctx
+                .data(|data| {
+                    data.get_temp::<Rect>(Id::new("settings_tun_mtu_input").with("rect"))
+                })
+                .expect("TUN MTU input rect must be recorded")
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            self.render_events(vec![egui::Event::PointerMoved(pos)]);
+            self.render_events(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            self.render_events(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            self.render_events(vec![egui::Event::PointerMoved(Pos2::new(-40.0, -40.0))]);
+        }
+
+        fn click_text(&mut self, text: &str) {
+            let pos = self.text_rect(text).center();
+            self.click(pos);
+        }
+
+        fn replace_input(&mut self, text: &str) {
+            let pos = self.input_rect().center();
+            self.click(pos);
+            self.render_events(vec![
+                egui::Event::Key {
+                    key: egui::Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                },
+                egui::Event::Key {
+                    key: egui::Key::A,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                },
+            ]);
+            self.render_events(vec![egui::Event::Text(text.to_owned())]);
+        }
+    }
+
+    fn collect_painted(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => {
+                let size = text.galley.size();
+                let min = match text.galley.job.halign {
+                    Align::Center => Pos2::new(text.pos.x - size.x * 0.5, text.pos.y),
+                    Align::Max => Pos2::new(text.pos.x - size.x, text.pos.y),
+                    _ => text.pos,
+                };
+                out.push((text.galley.text().to_owned(), Rect::from_min_size(min, size)));
+            }
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_painted(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_clipped(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<(String, Rect)>) {
+        for clipped in shapes {
+            collect_painted(&clipped.shape, out);
+        }
+    }
+
+    #[test]
+    fn settings_profile_tuning_uses_same_mux_and_tls_fragment_state_as_home() {
+        crate::ui::with_test_persistence_disabled(|| {
+            let mut harness = SettingsHarness::new(vec2(1200.0, 2800.0));
+            assert!(harness.painted.iter().any(|(text, _)| text == "Mux Off"));
+            assert!(harness
+                .painted
+                .iter()
+                .any(|(text, _)| text == "TLS Fragment Off"));
+
+            harness.click_text("Mux Off");
+            assert!(
+                harness
+                    .state
+                    .selected_profile()
+                    .expect("selected")
+                    .mux_enabled
+            );
+            assert!(harness.painted.iter().any(|(text, _)| text == "Mux On"));
+            assert!(!harness.painted.iter().any(|(text, _)| text == "Mux Off"));
+
+            harness.click_text("TLS Fragment Off");
+            assert!(
+                harness
+                    .state
+                    .selected_profile()
+                    .expect("selected")
+                    .tls_client_hello_fragment
+            );
+            assert!(harness
+                .painted
+                .iter()
+                .any(|(text, _)| text == "TLS Fragment On"));
+
+            harness.click_text("Mux On");
+            harness.click_text("TLS Fragment On");
+            let profile = harness.state.selected_profile().expect("selected");
+            assert!(!profile.mux_enabled);
+            assert!(!profile.tls_client_hello_fragment);
+        });
+    }
+
+    #[test]
+    fn settings_tun_mtu_validates_saves_and_resets_without_overflow() {
+        crate::ui::with_test_persistence_disabled(|| {
+            let mut harness = SettingsHarness::new(vec2(1000.0, 1200.0));
+            assert!(harness.painted.iter().any(|(text, _)| text == "TUN MTU"));
+            assert!(harness
+                .painted
+                .iter()
+                .any(|(text, _)| text == "Reset (1380)"));
+            assert_eq!(harness.state.settings.tun_mtu, DEFAULT_TUN_MTU);
+
+            for invalid in ["1279", "1501", "abc", "576", "9000"] {
+                harness.replace_input(invalid);
+                assert_eq!(
+                    harness.state.settings.tun_mtu, DEFAULT_TUN_MTU,
+                    "invalid MTU {invalid:?} must not overwrite saved settings"
+                );
+                assert!(
+                    harness
+                        .painted
+                        .iter()
+                        .any(|(text, _)| text == "Enter 1280–1500"),
+                    "invalid MTU {invalid:?} must show inline error"
+                );
+            }
+
+            harness.replace_input("1501");
+            harness.click_text("Apply");
+            assert_eq!(harness.state.settings.tun_mtu, DEFAULT_TUN_MTU);
+            assert!(harness
+                .painted
+                .iter()
+                .any(|(text, _)| text == "Enter 1280–1500"));
+
+            harness.replace_input("1420");
+            assert_eq!(harness.state.settings.tun_mtu, 1420);
+            assert!(!harness
+                .painted
+                .iter()
+                .any(|(text, _)| text == "Enter 1280–1500"));
+
+            harness.state.status = ConnectionStatus::Connected;
+            harness.state.mode = crate::models::ConnectionMode::Tun;
+            harness.render();
+            assert!(harness
+                .painted
+                .iter()
+                .any(|(text, _)| text == "Reconnect to apply new MTU"));
+
+            harness.click_text("Reset (1380)");
+            assert_eq!(harness.state.settings.tun_mtu, DEFAULT_TUN_MTU);
+            assert!(harness.painted.iter().any(|(text, _)| text == "1380"));
+            assert!(!harness
+                .painted
+                .iter()
+                .any(|(text, _)| text == "Enter 1280–1500"));
+
+            for width in [780.0_f32, 1000.0] {
+                harness.window = vec2(width, 1200.0);
+                harness.render();
+                harness.render();
+                assert!(harness.page.width() <= width + 1.0);
+                for (text, rect) in &harness.painted {
+                    assert!(
+                        rect.left() >= -1.0 && rect.right() <= width + 1.0,
+                        "settings text {text:?} at {rect:?} overflowed {width} px"
+                    );
+                    assert!(!text.contains('□'), "settings tofu glyph in {text:?}");
+                }
+            }
+        });
+    }
 }

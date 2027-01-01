@@ -1408,6 +1408,10 @@ pub(crate) fn detected_lan_addresses(ui: &Ui) -> Vec<crate::models::LanInterface
 
 /// Save settings after an explicit user action.
 pub(crate) fn persist_settings(state: &mut AppState) -> bool {
+    #[cfg(test)]
+    if test_disk_persistence_disabled() {
+        return true;
+    }
     match crate::storage::save_settings(&state.settings) {
         Ok(()) => {
             state.push_log(LogLevel::Debug, "SETTINGS", "Saved settings.json");
@@ -1428,6 +1432,10 @@ pub(crate) fn persist_settings(state: &mut AppState) -> bool {
 /// Save settings without replacing the current toast. Used for background
 /// corrections (a rejected sudo password, a selection change).
 pub(crate) fn persist_settings_quiet(state: &mut AppState) {
+    #[cfg(test)]
+    if test_disk_persistence_disabled() {
+        return;
+    }
     if let Err(error) = crate::storage::save_settings(&state.settings) {
         state.push_log(
             LogLevel::Error,
@@ -1439,6 +1447,10 @@ pub(crate) fn persist_settings_quiet(state: &mut AppState) {
 
 /// Save the profile list after an explicit add, edit, delete, or import.
 pub(crate) fn persist_profiles(state: &mut AppState) {
+    #[cfg(test)]
+    if test_disk_persistence_disabled() {
+        return;
+    }
     match crate::storage::save_profiles(&state.profiles) {
         Ok(()) => state.push_log(
             LogLevel::Debug,
@@ -1454,6 +1466,29 @@ pub(crate) fn persist_profiles(state: &mut AppState) {
             state.notify(ToastKind::Error, "Could not save profiles.json");
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DISK_PERSISTENCE_DISABLED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn test_disk_persistence_disabled() -> bool {
+    TEST_DISK_PERSISTENCE_DISABLED.with(|flag| flag.get())
+}
+
+/// Headless UI tests exercise the exact click handlers without touching the
+/// user's real config directory. Production saves remain unchanged.
+#[cfg(test)]
+pub(crate) fn with_test_persistence_disabled<R>(f: impl FnOnce() -> R) -> R {
+    TEST_DISK_PERSISTENCE_DISABLED.with(|flag| {
+        let previous = flag.replace(true);
+        let result = f();
+        flag.set(previous);
+        result
+    })
 }
 
 impl eframe::App for NetrustApp {

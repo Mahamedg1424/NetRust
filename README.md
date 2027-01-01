@@ -118,6 +118,10 @@ The stable channel remains **v0.45.6** on `main` and `/releases/latest` (GitHub 
 - Nightly runs publish with `prerelease: true` and `make_latest: false`. They upload the six versioned Linux, Windows, and Android artifacts plus a separate `nightly.json` containing `channel: "nightly"`, `prerelease: true`, `tag`, `android_version_code`, and the same URL/SHA-256 artifact entries as the stable manifest. Nightly runs never generate, upload, or delete `latest.json`, and the stable release line is never touched.
 - To publish a nightly manually, open **Actions → Nightly pre-release → Run workflow** and optionally provide a `version` (without the leading `v`) and a `ref` (branch, tag, or commit SHA). A blank `version` reads the workspace version from `Cargo.toml` at the selected ref; a blank `ref` builds the workflow ref. A nightly tag push such as `v0.50.0-nightly.8` uses the same pipeline automatically.
 
+#### Upcoming in v0.50.0-nightly.9 (not yet published)
+
+**NetRust Legacy** for Android 7.0+ (API 24) is prepared on `dev/v0.50.0` but is **not part of `v0.50.0-nightly.8`** (that release remains unchanged with its 7 assets) and is never published to the stable channel. When the next Nightly is approved, the pipeline will build and sign two Legacy split APKs, `netrust-legacy-<version>-android-arm64-v8a.apk` and `netrust-legacy-<version>-android-armeabi-v7a.apk`, for the separate `com.netrust.app.legacy` package (manual updates only, no in-app `latest.json`/`nightly.json` checks). Standard Nightly assets and existing manifest keys remain unchanged; `nightly.json` will add only optional `android_legacy` and `android_legacy_version_code` metadata. Legacy `versionCode` uses a separate +100000 namespace (`standard + 100000`: PR #5 baseline 4525 → 104525, nightly.8 4908 → 104908) so existing Legacy test builds upgrade cleanly.
+
 ### Android background, boot, and diagnostics
 
 - **Auto-connect on boot** (Settings, default off) dispatches a foreground service immediately from the boot receiver; profile loading, VPN consent, and network waits happen off the main thread. If Wi-Fi/cellular is not ready yet, the service waits for the first `onAvailable` and connects with zero retries spent. Boot retries ramp 1 s → 2 s → 4 s and reset when a network appears.
@@ -289,7 +293,7 @@ cd android
 ./gradlew assembleRelease
 ```
 
-`build-rust.sh` builds `libnetrust_ffi.so` for arm64-v8a, armeabi-v7a, and x86_64, copies `libc++_shared.so` for each ABI, and generates the Kotlin UniFFI bindings. The release APK is `android/app/build/outputs/apk/release/app-release.apk`; use `./gradlew assembleDebug` for a debug build.
+`build-rust.sh` builds `libnetrust_ffi.so` for arm64-v8a, armeabi-v7a, and x86_64 (default API level 26), copies `libc++_shared.so` for each ABI, and generates the Kotlin UniFFI bindings. The standard release APK is `android/app/build/outputs/apk/standard/release/app-standard-release.apk`; use `./gradlew assembleStandardDebug` for a standard debug build. For the upcoming Legacy flavor (API 24, two ARM ABIs, manual updates only), run `./build-rust.sh --api-level 24 --jni-dir app/src/legacy/jniLibs`, then `./gradlew testLegacyDebugUnitTest` and `./gradlew assembleLegacyRelease -PlegacyAbi=armeabi-v7a` (or `arm64-v8a`).
 
 Release signing reads `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD`. The release workflow maps those from repository secrets and falls back to the checked-in CI key when they are absent.
 

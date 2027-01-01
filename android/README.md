@@ -25,7 +25,27 @@ bridged by `crates/netrust-ffi` through UniFFI.
 5. Build the APK: `cd android && ./gradlew assembleDebug`
    (the Gradle 8.10.2 wrapper is checked in).
 
-`minSdk` is 26 and `targetSdk` is 35. The app uses Compose, Material 3,
+The standard flavor keeps `minSdk` 26, `applicationId` `com.netrust.app`, and
+`targetSdk` 35. The upcoming **legacy** flavor (`NetRust Legacy`, Android 7.0+)
+uses `minSdk` 24, `applicationId` `com.netrust.app.legacy`, `versionNameSuffix`
+`-legacy`, only `armeabi-v7a`/`arm64-v8a`, and `extractNativeLibs=true`
+(`useLegacyPackaging=true`). It never checks `latest.json`/`nightly.json` and
+has no in-app updater; newer Legacy APKs are manual downloads. Legacy
+`versionCode` uses a +100000 namespace (`standard + 100000`, so PR #5's 4525
+baseline maps to 104525 and nightly.8's 4908 maps to 104908).
+
+Build the standard bridge with `./android/build-rust.sh` (API 26 default).
+Build the Legacy bridge with `./android/build-rust.sh --api-level 24 --jni-dir
+app/src/legacy/jniLibs`; this passes `cargo-ndk -P 24` and writes separate
+`libnetrust_ffi.so`/`libc++_shared.so` files per ARM ABI. Legacy split APKs:
+`./gradlew testLegacyDebugUnitTest`, then
+`./gradlew assembleLegacyRelease -PlegacyAbi=armeabi-v7a` and
+`./gradlew assembleLegacyRelease -PlegacyAbi=arm64-v8a`. The release pipeline
+verifies ELF API-24 notes/symbols, API-24 Kotlin guards/desugaring audit,
+`apksigner` v1/v2/v3 and the CI certificate fingerprint, and the final
+`com.netrust.app.legacy` manifest (minSdk 24, targetSdk 35).
+
+The app uses Compose, Material 3,
 lifecycle/coroutines, and JNA (required by the generated UniFFI bindings); no networking,
 DI, or image libraries are bundled.
 

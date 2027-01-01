@@ -18,15 +18,16 @@ use egui_phosphor::regular::{
 
 use crate::core::xray_engine::StabilitySnapshot;
 use crate::models::{
-    AppState, ConnectionMode, ConnectionStatus, LatencyMode, Page, ProbeOutcome, ToastKind,
+    AppState, ConnectionMode, ConnectionStatus, LatencyMode, Page, ProbeOutcome, Profile,
+    ToastKind, Transport,
 };
 use crate::ui::routing::SecondaryProxyUi;
 use crate::ui::theme;
 use crate::ui::{
     AMBER, ARROW_DOWN, ARROW_UP, BORDER, BORDER_SOFT, CARD, CARD_ALT, CARD_PADDING, CARD_RADIUS,
     CHART_LINE, CYAN, EMERALD, FAINT, GLOBE, GREEN, MUTED, PURPLE, RED, SHIELD_CHECK, TEXT, chip,
-    detected_lan_addresses, field_label, icon_text, persist_settings, tun_driver_label,
-    tun_privilege_hint, tun_privilege_label,
+    detected_lan_addresses, field_label, icon_text, persist_profiles, persist_settings,
+    tun_driver_label, tun_privilege_hint, tun_privilege_label,
 };
 
 /// Fixed height of the three-column desktop Hero Card (outer border box).
@@ -485,12 +486,35 @@ fn quick_controls_bar(ui: &mut Ui, state: &mut AppState) {
             state.set_block_quic_udp(!block_quic);
             changed = true;
         }
-        let (mux, fragment) = state
-            .selected_profile()
-            .map(|profile| (profile.mux_enabled, profile.tls_client_hello_fragment))
-            .unwrap_or((false, false));
-        readonly_pill(ui, if mux { "Mux On" } else { "Mux Off" }, mux);
-        readonly_pill(
+        let connected = state.status != ConnectionStatus::Disconnected;
+        let (mux, fragment, mux_tooltip, fragment_tooltip) = {
+            let selected = state.selected_profile();
+            let mux = selected.is_some_and(|profile| profile.mux_enabled);
+            let fragment = selected.is_some_and(|profile| profile.tls_client_hello_fragment);
+            (
+                mux,
+                fragment,
+                mux_chip_tooltip(selected, mux, connected),
+                tls_fragment_chip_tooltip(selected, fragment, connected),
+            )
+        };
+        if theme::pill_button(
+            ui,
+            if mux { "Mux On" } else { "Mux Off" },
+            mux,
+            EMERALD,
+        )
+        .on_hover_text(mux_tooltip)
+        .clicked()
+        {
+            if let Some(enabled) = state.toggle_selected_profile_mux() {
+                persist_profiles(state);
+                notify_profile_toggle(state, "Mux", enabled, connected);
+            } else {
+                state.notify(ToastKind::Warning, "Select a profile to configure Mux");
+            }
+        }
+        if theme::pill_button(
             ui,
             if fragment {
                 "TLS Fragment On"
@@ -498,7 +522,21 @@ fn quick_controls_bar(ui: &mut Ui, state: &mut AppState) {
                 "TLS Fragment Off"
             },
             fragment,
-        );
+            EMERALD,
+        )
+        .on_hover_text(fragment_tooltip)
+        .clicked()
+        {
+            if let Some(enabled) = state.toggle_selected_profile_tls_fragment() {
+                persist_profiles(state);
+                notify_profile_toggle(state, "TLS Fragment", enabled, connected);
+            } else {
+                state.notify(
+                    ToastKind::Warning,
+                    "Select a profile to configure TLS Fragment",
+                );
+            }
+        }
         if theme::pill_button(ui, icon_text(GEAR, "Settings"), false, MUTED).clicked() {
             state.page = Page::Settings;
         }
@@ -506,6 +544,84 @@ fn quick_controls_bar(ui: &mut Ui, state: &mut AppState) {
             persist_settings(state);
         }
     });
+}
+
+pub(crate) fn notify_profile_toggle(
+    state: &mut AppState,
+    label: &str,
+    enabled: bool,
+    connected: bool,
+) {
+    let state_label = if enabled { "On" } else { "Off" };
+    if connected {
+        state.notify(
+            ToastKind::Warning,
+            format!("{label} {state_label}. Reconnect to apply."),
+        );
+    } else {
+        state.notify(ToastKind::Success, format!("{label} {state_label}"));
+    }
+}
+
+pub(crate) fn mux_chip_tooltip(
+    profile: Option<&Profile>,
+    enabled: bool,
+    connected: bool,
+) -> String {
+    let Some(profile) = profile else {
+        return String::from(
+            "Select a profile to configure Mux. The saved preference applies on supported transports like TCP/WS.",
+        );
+    };
+    let state = if enabled { "On" } else { "Off" };
+    let mut text = if profile.mux_applies() {
+        format!(
+            "Mux {state}: shares one tunnel session across streams on supported transports like TCP/WS."
+        )
+    } else if matches!(
+        profile.transport,
+        Transport::Grpc | Transport::Http2 | Transport::Xhttp
+    ) {
+        format!(
+            "Mux {state}: saved preference, but {} already multiplexes over HTTP/2 and skips this layer. It applies on supported transports like TCP/WS.",
+            profile.transport.display()
+        )
+    } else {
+        format!(
+            "Mux {state}: saved preference, but {} uses single streams and skips Mux. It applies on supported transports like TCP/WS.",
+            profile.protocol.label()
+        )
+    };
+    if connected {
+        text.push_str("\nConnected: reconnect to apply.");
+    }
+    text
+}
+
+pub(crate) fn tls_fragment_chip_tooltip(
+    profile: Option<&Profile>,
+    enabled: bool,
+    connected: bool,
+) -> String {
+    let Some(profile) = profile else {
+        return String::from(
+            "Select a profile to configure TLS Fragment. It applies only on TLS/REALITY connections.",
+        );
+    };
+    let state = if enabled { "On" } else { "Off" };
+    let mut text = if profile.tls_fragment_applies() {
+        format!(
+            "TLS Fragment {state}: splits the initial TLS ClientHello into paced chunks (anti-DPI) on TLS/REALITY connections."
+        )
+    } else {
+        format!(
+            "TLS Fragment {state}: saved preference, but it applies only on TLS/REALITY connections; this profile has no TLS layer and skips it."
+        )
+    };
+    if connected {
+        text.push_str("\nConnected: reconnect to apply.");
+    }
+    text
 }
 
 /// Third band: one sleek horizontal strip (36 px tall while it fits on one
@@ -671,26 +787,6 @@ fn total_tile(ui: &mut Ui, width: f32, state: &AppState) -> Rect {
         });
     });
     response.on_hover_text(lifetime_tooltip(state)).rect
-}
-
-fn readonly_pill(ui: &mut Ui, text: &str, active: bool) {
-    let (fill, stroke, color) = if active {
-        (
-            EMERALD.gamma_multiply(0.18),
-            EMERALD.gamma_multiply(0.55),
-            EMERALD,
-        )
-    } else {
-        (CARD_ALT, BORDER, MUTED)
-    };
-    Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, stroke))
-        .corner_radius(CornerRadius::same(16))
-        .inner_margin(Margin::symmetric(10, 5))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(10.5).strong().color(color));
-        });
 }
 
 /// Green under 120 ms, amber through 300 ms, red above, faint with no sample.
@@ -3788,5 +3884,268 @@ mod tests {
         assert!(detail.chars().count() <= 120);
         assert!(!detail.contains('\n'));
         assert_eq!(PingVisual::Error(Some(detail)).label(), "Failed");
+    }
+
+    struct HomeHarness {
+        ctx: egui::Context,
+        state: AppState,
+        window: egui::Vec2,
+        painted: Vec<(String, Rect)>,
+        metrics: DashboardMetrics,
+        page: Rect,
+    }
+
+    impl HomeHarness {
+        fn new(window: egui::Vec2) -> Self {
+            let mut state = AppState::new();
+            state.apply_settings(AppSettings::default());
+            let mut profile = crate::models::Profile::new(
+                1,
+                crate::models::Protocol::Vless,
+                "Profile A",
+                "example.com",
+                443,
+            );
+            profile.credential = String::from("00000000-0000-4000-8000-000000000002");
+            state.profiles.push(profile);
+            state.selected_profile_id = Some(1);
+            let mut harness = Self {
+                ctx: egui::Context::default(),
+                state,
+                window,
+                painted: Vec::new(),
+                metrics: DashboardMetrics::default(),
+                page: Rect::NOTHING,
+            };
+            harness.render();
+            harness.render();
+            harness
+        }
+
+        fn render(&mut self) {
+            self.render_events(Vec::new());
+        }
+
+        fn render_events(&mut self, events: Vec<egui::Event>) {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.window)),
+                events,
+                ..Default::default()
+            };
+            let mut metrics = DashboardMetrics::default();
+            let mut page = Rect::NOTHING;
+            let output = self.ctx.run_ui(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        let _ = crate::ui::nav_rail(ui, &mut self.state, false);
+                        let mut secondary = crate::ui::SecondaryProxyUi::default();
+                        metrics = render_dashboard(ui, &mut self.state, &mut secondary, None);
+                        page = ui.min_rect();
+                    });
+            });
+            let mut textures = output.textures_delta;
+            textures.clear();
+            self.painted = painted_texts(&output.shapes);
+            self.metrics = metrics;
+            self.page = page;
+        }
+
+        fn text_rect(&self, text: &str) -> Rect {
+            self.painted
+                .iter()
+                .find(|(painted, _)| painted == text)
+                .map(|(_, rect)| *rect)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing painted text {text:?}; painted: {:?}",
+                        self.painted.iter().map(|(text, _)| text).collect::<Vec<_>>()
+                    )
+                })
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            self.render_events(vec![egui::Event::PointerMoved(pos)]);
+            self.render_events(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            self.render_events(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            self.render_events(vec![egui::Event::PointerMoved(pos2(-40.0, -40.0))]);
+        }
+
+        fn click_text(&mut self, text: &str) {
+            let pos = self.text_rect(text).center();
+            self.click(pos);
+        }
+    }
+
+    #[test]
+    fn quick_control_mux_and_tls_fragment_chips_toggle_shared_profile_state() {
+        crate::ui::with_test_persistence_disabled(|| {
+            let mut harness = HomeHarness::new(vec2(1200.0, 800.0));
+            assert!(has_text(&harness.painted, "Mux Off"));
+            assert!(has_text(&harness.painted, "TLS Fragment Off"));
+
+            harness.click_text("Mux Off");
+            assert!(
+                harness
+                    .state
+                    .selected_profile()
+                    .expect("selected profile")
+                    .mux_enabled
+            );
+            assert!(has_text(&harness.painted, "Mux On"));
+            assert!(!has_text(&harness.painted, "Mux Off"));
+            assert!(
+                harness
+                    .metrics
+                    .controls_rect
+                    .contains_rect(harness.text_rect("Mux On"))
+            );
+
+            harness.click_text("Mux On");
+            assert!(
+                !harness
+                    .state
+                    .selected_profile()
+                    .expect("selected profile")
+                    .mux_enabled
+            );
+            assert!(has_text(&harness.painted, "Mux Off"));
+
+            harness.click_text("TLS Fragment Off");
+            assert!(
+                harness
+                    .state
+                    .selected_profile()
+                    .expect("selected profile")
+                    .tls_client_hello_fragment
+            );
+            assert!(has_text(&harness.painted, "TLS Fragment On"));
+            assert!(!has_text(&harness.painted, "TLS Fragment Off"));
+            assert!(
+                harness
+                    .metrics
+                    .controls_rect
+                    .contains_rect(harness.text_rect("TLS Fragment On"))
+            );
+
+            harness.click_text("TLS Fragment On");
+            assert!(
+                !harness
+                    .state
+                    .selected_profile()
+                    .expect("selected profile")
+                    .tls_client_hello_fragment
+            );
+            assert!(has_text(&harness.painted, "TLS Fragment Off"));
+        });
+    }
+
+    #[test]
+    fn quick_controls_mux_and_tls_chips_share_one_36px_row_and_wrap_at_780() {
+        let labels = [
+            "Auto-Failover Off",
+            "Block QUIC Off",
+            "Mux Off",
+            "TLS Fragment Off",
+        ];
+        for width in [1000.0_f32, 1024.0, 1200.0, 1280.0] {
+            let harness = HomeHarness::new(vec2(width, 800.0));
+            let controls = harness.metrics.controls_rect;
+            assert!(
+                (34.0..=38.5).contains(&controls.height()),
+                "Quick Controls height {} at {width}",
+                controls.height()
+            );
+            let baseline = harness.text_rect(labels[0]).center().y;
+            for label in labels {
+                let rect = harness.text_rect(label);
+                assert!(
+                    controls.contains_rect(rect),
+                    "{label:?} at {rect:?} escaped controls {controls:?} at {width}"
+                );
+                assert!(
+                    (rect.center().y - baseline).abs() <= 0.75,
+                    "{label:?} wrapped to a different row at {width}: {} vs {baseline}",
+                    rect.center().y
+                );
+            }
+            assert!(harness.page.width() <= width + 1.0);
+            for (text, rect) in &harness.painted {
+                assert!(
+                    rect.left() >= -1.0 && rect.right() <= width + 1.0,
+                    "painted text {text:?} at {rect:?} overflowed {width} px"
+                );
+                assert!(!text.contains('□'), "tofu glyph in {text:?}");
+            }
+        }
+        let narrow = HomeHarness::new(vec2(780.0, 900.0));
+        assert!(
+            narrow.metrics.controls_rect.height() > 38.5,
+            "Quick Controls should wrap at 780 px, got height {}",
+            narrow.metrics.controls_rect.height()
+        );
+        let ys: Vec<f32> = labels
+            .iter()
+            .map(|label| narrow.text_rect(label).center().y)
+            .collect();
+        assert!(
+            ys.iter().any(|y| (y - ys[0]).abs() > 4.0),
+            "expected multiple chip rows at 780 px, got {ys:?}"
+        );
+        assert!(narrow.page.width() <= 781.0);
+        for (text, rect) in &narrow.painted {
+            assert!(
+                rect.left() >= -1.0 && rect.right() <= 781.0,
+                "painted text {text:?} at {rect:?} overflowed 780 px"
+            );
+        }
+    }
+
+    #[test]
+    fn mux_and_tls_fragment_tooltips_explain_transport_and_connected_state() {
+        let mut grpc = Profile::new(
+            1,
+            crate::models::Protocol::Vless,
+            "Profile A",
+            "example.com",
+            443,
+        );
+        grpc.transport = Transport::Grpc;
+        grpc.security = crate::models::Security::Tls;
+        assert!(!grpc.mux_applies());
+        assert!(grpc.tls_fragment_applies());
+        let mux_tip = mux_chip_tooltip(Some(&grpc), false, true);
+        assert!(mux_tip.contains("saved preference"), "{mux_tip}");
+        assert!(mux_tip.contains("HTTP/2"), "{mux_tip}");
+        assert!(mux_tip.contains("TCP/WS"), "{mux_tip}");
+        assert!(mux_tip.contains("Reconnect to apply"), "{mux_tip}");
+        let fragment_tip = tls_fragment_chip_tooltip(Some(&grpc), true, false);
+        assert!(fragment_tip.contains("TLS/REALITY"), "{fragment_tip}");
+        assert!(!fragment_tip.contains("Reconnect to apply"));
+
+        let mut plain = Profile::new(
+            2,
+            crate::models::Protocol::Vless,
+            "Profile B",
+            "example.net",
+            443,
+        );
+        plain.security = crate::models::Security::None;
+        let plain_tip = tls_fragment_chip_tooltip(Some(&plain), false, true);
+        assert!(plain_tip.contains("saved preference"), "{plain_tip}");
+        assert!(plain_tip.contains("TLS/REALITY"), "{plain_tip}");
+        assert!(plain_tip.contains("Reconnect to apply"), "{plain_tip}");
+        assert!(mux_chip_tooltip(None, false, false).contains("Select a profile"));
+        assert!(tls_fragment_chip_tooltip(None, false, false).contains("Select a profile"));
     }
 }

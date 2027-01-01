@@ -1362,6 +1362,7 @@ mod tests {
             .expect("settings file should exist");
         assert!(!loaded.block_quic_udp, "QUIC blocking defaults to off");
         assert_eq!(loaded.tun_mtu, crate::models::DEFAULT_TUN_MTU);
+        assert_eq!(loaded.tun_mtu, 1380);
 
         fs::write(
             &path,

@@ -1,5 +1,6 @@
 package com.netrust.app.ui
 
+import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -1515,6 +1516,7 @@ private data class RenderedProfileQr(
 )
 
 @Composable
+@SuppressLint("ProduceStateDoesNotAssignValue")
 private fun ProfileQrDialog(
     profile: SavedProfile,
     onDismiss: () -> Unit,

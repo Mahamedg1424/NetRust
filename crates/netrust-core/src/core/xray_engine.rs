@@ -9684,6 +9684,22 @@ mod tests {
     }
 
     #[test]
+    fn tun_options_and_network_snapshot_use_configured_custom_mtu() {
+        for mtu in [1280_u16, 1420, 1500] {
+            let settings = crate::models::AppSettings {
+                tun_mtu: mtu,
+                ..crate::models::AppSettings::default()
+            };
+            let network = crate::models::NetworkOptions::from_settings(&settings);
+            assert_eq!(network.tun_mtu, mtu);
+            let options = tun_options(&network);
+            assert_eq!(options.mtu, mtu);
+            assert_eq!(options.dns_server, network.tun_dns);
+            assert_eq!(options.block_quic, network.block_quic);
+        }
+    }
+
+    #[test]
     fn reality_requires_a_valid_public_key() {
         let mut profile = Profile::new(4, Protocol::Vless, "test", "example.com", 443);
         profile.credential = String::from("00000000-0000-4000-8000-000000000004");

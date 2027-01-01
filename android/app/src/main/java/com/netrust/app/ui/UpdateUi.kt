@@ -33,6 +33,7 @@ import java.util.Locale
 /** Modal APK update dialog with version, changelog, progress, and cancel. */
 @Composable
 fun UpdateDialog() {
+    if (com.netrust.app.BuildConfig.LEGACY_EDITION) return
     val context = LocalContext.current
     val state by UpdateManager.state.collectAsState()
     val scope = rememberCoroutineScope()
@@ -141,6 +142,7 @@ fun UpdateDialog() {
 /** Material 3 top banner shown across every tab while an update is available. */
 @Composable
 fun UpdateBanner() {
+    if (com.netrust.app.BuildConfig.LEGACY_EDITION) return
     val context = LocalContext.current
     val state by UpdateManager.state.collectAsState()
     val scope = rememberCoroutineScope()

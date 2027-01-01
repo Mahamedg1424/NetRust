@@ -1,5 +1,6 @@
 package com.netrust.app
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -8,6 +9,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.IpPrefix
 import android.net.LinkProperties
@@ -24,6 +26,7 @@ import android.os.Process
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import com.netrust.app.ui.EngineHolder
 import com.netrust.app.ui.HotspotStore
 import com.netrust.app.ui.NetRustState
@@ -535,7 +538,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 )
             }
         }
-        createNotificationChannel()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            createNotificationChannel()
+        }
         // Android 8+ requires a foreground service to post within five
         // seconds. Claim the slot before reading profile JSON or establishing
         // the TUN, so a slow disk or a sticky restart cannot ANR the service.
@@ -751,12 +756,14 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
     private fun isUsablePhysicalNetwork(capabilities: NetworkCapabilities?): Boolean {
         if (capabilities == null) return false
+        val wifiAware = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
         val supportedTransport =
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) ||
-                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+                wifiAware
         val notSuspended =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
@@ -797,12 +804,14 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         links: LinkProperties?,
     ): Boolean {
         if (capabilities == null || links == null) return false
+        val wifiAware = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
         val supportedTransport =
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) ||
-                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+                wifiAware
         val notSuspended =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
@@ -2131,7 +2140,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         // and a privileged binder. Keep both off the main thread so a Cancel
         // tap never waits on hotspot cleanup.
         scope.launch(Dispatchers.IO) {
-            runCatching { ShizukuHotspotManager.stop() }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { ShizukuHotspotManager.stop() }
+            }
         }
     }
 
@@ -2141,7 +2152,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         hotspotJob = null
         Thread(
             {
-                runCatching { ShizukuHotspotManager.stop() }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching { ShizukuHotspotManager.stop() }
+                }
             },
             "netrust-hotspot-stop",
         ).start()
@@ -3093,6 +3106,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     // --- Notification -------------------------------------------------------
 
     private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -3118,6 +3132,12 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         // user sees why the tunnel is about to disappear.
         if (speedUpdate && (stopping || !isRunning || snapshot.state != "connected")) return
         if (stopping && !allowWhileStopping) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
         val now = SystemClock.elapsedRealtime()
         if (!force && !speedUpdate && overrideText == null && now - lastNotificationAt < 1_000L) return
         lastNotificationAt = now

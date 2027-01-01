@@ -83,7 +83,7 @@ impl CancellationToken {
 /// framing on PPPoE, mobile-hotspot, and Wi-Fi links. The matching MSS clamp
 /// in [`tcp_mss_for`] keeps the inner TCP segments below the physical MTU even
 /// when the link is narrower than a full 1500-byte Ethernet frame.
-pub const TUN_MTU: u16 = 1380;
+pub const TUN_MTU: u16 = crate::models::DEFAULT_TUN_MTU;
 /// Hard ceiling for route/DNS restoration after Disconnect. Route deletions run
 /// concurrently, so this only trips on a wedged platform command.
 const TUN_ROUTE_STOP_TIMEOUT: Duration = Duration::from_millis(1_500);
@@ -5926,6 +5926,21 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
         assert!(tun_write_error_count() > before);
     }
 
+    #[test]
+    fn worker_bridge_config_round_trips_configured_mtu_and_mss() {
+        for configured in [1280_u16, 1420] {
+            let mut config = sample_bridge_config();
+            config.mtu = configured;
+            let line = encode_worker_bridge_config(&config).expect("encode config");
+            let decoded = decode_worker_bridge_config_line(line.trim_end())
+                .expect("decode config")
+                .expect("marked config");
+            assert_eq!(decoded.mtu, configured);
+            assert_eq!(tcp_mss_for(configured, true), configured - 40);
+            assert_eq!(tcp_mss_for(configured, false), configured - 60);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     mod appimage_tests {
         use super::*;
@@ -6398,6 +6413,17 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
                 .expect("parse low mtu")
                 .expect("worker mode");
             assert_eq!(options.mtu, crate::models::MIN_TUN_MTU);
+
+            for configured in [1280_u16, 1420] {
+                let mut args: Vec<String> =
+                    base.iter().map(|arg| (*arg).to_owned()).collect();
+                args.extend([String::from("--mtu"), configured.to_string()]);
+                let options = parse_worker_args(args)
+                    .expect("parse configured mtu")
+                    .expect("worker mode");
+                assert_eq!(options.mtu, configured);
+            }
         }
+
     }
 }

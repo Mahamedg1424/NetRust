@@ -150,6 +150,34 @@ pub fn normalize_tun_mtu(mtu: u16) -> u16 {
     mtu.clamp(MIN_TUN_MTU, MAX_TUN_MTU)
 }
 
+/// Inline validation message for rejected manual TUN MTU input.
+pub const TUN_MTU_RANGE_ERROR: &str = "Enter 1280–1500";
+
+/// Validate a user-entered TUN MTU without clamping it.
+///
+/// Persisted and worker-supplied values still go through [`normalize_tun_mtu`]
+/// so an old or hand-edited file can never hand an invalid MTU to the OS, while
+/// the Settings editor can reject the draft and keep the last saved value.
+pub fn validate_tun_mtu(mtu: u16) -> Result<u16, String> {
+    if (MIN_TUN_MTU..=MAX_TUN_MTU).contains(&mtu) {
+        Ok(mtu)
+    } else {
+        Err(String::from(TUN_MTU_RANGE_ERROR))
+    }
+}
+
+/// Parse and validate the manual Settings MTU field.
+pub fn parse_tun_mtu(raw: &str) -> Result<u16, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(String::from(TUN_MTU_RANGE_ERROR));
+    }
+    let parsed = trimmed
+        .parse::<u16>()
+        .map_err(|_| String::from(TUN_MTU_RANGE_ERROR))?;
+    validate_tun_mtu(parsed)
+}
+
 fn default_tun_mtu() -> u16 {
     DEFAULT_TUN_MTU
 }
@@ -2441,6 +2469,22 @@ impl Profile {
             .unwrap_or("auto")
     }
 
+    /// Whether the current protocol/transport combination can use the mux
+    /// layer. gRPC/HTTP2/XHTTP already multiplex streams, and SSH/SOCKS5/HTTP
+    /// use single streams, so the saved preference is intentionally preserved
+    /// even when it is skipped on this profile.
+    pub fn mux_applies(&self) -> bool {
+        matches!(
+            self.protocol,
+            Protocol::Vless | Protocol::Vmess | Protocol::Trojan | Protocol::Shadowsocks
+        ) && matches!(self.transport, Transport::Tcp | Transport::Ws)
+    }
+
+    /// Whether the initial TLS ClientHello is actually split on this profile.
+    pub fn tls_fragment_applies(&self) -> bool {
+        matches!(self.security, Security::Tls | Security::Reality)
+    }
+
     pub fn summary(&self) -> String {
         format!(
             "{} | {} | {}",
@@ -3522,6 +3566,59 @@ impl AppState {
 
     pub fn set_tun_mtu(&mut self, mtu: u16) {
         self.settings.tun_mtu = normalize_tun_mtu(mtu);
+    }
+
+    /// Update the selected profile's persisted Mux preference. Returns the new
+    /// value, or `None` when no profile is selected.
+    pub fn set_selected_profile_mux(&mut self, enabled: bool) -> Option<bool> {
+        let id = self.selected_profile_id?;
+        let profile = self.profiles.iter_mut().find(|profile| profile.id == id)?;
+        if profile.mux_enabled == enabled {
+            return Some(enabled);
+        }
+        profile.mux_enabled = enabled;
+        self.bump_profile_revision();
+        self.push_log(
+            LogLevel::Info,
+            "PROFILES",
+            format!(
+                "Mux {} for the selected profile",
+                if enabled { "enabled" } else { "disabled" }
+            ),
+        );
+        Some(enabled)
+    }
+
+    /// Toggle the selected profile's Mux preference.
+    pub fn toggle_selected_profile_mux(&mut self) -> Option<bool> {
+        let current = self.selected_profile()?.mux_enabled;
+        self.set_selected_profile_mux(!current)
+    }
+
+    /// Update the selected profile's persisted TLS Fragment preference.
+    pub fn set_selected_profile_tls_fragment(&mut self, enabled: bool) -> Option<bool> {
+        let id = self.selected_profile_id?;
+        let profile = self.profiles.iter_mut().find(|profile| profile.id == id)?;
+        if profile.tls_client_hello_fragment == enabled {
+            return Some(enabled);
+        }
+        profile.tls_client_hello_fragment = enabled;
+        self.bump_profile_revision();
+        self.push_log(
+            LogLevel::Info,
+            "PROFILES",
+            format!(
+                "TLS Fragment {} for the selected profile",
+                if enabled { "enabled" } else { "disabled" }
+            ),
+        );
+        Some(enabled)
+    }
+
+    /// Toggle the selected profile's TLS Fragment preference.
+    pub fn toggle_selected_profile_tls_fragment(&mut self) -> Option<bool> {
+        let current = self.selected_profile()?.tls_client_hello_fragment;
+        self.set_selected_profile_tls_fragment(!current)
     }
 
     pub fn set_minimize_to_tray(&mut self, enabled: bool) {
@@ -6749,6 +6846,103 @@ mod tests {
         settings.normalize();
         assert_eq!(settings.tun_mtu, MIN_TUN_MTU);
         assert!(!AppSettings::default().block_quic_udp);
+    }
+
+    #[test]
+    fn tun_mtu_validation_accepts_bounds_and_rejects_out_of_range_or_text() {
+        for mtu in [1280, 1380, 1420, 1500] {
+            assert_eq!(validate_tun_mtu(mtu), Ok(mtu));
+            assert_eq!(parse_tun_mtu(&mtu.to_string()), Ok(mtu));
+        }
+        for mtu in [0, 576, 1279, 1501, 9000] {
+            assert_eq!(validate_tun_mtu(mtu), Err(String::from(TUN_MTU_RANGE_ERROR)));
+            assert_eq!(
+                parse_tun_mtu(&mtu.to_string()),
+                Err(String::from(TUN_MTU_RANGE_ERROR))
+            );
+        }
+        for raw in ["", "   ", "abc", "-1", "12x0", "1280.0"] {
+            assert_eq!(
+                parse_tun_mtu(raw),
+                Err(String::from(TUN_MTU_RANGE_ERROR)),
+                "raw input {raw:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn old_settings_without_tun_mtu_load_with_default_and_custom_mtu_is_preserved() {
+        let old: AppSettings =
+            serde_json::from_str(r#"{"schema_version":9,"block_quic_udp":true}"#)
+                .expect("old settings JSON must deserialize");
+        assert_eq!(old.tun_mtu, DEFAULT_TUN_MTU);
+        assert_eq!(old.tun_mtu, 1380);
+
+        let custom: AppSettings = serde_json::from_str(r#"{"tun_mtu":1420}"#)
+            .expect("custom MTU JSON must deserialize");
+        assert_eq!(custom.tun_mtu, 1420);
+        let network = NetworkOptions::from_settings(&AppSettings {
+            tun_mtu: 1280,
+            ..AppSettings::default()
+        });
+        assert_eq!(network.tun_mtu, 1280);
+        let network = NetworkOptions::from_settings(&custom);
+        assert_eq!(network.tun_mtu, 1420);
+    }
+
+    #[test]
+    fn selected_profile_mux_and_tls_fragment_toggles_persist_in_the_profile() {
+        let mut state = AppState::new();
+        let mut first = Profile::new(1, Protocol::Vless, "Profile A", "example.com", 443);
+        first.transport = Transport::Grpc;
+        first.security = Security::None;
+        let second = Profile::new(2, Protocol::Vless, "Profile B", "example.net", 443);
+        state.profiles.push(first);
+        state.profiles.push(second);
+        state.selected_profile_id = Some(1);
+
+        assert!(!state.selected_profile().expect("selected").mux_enabled);
+        assert!(!state.selected_profile().expect("selected").tls_fragment_applies());
+        assert!(!state.selected_profile().expect("selected").mux_applies());
+        assert_eq!(state.toggle_selected_profile_mux(), Some(true));
+        assert!(state.selected_profile().expect("selected").mux_enabled);
+        assert!(!state.profiles[1].mux_enabled);
+        assert_eq!(state.set_selected_profile_mux(false), Some(false));
+        assert!(!state.selected_profile().expect("selected").mux_enabled);
+        assert_eq!(state.toggle_selected_profile_mux(), Some(true));
+
+        assert_eq!(state.toggle_selected_profile_tls_fragment(), Some(true));
+        assert!(
+            state
+                .selected_profile()
+                .expect("selected")
+                .tls_client_hello_fragment
+        );
+        assert!(!state.profiles[1].tls_client_hello_fragment);
+        assert_eq!(state.set_selected_profile_tls_fragment(false), Some(false));
+        assert!(
+            !state
+                .selected_profile()
+                .expect("selected")
+                .tls_client_hello_fragment
+        );
+
+        let mut plain = Profile::new(3, Protocol::Vless, "Plain", "example.org", 443);
+        plain.security = Security::None;
+        assert!(!plain.tls_fragment_applies());
+        plain.security = Security::Tls;
+        assert!(plain.tls_fragment_applies());
+        plain.transport = Transport::Ws;
+        assert!(plain.mux_applies());
+        plain.transport = Transport::Xhttp;
+        assert!(!plain.mux_applies());
+        plain.protocol = Protocol::Ssh;
+        plain.transport = Transport::Tcp;
+        assert!(!plain.mux_applies());
+
+        state.selected_profile_id = None;
+        assert_eq!(state.toggle_selected_profile_mux(), None);
+        assert_eq!(state.toggle_selected_profile_tls_fragment(), None);
     }
 
     #[test]
