@@ -43,23 +43,13 @@ const HERO_NARROW_INNER_HEIGHT: f32 =
     HERO_NARROW_TOP_HEIGHT + HERO_NARROW_GAP + HERO_NARROW_SESSION_HEIGHT;
 const SECTION_GAP: f32 = 10.0;
 /// Diameter of the prominent START / STOP button.
-const ORB_SIZE: f32 = 78.0;
-/// Base painted disc radius; the disc is 70 px across inside the 78 px hit rect.
-const ORB_BASE_RADIUS: f32 = ORB_SIZE * 0.5 - 4.0;
+const ORB_SIZE: f32 = 74.0;
+/// Painted disc radius; the single circle is 68 px across inside the 74 px hit rect.
+const ORB_RADIUS: f32 = 34.0;
 const ORB_STATUS_GAP: f32 = 4.0;
 const ORB_STATUS_HEIGHT: f32 = 14.0;
 const ORB_STACK_HEIGHT: f32 = ORB_SIZE + ORB_STATUS_GAP + ORB_STATUS_HEIGHT;
 const ORB_TEXT: Color32 = Color32::from_rgb(244, 244, 246);
-const ORB_EMERALD_DARK: Color32 = Color32::from_rgb(8, 47, 42);
-const ORB_EMERALD_RIM: Color32 = Color32::from_rgb(6, 95, 70);
-const ORB_EMERALD_MID: Color32 = Color32::from_rgb(15, 118, 110);
-const ORB_CRIMSON_DARK: Color32 = Color32::from_rgb(43, 15, 22);
-const ORB_CRIMSON_RIM: Color32 = Color32::from_rgb(88, 28, 36);
-const ORB_CRIMSON_MID: Color32 = Color32::from_rgb(127, 29, 29);
-const ORB_SLATE_DARK: Color32 = Color32::from_rgb(25, 29, 37);
-const ORB_SLATE_RIM: Color32 = Color32::from_rgb(42, 48, 59);
-const ORB_SLATE_MID: Color32 = Color32::from_rgb(52, 59, 72);
-const ORB_AMBER_BRIGHT: Color32 = Color32::from_rgb(251, 191, 36);
 /// Symmetric desktop Hero columns around a compact center action column.
 const HERO_CENTER_WIDTH: f32 = 140.0;
 const HERO_COLUMN_GAP: f32 = 16.0;
@@ -87,17 +77,15 @@ const MODE_TRACK_BORDER_WIDTH: f32 = 1.0;
 const COLUMN_SPACING: f32 = 1.0;
 /// The KPI strip wraps 2x2 only below this page content width.
 const KPI_WRAP_WIDTH: f32 = 680.0;
-const KPI_CARD_PAD_X: i8 = 10;
-const KPI_CARD_PAD_Y: i8 = 1;
-const KPI_TILE_PAD_X: i8 = 10;
-const KPI_TILE_PAD_Y: i8 = 4;
-/// All four KPI tiles share this fixed outer height, with identical 17 px
-/// header and 20 px value rows inside; no widget padding can grow the tile.
-const KPI_TILE_HEIGHT: f32 = 50.0;
-const KPI_HEADER_HEIGHT: f32 = 17.0;
+const KPI_TILE_PAD_X: i8 = 12;
+const KPI_TILE_PAD_Y: i8 = 7;
+/// Standalone KPI tiles share this fixed outer height: 7 px padding + 15 px
+/// header + 3 px gap + 18 px value + 7 px padding + 2 px border = 52 px.
+const KPI_TILE_HEIGHT: f32 = 52.0;
+const KPI_HEADER_HEIGHT: f32 = 15.0;
 const KPI_HEADER_GAP: f32 = 3.0;
-const KPI_VALUE_HEIGHT: f32 = 20.0;
-const KPI_GAP: f32 = 8.0;
+const KPI_VALUE_HEIGHT: f32 = 18.0;
+const KPI_GAP: f32 = 10.0;
 /// Height of the single-row Quick Controls strip (outer border box).
 const QUICK_CONTROLS_HEIGHT: f32 = 36.0;
 const QUICK_CONTROLS_PAD_X: i8 = 10;
@@ -293,15 +281,14 @@ fn render_dashboard(
     metrics
 }
 
-/// Second band: four equal-width KPI tiles in one compact 54 px row at normal
-/// desktop width, wrapping to 2x2 only below 680 px of page content width.
+/// Second band: four standalone equal-width KPI tiles sitting directly on the
+/// canvas in one compact 52 px row at normal desktop width, wrapping to 2x2
+/// only below 680 px of page content width. There is no outer wrapper card.
 fn kpi_strip(
     ui: &mut Ui,
     state: &mut AppState,
     card_outer_w: f32,
 ) -> (Rect, u8, [Rect; 4], Rect) {
-    let inner_w =
-        (card_outer_w - 2.0 * (f32::from(KPI_CARD_PAD_X) + CARD_STROKE_WIDTH)).max(0.0);
     let selected_id = state.selected_profile_id;
     let ping_testing = state.ping.in_progress && state.ping.profile_id == selected_id;
     let outcome = state
@@ -322,81 +309,65 @@ fn kpi_strip(
         .unwrap_or_else(|| String::from("—"));
     let wrap = card_outer_w < KPI_WRAP_WIDTH;
     let columns = if wrap { 2_u8 } else { 4_u8 };
-    let inner_h = if wrap {
-        KPI_TILE_HEIGHT * 2.0 + KPI_GAP
-    } else {
-        KPI_TILE_HEIGHT
-    };
-    let response = Frame::new()
-        .fill(CARD)
-        .stroke(Stroke::new(CARD_STROKE_WIDTH, BORDER))
-        .corner_radius(CornerRadius::same(CARD_RADIUS))
-        .inner_margin(Margin::symmetric(KPI_CARD_PAD_X, KPI_CARD_PAD_Y))
-        .show(ui, |ui| {
-            ui.set_min_width(inner_w);
-            ui.set_max_width(inner_w);
-            ui.set_min_height(inner_h);
-            ui.set_max_height(inner_h);
-            ui.spacing_mut().item_spacing = vec2(KPI_GAP, KPI_GAP);
-            let tile_w = ((inner_w - KPI_GAP * (f32::from(columns) - 1.0))
-                / f32::from(columns))
-                .floor()
-                .max(0.0);
-            if wrap {
-                let ((ping_rect, ping_icon_rect), jitter_rect) = ui
-                    .horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = KPI_GAP;
-                        let ping = ping_tile(
-                            ui,
-                            state,
-                            tile_w,
-                            &ping_visual,
-                            ping_color,
-                            ping_tooltip.as_str(),
-                            ping_testing,
-                        );
-                        let jitter = metric_tile(ui, tile_w, "JITTER", &jitter, EMERALD);
-                        (ping, jitter)
-                    })
-                    .inner;
-                let (loss_rect, traffic_rect) = ui
-                    .horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = KPI_GAP;
-                        let loss = metric_tile(ui, tile_w, "LOSS", &loss, AMBER);
-                        let traffic = traffic_tile(ui, tile_w, state);
-                        (loss, traffic)
-                    })
-                    .inner;
-                (ping_rect, ping_icon_rect, jitter_rect, loss_rect, traffic_rect)
-            } else {
-                let ((ping_rect, ping_icon_rect), jitter_rect, loss_rect, traffic_rect) = ui
-                    .horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = KPI_GAP;
-                        let ping = ping_tile(
-                            ui,
-                            state,
-                            tile_w,
-                            &ping_visual,
-                            ping_color,
-                            ping_tooltip.as_str(),
-                            ping_testing,
-                        );
-                        let jitter = metric_tile(ui, tile_w, "JITTER", &jitter, EMERALD);
-                        let loss = metric_tile(ui, tile_w, "LOSS", &loss, AMBER);
-                        let traffic = traffic_tile(ui, tile_w, state);
-                        (ping, jitter, loss, traffic)
-                    })
-                    .inner;
-                (ping_rect, ping_icon_rect, jitter_rect, loss_rect, traffic_rect)
-            }
-        });
+    let tile_w =
+        ((card_outer_w - KPI_GAP * (f32::from(columns) - 1.0)) / f32::from(columns)).max(0.0);
+    let response = ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(KPI_GAP, KPI_GAP);
+        if wrap {
+            let ((ping_rect, ping_icon_rect), jitter_rect) = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = KPI_GAP;
+                    let ping = ping_tile(
+                        ui,
+                        state,
+                        tile_w,
+                        &ping_visual,
+                        ping_color,
+                        ping_tooltip.as_str(),
+                        ping_testing,
+                    );
+                    let jitter = metric_tile(ui, tile_w, "JITTER", &jitter, EMERALD);
+                    (ping, jitter)
+                })
+                .inner;
+            let (loss_rect, traffic_rect) = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = KPI_GAP;
+                    let loss = metric_tile(ui, tile_w, "LOSS", &loss, AMBER);
+                    let traffic = traffic_tile(ui, tile_w, state);
+                    (loss, traffic)
+                })
+                .inner;
+            (ping_rect, ping_icon_rect, jitter_rect, loss_rect, traffic_rect)
+        } else {
+            let ((ping_rect, ping_icon_rect), jitter_rect, loss_rect, traffic_rect) = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = KPI_GAP;
+                    let ping = ping_tile(
+                        ui,
+                        state,
+                        tile_w,
+                        &ping_visual,
+                        ping_color,
+                        ping_tooltip.as_str(),
+                        ping_testing,
+                    );
+                    let jitter = metric_tile(ui, tile_w, "JITTER", &jitter, EMERALD);
+                    let loss = metric_tile(ui, tile_w, "LOSS", &loss, AMBER);
+                    let traffic = traffic_tile(ui, tile_w, state);
+                    (ping, jitter, loss, traffic)
+                })
+                .inner;
+            (ping_rect, ping_icon_rect, jitter_rect, loss_rect, traffic_rect)
+        }
+    });
     let (ping_rect, ping_icon_rect, jitter_rect, loss_rect, traffic_rect) = response.inner;
-    (
-        response.response.rect,
-        columns,
-        [ping_rect, jitter_rect, loss_rect, traffic_rect],
-        ping_icon_rect,
-    )
+    let tiles = [ping_rect, jitter_rect, loss_rect, traffic_rect];
+    let strip_rect = tiles
+        .iter()
+        .skip(1)
+        .fold(tiles[0], |rect, tile| rect.union(*tile));
+    (strip_rect, columns, tiles, ping_icon_rect)
 }
 
 fn ping_tile(
@@ -568,8 +539,8 @@ fn kpi_shell_with_response<R>(
     let content_height =
         (height - 2.0 * (f32::from(KPI_TILE_PAD_Y) + CARD_STROKE_WIDTH)).max(0.0);
     let response = Frame::new()
-        .fill(CARD_ALT)
-        .stroke(Stroke::new(1.0, BORDER_SOFT))
+        .fill(Color32::from_rgb(21, 21, 26))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(38, 38, 47)))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(KPI_TILE_PAD_X, KPI_TILE_PAD_Y))
         .show(ui, |ui| {
@@ -1319,46 +1290,8 @@ fn session_zone(ui: &mut Ui, state: &mut AppState, col_h: f32) -> Rect {
     orb.rect
 }
 
-struct OrbLayers {
-    base: Color32,
-    rim: Color32,
-    mid: Color32,
-    sheen: Color32,
-    highlight: Color32,
-    arc: Color32,
-    ring: Color32,
-}
-
-/// Paint the dark glass orb body: a deep rim, a raised teal/crimson core,
-/// translucent upper sheen, a soft inner highlight, a thin top glass arc and
-/// a crisp 1.5 px outer ring. All layers stay inside `radius`.
-fn paint_layered_orb(painter: &egui::Painter, center: Pos2, radius: f32, layers: OrbLayers) {
-    painter.circle_filled(center, radius, layers.base);
-    painter.circle_filled(center, (radius - 1.2).max(0.0), layers.rim);
-    let mid_center = center + vec2(0.0, -radius * 0.08);
-    painter.circle_filled(mid_center, radius * 0.88, layers.mid);
-    let sheen_center = center + vec2(0.0, -radius * 0.20);
-    painter.circle_filled(sheen_center, radius * 0.68, layers.sheen);
-    painter.circle_filled(
-        center + vec2(-radius * 0.10, -radius * 0.28),
-        radius * 0.38,
-        layers.highlight,
-    );
-    let arc_radius = (radius - 4.0).max(0.0);
-    let points = (0..=20)
-        .map(|index| {
-            let t = index as f32 / 20.0;
-            let angle = -std::f32::consts::FRAC_PI_2 - 0.9 + t * 1.8;
-            center + vec2(angle.cos(), angle.sin()) * arc_radius
-        })
-        .collect::<Vec<_>>();
-    painter.add(Shape::line(points, Stroke::new(1.3, layers.arc)));
-    painter.circle_stroke(center, radius, Stroke::new(1.5, layers.ring));
-}
-
-/// Compact layered START / STOP control: dark glass emerald while idle,
-/// obsidian crimson with a breathing halo while connected, and a restrained
-/// slate/amber pulse ring while the tunnel negotiates.
+/// Minimal matte START / STOP control: one filled circle and one crisp 2 px
+/// ring, with an optional low-alpha ambient ring on hover only.
 fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ORB_SIZE, ORB_SIZE), Sense::click());
     let response = response
@@ -1371,21 +1304,11 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
         });
     let center = rect.center();
     let hovered = response.hovered();
-    let pressed = response.is_pointer_button_down_on();
     let time = ui.input(|input| input.time) as f32;
     let hover_t = ui.ctx().animate_value_with_time(
         Id::unique("home_connect_hover"),
         if hovered { 1.0 } else { 0.0 },
         0.14,
-    );
-    let active_t = ui.ctx().animate_value_with_time(
-        Id::unique("home_connect_active"),
-        if status == ConnectionStatus::Connected {
-            1.0
-        } else {
-            0.0
-        },
-        0.20,
     );
     let label = match status {
         ConnectionStatus::Disconnected => "START",
@@ -1394,189 +1317,55 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
         ConnectionStatus::Disconnecting => "STOPPING",
     };
     let foreground = ORB_TEXT;
-    let hover = hover_t.clamp(0.0, 1.0);
-    let energy = (hover + if pressed { 0.3 } else { 0.0 }).clamp(0.0, 1.0);
-    let radius = ORB_BASE_RADIUS + hover * 0.6 + active_t * 0.4;
-    let painter = ui.painter();
-    match status {
-        ConnectionStatus::Disconnected => {
-            let halo_outer = (9.0 + energy * 8.0) as u8;
-            let halo_inner = (15.0 + energy * 11.0) as u8;
-            painter.circle_filled(
-                center,
-                radius + 9.0 + hover * 2.0,
-                Color32::from_rgba_unmultiplied(16, 185, 129, halo_outer),
-            );
-            painter.circle_filled(
-                center,
-                radius + 5.0 + hover * 1.2,
-                Color32::from_rgba_unmultiplied(16, 185, 129, halo_inner),
-            );
-            paint_layered_orb(
-                painter,
-                center,
-                radius,
-                OrbLayers {
-                    base: ORB_EMERALD_DARK,
-                    rim: ORB_EMERALD_RIM,
-                    mid: ORB_EMERALD_MID,
-                    sheen: Color32::from_rgba_unmultiplied(
-                        16,
-                        185,
-                        129,
-                        (128.0 + energy * 36.0) as u8,
-                    ),
-                    highlight: Color32::from_rgba_unmultiplied(
-                        52,
-                        211,
-                        153,
-                        (46.0 + energy * 24.0) as u8,
-                    ),
-                    arc: Color32::from_rgba_unmultiplied(
-                        167,
-                        243,
-                        208,
-                        (88.0 + energy * 40.0) as u8,
-                    ),
-                    ring: Color32::from_rgba_unmultiplied(
-                        52,
-                        211,
-                        153,
-                        (166.0 + energy * 38.0).min(235.0) as u8,
-                    ),
-                },
-            );
-        }
-        ConnectionStatus::Connected => {
-            let breath = 0.5 + 0.5 * (time * 2.1).sin();
-            painter.circle_filled(
-                center,
-                radius + 9.0 + breath * 2.0 + hover * 1.5,
-                Color32::from_rgba_unmultiplied(
-                    239,
-                    68,
-                    68,
-                    (10.0 + breath * 7.0 + energy * 4.0) as u8,
-                ),
-            );
-            painter.circle_filled(
-                center,
-                radius + 5.0 + breath * 1.2 + hover,
-                Color32::from_rgba_unmultiplied(
-                    244,
-                    63,
-                    94,
-                    (16.0 + breath * 8.0 + energy * 4.0) as u8,
-                ),
-            );
-            painter.circle_stroke(
-                center,
-                radius + 4.5 + breath * 1.5 + hover * 0.8,
-                Stroke::new(
-                    1.0,
-                    Color32::from_rgba_unmultiplied(
-                        251,
-                        113,
-                        133,
-                        (46.0 + breath * 24.0 + energy * 10.0) as u8,
-                    ),
-                ),
-            );
-            paint_layered_orb(
-                painter,
-                center,
-                radius,
-                OrbLayers {
-                    base: ORB_CRIMSON_DARK,
-                    rim: ORB_CRIMSON_RIM,
-                    mid: ORB_CRIMSON_MID,
-                    sheen: Color32::from_rgba_unmultiplied(
-                        239,
-                        68,
-                        68,
-                        (118.0 + breath * 22.0 + energy * 20.0) as u8,
-                    ),
-                    highlight: Color32::from_rgba_unmultiplied(
-                        251,
-                        113,
-                        133,
-                        (44.0 + energy * 18.0) as u8,
-                    ),
-                    arc: Color32::from_rgba_unmultiplied(
-                        254,
-                        205,
-                        211,
-                        (78.0 + breath * 22.0) as u8,
-                    ),
-                    ring: Color32::from_rgba_unmultiplied(
-                        251,
-                        113,
-                        133,
-                        (170.0 + energy * 40.0) as u8,
-                    ),
-                },
-            );
-        }
+    let (fill, ring, ambient_rgb) = match status {
+        ConnectionStatus::Disconnected => (
+            if hovered {
+                Color32::from_rgb(21, 54, 46)
+            } else {
+                Color32::from_rgb(17, 42, 36)
+            },
+            if hovered {
+                Color32::from_rgb(52, 211, 153)
+            } else {
+                Color32::from_rgb(16, 185, 129)
+            },
+            (52_u8, 211_u8, 153_u8),
+        ),
+        ConnectionStatus::Connected => (
+            if hovered {
+                Color32::from_rgb(54, 25, 28)
+            } else {
+                Color32::from_rgb(42, 20, 22)
+            },
+            if hovered {
+                Color32::from_rgb(248, 113, 113)
+            } else {
+                Color32::from_rgb(239, 68, 68)
+            },
+            (248_u8, 113_u8, 113_u8),
+        ),
         ConnectionStatus::Connecting | ConnectionStatus::Disconnecting => {
             let pulse = 0.5 + 0.5 * (time * 2.6).sin();
-            painter.circle_filled(
-                center,
-                radius + 8.5 + pulse * 1.2,
-                Color32::from_rgba_unmultiplied(148, 163, 184, (10.0 + pulse * 5.0) as u8),
-            );
-            painter.circle_filled(
-                center,
-                radius + 5.0,
-                Color32::from_rgba_unmultiplied(245, 158, 11, (9.0 + pulse * 4.0) as u8),
-            );
-            painter.circle_stroke(
-                center,
-                radius + 4.0,
-                Stroke::new(
-                    1.0,
-                    Color32::from_rgba_unmultiplied(
-                        148,
-                        163,
-                        184,
-                        (70.0 + pulse * 30.0) as u8,
-                    ),
-                ),
-            );
-            let start = time * 4.2;
-            let points = (0..=24)
-                .map(|index| {
-                    let angle = start + index as f32 / 24.0 * std::f32::consts::TAU * 0.68;
-                    center + vec2(angle.cos(), angle.sin()) * (radius + 4.0)
-                })
-                .collect::<Vec<_>>();
-            painter.add(Shape::line(
-                points,
-                Stroke::new(
-                    2.0,
-                    Color32::from_rgba_unmultiplied(
-                        251,
-                        191,
-                        36,
-                        (180.0 + pulse * 45.0).min(240.0) as u8,
-                    ),
-                ),
-            ));
-            paint_layered_orb(
-                painter,
-                center,
-                radius,
-                OrbLayers {
-                    base: ORB_SLATE_DARK,
-                    rim: ORB_SLATE_RIM,
-                    mid: ORB_SLATE_MID,
-                    sheen: Color32::from_rgba_unmultiplied(148, 163, 184, 60),
-                    highlight: Color32::from_rgba_unmultiplied(251, 191, 36, 32),
-                    arc: Color32::from_rgba_unmultiplied(203, 213, 225, 70),
-                    ring: Color32::from_rgba_unmultiplied(148, 163, 184, 155),
-                },
-            );
+            let alpha = (150.0 + pulse * 80.0) as u8;
+            (
+                Color32::from_rgb(26, 26, 32),
+                Color32::from_rgba_unmultiplied(245, 158, 11, alpha),
+                (245_u8, 158_u8, 11_u8),
+            )
         }
+    };
+    let painter = ui.painter();
+    if hover_t > 0.01 {
+        let (red, green, blue) = ambient_rgb;
+        let alpha = (hover_t.clamp(0.0, 1.0) * 24.0) as u8;
+        painter.circle_stroke(
+            center,
+            ORB_RADIUS + 4.0,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(red, green, blue, alpha)),
+        );
     }
+    painter.circle_filled(center, ORB_RADIUS, fill);
+    painter.circle_stroke(center, ORB_RADIUS, Stroke::new(2.0, ring));
 
     // Center the [icon + gap + label] group mathematically around the circle
     // center. Both the triangle and the stop square share the same 14 px
@@ -1595,9 +1384,9 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
         ConnectionStatus::Disconnected => {
             painter.add(Shape::convex_polygon(
                 vec![
-                    icon_center + vec2(-6.0, -7.0),
-                    icon_center + vec2(8.0, 0.0),
-                    icon_center + vec2(-6.0, 7.0),
+                    icon_center + vec2(-7.0, -7.0),
+                    icon_center + vec2(7.0, 0.0),
+                    icon_center + vec2(-7.0, 7.0),
                 ],
                 foreground,
                 Stroke::NONE,
@@ -1617,7 +1406,7 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
                 .collect::<Vec<_>>();
             painter.add(Shape::line(
                 points,
-                Stroke::new(2.0, ORB_AMBER_BRIGHT),
+                Stroke::new(2.0, foreground),
             ));
         }
     }
@@ -2983,20 +2772,17 @@ mod tests {
             }
             if outer < KPI_WRAP_WIDTH {
                 assert_eq!(metrics.kpi_columns, 2, "KPI should wrap 2x2 at {width}");
-                let expected_kpi_h = KPI_TILE_HEIGHT * 2.0
-                    + KPI_GAP
-                    + 2.0 * (f32::from(KPI_CARD_PAD_Y) + CARD_STROKE_WIDTH);
+                let expected_kpi_h = KPI_TILE_HEIGHT * 2.0 + KPI_GAP;
                 assert!(
-                    (metrics.kpi_rect.height() - expected_kpi_h).abs() <= 1.0,
+                    (metrics.kpi_rect.height() - expected_kpi_h).abs() <= 0.5,
                     "2x2 KPI height {} expected {expected_kpi_h} at width {width}",
                     metrics.kpi_rect.height(),
                 );
             } else {
                 assert_eq!(metrics.kpi_columns, 4, "KPI should stay 1x4 at {width}");
-                let expected_kpi_h = KPI_TILE_HEIGHT
-                    + 2.0 * (f32::from(KPI_CARD_PAD_Y) + CARD_STROKE_WIDTH);
+                let expected_kpi_h = KPI_TILE_HEIGHT;
                 assert!(
-                    (metrics.kpi_rect.height() - expected_kpi_h).abs() <= 1.0,
+                    (metrics.kpi_rect.height() - expected_kpi_h).abs() <= 0.5,
                     "1x4 KPI height {} expected {expected_kpi_h} at width {width}",
                     metrics.kpi_rect.height(),
                 );
@@ -3006,6 +2792,56 @@ mod tests {
                     (tile.height() - KPI_TILE_HEIGHT).abs() <= 0.5,
                     "KPI tile {index} height {} differs from fixed {KPI_TILE_HEIGHT} at width {width}",
                     tile.height()
+                );
+            }
+            let tiles = metrics.kpi_tile_rects;
+            if metrics.kpi_columns == 4 {
+                assert!(
+                    (tiles[0].left() - metrics.kpi_rect.left()).abs() <= 0.5
+                        && (tiles[3].right() - metrics.kpi_rect.right()).abs() <= 0.5,
+                    "standalone 1x4 tiles must be flush with the strip edges at width {width}: strip {:?}, tiles {:?}",
+                    metrics.kpi_rect,
+                    tiles
+                );
+                assert!(
+                    (tiles[0].top() - metrics.kpi_rect.top()).abs() <= 0.5
+                        && (tiles[0].bottom() - metrics.kpi_rect.bottom()).abs() <= 0.5,
+                    "KPI strip must have no outer wrapper height at width {width}: strip {:?}, tile {:?}",
+                    metrics.kpi_rect,
+                    tiles[0]
+                );
+                for pair in [(0, 1), (1, 2), (2, 3)] {
+                    assert!(
+                        ((tiles[pair.1].left() - tiles[pair.0].right()) - KPI_GAP).abs() <= 0.5,
+                        "KPI gap between tiles {} and {} is {:.2}, expected {KPI_GAP} at width {width}",
+                        pair.0,
+                        pair.1,
+                        tiles[pair.1].left() - tiles[pair.0].right()
+                    );
+                }
+            } else {
+                assert!(
+                    (tiles[0].left() - metrics.kpi_rect.left()).abs() <= 0.5
+                        && (tiles[1].right() - metrics.kpi_rect.right()).abs() <= 0.5
+                        && (tiles[2].left() - metrics.kpi_rect.left()).abs() <= 0.5
+                        && (tiles[3].right() - metrics.kpi_rect.right()).abs() <= 0.5,
+                    "standalone 2x2 tiles must be flush with the strip edges at width {width}: strip {:?}, tiles {:?}",
+                    metrics.kpi_rect,
+                    tiles
+                );
+                assert!(
+                    (tiles[0].top() - metrics.kpi_rect.top()).abs() <= 0.5
+                        && (tiles[2].bottom() - metrics.kpi_rect.bottom()).abs() <= 0.5,
+                    "2x2 KPI strip must have no outer wrapper height at width {width}: strip {:?}, tiles {:?}",
+                    metrics.kpi_rect,
+                    tiles
+                );
+                assert!(
+                    ((tiles[1].left() - tiles[0].right()) - KPI_GAP).abs() <= 0.5
+                        && ((tiles[3].left() - tiles[2].right()) - KPI_GAP).abs() <= 0.5
+                        && ((tiles[2].top() - tiles[0].bottom()) - KPI_GAP).abs() <= 0.5,
+                    "2x2 KPI gaps must be {KPI_GAP} px at width {width}: {:?}",
+                    tiles
                 );
             }
             for (text, rect) in &snapshot.painted {
@@ -3037,13 +2873,15 @@ mod tests {
                 metrics.hero_rect.height()
             );
             assert!(
-                (metrics.kpi_rect.height()
-                    - (KPI_TILE_HEIGHT
-                        + 2.0 * (f32::from(KPI_CARD_PAD_Y) + CARD_STROKE_WIDTH)))
-                    .abs()
-                    <= 1.0,
-                "KPI strip height {} differs from fixed 54 px at {window:?}",
+                (metrics.kpi_rect.height() - KPI_TILE_HEIGHT).abs() <= 0.5,
+                "KPI strip height {} differs from standalone tile height {KPI_TILE_HEIGHT} px at {window:?}",
                 metrics.kpi_rect.height(),
+            );
+            assert!(
+                (metrics.kpi_rect.height() - metrics.kpi_tile_rects[0].height()).abs() <= 0.5,
+                "KPI strip must not add an outer wrapper around tiles at {window:?}: strip {:?}, tile {:?}",
+                metrics.kpi_rect,
+                metrics.kpi_tile_rects[0]
             );
             assert!(
                 (34.0..=38.5).contains(&metrics.controls_rect.height()),
@@ -3146,7 +2984,7 @@ mod tests {
                 metrics.hero_left_column_rect.width(),
                 metrics.hero_right_column_rect.width(),
                 metrics.connect_button_rect.width(),
-                ORB_BASE_RADIUS * 2.0,
+                ORB_RADIUS * 2.0,
                 metrics.proxy_segment_rect.left(),
                 metrics.proxy_segment_rect.top(),
                 metrics.proxy_segment_rect.width(),
@@ -3193,13 +3031,13 @@ mod tests {
                 "START / STOP button should be {ORB_SIZE} px square: {orb:?}"
             );
             assert!(
-                (76.0..=80.0).contains(&orb.width()),
-                "START / STOP button should be 6-8 px smaller than the previous 86 px: {orb:?}"
+                (orb.width() - 74.0).abs() <= 0.5,
+                "START / STOP hit rect should be 74 px: {orb:?}"
             );
             assert!(
-                (ORB_BASE_RADIUS * 2.0 - 70.0).abs() <= 0.01,
-                "painted orb disc should be 70 px across: {}",
-                ORB_BASE_RADIUS * 2.0
+                (ORB_RADIUS * 2.0 - 68.0).abs() <= 0.01,
+                "painted orb disc should be 68 px across: {}",
+                ORB_RADIUS * 2.0
             );
             assert!(
                 metrics.hero_rect.contains_rect(metrics.connect_button_rect),
@@ -3444,7 +3282,7 @@ mod tests {
                 assert!(
                     rect.top() >= content_top - 0.5
                         && rect.bottom() <= content_top + KPI_HEADER_HEIGHT + 0.5,
-                    "header {label:?} at {rect:?} escaped the 17 px header row of tile {index} at {window:?}"
+                    "header {label:?} at {rect:?} escaped the {KPI_HEADER_HEIGHT} px header row of tile {index} at {window:?}"
                 );
                 header_rects.push(*rect);
             }
@@ -3467,7 +3305,7 @@ mod tests {
             assert!(
                 (icon.top() - ping_content_top).abs() <= 0.5
                     && (icon.bottom() - (ping_content_top + KPI_HEADER_HEIGHT)).abs() <= 0.5,
-                "PING probe icon {icon:?} must stay on the 17 px header row at {window:?}"
+                "PING probe icon {icon:?} must stay on the {KPI_HEADER_HEIGHT} px header row at {window:?}"
             );
             assert!(
                 (icon.right() - ping_content_right).abs() <= 0.5,
@@ -3715,20 +3553,21 @@ mod tests {
         let window = vec2(1000.0, 640.0);
         let outer = window.x - crate::ui::NAV_RAIL_WIDTH;
         assert!(outer >= KPI_WRAP_WIDTH);
-        let inner = outer - 2.0 * (f32::from(KPI_CARD_PAD_X) + CARD_STROKE_WIDTH);
-        let tile_w = ((inner - KPI_GAP * 3.0) / 4.0).floor();
+        assert!(
+            (52.0..=54.0).contains(&KPI_TILE_HEIGHT),
+            "KPI tile height {KPI_TILE_HEIGHT} out of range"
+        );
+        let tile_w = (outer - KPI_GAP * 3.0) / 4.0;
         assert!(tile_w >= 120.0, "tile width {tile_w} below comfortable minimum");
         assert!(
-            4.0 * tile_w + 3.0 * KPI_GAP <= inner,
-            "KPI row {} px exceeds inner width {inner}",
-            4.0 * tile_w + 3.0 * KPI_GAP
+            (4.0 * tile_w + 3.0 * KPI_GAP - outer).abs() <= 0.01,
+            "standalone KPI row should fill the page width {outer} exactly"
         );
         let narrow_outer = 780.0 - crate::ui::NAV_RAIL_WIDTH;
         assert!(narrow_outer < KPI_WRAP_WIDTH);
-        let narrow = narrow_outer - 2.0 * (f32::from(KPI_CARD_PAD_X) + CARD_STROKE_WIDTH);
-        let narrow_tile = ((narrow - KPI_GAP) / 2.0).floor();
+        let narrow_tile = (narrow_outer - KPI_GAP) / 2.0;
         assert!(narrow_tile >= 90.0);
-        assert!(2.0 * narrow_tile + KPI_GAP <= narrow);
+        assert!((2.0 * narrow_tile + KPI_GAP - narrow_outer).abs() <= 0.01);
     }
 
     #[test]
