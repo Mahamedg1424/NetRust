@@ -2620,6 +2620,73 @@ impl ProbeOutcome {
     }
 }
 
+/// Capacity of the rolling successful-RTT window used for Home JITTER.
+pub const PROBE_WINDOW_SAMPLES: usize = 8;
+
+/// Bounded single-profile probe telemetry shared by Desktop's Home tiles.
+///
+/// Successful RTT samples stay in a rolling window of [`PROBE_WINDOW_SAMPLES`];
+/// jitter is the mean absolute difference between consecutive samples. Every
+/// attempt, including timeouts, unreachable results, and task/queue failures,
+/// increments the attempt count, and every failure increments the failure
+/// count so LOSS is never computed from successful samples alone.
+#[derive(Clone, Debug, Default)]
+pub struct ProbeWindow {
+    recent_latency_ms: VecDeque<u32>,
+    attempts: u32,
+    failures: u32,
+}
+
+impl ProbeWindow {
+    /// Record one probe attempt; `None` always counts as a failed attempt.
+    pub fn record(&mut self, latency_ms: Option<u32>) {
+        self.attempts = self.attempts.saturating_add(1);
+        if let Some(latency) = latency_ms {
+            if self.recent_latency_ms.len() >= PROBE_WINDOW_SAMPLES {
+                self.recent_latency_ms.pop_front();
+            }
+            self.recent_latency_ms.push_back(latency);
+        } else {
+            self.failures = self.failures.saturating_add(1);
+        }
+    }
+
+    /// Mean absolute difference between consecutive recent successful RTTs.
+    pub fn jitter_ms(&self) -> Option<u32> {
+        if self.recent_latency_ms.len() < 2 {
+            return None;
+        }
+        let mut total = 0u64;
+        let mut count = 0u64;
+        let mut previous = None;
+        for sample in &self.recent_latency_ms {
+            if let Some(last) = previous {
+                total += u64::from(sample.abs_diff(last));
+                count += 1;
+            }
+            previous = Some(*sample);
+        }
+        (count > 0).then(|| (total / count) as u32)
+    }
+
+    /// Failed probes as a whole percentage, rounded half up.
+    pub fn loss_pct(&self) -> Option<u8> {
+        if self.attempts == 0 {
+            return None;
+        }
+        let pct = (u64::from(self.failures) * 100 + u64::from(self.attempts) / 2)
+            / u64::from(self.attempts);
+        Some(pct.min(100) as u8)
+    }
+
+    /// Clear the RTT window and the current profile/session counters.
+    pub fn reset(&mut self) {
+        self.recent_latency_ms.clear();
+        self.attempts = 0;
+        self.failures = 0;
+    }
+}
+
 /// Steady-state tunnel RTT lifecycle for the selected profile.
 #[derive(Clone, Debug, Default)]
 pub struct PingState {
@@ -2920,11 +2987,8 @@ pub struct AppState {
     pub qr_request: Option<QrRequest>,
     pub ping: PingState,
     pub ping_all: PingAllState,
-    /// Rolling window of successful single-profile probe RTTs for jitter.
-    pub recent_latency_ms: VecDeque<u32>,
-    /// Single-profile probe attempts and failures for the loss tile.
-    pub probe_attempts: u32,
-    pub probe_failures: u32,
+    /// Bounded single-profile probe telemetry for the JITTER / LOSS tiles.
+    pub probe_window: ProbeWindow,
     pub profile_search: String,
     /// True while the Profiles page search field owns keyboard focus. The
     /// global Ctrl+V importer must not steal paste from an active TextEdit,
@@ -3054,9 +3118,7 @@ impl AppState {
             qr_request: None,
             ping: PingState::default(),
             ping_all: PingAllState::default(),
-            recent_latency_ms: VecDeque::with_capacity(8),
-            probe_attempts: 0,
-            probe_failures: 0,
+            probe_window: ProbeWindow::default(),
             profile_search: String::new(),
             profile_search_focused: false,
             profile_protocol_filter: None,
@@ -3716,9 +3778,7 @@ impl AppState {
     fn reset_probe_telemetry(&mut self) {
         self.ping = PingState::default();
         self.ping_batch = None;
-        self.recent_latency_ms.clear();
-        self.probe_attempts = 0;
-        self.probe_failures = 0;
+        self.probe_window.reset();
     }
 
     /// Monotonic change counter for the profile list and its searchable
@@ -4564,6 +4624,7 @@ impl AppState {
                     ProbeOutcome::Unreachable(String::from("engine command queue is full"));
                 self.ping.in_progress = false;
                 self.ping.result = Some(outcome.clone());
+                self.probe_window.record(None);
                 if let Some(profile_id) = self.ping.profile_id {
                     self.ping_all.results.insert(profile_id, outcome);
                     self.ping_all.probing.remove(&profile_id);
@@ -4613,30 +4674,12 @@ impl AppState {
 
     /// Mean absolute difference between consecutive recent probe samples.
     pub fn probe_jitter_ms(&self) -> Option<u32> {
-        if self.recent_latency_ms.len() < 2 {
-            return None;
-        }
-        let mut total = 0u64;
-        let mut count = 0u64;
-        let mut previous = None;
-        for sample in &self.recent_latency_ms {
-            if let Some(last) = previous {
-                total += u64::from(sample.abs_diff(last));
-                count += 1;
-            }
-            previous = Some(*sample);
-        }
-        (count > 0).then(|| (total / count) as u32)
+        self.probe_window.jitter_ms()
     }
 
     /// Failed single-profile probes as a whole percentage, if any ran.
     pub fn probe_loss_pct(&self) -> Option<u8> {
-        if self.probe_attempts == 0 {
-            return None;
-        }
-        let pct = (u64::from(self.probe_failures) * 100 + u64::from(self.probe_attempts) / 2)
-            / u64::from(self.probe_attempts);
-        Some(pct.min(100) as u8)
+        self.probe_window.loss_pct()
     }
 
     pub fn apply_probe_result(&mut self, batch: u64, profile_id: u64, outcome: ProbeOutcome) {
@@ -4646,15 +4689,7 @@ impl AppState {
             } else {
                 LogLevel::Warn
             };
-            self.probe_attempts = self.probe_attempts.saturating_add(1);
-            if let Some(latency) = outcome.latency() {
-                if self.recent_latency_ms.len() >= 8 {
-                    self.recent_latency_ms.pop_front();
-                }
-                self.recent_latency_ms.push_back(latency);
-            } else {
-                self.probe_failures = self.probe_failures.saturating_add(1);
-            }
+            self.probe_window.record(outcome.latency());
             self.ping.result = Some(outcome.clone());
             self.ping.in_progress = false;
             self.ping_batch = None;
@@ -4690,6 +4725,7 @@ impl AppState {
                 if failed > 0 && self.ping.result.is_none() {
                     self.ping.result =
                         Some(ProbeOutcome::Unreachable(String::from("probe task failed")));
+                    self.probe_window.record(None);
                 }
                 if let Some(profile_id) = self.ping.profile_id {
                     if let Some(outcome) = self.ping.result.clone() {
@@ -5913,6 +5949,17 @@ mod tests {
         }
     }
 
+    fn single_probe_batch(request: ProbeRequest) -> u64 {
+        match request {
+            ProbeRequest::Profiles {
+                batch,
+                kind: ProbeKind::Single,
+                ..
+            } => batch,
+            other => panic!("expected a single-profile probe, got {other:?}"),
+        }
+    }
+
     #[test]
     fn group_ping_only_resets_and_marks_its_own_rows() {
         let mut state = AppState::new();
@@ -6939,5 +6986,151 @@ mod tests {
         state.finish_hot_switch();
         assert_eq!(state.running_profile_id, Some(2));
         assert_eq!(state.switching_profile_id, None);
+    }
+
+    #[test]
+    fn probe_window_matches_home_jitter_and_loss_semantics() {
+        let mut window = ProbeWindow::default();
+        assert_eq!(window.jitter_ms(), None);
+        assert_eq!(window.loss_pct(), None);
+
+        window.record(Some(42));
+        assert_eq!(window.jitter_ms(), None);
+        assert_eq!(window.loss_pct(), Some(0));
+
+        window.record(Some(52));
+        window.record(Some(46));
+        assert_eq!(window.jitter_ms(), Some(9));
+        assert_eq!(window.loss_pct(), Some(0));
+
+        window.record(None);
+        window.record(Some(56));
+        window.record(None);
+        // |52-42| + |46-52| + |56-46| = 26 over 3 deltas -> 8 ms.
+        assert_eq!(window.jitter_ms(), Some(8));
+        // 2 failures out of 6 attempts -> 33%.
+        assert_eq!(window.loss_pct(), Some(33));
+
+        window.reset();
+        assert_eq!(window.jitter_ms(), None);
+        assert_eq!(window.loss_pct(), None);
+        window.record(None);
+        window.record(None);
+        assert_eq!(window.jitter_ms(), None);
+        assert_eq!(window.loss_pct(), Some(100));
+    }
+
+    #[test]
+    fn probe_window_keeps_only_the_latest_eight_successful_samples() {
+        let mut window = ProbeWindow::default();
+        for sample in 0..10 {
+            window.record(Some(sample * 10));
+        }
+        // Latest 8 samples are 20..90, so every consecutive delta is 10 ms.
+        assert_eq!(window.jitter_ms(), Some(10));
+        assert_eq!(window.loss_pct(), Some(0));
+    }
+
+    #[test]
+    fn single_probe_timeouts_and_task_failures_count_toward_loss() {
+        let mut state = AppState::new();
+        state
+            .profiles
+            .push(Profile::new(1, Protocol::Vless, "One", "example.com", 443));
+
+        state.start_ping_profile(1);
+        let batch = single_probe_batch(state.take_pending_probe().expect("first probe queued"));
+        state.apply_probe_result(batch, 1, ProbeOutcome::Latency(40));
+        assert_eq!(state.probe_jitter_ms(), None);
+        assert_eq!(state.probe_loss_pct(), Some(0));
+
+        state.start_ping_profile(1);
+        let batch = single_probe_batch(state.take_pending_probe().expect("second probe queued"));
+        state.apply_probe_result(batch, 1, ProbeOutcome::Timeout);
+        assert_eq!(state.probe_jitter_ms(), None);
+        assert_eq!(state.probe_loss_pct(), Some(50));
+
+        state.start_ping_profile(1);
+        let batch = single_probe_batch(state.take_pending_probe().expect("third probe queued"));
+        state.apply_probe_result(batch, 1, ProbeOutcome::Unreachable(String::from("boom")));
+        assert_eq!(state.probe_loss_pct(), Some(67));
+
+        state.start_ping_profile(1);
+        let batch = single_probe_batch(state.take_pending_probe().expect("fourth probe queued"));
+        state.apply_probe_finished(batch, ProbeKind::Single, 1, 0, 1, false);
+        assert_eq!(state.probe_loss_pct(), Some(75));
+        assert!(matches!(
+            state.ping.result,
+            Some(ProbeOutcome::Unreachable(_))
+        ));
+    }
+
+    #[test]
+    fn queue_full_and_task_failed_single_probes_count_as_losses() {
+        let mut state = AppState::new();
+        state
+            .profiles
+            .push(Profile::new(1, Protocol::Vless, "One", "example.com", 443));
+
+        state.start_ping_profile(1);
+        let queued = state.take_pending_probe().expect("probe queued");
+        state.fail_probe_request(&queued);
+        assert_eq!(state.probe_jitter_ms(), None);
+        assert_eq!(state.probe_loss_pct(), Some(100));
+
+        state.start_ping_profile(1);
+        let batch = single_probe_batch(state.take_pending_probe().expect("second probe queued"));
+        state.apply_probe_finished(batch, ProbeKind::Single, 1, 0, 1, false);
+        assert_eq!(state.probe_jitter_ms(), None);
+        assert_eq!(state.probe_loss_pct(), Some(100));
+        assert!(matches!(
+            state.ping.result,
+            Some(ProbeOutcome::Unreachable(_))
+        ));
+    }
+
+    #[test]
+    fn probe_window_resets_on_profile_change_and_hot_switch() {
+        let mut state = AppState::new();
+        state
+            .profiles
+            .push(Profile::new(1, Protocol::Vless, "One", "example.com", 443));
+        state.profiles.push(Profile::new(
+            2,
+            Protocol::Vless,
+            "Two",
+            "alt.example.com",
+            443,
+        ));
+        state.select_profile(1);
+
+        state.start_ping_profile(1);
+        let batch = single_probe_batch(state.take_pending_probe().expect("first probe queued"));
+        state.apply_probe_result(batch, 1, ProbeOutcome::Latency(40));
+        state.start_ping_profile(1);
+        let batch = single_probe_batch(state.take_pending_probe().expect("second probe queued"));
+        state.apply_probe_result(batch, 1, ProbeOutcome::Latency(50));
+        assert_eq!(state.probe_jitter_ms(), Some(10));
+        assert_eq!(state.probe_loss_pct(), Some(0));
+
+        state.select_profile(2);
+        assert_eq!(state.probe_jitter_ms(), None);
+        assert_eq!(state.probe_loss_pct(), None);
+
+        state.start_ping_profile(2);
+        let batch = single_probe_batch(state.take_pending_probe().expect("third probe queued"));
+        state.apply_probe_result(batch, 2, ProbeOutcome::Latency(30));
+        state.start_ping_profile(2);
+        let batch = single_probe_batch(state.take_pending_probe().expect("fourth probe queued"));
+        state.apply_probe_result(batch, 2, ProbeOutcome::Latency(50));
+        assert_eq!(state.probe_jitter_ms(), Some(20));
+
+        state.running_profile_id = Some(2);
+        state.status = ConnectionStatus::Connected;
+        state.mark_connected_on_port(1080);
+        assert!(state.switch_profile_live(1));
+        state.finish_hot_switch();
+        assert_eq!(state.probe_jitter_ms(), None);
+        assert_eq!(state.probe_loss_pct(), None);
     }
 }

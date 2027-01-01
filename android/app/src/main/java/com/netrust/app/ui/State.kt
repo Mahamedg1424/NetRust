@@ -144,6 +144,8 @@ data class VpnSnapshot(
     val jitterMs: Int? = null,
     /** Failed probe attempts as a whole percentage, when probes have run. */
     val lossPct: Int? = null,
+    /** Profile that owns the current probe sample window, when one is bound. */
+    val probeProfileId: Long? = null,
     /** Active Direct L3 UDP flows reported by the lock-free health snapshot. */
     val activeUdpFlows: Long = 0L,
     /** Cumulative ipstack UDP queue drops + bridge flow-cap drops. */
@@ -241,37 +243,47 @@ object NetRustState {
 
     private val disconnectScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var disconnectWatchdog: Job? = null
-    private val probeSamples = ArrayDeque<Int>()
-    private var probeAttempts = 0
-    private var probeFailures = 0
+    private val probeTelemetry = ProbeTelemetry()
 
-    /** Record a single-profile ping result for the Home jitter/loss tiles. */
-    fun recordProbeSample(latencyMs: Int?) {
-        probeAttempts += 1
-        if (latencyMs != null) {
-            if (probeSamples.size >= 8) probeSamples.removeFirst()
-            probeSamples.addLast(latencyMs)
-        } else {
-            probeFailures += 1
+    /**
+     * Bind a manual ping to [profileId] before the FFI call starts and capture
+     * the epoch its result must carry. A different profile clears the previous
+     * server's JITTER/LOSS window immediately.
+     */
+    fun beginProbe(profileId: Long?): Long {
+        val epoch = probeTelemetry.beginProbe(profileId)
+        publishProbe(probeTelemetry.snapshot())
+        return epoch
+    }
+
+    /**
+     * Record one real single-profile ping outcome for the Home tiles.
+     *
+     * [latencyMs] is `null` for timeouts and errors so failures always count
+     * toward LOSS. [epoch] guards against an in-flight result from a previous
+     * profile or session resurrecting a cleared window.
+     */
+    fun recordProbeSample(
+        profileId: Long?,
+        latencyMs: Int?,
+        epoch: Long = probeTelemetry.currentEpoch(),
+    ) {
+        publishProbe(probeTelemetry.record(profileId, latencyMs, epoch))
+    }
+
+    /** Reset the Home probe window when the selected profile changes offline. */
+    fun selectProbeProfile(profileId: Long?) {
+        publishProbe(probeTelemetry.onActiveProfileChanged(profileId))
+    }
+
+    private fun publishProbe(probe: ProbeTelemetry.Snapshot) {
+        _snapshot.update { previous ->
+            previous.copy(
+                jitterMs = probe.jitterMs,
+                lossPct = probe.lossPct,
+                probeProfileId = probe.probeProfileId,
+            )
         }
-        var jitter: Int? = null
-        if (probeSamples.size >= 2) {
-            var total = 0
-            var count = 0
-            var previous: Int? = null
-            for (sample in probeSamples) {
-                previous?.let { last ->
-                    total += kotlin.math.abs(sample - last)
-                    count += 1
-                }
-                previous = sample
-            }
-            if (count > 0) jitter = total / count
-        }
-        val loss = if (probeAttempts == 0) null else {
-            ((probeFailures * 100 + probeAttempts / 2) / probeAttempts).coerceIn(0, 100)
-        }
-        _snapshot.update { it.copy(jitterMs = jitter, lossPct = loss) }
     }
 
     /** Apply the Settings tab's minimum level to the in-memory log stream. */
@@ -297,8 +309,12 @@ object NetRustState {
             _activeProfileId.value = null
             _switchingProfile.value = null
         }
+        // Clear the probe window on disconnect/reconnect/new-session
+        // transitions, but keep it across repeated same-state traffic events.
+        probeTelemetry.onConnectionState(state)
         _snapshot.update { previous ->
             val connected = state == "connected"
+            val probe = probeTelemetry.snapshot()
             // An automatic upstream rebuild keeps the same session clock so
             // uptime does not reset while the TUN stays attached.
             val keepSession = connected || state == "reconnecting"
@@ -351,6 +367,9 @@ object NetRustState {
                 } else {
                     null
                 },
+                jitterMs = probe.jitterMs,
+                lossPct = probe.lossPct,
+                probeProfileId = probe.probeProfileId,
             )
         }
     }
@@ -444,12 +463,18 @@ object NetRustState {
 
     /** Publish the profile id that currently owns the connected tunnel. */
     fun setActiveProfile(profileId: Long?) {
-        _activeProfileId.value = profileId?.takeIf { it > 0L }
+        val normalized = profileId?.takeIf { it > 0L }
+        val previous = _activeProfileId.value
+        _activeProfileId.value = normalized
+        if (previous != normalized) {
+            publishProbe(probeTelemetry.onActiveProfileChanged(normalized))
+        }
     }
 
     /** Mark the start of a live switch before the FFI request is queued. */
     fun beginProfileSwitch(profileId: Long, name: String) {
         val display = sanitizeDisplayName(name).ifBlank { "profile" }
+        publishProbe(probeTelemetry.reset())
         _switchingProfile.value = ProfileSwitchTarget(profileId, display)
         _switchFeedback.value = null
     }
@@ -465,6 +490,7 @@ object NetRustState {
         if (resolvedId != null && resolvedId > 0L) {
             _activeProfileId.value = resolvedId
         }
+        publishProbe(probeTelemetry.onHotSwitch(resolvedId))
         emitSwitchFeedback(true, "Switched to $resolvedName")
     }
 
@@ -530,6 +556,7 @@ object NetRustState {
     }
 
     fun reset() {
+        probeTelemetry.onServiceReset()
         _snapshot.value = VpnSnapshot()
         _hotspot.value = HotspotBridgeState()
         _activeProfileId.value = null

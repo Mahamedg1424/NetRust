@@ -448,6 +448,7 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit, onOpenProfiles: () -
                                             withContext(Dispatchers.IO) {
                                                 ProfileStore.select(context, profile.id)
                                             }
+                                            NetRustState.selectProbeProfile(profile.id)
                                         }
                                     }
                                     selected = profile
@@ -470,6 +471,7 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit, onOpenProfiles: () -
                 } else {
                     pinging = true
                     pingResult = null
+                    val probeEpoch = NetRustState.beginProbe(profile.id)
                     scope.launch {
                         try {
                             val outcome = runFfiIo(PROFILE_PING_TIMEOUT_MS) {
@@ -482,10 +484,10 @@ fun HomeScreen(snapshot: VpnSnapshot, onToggle: () -> Unit, onOpenProfiles: () -
                             selected = withContext(Dispatchers.IO) {
                                 ProfileStore.selected(context)
                             }
-                            NetRustState.recordProbeSample(latency.toInt())
+                            NetRustState.recordProbeSample(profile.id, latency.toInt(), probeEpoch)
                             pingResult = "Latency: $latency ms"
                         } catch (error: Throwable) {
-                            NetRustState.recordProbeSample(null)
+                            NetRustState.recordProbeSample(profile.id, null, probeEpoch)
                             pingResult = friendlyPingError(error)
                         } finally {
                             pinging = false
@@ -557,8 +559,9 @@ private fun TelemetryGrid(snapshot: VpnSnapshot, selected: SavedProfile?) {
     } else {
         NetRustRed
     }
-    val jitter = snapshot.jitterMs?.let { "$it ms" } ?: "—"
-    val loss = snapshot.lossPct?.let { "$it%" } ?: "—"
+    val probeMatchesSelection = selected != null && snapshot.probeProfileId == selected.id
+    val jitter = if (probeMatchesSelection) formatProbeJitter(snapshot.jitterMs) else "—"
+    val loss = if (probeMatchesSelection) formatProbeLoss(snapshot.lossPct) else "—"
     val speed = humanRate(snapshot.downloadBytesPerSecond)
     val uptime = if (snapshot.connected) {
         formatSessionDuration(snapshot.sessionUptimeSeconds())

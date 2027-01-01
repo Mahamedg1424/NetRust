@@ -320,6 +320,7 @@ fun ProfilesScreen(
         busy = true
         val displayName = sanitizeDisplayName(profile.name)
         report("Testing $displayName…", false)
+        val probeEpoch = NetRustState.beginProbe(profile.id)
         scope.launch {
             try {
                 val latency = runFfiIo(PROFILE_PING_TIMEOUT_MS) {
@@ -328,11 +329,11 @@ fun ProfilesScreen(
                 withContext(Dispatchers.IO) {
                     ProfileStore.setLatency(context, profile.id, latency.toInt())
                 }
-                NetRustState.recordProbeSample(latency.toInt())
+                NetRustState.recordProbeSample(profile.id, latency.toInt(), probeEpoch)
                 refresh()
                 report("$displayName: $latency ms.", false)
             } catch (error: Throwable) {
-                NetRustState.recordProbeSample(null)
+                NetRustState.recordProbeSample(profile.id, null, probeEpoch)
                 report(describeThrowable(error), true)
             } finally {
                 busy = false
