@@ -325,7 +325,7 @@ impl MtuDraft {
 /// complete value in 1280..=1500 is written to the shared settings state.
 fn tun_mtu_row(ui: &mut Ui, state: &mut AppState) {
     const MTU_HELP: &str = "Default 1380. Try 1280 on unstable, PPPoE, or cellular links if packets drop or stall; 1420–1500 on clean Ethernet links.";
-    let input_id = Id::new("settings_tun_mtu_input");
+    let input_id = Id::unique("settings_tun_mtu_input");
     let draft_id = input_id.with("draft");
     let current = state.settings.tun_mtu;
     let mut draft = ui
@@ -1394,6 +1394,7 @@ fn sudo_backdrop(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui::Rect;
 
     struct SettingsHarness {
         ctx: egui::Context,
@@ -1474,7 +1475,7 @@ mod tests {
         fn input_rect(&self) -> Rect {
             self.ctx
                 .data(|data| {
-                    data.get_temp::<Rect>(Id::new("settings_tun_mtu_input").with("rect"))
+                    data.get_temp::<Rect>(Id::unique("settings_tun_mtu_input").with("rect"))
                 })
                 .expect("TUN MTU input rect must be recorded")
         }

@@ -3939,7 +3939,7 @@ mod tests {
                     .frame(Frame::NONE)
                     .show(ctx, |ui| {
                         let _ = crate::ui::nav_rail(ui, &mut self.state, false);
-                        let mut secondary = crate::ui::SecondaryProxyUi::default();
+                        let mut secondary = crate::ui::routing::SecondaryProxyUi::default();
                         metrics = render_dashboard(ui, &mut self.state, &mut secondary, None);
                         page = ui.min_rect();
                     });
