@@ -397,7 +397,7 @@ pub struct TrafficCounters {
     pub(crate) last_error_class: AtomicU64,
     /// App-lifetime totals and per-profile usage. Updated on the existing
     /// traffic telemetry tick; never cleared by route resets.
-    lifetime: Mutex<LifetimeTrafficAccumulator>,
+    pub(crate) lifetime: Mutex<LifetimeTrafficAccumulator>,
 }
 
 /// Compact, numeric-only snapshot emitted by a privileged TUN worker. The
