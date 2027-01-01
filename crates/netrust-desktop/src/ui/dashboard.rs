@@ -306,7 +306,7 @@ fn ping_tile(
     let tile_click = ui
         .interact(
             tile_response.rect,
-            ui.id().with("home_ping_tile_click"),
+            ui.scope_id().with("home_ping_tile_click"),
             Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -2554,6 +2554,38 @@ mod tests {
             );
             assert!(snapshot.rail.card.max.y <= window.y);
             assert!(!snapshot.rail.state_text.intersects(snapshot.rail.mode_pill));
+        }
+    }
+
+    #[test]
+    fn home_layout_metrics_report_exact_rendered_geometry() {
+        use std::io::Write as _;
+
+        for window in [vec2(1200.0, 760.0), vec2(1280.0, 800.0)] {
+            let snapshot = render_home_snapshot(window, true, ConnectionMode::Proxy, false, None);
+            let metrics = snapshot.metrics;
+            let button_offset =
+                (metrics.connect_button_rect.center().x - metrics.hero_rect.center().x).abs();
+            assert!(
+                button_offset <= 1.0,
+                "START / STOP button center offset {button_offset} px"
+            );
+            let line = format!(
+                "HOME_LAYOUT_METRICS {}x{} hero={:.2} kpi={:.2} controls={:.2} chart={:.2} canvas={:.2} hero_cx={:.2} button_cx={:.2} button_offset={:.2} kpi_columns={}\n",
+                window.x,
+                window.y,
+                metrics.hero_rect.height(),
+                metrics.kpi_rect.height(),
+                metrics.controls_rect.height(),
+                metrics.chart_rect.height(),
+                metrics.chart_canvas_rect.height(),
+                metrics.hero_rect.center().x,
+                metrics.connect_button_rect.center().x,
+                button_offset,
+                metrics.kpi_columns,
+            );
+            let mut stderr = std::io::stderr();
+            let _ = stderr.write_all(line.as_bytes());
         }
     }
 
