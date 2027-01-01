@@ -1388,10 +1388,7 @@ mod tests {
             let mut buffer = Vec::new();
             write_frame(&mut buffer, &DaemonEvent::Snapshot(snapshot.clone())).expect("write");
             let mut cursor = std::io::Cursor::new(buffer);
-            match read_frame::<DaemonEvent>(&mut cursor)
-                .expect("read")
-                .expect("frame")
-            {
+            match read_frame::<DaemonEvent>(&mut cursor).expect("read").expect("frame") {
                 DaemonEvent::Snapshot(decoded) => decoded,
                 other => panic!("unexpected event: {other:?}"),
             }

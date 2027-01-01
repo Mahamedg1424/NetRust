@@ -57,9 +57,8 @@ use crate::core::tun_mode;
 use crate::models::{
     CompiledRoutingPolicy, ConnectionMode, HostCheckResult, LifetimeTrafficSnapshot, LogLevel,
     NetworkOptions, PROBE_CONCURRENCY, ProbeKind, ProbeOutcome, ProbeRequest, Profile, Protocol,
-    RouteAction,
-    RoutingPolicyHandle, Security, Transport, normalize_connection_id, normalize_vless_flow,
-    standard_uuid_bytes,
+    RouteAction, RoutingPolicyHandle, Security, Transport, normalize_connection_id,
+    normalize_vless_flow, standard_uuid_bytes,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);

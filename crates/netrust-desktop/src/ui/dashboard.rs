@@ -3593,9 +3593,11 @@ mod tests {
             "LIVE TRAFFIC header must not paint Total <rx>/<tx> text"
         );
         let tile = snapshot.metrics.kpi_tile_rects[3];
-        assert!(snapshot.painted.iter().any(|(text, rect)| {
-            text.as_str() == "TOTAL" && tile.contains_rect(*rect)
-        }));
+        let has_total_header = snapshot
+            .painted
+            .iter()
+            .any(|(text, rect)| text.as_str() == "TOTAL" && tile.contains_rect(*rect));
+        assert!(has_total_header);
         for expected in ["70.1 MB", "64.1 MB"] {
             assert!(
                 has_text(&snapshot.painted, expected),
@@ -3642,10 +3644,8 @@ mod tests {
                     "TOTAL tile height {} differs from {KPI_TILE_HEIGHT} at width {width}",
                     tile.height()
                 );
-                let content_left =
-                    tile.left() + f32::from(KPI_TILE_PAD_X) + CARD_STROKE_WIDTH;
-                let content_right =
-                    tile.right() - f32::from(KPI_TILE_PAD_X) - CARD_STROKE_WIDTH;
+                let content_left = tile.left() + f32::from(KPI_TILE_PAD_X) + CARD_STROKE_WIDTH;
+                let content_right = tile.right() - f32::from(KPI_TILE_PAD_X) - CARD_STROKE_WIDTH;
                 assert!(
                     has_text(&snapshot.painted, &rx_text)
                         && has_text(&snapshot.painted, &tx_text),
@@ -3689,8 +3689,7 @@ mod tests {
                 "example.com",
                 443,
             );
-            profile.credential =
-                String::from("00000000-0000-4000-8000-000000000002");
+            profile.credential = String::from("00000000-0000-4000-8000-000000000002");
             state.profiles.push(profile);
         }
         let rx_bytes = 70_100_000;
