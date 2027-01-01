@@ -157,13 +157,7 @@ pub fn list_running_processes() -> Vec<ProcessIdentity> {
                     .as_deref()
                     .unwrap_or("")
                     .to_ascii_lowercase()
-                    .cmp(
-                        &right
-                            .path
-                            .as_deref()
-                            .unwrap_or("")
-                            .to_ascii_lowercase(),
-                    )
+                    .cmp(&right.path.as_deref().unwrap_or("").to_ascii_lowercase())
             })
     });
     let mut seen = std::collections::HashSet::new();
@@ -372,7 +366,10 @@ mod linux {
                 libc::close(fd);
                 return None;
             }
-            let receive_timeout = libc::timeval { tv_sec: 0, tv_usec: 200_000 };
+            let receive_timeout = libc::timeval {
+                tv_sec: 0,
+                tv_usec: 200_000,
+            };
             let _ = libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,
@@ -381,8 +378,8 @@ mod linux {
                 std::mem::size_of::<libc::timeval>() as libc::socklen_t,
             );
             let header = NlMsgHdr {
-                nlmsg_len: (std::mem::size_of::<NlMsgHdr>()
-                    + std::mem::size_of::<InetDiagReqV2>()) as u32,
+                nlmsg_len: (std::mem::size_of::<NlMsgHdr>() + std::mem::size_of::<InetDiagReqV2>())
+                    as u32,
                 nlmsg_type: SOCK_DIAG_BY_FAMILY,
                 nlmsg_flags: NLM_F_REQUEST | NLM_F_DUMP,
                 nlmsg_seq: 1,
@@ -441,9 +438,8 @@ mod linux {
                 let length = received as usize;
                 let mut done = false;
                 while offset + std::mem::size_of::<NlMsgHdr>() <= length {
-                    let header = std::ptr::read_unaligned(
-                        buffer.as_ptr().add(offset) as *const NlMsgHdr,
-                    );
+                    let header =
+                        std::ptr::read_unaligned(buffer.as_ptr().add(offset) as *const NlMsgHdr);
                     let message_len = header.nlmsg_len as usize;
                     if message_len < std::mem::size_of::<NlMsgHdr>()
                         || offset + message_len > length
@@ -456,8 +452,8 @@ mod linux {
                         break;
                     }
                     if header.nlmsg_type == SOCK_DIAG_BY_FAMILY
-                        && message_len >= std::mem::size_of::<NlMsgHdr>()
-                            + std::mem::size_of::<InetDiagMsg>()
+                        && message_len
+                            >= std::mem::size_of::<NlMsgHdr>() + std::mem::size_of::<InetDiagMsg>()
                     {
                         let message = std::ptr::read_unaligned(
                             buffer
@@ -645,7 +641,10 @@ mod linux {
             };
             let key = (
                 name.to_ascii_lowercase(),
-                exe.as_deref().unwrap_or("").replace('\\', "/").to_ascii_lowercase(),
+                exe.as_deref()
+                    .unwrap_or("")
+                    .replace('\\', "/")
+                    .to_ascii_lowercase(),
             );
             if seen.insert(key) {
                 processes.push(ProcessIdentity::new(name, exe));
@@ -822,8 +821,8 @@ mod windows {
             if let Some(buffer) = table_bytes(GetExtendedTcpTable, af, TCP_TABLE_OWNER_PID_ALL)
                 && buffer.len() >= 4
             {
-                let count = u32::from_ne_bytes([buffer[0], buffer[1], buffer[2], buffer[3]])
-                    as usize;
+                let count =
+                    u32::from_ne_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
                 let row_size = if af == AF_INET {
                     std::mem::size_of::<MibTcpRowOwnerPid>()
                 } else {
@@ -837,23 +836,21 @@ mod windows {
                     let pid = if af == AF_INET {
                         let row = unsafe {
                             std::ptr::read_unaligned(
-                                buffer.as_ptr().add(offset) as *const MibTcpRowOwnerPid,
+                                buffer.as_ptr().add(offset) as *const MibTcpRowOwnerPid
                             )
                         };
                         let address = IpAddr::V4(Ipv4Addr::from(row.local_addr.to_ne_bytes()));
-                        (address == peer.ip()
-                            && port_from_u32(row.local_port) == peer.port())
-                        .then_some(row.owning_pid)
+                        (address == peer.ip() && port_from_u32(row.local_port) == peer.port())
+                            .then_some(row.owning_pid)
                     } else {
                         let row = unsafe {
                             std::ptr::read_unaligned(
-                                buffer.as_ptr().add(offset) as *const MibTcp6RowOwnerPid,
+                                buffer.as_ptr().add(offset) as *const MibTcp6RowOwnerPid
                             )
                         };
                         let address = IpAddr::V6(Ipv6Addr::from(row.local_addr));
-                        (address == peer.ip()
-                            && port_from_u32(row.local_port) == peer.port())
-                        .then_some(row.owning_pid)
+                        (address == peer.ip() && port_from_u32(row.local_port) == peer.port())
+                            .then_some(row.owning_pid)
                     };
                     if let Some(pid) = pid {
                         return Some(pid);
@@ -863,8 +860,8 @@ mod windows {
             if let Some(buffer) = table_bytes(GetExtendedUdpTable, af, UDP_TABLE_OWNER_PID)
                 && buffer.len() >= 4
             {
-                let count = u32::from_ne_bytes([buffer[0], buffer[1], buffer[2], buffer[3]])
-                    as usize;
+                let count =
+                    u32::from_ne_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
                 let row_size = if af == AF_INET {
                     std::mem::size_of::<MibUdpRowOwnerPid>()
                 } else {
@@ -878,23 +875,21 @@ mod windows {
                     let pid = if af == AF_INET {
                         let row = unsafe {
                             std::ptr::read_unaligned(
-                                buffer.as_ptr().add(offset) as *const MibUdpRowOwnerPid,
+                                buffer.as_ptr().add(offset) as *const MibUdpRowOwnerPid
                             )
                         };
                         let address = IpAddr::V4(Ipv4Addr::from(row.local_addr.to_ne_bytes()));
-                        (address == peer.ip()
-                            && port_from_u32(row.local_port) == peer.port())
-                        .then_some(row.owning_pid)
+                        (address == peer.ip() && port_from_u32(row.local_port) == peer.port())
+                            .then_some(row.owning_pid)
                     } else {
                         let row = unsafe {
                             std::ptr::read_unaligned(
-                                buffer.as_ptr().add(offset) as *const MibUdp6RowOwnerPid,
+                                buffer.as_ptr().add(offset) as *const MibUdp6RowOwnerPid
                             )
                         };
                         let address = IpAddr::V6(Ipv6Addr::from(row.local_addr));
-                        (address == peer.ip()
-                            && port_from_u32(row.local_port) == peer.port())
-                        .then_some(row.owning_pid)
+                        (address == peer.ip() && port_from_u32(row.local_port) == peer.port())
+                            .then_some(row.owning_pid)
                     };
                     if let Some(pid) = pid {
                         return Some(pid);
@@ -994,7 +989,11 @@ mod tests {
         cache.insert(extra, Some(process.clone()), now);
         assert_eq!(cache.entries.len(), MAX_PROCESS_CACHE_ENTRIES);
         assert!(cache.get(extra, now).is_some());
-        assert!(cache.get(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1), now).is_none());
+        assert!(
+            cache
+                .get(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1), now)
+                .is_none()
+        );
         assert!(cache.get(extra, now + PROCESS_CACHE_TTL).is_none());
     }
 }

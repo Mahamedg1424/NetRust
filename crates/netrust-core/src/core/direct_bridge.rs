@@ -335,7 +335,8 @@ async fn handle_tcp_inner(
     };
     let remote = match timeout(
         CONNECT_TIMEOUT,
-        ctx.connector.connect_with_process(&target, process.as_ref()),
+        ctx.connector
+            .connect_with_process(&target, process.as_ref()),
     )
     .await
     {

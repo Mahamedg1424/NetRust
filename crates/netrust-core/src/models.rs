@@ -1324,7 +1324,10 @@ impl RuleMatchType {
     /// Whether this rule matches the connecting application rather than the
     /// destination host.
     pub const fn is_process(self) -> bool {
-        matches!(self, Self::ProcessName | Self::ProcessPath | Self::ProcessKeyword)
+        matches!(
+            self,
+            Self::ProcessName | Self::ProcessPath | Self::ProcessKeyword
+        )
     }
 
     /// Example shown as the pattern field's hint.
@@ -1932,7 +1935,11 @@ impl CompiledRoutingPolicy {
     /// Whether any enabled rule needs socket-to-process attribution.
     pub fn has_process_rules(&self) -> bool {
         self.rules.iter().any(|rule| {
-            rule.enabled && rule.matcher.as_ref().is_some_and(|matcher| matcher.is_process())
+            rule.enabled
+                && rule
+                    .matcher
+                    .as_ref()
+                    .is_some_and(|matcher| matcher.is_process())
         })
     }
 
@@ -2002,7 +2009,10 @@ impl Default for RoutingPolicyHandle {
 
 impl CompiledRouteMatcher {
     fn is_process(&self) -> bool {
-        matches!(self, Self::ProcessName(_) | Self::ProcessPath(_) | Self::ProcessKeyword(_))
+        matches!(
+            self,
+            Self::ProcessName(_) | Self::ProcessPath(_) | Self::ProcessKeyword(_)
+        )
     }
 
     fn matches(&self, host: &str, process: Option<&ProcessIdentity>) -> bool {
@@ -6277,7 +6287,11 @@ mod tests {
             "Example-App",
             Some(String::from("C:\\Program Files\\Example\\example-app.exe")),
         );
-        let name_rule = rule("example-app", RuleMatchType::ProcessName, RouteAction::Block);
+        let name_rule = rule(
+            "example-app",
+            RuleMatchType::ProcessName,
+            RouteAction::Block,
+        );
         assert!(name_rule.matches_process(&process));
         assert!(!name_rule.matches_process(&ProcessIdentity::new("other", None)));
         assert!(name_rule.matches_target("example.com", Some(&process)));
@@ -6305,9 +6319,21 @@ mod tests {
         let policy = RoutingPolicy {
             default_action: RouteAction::ProxyAuto,
             rules: vec![
-                rule("blocked.example", RuleMatchType::DomainExact, RouteAction::Block),
-                rule("example-app", RuleMatchType::ProcessName, RouteAction::Direct),
-                rule("example.com", RuleMatchType::DomainSuffix, RouteAction::ProxyIpv4Only),
+                rule(
+                    "blocked.example",
+                    RuleMatchType::DomainExact,
+                    RouteAction::Block,
+                ),
+                rule(
+                    "example-app",
+                    RuleMatchType::ProcessName,
+                    RouteAction::Direct,
+                ),
+                rule(
+                    "example.com",
+                    RuleMatchType::DomainSuffix,
+                    RouteAction::ProxyIpv4Only,
+                ),
             ],
         };
         let compiled = CompiledRoutingPolicy::compile(&policy);

@@ -643,7 +643,13 @@ async fn query_configured(
     let name = host.trim_end_matches('.');
     let mut requests = FuturesUnordered::new();
     for qtype in [1, 28] {
-        requests.push(query_ip_with_timeout(server, resolver_port, name, qtype, budget));
+        requests.push(query_ip_with_timeout(
+            server,
+            resolver_port,
+            name,
+            qtype,
+            budget,
+        ));
     }
     let mut addresses = Vec::new();
     let mut last_error = None;
@@ -655,7 +661,10 @@ async fn query_configured(
     }
     if addresses.is_empty() {
         Err(last_error.unwrap_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "DNS resolver returned no addresses")
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "DNS resolver returned no addresses",
+            )
         }))
     } else {
         Ok(addresses)
@@ -1550,7 +1559,9 @@ mod tests {
         }
         assert_eq!(cache.entries.len(), CONFIGURED_CACHE_CAPACITY);
         assert!(
-            cache.get("0.example", server, now + CONFIGURED_CACHE_TTL).is_none(),
+            cache
+                .get("0.example", server, now + CONFIGURED_CACHE_TTL)
+                .is_none(),
             "expired configured DNS entries must be dropped"
         );
     }

@@ -7462,7 +7462,10 @@ async fn direct_connect_configured(
         if candidates.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("no usable direct address for {}:{}", target.host, target.port),
+                format!(
+                    "no usable direct address for {}:{}",
+                    target.host, target.port
+                ),
             ));
         }
         prioritize_demoted_families(&mut candidates, &dns::demoted_addresses(&target.host));
@@ -7516,7 +7519,10 @@ async fn direct_udp_configured(
         .map_err(|error| {
             ConnectError::new(
                 "direct udp resolve",
-                format!("cannot resolve {} through configured DNS: {error}", target.host),
+                format!(
+                    "cannot resolve {} through configured DNS: {error}",
+                    target.host
+                ),
             )
         })?;
     let mut chosen = None;
@@ -7623,13 +7629,11 @@ impl RoutingRoute {
             .await
             {
                 Ok(addresses) => {
-                    if let Some(address) = addresses
-                        .into_iter()
-                        .find(|address| family.wants(*address))
+                    if let Some(address) =
+                        addresses.into_iter().find(|address| family.wants(*address))
                     {
-                        let pinned = Target::new(address.to_string(), target.port).map_err(|error| {
-                            ConnectError::new("routing resolve", error.message)
-                        })?;
+                        let pinned = Target::new(address.to_string(), target.port)
+                            .map_err(|error| ConnectError::new("routing resolve", error.message))?;
                         self.note(
                             LogLevel::Debug,
                             format!(
@@ -7761,9 +7765,7 @@ impl RoutingRoute {
                 self.inner.connect_udp_with_process(&pinned, process).await
             }
             RouteAction::Direct => match self.proxy_dns.as_ref() {
-                Some(resolver) => {
-                    direct_udp_configured(target, self.direct_bind, resolver).await
-                }
+                Some(resolver) => direct_udp_configured(target, self.direct_bind, resolver).await,
                 None => direct_udp(target, self.direct_bind).await,
             },
             RouteAction::Block => Err(self.blocked(&policy, target, index)),
@@ -10201,10 +10203,7 @@ mod tests {
     #[async_trait]
     impl OutboundConnector for CannedRemoteDnsTunnel {
         async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
-            self.dialed
-                .lock()
-                .expect("dial lock")
-                .push(target.clone());
+            self.dialed.lock().expect("dial lock").push(target.clone());
             Err(ConnectError::new("recording", "the dial was recorded"))
         }
 
