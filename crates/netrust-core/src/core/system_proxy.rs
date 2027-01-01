@@ -910,7 +910,9 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::{LinuxSnapshot, SystemProxyGuard, capture_linux};
+    use super::{
+        LinuxSnapshot, SystemProxyGuard, capture_linux, http_environment_url, socks_environment_url,
+    };
 
     fn state_dir() -> PathBuf {
         let unique = SystemTime::now()
