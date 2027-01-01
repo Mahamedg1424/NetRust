@@ -1813,6 +1813,62 @@ mod tests {
     }
 
     #[test]
+    fn diag_section_widths() {
+        for window_w in [824.0_f32, 1000.0] {
+            for name in ["onboarding", "hero", "middle", "analytics", "details"] {
+                let ctx = egui::Context::default();
+                let mut state = AppState::new();
+                state.apply_settings(AppSettings::default());
+                if name == "hero" {
+                    let mut profile = crate::models::Profile::new(
+                        1,
+                        crate::models::Protocol::Vless,
+                        "Test",
+                        "example.com",
+                        443,
+                    );
+                    profile.credential = String::from("00000000-0000-4000-8000-000000000002");
+                    state.profiles.push(profile);
+                    state.selected_profile_id = Some(1);
+                }
+                let mut avail = 0.0;
+                let mut minw = 0.0;
+                let mut right = 0.0;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(window_w, 700.0),
+                    )),
+                    ..Default::default()
+                };
+                let output = ctx.run_ui(input, |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            let w = ui.available_width();
+                            avail = w;
+                            let mut secondary = SecondaryProxyUi::default();
+                            match name {
+                                "onboarding" => onboarding_card(ui, &mut state, w),
+                                "hero" => hero_card(ui, &mut state, w),
+                                "middle" => kpi_and_quick_controls(ui, &mut state, None, w),
+                                "analytics" => analytics_card(ui, &mut state, w, 300.0),
+                                _ => details_bar(ui, &mut state, &mut secondary, None, w, false),
+                            }
+                            let rect = ui.min_rect();
+                            minw = rect.width();
+                            right = rect.right();
+                        });
+                });
+                let mut textures = output.textures_delta;
+                textures.clear();
+                eprintln!("DIAG w={window_w} {name}: avail={avail} min={minw} right={right}");
+            }
+        }
+        panic!("DIAG DONE");
+    }
+
+    #[test]
     fn dashboard_fits_a_1024x700_window() {
         let window = vec2(1024.0, 700.0);
         let (used, rail) = shell_used_rect(window);
