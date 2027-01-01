@@ -9,8 +9,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Pos2, Response,
-    Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2,
+    self, Align, Align2, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Pos2, Rect,
+    Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2,
 };
 use egui_phosphor::regular::{
     CARET_RIGHT, GAUGE, GEAR, WIFI_HIGH, WIFI_LOW, WIFI_MEDIUM, WIFI_SLASH,
@@ -253,8 +253,7 @@ fn render_dashboard(
     // The chart owns every remaining pixel of the viewport; there is no
     // below-the-fold card and no outer ScrollArea.
     let remaining = ui.available_height().max(0.0);
-    let (chart_rect, chart_canvas_rect) =
-        analytics_card(ui, state, card_outer_w, remaining);
+    let (chart_rect, chart_canvas_rect) = analytics_card(ui, state, card_outer_w, remaining);
     let metrics = DashboardMetrics {
         hero_rect: hero.card,
         kpi_rect,
@@ -284,11 +283,7 @@ fn render_dashboard(
 /// Second band: four standalone equal-width KPI tiles sitting directly on the
 /// canvas in one compact 52 px row at normal desktop width, wrapping to 2x2
 /// only below 680 px of page content width. There is no outer wrapper card.
-fn kpi_strip(
-    ui: &mut Ui,
-    state: &mut AppState,
-    card_outer_w: f32,
-) -> (Rect, u8, [Rect; 4], Rect) {
+fn kpi_strip(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) -> (Rect, u8, [Rect; 4], Rect) {
     let selected_id = state.selected_profile_id;
     let ping_testing = state.ping.in_progress && state.ping.profile_id == selected_id;
     let outcome = state
@@ -338,7 +333,13 @@ fn kpi_strip(
                     (loss, total)
                 })
                 .inner;
-            (ping_rect, ping_icon_rect, jitter_rect, loss_rect, total_rect)
+            (
+                ping_rect,
+                ping_icon_rect,
+                jitter_rect,
+                loss_rect,
+                total_rect,
+            )
         } else {
             let ((ping_rect, ping_icon_rect), jitter_rect, loss_rect, total_rect) = ui
                 .horizontal(|ui| {
@@ -358,7 +359,13 @@ fn kpi_strip(
                     (ping, jitter, loss, total)
                 })
                 .inner;
-            (ping_rect, ping_icon_rect, jitter_rect, loss_rect, total_rect)
+            (
+                ping_rect,
+                ping_icon_rect,
+                jitter_rect,
+                loss_rect,
+                total_rect,
+            )
         }
     });
     let (ping_rect, ping_icon_rect, jitter_rect, loss_rect, total_rect) = response.inner;
@@ -381,8 +388,7 @@ fn ping_tile(
 ) -> (Rect, Rect) {
     let mut icon_clicked = false;
     let mut icon_rect = Rect::NOTHING;
-    let content_width =
-        (tile_w - 2.0 * (f32::from(KPI_TILE_PAD_X) + CARD_STROKE_WIDTH)).max(0.0);
+    let content_width = (tile_w - 2.0 * (f32::from(KPI_TILE_PAD_X) + CARD_STROKE_WIDTH)).max(0.0);
     let (tile_response, ()) = kpi_shell_with_response(ui, tile_w, KPI_TILE_HEIGHT, |ui| {
         kpi_header_row(ui, content_width, |ui| {
             let label = ui.label(RichText::new("PING").size(9.0).strong().color(FAINT));
@@ -505,9 +511,8 @@ fn quick_controls_bar(ui: &mut Ui, state: &mut AppState) {
 /// Third band: one sleek horizontal strip (36 px tall while it fits on one
 /// row). It grows naturally only when the pills wrap on narrow widths.
 fn quick_controls_band(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) -> Rect {
-    let inner_w = (card_outer_w
-        - 2.0 * (f32::from(QUICK_CONTROLS_PAD_X) + CARD_STROKE_WIDTH))
-        .max(0.0);
+    let inner_w =
+        (card_outer_w - 2.0 * (f32::from(QUICK_CONTROLS_PAD_X) + CARD_STROKE_WIDTH)).max(0.0);
     let inner_min_h = (QUICK_CONTROLS_HEIGHT
         - 2.0 * (f32::from(QUICK_CONTROLS_PAD_Y) + CARD_STROKE_WIDTH))
         .max(0.0);
@@ -534,10 +539,8 @@ fn kpi_shell_with_response<R>(
     height: f32,
     add: impl FnOnce(&mut Ui) -> R,
 ) -> (Response, R) {
-    let content_width =
-        (width - 2.0 * (f32::from(KPI_TILE_PAD_X) + CARD_STROKE_WIDTH)).max(0.0);
-    let content_height =
-        (height - 2.0 * (f32::from(KPI_TILE_PAD_Y) + CARD_STROKE_WIDTH)).max(0.0);
+    let content_width = (width - 2.0 * (f32::from(KPI_TILE_PAD_X) + CARD_STROKE_WIDTH)).max(0.0);
+    let content_height = (height - 2.0 * (f32::from(KPI_TILE_PAD_Y) + CARD_STROKE_WIDTH)).max(0.0);
     let response = Frame::new()
         .fill(Color32::from_rgb(21, 21, 26))
         .stroke(Stroke::new(1.0, Color32::from_rgb(38, 38, 47)))
@@ -585,8 +588,7 @@ fn kpi_value_row(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui)) {
 }
 
 fn metric_tile(ui: &mut Ui, width: f32, label: &str, value: &str, color: Color32) -> Rect {
-    let content_width =
-        (width - 2.0 * (f32::from(KPI_TILE_PAD_X) + CARD_STROKE_WIDTH)).max(0.0);
+    let content_width = (width - 2.0 * (f32::from(KPI_TILE_PAD_X) + CARD_STROKE_WIDTH)).max(0.0);
     let (response, ()) = kpi_shell_with_response(ui, width, KPI_TILE_HEIGHT, |ui| {
         kpi_header_row(ui, content_width, |ui| {
             ui.label(RichText::new(label).size(9.0).strong().color(FAINT));
@@ -637,8 +639,7 @@ fn lifetime_tooltip(state: &AppState) -> String {
 }
 
 fn total_tile(ui: &mut Ui, width: f32, state: &AppState) -> Rect {
-    let content_width =
-        (width - 2.0 * (f32::from(KPI_TILE_PAD_X) + CARD_STROKE_WIDTH)).max(0.0);
+    let content_width = (width - 2.0 * (f32::from(KPI_TILE_PAD_X) + CARD_STROKE_WIDTH)).max(0.0);
     let (response, ()) = kpi_shell_with_response(ui, width, KPI_TILE_HEIGHT, |ui| {
         kpi_header_row(ui, content_width, |ui| {
             ui.label(RichText::new("TOTAL").size(9.0).strong().color(FAINT));
@@ -805,8 +806,7 @@ fn hero_card(ui: &mut Ui, state: &mut AppState, card_outer_w: f32) -> HeroGeomet
     let mut geometry = HeroGeometry::default();
     if card_outer_w >= HERO_WRAP_WIDTH {
         // Equal-width side columns around a compact centered action column.
-        let side_w =
-            ((inner_w - HERO_CENTER_WIDTH - 2.0 * HERO_COLUMN_GAP) * 0.5).max(0.0);
+        let side_w = ((inner_w - HERO_CENTER_WIDTH - 2.0 * HERO_COLUMN_GAP) * 0.5).max(0.0);
         let top_inset = ((inner_h - HERO_PROFILE_STACK_HEIGHT) * 0.5).max(0.0);
         let (rect, ()) = fixed_card(ui, card_outer_w, HERO_HEIGHT, |ui| {
             ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
@@ -954,7 +954,8 @@ fn hero_field_label(ui: &mut Ui, width: f32, text: &str) -> Rect {
             ui.set_max_width(width);
             ui.set_min_height(HERO_LABEL_ROW_HEIGHT);
             ui.set_max_height(HERO_LABEL_ROW_HEIGHT);
-            ui.label(RichText::new(text).size(11.0).strong().color(MUTED)).rect
+            ui.label(RichText::new(text).size(11.0).strong().color(MUTED))
+                .rect
         },
     )
     .inner
@@ -1119,11 +1120,7 @@ fn mode_zone(ui: &mut Ui, state: &mut AppState, col_w: f32) -> ModeZoneGeometry 
         ui.scope_id().with("home_mode_proxy_segment"),
         sense,
     );
-    let tun_response = ui.interact(
-        tun_rect,
-        ui.scope_id().with("home_mode_tun_segment"),
-        sense,
-    );
+    let tun_response = ui.interact(tun_rect, ui.scope_id().with("home_mode_tun_segment"), sense);
     let proxy_hover = proxy_response.hovered();
     let tun_hover = tun_response.hovered();
     let cursor = if can_switch {
@@ -1131,20 +1128,20 @@ fn mode_zone(ui: &mut Ui, state: &mut AppState, col_w: f32) -> ModeZoneGeometry 
     } else {
         egui::CursorIcon::Default
     };
-    let proxy_response = proxy_response.on_hover_cursor(cursor).on_hover_text(
-        if can_switch {
+    let proxy_response = proxy_response
+        .on_hover_cursor(cursor)
+        .on_hover_text(if can_switch {
             "Route traffic through the local SOCKS5 / HTTP listener"
         } else {
             switch_hint
-        },
-    );
-    let tun_response = tun_response.on_hover_cursor(cursor).on_hover_text(
-        if can_switch {
+        });
+    let tun_response = tun_response
+        .on_hover_cursor(cursor)
+        .on_hover_text(if can_switch {
             "Route every system flow through a virtual network adapter"
         } else {
             switch_hint
-        },
-    );
+        });
     let mut next_mode = state.mode;
     if proxy_response.clicked() {
         next_mode = ConnectionMode::Proxy;
@@ -1282,7 +1279,9 @@ fn session_zone(ui: &mut Ui, state: &mut AppState, col_h: f32) -> Rect {
             ui.set_max_width(status_w);
             ui.set_min_height(ORB_STATUS_HEIGHT);
             ui.set_max_height(ORB_STATUS_HEIGHT);
-            ui.add(egui::Label::new(RichText::new(text).size(10.5).strong().color(color)).truncate());
+            ui.add(
+                egui::Label::new(RichText::new(text).size(10.5).strong().color(color)).truncate(),
+            );
         },
     );
     orb.rect
@@ -1359,7 +1358,10 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
         painter.circle_stroke(
             center,
             ORB_RADIUS + 4.0,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(red, green, blue, alpha)),
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(red, green, blue, alpha),
+            ),
         );
     }
     painter.circle_filled(center, ORB_RADIUS, fill);
@@ -1402,10 +1404,7 @@ fn connect_orb(ui: &mut Ui, status: ConnectionStatus) -> Response {
                     icon_center + vec2(angle.cos(), angle.sin()) * 8.0
                 })
                 .collect::<Vec<_>>();
-            painter.add(Shape::line(
-                points,
-                Stroke::new(2.0, foreground),
-            ));
+            painter.add(Shape::line(points, Stroke::new(2.0, foreground)));
         }
     }
 
@@ -1804,8 +1803,7 @@ fn analytics_card(
     // inside it and the sparkline allocates exactly the remaining inner width
     // and height, so the `now` axis label and the bottom edge never clip.
     let inner_width = card_inner_width(card_outer_w);
-    let inner_height =
-        (height - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE_WIDTH)).max(0.0);
+    let inner_height = (height - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE_WIDTH)).max(0.0);
     let mut canvas_rect = Rect::NOTHING;
     let response = Frame::new()
         .fill(CARD)
@@ -2524,9 +2522,7 @@ mod tests {
     }
 
     fn has_text(painted: &[(String, Rect)], expected: &str) -> bool {
-        painted
-            .iter()
-            .any(|(text, _)| text.as_str() == expected)
+        painted.iter().any(|(text, _)| text.as_str() == expected)
     }
 
     fn has_text_containing(painted: &[(String, Rect)], needle: &str) -> bool {
@@ -2993,9 +2989,8 @@ mod tests {
         ] {
             let snapshot = render_home_snapshot(window, true, ConnectionMode::Proxy, false, None);
             let metrics = snapshot.metrics;
-            let offset = (metrics.connect_button_rect.center().x
-                - metrics.hero_rect.center().x)
-                .abs();
+            let offset =
+                (metrics.connect_button_rect.center().x - metrics.hero_rect.center().x).abs();
             assert!(
                 offset <= 1.0,
                 "START / STOP center x {:.2} is {:.2} px from hero center x {:.2} at {window:?}",
@@ -3005,8 +3000,7 @@ mod tests {
             );
             let orb = metrics.connect_button_rect;
             assert!(
-                (orb.width() - ORB_SIZE).abs() <= 0.5
-                    && (orb.height() - ORB_SIZE).abs() <= 0.5,
+                (orb.width() - ORB_SIZE).abs() <= 0.5 && (orb.height() - ORB_SIZE).abs() <= 0.5,
                 "START / STOP button should be {ORB_SIZE} px square: {orb:?}"
             );
             assert!(
@@ -3036,10 +3030,9 @@ mod tests {
                 left.width(),
                 right.width()
             );
-            let inner_top =
-                metrics.hero_rect.top() + f32::from(CARD_PADDING) + CARD_STROKE_WIDTH;
-            let inner_h = metrics.hero_rect.height()
-                - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE_WIDTH);
+            let inner_top = metrics.hero_rect.top() + f32::from(CARD_PADDING) + CARD_STROKE_WIDTH;
+            let inner_h =
+                metrics.hero_rect.height() - 2.0 * (f32::from(CARD_PADDING) + CARD_STROKE_WIDTH);
             let expected_inset = ((inner_h - HERO_PROFILE_STACK_HEIGHT) * 0.5).max(0.0);
             assert!(
                 (metrics.profile_label_rect.top() - inner_top - expected_inset).abs() <= 1.0,
@@ -3100,7 +3093,10 @@ mod tests {
                 profile_dropdown.height()
             );
             assert!(
-                proxy.width() > 0.0 && tun.width() > 0.0 && proxy.height() > 0.0 && tun.height() > 0.0,
+                proxy.width() > 0.0
+                    && tun.width() > 0.0
+                    && proxy.height() > 0.0
+                    && tun.height() > 0.0,
                 "Proxy and TUN segment rects were not captured at {window:?}: {proxy:?}, {tun:?}"
             );
             assert!(
@@ -3148,8 +3144,7 @@ mod tests {
                 .painted
                 .iter()
                 .find(|(text, rect)| {
-                    text.as_str() == "START"
-                        && metrics.connect_button_rect.contains_rect(*rect)
+                    text.as_str() == "START" && metrics.connect_button_rect.contains_rect(*rect)
                 })
                 .expect("START label should be painted inside the orb");
             assert!(
@@ -3277,8 +3272,7 @@ mod tests {
                 }
             }
             let icon = metrics.ping_icon_rect;
-            let ping_content_top =
-                tiles[0].top() + f32::from(KPI_TILE_PAD_Y) + CARD_STROKE_WIDTH;
+            let ping_content_top = tiles[0].top() + f32::from(KPI_TILE_PAD_Y) + CARD_STROKE_WIDTH;
             let ping_content_right =
                 tiles[0].right() - f32::from(KPI_TILE_PAD_X) - CARD_STROKE_WIDTH;
             assert!(
@@ -3356,7 +3350,13 @@ mod tests {
 
     #[test]
     fn home_kpis_and_quick_controls_use_clean_labels() {
-        let snapshot = render_home_snapshot(vec2(1200.0, 760.0), true, ConnectionMode::Proxy, false, None);
+        let snapshot = render_home_snapshot(
+            vec2(1200.0, 760.0),
+            true,
+            ConnectionMode::Proxy,
+            false,
+            None,
+        );
         assert!(
             !has_text(&snapshot.painted, "Ping"),
             "unprobed PING tile must show — instead of the redundant word Ping"
@@ -3466,8 +3466,7 @@ mod tests {
             );
         }
 
-        let proxy_open =
-            render_home_snapshot(window, true, ConnectionMode::Proxy, true, None);
+        let proxy_open = render_home_snapshot(window, true, ConnectionMode::Proxy, true, None);
         for expected in [
             "Mixed proxy",
             "DIRECT L3",
@@ -3545,7 +3544,10 @@ mod tests {
             "KPI tile height {KPI_TILE_HEIGHT} out of range"
         );
         let tile_w = (outer - KPI_GAP * 3.0) / 4.0;
-        assert!(tile_w >= 120.0, "tile width {tile_w} below comfortable minimum");
+        assert!(
+            tile_w >= 120.0,
+            "tile width {tile_w} below comfortable minimum"
+        );
         assert!(
             (4.0 * tile_w + 3.0 * KPI_GAP - outer).abs() <= 0.01,
             "standalone KPI row should fill the page width {outer} exactly"
@@ -3647,10 +3649,10 @@ mod tests {
                 let content_left = tile.left() + f32::from(KPI_TILE_PAD_X) + CARD_STROKE_WIDTH;
                 let content_right = tile.right() - f32::from(KPI_TILE_PAD_X) - CARD_STROKE_WIDTH;
                 assert!(
-                    has_text(&snapshot.painted, &rx_text)
-                        && has_text(&snapshot.painted, &tx_text),
+                    has_text(&snapshot.painted, &rx_text) && has_text(&snapshot.painted, &tx_text),
                     "TOTAL tile clipped {rx_text:?}/{tx_text:?} at width {width}: {:?}",
-                    snapshot.painted
+                    snapshot
+                        .painted
                         .iter()
                         .filter(|(_, rect)| tile.contains_rect(*rect))
                         .map(|(text, rect)| (text.clone(), *rect))

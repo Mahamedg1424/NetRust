@@ -68,8 +68,16 @@ impl LifetimeTrafficAccumulator {
         let Some(profile_id) = self.active_profile_id else {
             return;
         };
-        let delta_rx = if new_rx >= self.baseline_rx { new_rx - self.baseline_rx } else { new_rx };
-        let delta_tx = if new_tx >= self.baseline_tx { new_tx - self.baseline_tx } else { new_tx };
+        let delta_rx = if new_rx >= self.baseline_rx {
+            new_rx - self.baseline_rx
+        } else {
+            new_rx
+        };
+        let delta_tx = if new_tx >= self.baseline_tx {
+            new_tx - self.baseline_tx
+        } else {
+            new_tx
+        };
         self.rx_bytes = self.rx_bytes.saturating_add(delta_rx);
         self.tx_bytes = self.tx_bytes.saturating_add(delta_tx);
         let entry = self.profiles.entry(profile_id).or_insert((0, 0));
