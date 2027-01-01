@@ -1126,6 +1126,9 @@ fn match_type_chip_label(match_type: RuleMatchType) -> &'static str {
         RuleMatchType::DomainExact => "Domain",
         RuleMatchType::DomainKeyword => "Keyword",
         RuleMatchType::IpCidr => "IP/CIDR",
+        RuleMatchType::ProcessName => "App",
+        RuleMatchType::ProcessPath => "Path",
+        RuleMatchType::ProcessKeyword => "Keyword",
     }
 }
 
@@ -2096,11 +2099,60 @@ pub fn show_editor_modal(ctx: &egui::Context, state: &mut AppState) {
             });
             ui.add_space(8.0);
 
+            if editor.match_type.is_process() && !editor.running_apps_queried {
+                editor.running_apps = Some(crate::core::process_lookup::list_running_processes());
+                editor.running_apps_queried = true;
+            }
             field_label(ui, "PATTERN");
             let pattern = text_input(ui, &mut editor.pattern, editor.match_type.placeholder());
             if !editor.focus_requested {
                 pattern.request_focus();
                 editor.focus_requested = true;
+            }
+            if editor.match_type.is_process() {
+                ui.add_space(5.0);
+                let apps = editor.running_apps.clone().unwrap_or_default();
+                egui::ComboBox::from_id_salt("routing_pick_running_app")
+                    .selected_text("Pick running app")
+                    .width(ui.available_width())
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        if apps.is_empty() {
+                            ui.label(
+                                RichText::new("No running user applications found")
+                                    .size(10.5)
+                                    .color(FAINT),
+                            );
+                            return;
+                        }
+                        ScrollArea::vertical()
+                            .id_salt("routing_running_apps")
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                for process in &apps {
+                                    if ui
+                                        .selectable_label(
+                                            false,
+                                            clean_inline(&process.display_label()),
+                                        )
+                                        .clicked()
+                                    {
+                                        editor.pattern = match editor.match_type {
+                                            RuleMatchType::ProcessPath => process
+                                                .path
+                                                .clone()
+                                                .unwrap_or_else(|| process.name.clone()),
+                                            _ => process.name.clone(),
+                                        };
+                                        editor.error = None;
+                                    }
+                                }
+                            });
+                    })
+                    .response
+                    .on_hover_text(
+                        "Choose from running user applications. The list is scanned only when this dialog needs it; no background polling runs.",
+                    );
             }
             ui.add_space(5.0);
             ui.label(
@@ -2439,6 +2491,106 @@ mod tests {
             "Keyword"
         );
         assert_eq!(match_type_chip_label(RuleMatchType::IpCidr), "IP/CIDR");
+        assert_eq!(match_type_chip_label(RuleMatchType::ProcessName), "App");
+        assert_eq!(match_type_chip_label(RuleMatchType::ProcessPath), "Path");
+        assert_eq!(
+            match_type_chip_label(RuleMatchType::ProcessKeyword),
+            "Keyword"
+        );
+    }
+
+    #[test]
+    fn app_rule_badge_and_add_rule_modal_fit_without_overflow_or_missing_glyphs() {
+        use crate::models::ProcessIdentity;
+
+        let mut state = AppState::new();
+        state.apply_settings(AppSettings::default());
+        state.settings.routing_rules = vec![RoutingRule {
+            id: 1,
+            enabled: true,
+            name: String::from("Example App"),
+            match_type: RuleMatchType::ProcessName,
+            pattern: String::from("example-app"),
+            action: RouteAction::Direct,
+        }];
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 616.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ctx| {
+            egui::CentralPanel::default()
+                .frame(
+                    Frame::new()
+                        .fill(crate::ui::BG)
+                        .inner_margin(Margin::symmetric(16, 12)),
+                )
+                .show(ctx, |ui| {
+                    let mut secondary = SecondaryProxyUi::default();
+                    show(ui, &mut state, &mut secondary);
+                });
+        });
+        let texts = collect_painted_texts(&output.shapes);
+        output.textures_delta.clear();
+        assert!(
+            texts.iter().any(|text| text.trim() == "App"),
+            "the App rule badge must render in the rule list: {texts:?}"
+        );
+        assert!(
+            texts.iter().all(|text| !text.contains('\u{25A1}')),
+            "the App badge must not paint a missing-glyph box: {texts:?}"
+        );
+
+        let mut editor = RoutingRuleEditor::adding();
+        editor.match_type = RuleMatchType::ProcessName;
+        editor.pattern = String::from("example-app");
+        editor.running_apps = Some(vec![
+            ProcessIdentity::new("example-app", Some(String::from("/usr/bin/example-app"))),
+            ProcessIdentity::new("other-app", None),
+        ]);
+        editor.running_apps_queried = true;
+        state.routing_editor = Some(editor);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 640.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ctx| {
+            show_editor_modal(ctx, &mut state);
+        });
+        let texts = collect_painted_texts(&output.shapes);
+        let mut max_x = 0.0f32;
+        let mut max_y = 0.0f32;
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(text_shape) = &clipped.shape {
+                let size = text_shape.galley.size();
+                max_x = max_x.max(text_shape.pos.x + size.x);
+                max_y = max_y.max(text_shape.pos.y + size.y);
+            }
+        }
+        output.textures_delta.clear();
+        assert!(
+            texts.iter().any(|text| text.contains("App / Process")),
+            "the process match type must be selected in the modal: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text.trim() == "Pick running app"),
+            "the on-demand running-app picker must render: {texts:?}"
+        );
+        assert!(
+            texts.iter().all(|text| !text.contains('\u{25A1}')),
+            "the process modal must not paint a missing-glyph box: {texts:?}"
+        );
+        assert!(
+            max_x <= 1000.0 + 0.5 && max_y <= 640.0 + 0.5,
+            "the process modal overflows the 1000x640 viewport: max=({max_x}, {max_y})"
+        );
+        assert!(
+            state
+                .routing_editor
+                .as_ref()
+                .is_some_and(|editor| editor.running_apps_queried),
+            "an open process modal keeps its on-demand picker data"
+        );
     }
 
     #[test]

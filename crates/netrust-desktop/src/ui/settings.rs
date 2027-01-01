@@ -535,14 +535,14 @@ fn dns_card(ui: &mut Ui, state: &mut AppState) {
     card(ui, |ui| {
         card_header(ui, MAGNIFYING_GLASS, "DNS CONFIGURATION", None);
         ui.label(
-            RichText::new("TUN DNS resolvers")
+            RichText::new("Configured DNS resolvers")
                 .size(15.0)
                 .strong()
                 .color(TEXT),
         );
         ui.label(
             RichText::new(
-                "The primary resolver answers every lookup through the tunnel. The secondary is tried when the primary fails. No lookup leaks around the tunnel.",
+                "Used by TUN DNS interception and by Proxy-mode routing: Direct rules resolve through the configured direct/local DNS, while Proxy rules resolve remotely through the tunnel to these resolvers. Raw UDP :53 from apps that ignore the system proxy still requires TUN mode.",
             )
             .size(11.0)
             .color(MUTED),
@@ -676,7 +676,7 @@ fn split_dns_card(ui: &mut Ui, state: &mut AppState) {
         );
         ui.label(
             RichText::new(
-                "Suffix rules (corp.example.com also matches subdomains) are evaluated top to bottom before the TUN DNS pair. IPv4 or IPv6 resolver addresses only; up to 64 rules.",
+                "Suffix rules (corp.example.com also matches subdomains) are evaluated top to bottom before the configured DNS pair in both TUN and Proxy modes. IPv4 or IPv6 resolver addresses only; up to 64 rules.",
             )
             .size(10.5)
             .color(MUTED),

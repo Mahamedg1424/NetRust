@@ -326,7 +326,19 @@ async fn handle_tcp_inner(
         let _ = stream.reset();
         return;
     }
-    let remote = match timeout(CONNECT_TIMEOUT, ctx.connector.connect(&target)).await {
+    // TUN mode resolves process rules inside the privileged worker: root can
+    // inspect the socket table and other users' `/proc/<pid>/fd` entries.
+    let process = if ctx.connector.needs_process_lookup() {
+        crate::core::process_lookup::lookup_socket_process_async(peer).await
+    } else {
+        None
+    };
+    let remote = match timeout(
+        CONNECT_TIMEOUT,
+        ctx.connector.connect_with_process(&target, process.as_ref()),
+    )
+    .await
+    {
         Ok(Ok(stream)) => stream,
         Ok(Err(error)) => {
             log(
@@ -425,7 +437,18 @@ async fn handle_udp_inner(
     if !ctx.connector.supports_udp() {
         return;
     }
-    let udp = match timeout(CONNECT_TIMEOUT, ctx.connector.connect_udp(&target)).await {
+    let process = if ctx.connector.needs_process_lookup() {
+        crate::core::process_lookup::lookup_socket_process_async(peer).await
+    } else {
+        None
+    };
+    let udp = match timeout(
+        CONNECT_TIMEOUT,
+        ctx.connector
+            .connect_udp_with_process(&target, process.as_ref()),
+    )
+    .await
+    {
         Ok(Ok(udp)) => Arc::new(udp),
         Ok(Err(error)) => {
             ctx.traffic.note_udp_error();

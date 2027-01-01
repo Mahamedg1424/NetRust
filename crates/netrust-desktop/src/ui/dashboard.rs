@@ -1527,7 +1527,7 @@ fn details_modal(
                         if ui
                             .checkbox(&mut system_proxy, "Set System Proxy")
                             .on_hover_text(
-                                "Apply this listener as the desktop proxy while connected, and restore the previous setting on STOP",
+                                "Apply this listener as the desktop proxy while connected, and restore the previous setting on STOP. Covers apps that honor the system proxy; raw UDP :53 from apps that ignore it still requires TUN mode.",
                             )
                             .changed()
                         {

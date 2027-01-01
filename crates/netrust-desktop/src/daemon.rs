@@ -1482,9 +1482,16 @@ fn run_loop_with_sender(
         state.tick_proxy();
         state.sync_tray();
         state.tick_snapshot(now);
-        // Sleep briefly unless an input arrives; bounded 20 ms latency for
-        // engine events, 250 ms snapshot cadence, negligible idle CPU.
-        match input_rx.recv_timeout(Duration::from_millis(20)) {
+        // Stay responsive while connecting/connected, but wake less often in
+        // the fully idle disconnected state. IPC/tray input still wakes this
+        // channel immediately, and the tray snapshot cadence is 250 ms.
+        let idle = !state.desired_connected && !state.engine_connected;
+        let poll = if idle {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(20)
+        };
+        match input_rx.recv_timeout(poll) {
             Ok(input) => state.handle_input(input),
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
         }

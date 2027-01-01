@@ -37,6 +37,11 @@ pub fn trim_process_working_set() {
     }
 }
 
-/// No-op on platforms whose allocator already returns idle pages promptly.
+/// On Linux ask glibc to return idle arena pages at the same hide/connect
+/// boundaries; other non-Windows platforms rely on their allocator's policy.
 #[cfg(not(windows))]
-pub fn trim_process_working_set() {}
+pub fn trim_process_working_set() {
+    // On Linux, egui buffers and channel rings can leave freed pages in glibc
+    // arenas. Return them at the same hide/connect boundaries used on Windows.
+    crate::core::memory::trim_heap();
+}

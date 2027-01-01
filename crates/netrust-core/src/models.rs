@@ -992,6 +992,10 @@ pub struct RoutingRuleEditor {
     pub action: RouteAction,
     pub error: Option<String>,
     pub focus_requested: bool,
+    /// Running user applications queried on demand for the app picker.
+    pub running_apps: Option<Vec<ProcessIdentity>>,
+    /// Whether the on-demand running-app scan already ran for this dialog.
+    pub running_apps_queried: bool,
 }
 
 impl RoutingRuleEditor {
@@ -1006,6 +1010,8 @@ impl RoutingRuleEditor {
             action: RouteAction::ProxyIpv4Only,
             error: None,
             focus_requested: false,
+            running_apps: None,
+            running_apps_queried: false,
         }
     }
 
@@ -1019,6 +1025,8 @@ impl RoutingRuleEditor {
             action: rule.action,
             error: None,
             focus_requested: false,
+            running_apps: None,
+            running_apps_queried: false,
         }
     }
 
@@ -1282,14 +1290,23 @@ pub enum RuleMatchType {
     DomainKeyword,
     /// The host must be a literal IP inside the pattern (`10.0.0.0/8`).
     IpCidr,
+    /// The connecting application's executable basename (`discord`).
+    ProcessName,
+    /// The connecting application's executable path (`/usr/bin/firefox`).
+    ProcessPath,
+    /// A case-insensitive substring of the application name or path (`browser`).
+    ProcessKeyword,
 }
 
 impl RuleMatchType {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 7] = [
         Self::DomainSuffix,
         Self::DomainExact,
         Self::DomainKeyword,
         Self::IpCidr,
+        Self::ProcessName,
+        Self::ProcessPath,
+        Self::ProcessKeyword,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -1298,7 +1315,16 @@ impl RuleMatchType {
             Self::DomainExact => "Domain exact",
             Self::DomainKeyword => "Domain keyword",
             Self::IpCidr => "IP / CIDR",
+            Self::ProcessName => "App / Process",
+            Self::ProcessPath => "App / Process path",
+            Self::ProcessKeyword => "App / Process keyword",
         }
+    }
+
+    /// Whether this rule matches the connecting application rather than the
+    /// destination host.
+    pub const fn is_process(self) -> bool {
+        matches!(self, Self::ProcessName | Self::ProcessPath | Self::ProcessKeyword)
     }
 
     /// Example shown as the pattern field's hint.
@@ -1308,6 +1334,36 @@ impl RuleMatchType {
             Self::DomainExact => "gemini.google.com",
             Self::DomainKeyword => "google",
             Self::IpCidr => "192.168.0.0/16",
+            Self::ProcessName => "firefox or discord",
+            Self::ProcessPath => "/usr/bin/firefox",
+            Self::ProcessKeyword => "browser",
+        }
+    }
+}
+
+/// The connecting application's identity for App / Process routing rules.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ProcessIdentity {
+    /// Executable basename (for example `firefox`).
+    pub name: String,
+    /// Full executable path when the platform can read it.
+    pub path: Option<String>,
+}
+
+impl ProcessIdentity {
+    /// Build an identity from a name and optional path.
+    pub fn new(name: impl Into<String>, path: Option<String>) -> Self {
+        Self {
+            name: name.into(),
+            path,
+        }
+    }
+
+    /// Human-readable label for the running-app picker.
+    pub fn display_label(&self) -> String {
+        match self.path.as_deref().filter(|path| !path.is_empty()) {
+            Some(path) => format!("{}  ·  {path}", self.name),
+            None => self.name.clone(),
         }
     }
 }
@@ -1412,6 +1468,22 @@ impl RoutingRule {
         self.enabled && Self::pattern_matches(self.match_type, &self.pattern, host)
     }
 
+    /// Whether this enabled rule applies to `process`.
+    pub fn matches_process(&self, process: &ProcessIdentity) -> bool {
+        self.enabled && Self::process_matches(self.match_type, &self.pattern, process)
+    }
+
+    /// Whether this enabled rule applies to the pair of destination host and
+    /// connecting process. Domain/IP rules inspect only `host`; process rules
+    /// inspect only `process`.
+    pub fn matches_target(&self, host: &str, process: Option<&ProcessIdentity>) -> bool {
+        if self.match_type.is_process() {
+            process.is_some_and(|process| self.matches_process(process))
+        } else {
+            self.matches(host)
+        }
+    }
+
     /// Pure matcher, independent of the rule's `enabled` flag.
     pub fn pattern_matches(match_type: RuleMatchType, pattern: &str, host: &str) -> bool {
         let Ok(pattern) = normalize_rule_pattern(match_type, pattern) else {
@@ -1431,6 +1503,59 @@ impl RoutingRule {
                     .is_ok_and(|address| ip_in_prefix(prefix, bits, address)),
                 None => false,
             },
+            RuleMatchType::ProcessName
+            | RuleMatchType::ProcessPath
+            | RuleMatchType::ProcessKeyword => false,
+        }
+    }
+
+    /// Pure process matcher, independent of the rule's `enabled` flag.
+    pub fn process_matches(
+        match_type: RuleMatchType,
+        pattern: &str,
+        process: &ProcessIdentity,
+    ) -> bool {
+        if !match_type.is_process() {
+            return false;
+        }
+        let Ok(pattern) = normalize_rule_pattern(match_type, pattern) else {
+            return false;
+        };
+        let pattern = pattern.to_ascii_lowercase();
+        let name = process.name.trim().to_ascii_lowercase();
+        let path = process
+            .path
+            .as_deref()
+            .map(|path| path.trim().replace('\\', "/").to_ascii_lowercase())
+            .unwrap_or_default();
+        if pattern.is_empty() {
+            return false;
+        }
+        match match_type {
+            RuleMatchType::ProcessName => {
+                if let Some(prefix) = pattern.strip_suffix('*') {
+                    !prefix.is_empty() && name.starts_with(prefix)
+                } else {
+                    name == pattern
+                }
+            }
+            RuleMatchType::ProcessPath => {
+                if path.is_empty() {
+                    return false;
+                }
+                if let Some(prefix) = pattern.strip_suffix('*') {
+                    !prefix.is_empty() && path.starts_with(prefix)
+                } else {
+                    path == pattern
+                }
+            }
+            RuleMatchType::ProcessKeyword => {
+                name.contains(&pattern) || (!path.is_empty() && path.contains(&pattern))
+            }
+            RuleMatchType::DomainSuffix
+            | RuleMatchType::DomainExact
+            | RuleMatchType::DomainKeyword
+            | RuleMatchType::IpCidr => false,
         }
     }
 
@@ -1523,10 +1648,11 @@ pub fn normalize_rule_pattern(match_type: RuleMatchType, pattern: &str) -> Resul
     if pattern.len() > 255 {
         return Err(String::from("Pattern is longer than 255 bytes"));
     }
-    let has_control = pattern
-        .chars()
-        .any(|character| character.is_whitespace() || character.is_control());
+    let has_control = pattern.chars().any(char::is_control);
     if has_control {
+        return Err(String::from("Pattern cannot contain control characters"));
+    }
+    if !match_type.is_process() && pattern.chars().any(char::is_whitespace) {
         return Err(String::from(
             "Pattern cannot contain spaces or control characters",
         ));
@@ -1540,6 +1666,30 @@ pub fn normalize_rule_pattern(match_type: RuleMatchType, pattern: &str) -> Resul
             }
             Ok(pattern.to_owned())
         }
+        RuleMatchType::ProcessName => {
+            if pattern.contains(['/', '\\']) {
+                return Err(String::from(
+                    "An app name cannot contain path separators; use App / Process path for a full path",
+                ));
+            }
+            let name = pattern.strip_suffix('*').unwrap_or(pattern);
+            if name.is_empty() {
+                return Err(String::from("Enter an executable name such as firefox"));
+            }
+            Ok(name.to_ascii_lowercase() + if pattern.ends_with('*') { "*" } else { "" })
+        }
+        RuleMatchType::ProcessPath => {
+            let path = pattern.replace('\\', "/");
+            let path = path.trim_end_matches('/');
+            let stem = path.strip_suffix('*').unwrap_or(path);
+            if stem.is_empty() {
+                return Err(String::from(
+                    "Enter an executable path such as /usr/bin/firefox",
+                ));
+            }
+            Ok(path.to_ascii_lowercase())
+        }
+        RuleMatchType::ProcessKeyword => Ok(pattern.to_ascii_lowercase()),
         RuleMatchType::DomainSuffix | RuleMatchType::DomainExact | RuleMatchType::DomainKeyword => {
             let candidate = if pattern.contains("://") {
                 let url = url::Url::parse(pattern).map_err(|_| {
@@ -1625,10 +1775,34 @@ impl RoutingPolicy {
             .find(|(_, rule)| rule.matches(host))
     }
 
+    /// First enabled rule that matches the destination and connecting app.
+    pub fn rule_for_target(
+        &self,
+        host: &str,
+        process: Option<&ProcessIdentity>,
+    ) -> Option<(usize, &RoutingRule)> {
+        self.rules
+            .iter()
+            .enumerate()
+            .find(|(_, rule)| rule.matches_target(host, process))
+    }
+
     /// Effective action for `host`: the first match, else the default. The
     /// index identifies the winning rule for logging.
     pub fn action_for(&self, host: &str) -> (RouteAction, Option<usize>) {
         match self.rule_for(host) {
+            Some((index, rule)) => (rule.action, Some(index)),
+            None => (self.default_action, None),
+        }
+    }
+
+    /// Effective action for a destination and optional connecting application.
+    pub fn action_for_target(
+        &self,
+        host: &str,
+        process: Option<&ProcessIdentity>,
+    ) -> (RouteAction, Option<usize>) {
+        match self.rule_for_target(host, process) {
             Some((index, rule)) => (rule.action, Some(index)),
             None => (self.default_action, None),
         }
@@ -1650,6 +1824,9 @@ enum CompiledRouteMatcher {
     DomainExact(String),
     DomainKeyword(String),
     IpCidr(IpAddr, u8),
+    ProcessName(String),
+    ProcessPath(String),
+    ProcessKeyword(String),
 }
 
 /// Snapshot of a routing policy with every pattern pre-parsed.
@@ -1749,8 +1926,24 @@ impl CompiledRoutingPolicy {
 
     /// First enabled match, else the default action.
     pub fn action_for(&self, host: &str) -> (RouteAction, Option<usize>) {
+        self.action_for_target(host, None)
+    }
+
+    /// Whether any enabled rule needs socket-to-process attribution.
+    pub fn has_process_rules(&self) -> bool {
+        self.rules.iter().any(|rule| {
+            rule.enabled && rule.matcher.as_ref().is_some_and(|matcher| matcher.is_process())
+        })
+    }
+
+    /// First enabled match for a destination and optional connecting process.
+    pub fn action_for_target(
+        &self,
+        host: &str,
+        process: Option<&ProcessIdentity>,
+    ) -> (RouteAction, Option<usize>) {
         let host = trim_fqdn_dot(host.trim());
-        if host.is_empty() {
+        if host.is_empty() && process.is_none() {
             return (self.default_action, None);
         }
         for (index, rule) in self.rules.iter().enumerate() {
@@ -1758,7 +1951,7 @@ impl CompiledRoutingPolicy {
                 && rule
                     .matcher
                     .as_ref()
-                    .is_some_and(|matcher| matcher.matches(host))
+                    .is_some_and(|matcher| matcher.matches(host, process))
             {
                 return (rule.action, Some(index));
             }
@@ -1808,7 +2001,11 @@ impl Default for RoutingPolicyHandle {
 }
 
 impl CompiledRouteMatcher {
-    fn matches(&self, host: &str) -> bool {
+    fn is_process(&self) -> bool {
+        matches!(self, Self::ProcessName(_) | Self::ProcessPath(_) | Self::ProcessKeyword(_))
+    }
+
+    fn matches(&self, host: &str, process: Option<&ProcessIdentity>) -> bool {
         match self {
             Self::DomainSuffix(suffix) => domain_suffix_matches(host, suffix),
             Self::DomainExact(pattern) => host.eq_ignore_ascii_case(pattern),
@@ -1816,6 +2013,15 @@ impl CompiledRouteMatcher {
             Self::IpCidr(prefix, bits) => host
                 .parse::<IpAddr>()
                 .is_ok_and(|address| ip_in_prefix(*prefix, *bits, address)),
+            Self::ProcessName(pattern) => process.is_some_and(|process| {
+                RoutingRule::process_matches(RuleMatchType::ProcessName, pattern, process)
+            }),
+            Self::ProcessPath(pattern) => process.is_some_and(|process| {
+                RoutingRule::process_matches(RuleMatchType::ProcessPath, pattern, process)
+            }),
+            Self::ProcessKeyword(pattern) => process.is_some_and(|process| {
+                RoutingRule::process_matches(RuleMatchType::ProcessKeyword, pattern, process)
+            }),
         }
     }
 }
@@ -1829,6 +2035,9 @@ fn compile_route_matcher(match_type: RuleMatchType, pattern: &str) -> Option<Com
         RuleMatchType::IpCidr => {
             parse_ip_cidr(&pattern).map(|(prefix, bits)| CompiledRouteMatcher::IpCidr(prefix, bits))
         }
+        RuleMatchType::ProcessName => Some(CompiledRouteMatcher::ProcessName(pattern)),
+        RuleMatchType::ProcessPath => Some(CompiledRouteMatcher::ProcessPath(pattern)),
+        RuleMatchType::ProcessKeyword => Some(CompiledRouteMatcher::ProcessKeyword(pattern)),
     }
 }
 
@@ -6060,6 +6269,90 @@ mod tests {
             (RouteAction::ProxyIpv4Only, Some(1)),
             "a disabled rule is skipped"
         );
+    }
+
+    #[test]
+    fn process_rules_match_case_insensitively_and_combine_with_domain_rules() {
+        let process = ProcessIdentity::new(
+            "Example-App",
+            Some(String::from("C:\\Program Files\\Example\\example-app.exe")),
+        );
+        let name_rule = rule("example-app", RuleMatchType::ProcessName, RouteAction::Block);
+        assert!(name_rule.matches_process(&process));
+        assert!(!name_rule.matches_process(&ProcessIdentity::new("other", None)));
+        assert!(name_rule.matches_target("example.com", Some(&process)));
+        assert!(!name_rule.matches_target("example.com", None));
+
+        let path_rule = rule(
+            "C:\\Program Files\\Example\\example-app.exe",
+            RuleMatchType::ProcessPath,
+            RouteAction::Direct,
+        );
+        assert!(path_rule.matches_process(&process));
+        let prefix = rule(
+            "c:/program files/example/*",
+            RuleMatchType::ProcessPath,
+            RouteAction::Direct,
+        );
+        assert!(prefix.matches_process(&process));
+        let keyword = rule(
+            "example",
+            RuleMatchType::ProcessKeyword,
+            RouteAction::Direct,
+        );
+        assert!(keyword.matches_process(&process));
+
+        let policy = RoutingPolicy {
+            default_action: RouteAction::ProxyAuto,
+            rules: vec![
+                rule("blocked.example", RuleMatchType::DomainExact, RouteAction::Block),
+                rule("example-app", RuleMatchType::ProcessName, RouteAction::Direct),
+                rule("example.com", RuleMatchType::DomainSuffix, RouteAction::ProxyIpv4Only),
+            ],
+        };
+        let compiled = CompiledRoutingPolicy::compile(&policy);
+        assert_eq!(
+            compiled.action_for_target("www.example.com", Some(&process)),
+            (RouteAction::Direct, Some(1)),
+            "the first matching app rule wins over later domain rules"
+        );
+        assert_eq!(
+            compiled.action_for_target("blocked.example", Some(&process)),
+            (RouteAction::Block, Some(0)),
+            "earlier domain Block wins before an app Direct rule"
+        );
+        assert_eq!(
+            compiled.action_for_target("www.example.com", None),
+            (RouteAction::ProxyIpv4Only, Some(2)),
+            "without process attribution the domain rule still applies"
+        );
+        assert_eq!(
+            compiled.action_for_target("unmatched.example", Some(&process)),
+            (RouteAction::Direct, Some(1))
+        );
+    }
+
+    #[test]
+    fn routing_rules_json_is_backwards_compatible_and_accepts_process_variants() {
+        let legacy: RoutingPolicy = serde_json::from_str(
+            r#"{"default_action":"proxy_auto","rules":[{"id":1,"enabled":true,"name":"Legacy","match_type":"domain_suffix","pattern":"example.com","action":"direct"}]}"#,
+        )
+        .expect("legacy rule JSON must deserialize");
+        assert_eq!(legacy.rules.len(), 1);
+        assert_eq!(legacy.rules[0].match_type, RuleMatchType::DomainSuffix);
+        assert_eq!(legacy.rules[0].pattern, "example.com");
+
+        let process: RoutingPolicy = serde_json::from_str(
+            r#"{"default_action":"proxy_auto","rules":[{"id":2,"enabled":true,"name":"","match_type":"process_name","pattern":"example-app","action":"direct"},{"id":3,"enabled":true,"name":"","match_type":"process_path","pattern":"/usr/bin/example-app","action":"block"},{"id":4,"enabled":true,"name":"","match_type":"process_keyword","pattern":"example","action":"proxy_auto"}]}"#,
+        )
+        .expect("process rule JSON must deserialize");
+        assert_eq!(process.rules[0].match_type, RuleMatchType::ProcessName);
+        assert_eq!(process.rules[1].match_type, RuleMatchType::ProcessPath);
+        assert_eq!(process.rules[2].match_type, RuleMatchType::ProcessKeyword);
+        let json = serde_json::to_string(&process).expect("serialize process rules");
+        let round_trip: RoutingPolicy =
+            serde_json::from_str(&json).expect("round-trip process rules");
+        assert_eq!(round_trip, process);
     }
 
     #[test]

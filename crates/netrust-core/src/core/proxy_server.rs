@@ -938,7 +938,17 @@ async fn handle_socks5(
         }
     }
 
-    let remote = match timeout(CONNECT_WAIT, connector.connect(&target)).await {
+    let process = if connector.needs_process_lookup() {
+        crate::core::process_lookup::lookup_socket_process_async(peer).await
+    } else {
+        None
+    };
+    let remote = match timeout(
+        CONNECT_WAIT,
+        connector.connect_with_process(&target, process.as_ref()),
+    )
+    .await
+    {
         Ok(Ok(remote)) => remote,
         Ok(Err(error)) => {
             note_connect_failure(traffic, &error);
@@ -1015,6 +1025,11 @@ async fn handle_socks5_udp_associate(
     client_hint: (String, u16),
     phase: &mut ConnectionPhaseGuard,
 ) -> Result<(), String> {
+    let process = if connector.needs_process_lookup() {
+        crate::core::process_lookup::lookup_socket_process_async(peer).await
+    } else {
+        None
+    };
     let (client_host, client_port) = client_hint;
     if !connector.supports_udp() {
         socks_reply(stream, 0x07).await;
@@ -1295,6 +1310,7 @@ async fn handle_socks5_udp_associate(
                     Arc::clone(&socket),
                     source,
                     Arc::clone(connector),
+                    process.clone(),
                     events.clone(),
                     Arc::clone(traffic),
                     Arc::clone(&activity),
@@ -1501,29 +1517,34 @@ async fn run_udp_session(
     socket: Arc<UdpSocket>,
     client: SocketAddr,
     connector: Arc<dyn OutboundConnector>,
+    process: Option<crate::models::ProcessIdentity>,
     events: EventSender,
     traffic: Arc<TrafficCounters>,
     activity: Arc<AtomicU64>,
 ) -> UdpSessionEnd {
     let _udp_flow = traffic.udp_flow_guard();
     let outcome: Result<(), String> = async {
-        let upstream: Arc<dyn OutboundUdp> =
-            match timeout(UDP_CONNECT_WAIT, connector.connect_udp(&target)).await {
-                Ok(Ok(upstream)) => Arc::from(upstream),
-                Ok(Err(error)) => {
-                    if is_upstream_transport_error(&error) {
-                        traffic.note_upstream_failure();
-                    }
-                    return Err(error.to_string());
-                }
-                Err(_) => {
+        let upstream: Arc<dyn OutboundUdp> = match timeout(
+            UDP_CONNECT_WAIT,
+            connector.connect_udp_with_process(&target, process.as_ref()),
+        )
+        .await
+        {
+            Ok(Ok(upstream)) => Arc::from(upstream),
+            Ok(Err(error)) => {
+                if is_upstream_transport_error(&error) {
                     traffic.note_upstream_failure();
-                    return Err(format!(
-                        "UDP handshake timed out after {}s",
-                        UDP_CONNECT_WAIT.as_secs()
-                    ));
                 }
-            };
+                return Err(error.to_string());
+            }
+            Err(_) => {
+                traffic.note_upstream_failure();
+                return Err(format!(
+                    "UDP handshake timed out after {}s",
+                    UDP_CONNECT_WAIT.as_secs()
+                ));
+            }
+        };
         log(
             &events,
             LogLevel::Debug,
@@ -1783,6 +1804,11 @@ async fn handle_http(
     relay: &RelayPolicy,
     phase: &mut ConnectionPhaseGuard,
 ) -> Result<(), String> {
+    let process = if connector.needs_process_lookup() {
+        crate::core::process_lookup::lookup_socket_process_async(peer).await
+    } else {
+        None
+    };
     let (head, extra) = match timeout(CLIENT_HEAD_TIMEOUT, read_http_head(stream)).await {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
@@ -1871,7 +1897,12 @@ async fn handle_http(
         ),
     );
 
-    let remote = match timeout(CONNECT_WAIT, connector.connect(&target)).await {
+    let remote = match timeout(
+        CONNECT_WAIT,
+        connector.connect_with_process(&target, process.as_ref()),
+    )
+    .await
+    {
         Ok(Ok(remote)) => remote,
         Ok(Err(error)) => {
             note_connect_failure(traffic, &error);
@@ -2781,7 +2812,17 @@ async fn handle_http_forward(
         ),
     );
 
-    let remote = match timeout(CONNECT_WAIT, connector.connect(&request.target)).await {
+    let process = if connector.needs_process_lookup() {
+        crate::core::process_lookup::lookup_socket_process_async(peer).await
+    } else {
+        None
+    };
+    let remote = match timeout(
+        CONNECT_WAIT,
+        connector.connect_with_process(&request.target, process.as_ref()),
+    )
+    .await
+    {
         Ok(Ok(remote)) => remote,
         Ok(Err(error)) => {
             note_connect_failure(traffic, &error);
@@ -4611,6 +4652,7 @@ mod tests {
             Arc::new(DelayedFrameConnector {
                 cancelled: Arc::clone(&cancelled),
             }),
+            None,
             EventSender::new(events_tx),
             Arc::new(TrafficCounters::default()),
             activity,

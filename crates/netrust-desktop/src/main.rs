@@ -122,6 +122,9 @@ fn load_first(candidates: &[&str]) -> Option<Vec<u8>> {
 }
 
 fn main() -> eframe::Result<()> {
+    // Configure bounded glibc arenas before any runtime or worker thread is
+    // created. This covers the daemon, the --ui window, and the TUN worker.
+    crate::core::memory::tune_process_allocator();
     crash::install_panic_hook();
     match crate::core::tun_mode::worker_options_from_env() {
         Ok(Some(options)) => return run_tun_worker(options),
@@ -259,7 +262,7 @@ fn main() -> eframe::Result<()> {
 fn run_tun_worker(options: crate::core::tun_mode::WorkerOptions) -> eframe::Result<()> {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(16)
+        .max_blocking_threads(8)
         .thread_stack_size(1024 * 1024)
         .enable_all()
         .build()

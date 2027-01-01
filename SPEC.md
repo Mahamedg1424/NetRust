@@ -90,7 +90,7 @@ These rules are requirements, not suggestions. Any change requires a SPEC update
                               v
 +--------------------------------------------------------------+
 | netrust-engine thread (std::thread, fixed name)              |
-| Tokio multi-thread runtime, 2 workers, 16 blocking threads,  |
+| Tokio multi-thread runtime, 2 workers, 8 blocking threads,   |
 | 1 MiB worker stacks, enable_all()                            |
 | engine supervisor + native outbound connectors + ingress     |
 +--------------------------------------------------------------+
@@ -592,9 +592,11 @@ runtime, receiving a redacted profile/routing JSON handshake on stdin (never arg
   than growing memory without bound. TCP streams support non-blocking half-close
   (`poll_shutdown` sends FIN after in-flight data is acknowledged; the peer's FIN enters
   CLOSE_WAIT until the application closes its write half or the bounded timeout fires).
-- `direct_bridge` routes TCP through `OutboundConnector::connect`, UDP through
-  `OutboundConnector::connect_udp` with one bounded flow per 5-tuple and a global active-flow
-  cap, and DNS (`:53`) through `tun_dns` policy resolution. Optional `block_quic_udp` drops
+- `direct_bridge` routes TCP through `OutboundConnector::connect_with_process`, UDP through
+  `OutboundConnector::connect_udp_with_process` with one bounded flow per 5-tuple and a global
+  active-flow cap, and DNS (`:53`) through `tun_dns` policy resolution. Process attribution
+  happens inside the privileged worker for TUN mode; Direct-matched flows keep the existing
+  physical-bind bypass path so they never loop back into TUN. Optional `block_quic_udp` drops
   outbound UDP:443 immediately without touching TCP:443 or other UDP ports. Optional Split
   DNS rules override the resolver for matching domains while keeping the existing resolver
   race and policy-filtered A/AAAA answers.
@@ -605,6 +607,11 @@ runtime, receiving a redacted profile/routing JSON handshake on stdin (never arg
 - `core::runtime` provides a shared multi-thread Tokio runtime for engine and bridge tasks;
   stopping a route cancels its `watch` channel and waits for `IpStack::shutdown()` so device
   loops, sessions, and queue counters are released deterministically.
+- Linux GNU processes cap glibc at two arenas with a 128 KiB trim threshold and call
+  `malloc_trim(0)` at route stop, hot-switch, periodic maintenance, and UI hide/connect trim
+  boundaries; runtime blocking pools are capped at 8 threads (bulk/free-node pools at 2
+  workers) and the idle disconnected daemon loop polls at 100 ms. `/proc/self/status`
+  `VmRSS`/`VmHWM`/`Threads` are covered by the bounded burst-cycle test in `core::memory`.
 - Android UniFFI bindings keep API 26/27 safe via the `ReachabilityCompat` keep-alive shim
   (`android_cleaner = true`) applied by `android/build-rust.sh`.
 
@@ -1228,6 +1235,15 @@ sends `UpdateRouting` whenever saved rules change while a route is active, so ed
 new connections and DNS queries immediately without reconnecting. An empty plan with the
 `ProxyAuto` default takes the fast path: no destination sniffing is performed and every
 destination uses the ordinary proxy path.
+Routing rules also support case-insensitive `process_name`, `process_path`, and
+`process_keyword` matchers with `#[serde(default)]`-compatible additive enum variants. Proxy
+and TUN flows attribute client sockets through a bounded (256-entry, 5-second TTL) lookup
+using Linux `NETLINK_SOCK_DIAG` with a `/proc/net/*` fallback or Windows extended TCP/UDP
+tables plus process image names; attribution runs only when an enabled process rule exists.
+In Proxy mode, `Direct` rules resolve through the configured primary/secondary or Split DNS
+servers instead of the OS resolver, while `ProxyIpv4Only`/`ProxyIpv6Only` resolve through the
+tunnel to the configured/Split resolver and `ProxyAuto` preserves the hostname for upstream
+resolution. System-proxy environment URLs use `socks5h://` so SOCKS clients send hostnames.
 The optional string is the sudo password for a Linux TUN worker. It is never placed in argv,
 logged, or returned in an event. `EngineEvent::SudoAuthFailed` distinguishes rejected sudo
 credentials from a generic start failure. Other events carry lifecycle transitions, traffic

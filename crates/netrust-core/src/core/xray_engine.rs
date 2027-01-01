@@ -56,9 +56,9 @@ use crate::core::tun_dns;
 use crate::core::tun_mode;
 use crate::models::{
     CompiledRoutingPolicy, ConnectionMode, HostCheckResult, LifetimeTrafficSnapshot, LogLevel,
-    NetworkOptions, PROBE_CONCURRENCY, ProbeKind, ProbeOutcome, ProbeRequest, Profile, Protocol,
-    RouteAction, RoutingPolicyHandle, Security, Transport, normalize_connection_id,
-    normalize_vless_flow, standard_uuid_bytes,
+    NetworkOptions, PROBE_CONCURRENCY, ProbeKind, ProbeOutcome, ProbeRequest, ProcessIdentity,
+    Profile, Protocol, RouteAction, RoutingPolicyHandle, Security, SplitDnsRule, Transport,
+    normalize_connection_id, normalize_vless_flow, standard_uuid_bytes,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1470,6 +1470,24 @@ pub type BoxedUdp = Box<dyn OutboundUdp>;
 pub trait OutboundConnector: Send + Sync {
     async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError>;
 
+    /// Whether the active routing policy contains process/app rules that need
+    /// socket-to-process attribution for this connection.
+    fn needs_process_lookup(&self) -> bool {
+        false
+    }
+
+    /// Connect on behalf of `process`, when the caller could identify the
+    /// originating application. Connectors that do not implement process
+    /// routing delegate to [`Self::connect`].
+    async fn connect_with_process(
+        &self,
+        target: &Target,
+        process: Option<&ProcessIdentity>,
+    ) -> Result<BoxedStream, ConnectError> {
+        let _ = process;
+        self.connect(target).await
+    }
+
     /// Dial a fixed infrastructure endpoint (the TUN DNS upstream) through the
     /// raw tunnel, bypassing the destination rule list.
     ///
@@ -1495,6 +1513,16 @@ pub trait OutboundConnector: Send + Sync {
             "udp",
             format!("{} does not support UDP", self.describe()),
         ))
+    }
+
+    /// Open a UDP association on behalf of `process`.
+    async fn connect_udp_with_process(
+        &self,
+        target: &Target,
+        process: Option<&ProcessIdentity>,
+    ) -> Result<BoxedUdp, ConnectError> {
+        let _ = process;
+        self.connect_udp(target).await
     }
 
     /// Whether this connector updates [`TrafficCounters`] itself.
@@ -1553,6 +1581,18 @@ impl OutboundConnector for LiveConnector {
         self.current().connect(target).await
     }
 
+    async fn connect_with_process(
+        &self,
+        target: &Target,
+        process: Option<&ProcessIdentity>,
+    ) -> Result<BoxedStream, ConnectError> {
+        self.current().connect_with_process(target, process).await
+    }
+
+    fn needs_process_lookup(&self) -> bool {
+        self.current().needs_process_lookup()
+    }
+
     async fn connect_service(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
         self.current().connect_service(target).await
     }
@@ -1567,6 +1607,16 @@ impl OutboundConnector for LiveConnector {
 
     async fn connect_udp(&self, target: &Target) -> Result<BoxedUdp, ConnectError> {
         self.current().connect_udp(target).await
+    }
+
+    async fn connect_udp_with_process(
+        &self,
+        target: &Target,
+        process: Option<&ProcessIdentity>,
+    ) -> Result<BoxedUdp, ConnectError> {
+        self.current()
+            .connect_udp_with_process(target, process)
+            .await
     }
 
     fn counts_traffic(&self) -> bool {
@@ -2138,6 +2188,8 @@ impl ActiveRoute {
         // Session boundary: the TUN is gone, so are its DNS answers.
         self.dns_cache.clear();
         dns::clear_resolution_cache();
+        process_lookup::clear_process_cache();
+        crate::core::memory::trim_heap();
     }
 }
 
@@ -3293,11 +3345,19 @@ async fn hot_switch_upstream(
         }
     };
 
-    let routed = wrap_with_routing(
+    let proxy_dns = (spec.mode == ConnectionMode::Proxy).then(|| {
+        dns::ConfiguredResolver::new(
+            spec.network.tun_dns,
+            spec.network.tun_dns_secondary,
+            spec.network.split_dns_rules.clone(),
+        )
+    });
+    let routed = wrap_with_routing_and_dns(
         Arc::clone(&raw_connector),
         RoutingPolicyHandle::new(Arc::clone(&routing_plan)),
         outbound_bind,
         events.clone(),
+        proxy_dns,
     );
     let previous_connector = route.live_connector.replace(routed);
 
@@ -3574,6 +3634,8 @@ async fn run_engine(
                         .await
                         {
                             Ok(()) => {
+                                process_lookup::clear_process_cache();
+                                crate::core::memory::trim_heap();
                                 let _ = events.send(EngineEvent::Lifecycle {
                                     reason: LifecycleReason::ProfileSwitched,
                                     detail: String::from(
@@ -3857,6 +3919,8 @@ async fn run_engine(
                     route.dns_cache.maintenance(Instant::now());
                 }
                 dns::maintain_resolution_cache();
+                process_lookup::clear_process_cache();
+                crate::core::memory::trim_heap();
             }
             _ = async {
                 match reconnect_deadline {
@@ -4705,8 +4769,20 @@ async fn prepare_route(
                 password: auth.password,
             }),
     };
-    let routed_connector =
-        wrap_with_routing(connector, routing.clone(), outbound_bind, events.clone());
+    let proxy_dns = (mode == ConnectionMode::Proxy).then(|| {
+        dns::ConfiguredResolver::new(
+            network.tun_dns,
+            network.tun_dns_secondary,
+            network.split_dns_rules.clone(),
+        )
+    });
+    let routed_connector = wrap_with_routing_and_dns(
+        connector,
+        routing.clone(),
+        outbound_bind,
+        events.clone(),
+        proxy_dns,
+    );
     let live_connector = Arc::new(LiveConnector::new(routed_connector));
     let connector: Arc<dyn OutboundConnector> = live_connector.clone();
     let bridge_context = Arc::new(DirectBridgeContext::new(
@@ -7308,6 +7384,14 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
             })?
         }
     };
+    direct_udp_remote(target, remote, bind_ip).await
+}
+
+async fn direct_udp_remote(
+    target: &Target,
+    remote: SocketAddr,
+    bind_ip: Option<Ipv4Addr>,
+) -> Result<BoxedUdp, ConnectError> {
     let loopback = !outbound_iface::should_pin_destination(remote.ip());
     let physical_bind = if loopback { None } else { bind_ip };
     if physical_bind.is_some() && remote.is_ipv6() {
@@ -7358,6 +7442,109 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
     }))
 }
 
+/// Resolve a Direct-matched destination through configured local/direct DNS
+/// (never the OS resolver), then dial the resulting addresses with the normal
+/// Happy-Eyeballs race and one bounded retry on an unreachable family.
+async fn direct_connect_configured(
+    target: &Target,
+    bind_ip: Option<Ipv4Addr>,
+    resolver: &dns::ConfiguredResolver,
+) -> Result<BoxedStream, ConnectError> {
+    if target.host.parse::<IpAddr>().is_ok() {
+        return direct_connect(target, bind_ip).await;
+    }
+    let bind_ip = bind_ip.or_else(outbound_iface::local_ipv4);
+    let stream = timeout(CONNECT_TIMEOUT, async {
+        let addresses = resolver.resolve_direct(&target.host, target.port).await?;
+        let mut candidates =
+            direct_dial_candidates(dial_candidates(addresses, bind_ip), DialKind::Direct);
+        if candidates.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("no usable direct address for {}:{}", target.host, target.port),
+            ));
+        }
+        prioritize_demoted_families(&mut candidates, &dns::demoted_addresses(&target.host));
+        let first = race_addresses(candidates, bind_ip, Some(&target.host), DialKind::Direct).await;
+        if let Err(error) = &first
+            && is_unreachable_error(error)
+        {
+            if direct_ipv6_unavailable(activity_clock_ms()) {
+                return Err(error);
+            }
+            resolver.invalidate(&target.host);
+            let fresh = resolver.resolve_direct(&target.host, target.port).await?;
+            let fresh_candidates =
+                direct_dial_candidates(dial_candidates(fresh, bind_ip), DialKind::Direct);
+            if !fresh_candidates.is_empty() {
+                return race_addresses(
+                    fresh_candidates,
+                    bind_ip,
+                    Some(&target.host),
+                    DialKind::Direct,
+                )
+                .await;
+            }
+        }
+        first
+    })
+    .await
+    .map_err(|_| {
+        ConnectError::new(
+            "direct connect",
+            format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
+        )
+    })?
+    .map_err(direct_connect_error)?;
+    socket_config::configure_tcp_best_effort(&stream);
+    Ok(Box::new(stream))
+}
+
+async fn direct_udp_configured(
+    target: &Target,
+    bind_ip: Option<Ipv4Addr>,
+    resolver: &dns::ConfiguredResolver,
+) -> Result<BoxedUdp, ConnectError> {
+    if target.host.parse::<IpAddr>().is_ok() {
+        return direct_udp(target, bind_ip).await;
+    }
+    let bind_ip = bind_ip.or_else(outbound_iface::local_ipv4);
+    let addresses = resolver
+        .resolve_direct(&target.host, target.port)
+        .await
+        .map_err(|error| {
+            ConnectError::new(
+                "direct udp resolve",
+                format!("cannot resolve {} through configured DNS: {error}", target.host),
+            )
+        })?;
+    let mut chosen = None;
+    for address in addresses {
+        if outbound_iface::should_pin_destination(address.ip())
+            && (bind_ip.is_some() || !direct_ipv6_usable())
+            && !address.is_ipv4()
+        {
+            continue;
+        }
+        chosen = Some(address);
+        break;
+    }
+    let remote = chosen.ok_or_else(|| {
+        if !direct_ipv6_usable() {
+            ConnectError::expected(
+                "direct udp resolve",
+                "IPv6 is unavailable on the physical network",
+            )
+        } else {
+            ConnectError::new(
+                "direct udp resolve",
+                format!("{} has no usable address", target.host),
+            )
+        }
+    })?;
+    direct_udp_remote(target, remote, bind_ip).await
+}
+
 /// Per-destination routing decisions layered over one tunnel.
 ///
 /// The wrapper always holds a live [`RoutingPolicyHandle`], so an update sent
@@ -7369,6 +7556,9 @@ struct RoutingRoute {
     policy: RoutingPolicyHandle,
     /// Physical IPv4 address of a TUN session, reused for direct dials.
     direct_bind: Option<Ipv4Addr>,
+    /// Present in Proxy mode: Direct rules use configured local DNS and
+    /// family-pinned Proxy rules resolve remotely through the tunnel.
+    proxy_dns: Option<dns::ConfiguredResolver>,
     events: EventSender,
 }
 
@@ -7395,6 +7585,77 @@ impl RoutingRoute {
         );
         self.note(LogLevel::Warn, message.clone());
         ConnectError::new("routing", message)
+    }
+
+    /// Resolve a family-pinned Proxy rule through the tunnel to the configured
+    /// remote resolver (or the matching Split DNS override). The local OS
+    /// resolver is never consulted when `proxy_dns` is active.
+    async fn pinned_remote(
+        &self,
+        policy: &CompiledRoutingPolicy,
+        target: &Target,
+        family: AddressFamily,
+        index: Option<usize>,
+        resolver: &dns::ConfiguredResolver,
+    ) -> Result<Target, ConnectError> {
+        if target.host.parse::<IpAddr>().is_ok() {
+            return pin_to_family(target, family).await;
+        }
+        let (primary, secondary) = resolver.servers_for(&target.host);
+        let qtype = match family {
+            AddressFamily::V4 => tun_dns::TYPE_A,
+            AddressFamily::V6 => tun_dns::TYPE_AAAA,
+        };
+        let mut servers = vec![primary];
+        if secondary != primary {
+            servers.push(secondary);
+        }
+        let mut last_error = None;
+        for server in servers {
+            match tun_dns::resolve_via_connector(
+                &self.inner,
+                &target.host,
+                server,
+                qtype,
+                Duration::from_millis(900),
+            )
+            .await
+            {
+                Ok(addresses) => {
+                    if let Some(address) = addresses
+                        .into_iter()
+                        .find(|address| family.wants(*address))
+                    {
+                        let pinned = Target::new(address.to_string(), target.port).map_err(|error| {
+                            ConnectError::new("routing resolve", error.message)
+                        })?;
+                        self.note(
+                            LogLevel::Debug,
+                            format!(
+                                "{} pinned to {} {} via {} (remote DNS {server}).",
+                                target.authority(),
+                                family.socket_label(),
+                                pinned.host,
+                                self.rule_label(policy, index)
+                            ),
+                        );
+                        return Ok(pinned);
+                    }
+                    last_error = Some(format!(
+                        "configured remote resolver {server} returned no {} answer",
+                        family.record_label()
+                    ));
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let message = format!(
+            "cannot resolve {} through configured remote DNS: {}",
+            target.host,
+            last_error.unwrap_or_else(|| String::from("no resolver answered"))
+        );
+        self.note(LogLevel::Warn, message.clone());
+        Err(ConnectError::new("routing resolve", message))
     }
 
     /// Resolve the family-restricted target, logging the pinned literal.
@@ -7429,26 +7690,30 @@ impl RoutingRoute {
         }
         Ok(pinned)
     }
-}
 
-#[async_trait]
-impl OutboundConnector for RoutingRoute {
-    async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+    async fn connect_inner(
+        &self,
+        target: &Target,
+        process: Option<&ProcessIdentity>,
+    ) -> Result<BoxedStream, ConnectError> {
         let policy = self.policy.current();
-        let (action, index) = policy.action_for(&target.host);
+        let (action, index) = policy.action_for_target(&target.host, process);
         match action {
-            RouteAction::ProxyAuto => self.inner.connect(target).await,
-            RouteAction::ProxyIpv4Only => {
-                let pinned = self
-                    .pinned(&policy, target, AddressFamily::V4, index)
-                    .await?;
-                self.inner.connect(&pinned).await
-            }
-            RouteAction::ProxyIpv6Only => {
-                let pinned = self
-                    .pinned(&policy, target, AddressFamily::V6, index)
-                    .await?;
-                self.inner.connect(&pinned).await
+            RouteAction::ProxyAuto => self.inner.connect_with_process(target, process).await,
+            RouteAction::ProxyIpv4Only | RouteAction::ProxyIpv6Only => {
+                let family = if action == RouteAction::ProxyIpv4Only {
+                    AddressFamily::V4
+                } else {
+                    AddressFamily::V6
+                };
+                let pinned = match self.proxy_dns.as_ref() {
+                    Some(resolver) => {
+                        self.pinned_remote(&policy, target, family, index, resolver)
+                            .await?
+                    }
+                    None => self.pinned(&policy, target, family, index).await?,
+                };
+                self.inner.connect_with_process(&pinned, process).await
             }
             RouteAction::Direct => {
                 self.note(
@@ -7459,10 +7724,68 @@ impl OutboundConnector for RoutingRoute {
                         self.rule_label(&policy, index)
                     ),
                 );
-                direct_connect(target, self.direct_bind).await
+                match self.proxy_dns.as_ref() {
+                    Some(resolver) => {
+                        direct_connect_configured(target, self.direct_bind, resolver).await
+                    }
+                    None => direct_connect(target, self.direct_bind).await,
+                }
             }
             RouteAction::Block => Err(self.blocked(&policy, target, index)),
         }
+    }
+
+    async fn connect_udp_inner(
+        &self,
+        target: &Target,
+        process: Option<&ProcessIdentity>,
+    ) -> Result<BoxedUdp, ConnectError> {
+        let policy = self.policy.current();
+        let (action, index) = policy.action_for_target(&target.host, process);
+        match action {
+            RouteAction::ProxyAuto => self.inner.connect_udp_with_process(target, process).await,
+            RouteAction::ProxyIpv4Only | RouteAction::ProxyIpv6Only => {
+                let family = if action == RouteAction::ProxyIpv4Only {
+                    AddressFamily::V4
+                } else {
+                    AddressFamily::V6
+                };
+                let pinned = match self.proxy_dns.as_ref() {
+                    Some(resolver) => {
+                        self.pinned_remote(&policy, target, family, index, resolver)
+                            .await?
+                    }
+                    None => self.pinned(&policy, target, family, index).await?,
+                };
+                self.inner.connect_udp_with_process(&pinned, process).await
+            }
+            RouteAction::Direct => match self.proxy_dns.as_ref() {
+                Some(resolver) => {
+                    direct_udp_configured(target, self.direct_bind, resolver).await
+                }
+                None => direct_udp(target, self.direct_bind).await,
+            },
+            RouteAction::Block => Err(self.blocked(&policy, target, index)),
+        }
+    }
+}
+
+#[async_trait]
+impl OutboundConnector for RoutingRoute {
+    fn needs_process_lookup(&self) -> bool {
+        self.policy.current().has_process_rules()
+    }
+
+    async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+        self.connect_inner(target, None).await
+    }
+
+    async fn connect_with_process(
+        &self,
+        target: &Target,
+        process: Option<&ProcessIdentity>,
+    ) -> Result<BoxedStream, ConnectError> {
+        self.connect_inner(target, process).await
     }
 
     async fn connect_service(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
@@ -7485,25 +7808,15 @@ impl OutboundConnector for RoutingRoute {
     }
 
     async fn connect_udp(&self, target: &Target) -> Result<BoxedUdp, ConnectError> {
-        let policy = self.policy.current();
-        let (action, index) = policy.action_for(&target.host);
-        match action {
-            RouteAction::ProxyAuto => self.inner.connect_udp(target).await,
-            RouteAction::ProxyIpv4Only => {
-                let pinned = self
-                    .pinned(&policy, target, AddressFamily::V4, index)
-                    .await?;
-                self.inner.connect_udp(&pinned).await
-            }
-            RouteAction::ProxyIpv6Only => {
-                let pinned = self
-                    .pinned(&policy, target, AddressFamily::V6, index)
-                    .await?;
-                self.inner.connect_udp(&pinned).await
-            }
-            RouteAction::Direct => direct_udp(target, self.direct_bind).await,
-            RouteAction::Block => Err(self.blocked(&policy, target, index)),
-        }
+        self.connect_udp_inner(target, None).await
+    }
+
+    async fn connect_udp_with_process(
+        &self,
+        target: &Target,
+        process: Option<&ProcessIdentity>,
+    ) -> Result<BoxedUdp, ConnectError> {
+        self.connect_udp_inner(target, process).await
     }
 
     fn counts_traffic(&self) -> bool {
@@ -7526,10 +7839,21 @@ fn wrap_with_routing(
     direct_bind: Option<Ipv4Addr>,
     events: EventSender,
 ) -> Arc<dyn OutboundConnector> {
+    wrap_with_routing_and_dns(connector, policy, direct_bind, events, None)
+}
+
+fn wrap_with_routing_and_dns(
+    connector: Arc<dyn OutboundConnector>,
+    policy: RoutingPolicyHandle,
+    direct_bind: Option<Ipv4Addr>,
+    events: EventSender,
+    proxy_dns: Option<dns::ConfiguredResolver>,
+) -> Arc<dyn OutboundConnector> {
     Arc::new(RoutingRoute {
         inner: connector,
         policy,
         direct_bind,
+        proxy_dns,
         events,
     })
 }
@@ -9433,6 +9757,7 @@ mod tests {
                 inner: tunnel.clone(),
                 policy: RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(&policy))),
                 direct_bind: None,
+                proxy_dns: None,
                 events: EventSender::new(tx),
             },
             tunnel,
@@ -9468,6 +9793,7 @@ mod tests {
                 inner: Arc::new(TunnelNeverUsed),
                 policy: RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(&policy))),
                 direct_bind: None,
+                proxy_dns: None,
                 events: EventSender::new(tx),
             },
             rx,
@@ -9863,6 +10189,243 @@ mod tests {
             events,
         );
         assert_eq!(wrapped.describe(), "unused tunnel (routing rules)");
+    }
+
+    struct CannedRemoteDnsTunnel {
+        dialed: std::sync::Mutex<Vec<Target>>,
+        dns_dialed: std::sync::Mutex<Vec<Target>>,
+        answer: [u8; 4],
+    }
+
+    #[async_trait]
+    impl OutboundConnector for CannedRemoteDnsTunnel {
+        async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+            self.dialed
+                .lock()
+                .expect("dial lock")
+                .push(target.clone());
+            Err(ConnectError::new("recording", "the dial was recorded"))
+        }
+
+        async fn connect_service(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+            self.dns_dialed
+                .lock()
+                .expect("dns dial lock")
+                .push(target.clone());
+            let answer = self.answer;
+            let (client, mut server) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                let mut length = [0u8; 2];
+                if server.read_exact(&mut length).await.is_err() {
+                    return;
+                }
+                let mut query = vec![0u8; usize::from(u16::from_be_bytes(length))];
+                if server.read_exact(&mut query).await.is_err() {
+                    return;
+                }
+                let mut response = query.clone();
+                response[2] = 0x81;
+                response[3] = 0x80;
+                response[6..8].copy_from_slice(&1u16.to_be_bytes());
+                response[8..12].fill(0);
+                response.extend_from_slice(&[0xC0, 0x0C]);
+                response.extend_from_slice(&1u16.to_be_bytes());
+                response.extend_from_slice(&1u16.to_be_bytes());
+                response.extend_from_slice(&60u32.to_be_bytes());
+                response.extend_from_slice(&4u16.to_be_bytes());
+                response.extend_from_slice(&answer);
+                let frame_len = (response.len() as u16).to_be_bytes();
+                let _ = server.write_all(&frame_len).await;
+                let _ = server.write_all(&response).await;
+                let _ = server.flush().await;
+            });
+            Ok(Box::new(client))
+        }
+
+        fn describe(&self) -> String {
+            String::from("canned remote DNS tunnel")
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_mode_direct_rule_uses_configured_direct_dns_not_tunnel() {
+        let dns_socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind canned direct DNS");
+        let dns_port = dns_socket.local_addr().expect("DNS addr").port();
+        let dns_task = tokio::spawn(async move {
+            let mut buffer = [0u8; 512];
+            for _ in 0..2 {
+                let (length, source) = dns_socket
+                    .recv_from(&mut buffer)
+                    .await
+                    .expect("configured direct DNS query");
+                let query = &buffer[..length];
+                let mut cursor = 12;
+                while query[cursor] != 0 {
+                    cursor += 1 + usize::from(query[cursor]);
+                }
+                let qtype = u16::from_be_bytes([query[cursor + 1], query[cursor + 2]]);
+                let mut answer = query.to_vec();
+                answer[2] = 0x81;
+                answer[3] = 0x80;
+                let answer_count: u16 = if qtype == 1 { 1 } else { 0 };
+                answer[6..8].copy_from_slice(&answer_count.to_be_bytes());
+                answer[8..12].fill(0);
+                if qtype == 1 {
+                    answer.extend_from_slice(&[0xC0, 0x0C]);
+                    answer.extend_from_slice(&1u16.to_be_bytes());
+                    answer.extend_from_slice(&1u16.to_be_bytes());
+                    answer.extend_from_slice(&60u32.to_be_bytes());
+                    answer.extend_from_slice(&4u16.to_be_bytes());
+                    answer.extend_from_slice(&[127, 0, 0, 1]);
+                }
+                dns_socket
+                    .send_to(&answer, source)
+                    .await
+                    .expect("configured direct DNS answer");
+            }
+        });
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind direct destination");
+        let port = listener.local_addr().expect("listener addr").port();
+        let accept = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let (tx, _rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
+        let tunnel = Arc::new(RecordingTunnel::new());
+        let policy = routing_policy(
+            vec![routing_rule(
+                "direct.example",
+                RuleMatchType::DomainSuffix,
+                RouteAction::Direct,
+            )],
+            RouteAction::ProxyAuto,
+        );
+        let resolver = dns::ConfiguredResolver::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 53)),
+            Vec::new(),
+        )
+        .with_resolver_port(dns_port);
+        let route = RoutingRoute {
+            inner: tunnel.clone(),
+            policy: RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(&policy))),
+            direct_bind: None,
+            proxy_dns: Some(resolver),
+            events: EventSender::new(tx),
+        };
+        let stream = timeout(
+            Duration::from_secs(3),
+            route.connect(&Target::new("direct.example", port).expect("target")),
+        )
+        .await
+        .expect("direct DNS lookup timeout")
+        .expect("Direct rule must connect through the configured local DNS answer");
+        drop(stream);
+        assert!(
+            tunnel.dialed().is_empty(),
+            "a Direct rule must never dial the tunnel"
+        );
+        timeout(Duration::from_secs(2), accept)
+            .await
+            .expect("listener accept timeout")
+            .expect("listener accept");
+        dns_task.await.expect("canned direct DNS task");
+    }
+
+    #[tokio::test]
+    async fn proxy_mode_pinned_rule_uses_remote_configured_dns_and_split_dns() {
+        let (tx, _rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
+        let tunnel = Arc::new(CannedRemoteDnsTunnel {
+            dialed: std::sync::Mutex::new(Vec::new()),
+            dns_dialed: std::sync::Mutex::new(Vec::new()),
+            answer: [192, 0, 2, 55],
+        });
+        let policy = routing_policy(
+            vec![routing_rule(
+                "pinned.example",
+                RuleMatchType::DomainExact,
+                RouteAction::ProxyIpv4Only,
+            )],
+            RouteAction::ProxyAuto,
+        );
+        let resolver = dns::ConfiguredResolver::new(
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 53)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 54)),
+            vec![SplitDnsRule {
+                enabled: true,
+                pattern: String::from("pinned.example"),
+                server: String::from("203.0.113.53"),
+            }],
+        );
+        let route = RoutingRoute {
+            inner: tunnel.clone(),
+            policy: RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(&policy))),
+            direct_bind: None,
+            proxy_dns: Some(resolver),
+            events: EventSender::new(tx),
+        };
+        let error = match route
+            .connect(&Target::new("pinned.example", 443).expect("target"))
+            .await
+        {
+            Ok(_) => panic!("the recording tunnel must report the dial"),
+            Err(error) => error,
+        };
+        assert!(error.message.contains("the dial was recorded"));
+        assert_eq!(
+            tunnel
+                .dns_dialed
+                .lock()
+                .expect("dns dial lock")
+                .iter()
+                .map(Target::authority)
+                .collect::<Vec<_>>(),
+            vec![String::from("203.0.113.53:53")],
+            "the Proxy rule must resolve through the tunnel to the Split DNS server"
+        );
+        assert_eq!(
+            tunnel
+                .dialed
+                .lock()
+                .expect("dial lock")
+                .iter()
+                .map(Target::authority)
+                .collect::<Vec<_>>(),
+            vec![String::from("192.0.2.55:443")],
+            "the tunnel must receive the pinned remote-DNS answer"
+        );
+
+        // ProxyAuto forwards the hostname to the upstream so remote
+        // resolution happens there, never through local/OS DNS first.
+        let passthrough = RoutingRoute {
+            inner: tunnel.clone(),
+            policy: RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(
+                &RoutingPolicy::default(),
+            ))),
+            direct_bind: None,
+            proxy_dns: Some(dns::ConfiguredResolver::new(
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 53)),
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 54)),
+                Vec::new(),
+            )),
+            events: EventSender::new(mpsc::channel(EVENT_QUEUE_CAPACITY).0),
+        };
+        let _ = passthrough
+            .connect(&Target::new("forward.example", 443).expect("target"))
+            .await;
+        assert_eq!(
+            tunnel
+                .dialed
+                .lock()
+                .expect("dial lock")
+                .last()
+                .map(Target::authority),
+            Some(String::from("forward.example:443")),
+            "ProxyAuto must keep the hostname for remote resolution"
+        );
     }
 
     fn grpc_test_profile() -> Profile {

@@ -196,6 +196,50 @@ impl DnsIntercept {
     }
 }
 
+/// Resolve one name through the configured remote resolver by dialing it
+/// through the tunnel with [`OutboundConnector::connect_service`]. This never
+/// touches the local OS resolver, and every dial/exchange is bounded by
+/// `budget` so a blackholed resolver cannot stall a connection.
+pub(crate) async fn resolve_via_connector(
+    connector: &Arc<dyn OutboundConnector>,
+    host: &str,
+    resolver: IpAddr,
+    qtype: u16,
+    budget: Duration,
+) -> Result<Vec<IpAddr>, String> {
+    let id = crate::core::dns::next_id();
+    let query = crate::core::dns::build_query(id, host, qtype)
+        .map_err(|error| format!("invalid remote DNS query: {error}"))?;
+    let target = Target::new(resolver.to_string(), DNS_PORT).map_err(|error| error.message)?;
+    let framed = frame(&query)?;
+    let exchange = async {
+        let mut stream = connector
+            .connect_service(&target)
+            .await
+            .map_err(|error| format!("remote DNS connect failed: {}", error.message))?;
+        stream
+            .write_all(&framed)
+            .await
+            .map_err(|error| format!("remote DNS write failed: {error}"))?;
+        stream
+            .flush()
+            .await
+            .map_err(|error| format!("remote DNS flush failed: {error}"))?;
+        let mut pending = Vec::new();
+        let mut chunk = [0u8; READ_CHUNK];
+        let response = read_frame(&mut stream, &mut pending, &mut chunk)
+            .await
+            .map_err(|error| format!("remote DNS read failed: {error}"))?
+            .ok_or_else(|| String::from("remote DNS resolver closed the connection"))?;
+        crate::core::dns::parse_response(&response, id, qtype)
+            .map_err(|error| format!("remote DNS response was invalid: {error}"))
+    };
+    match timeout(budget, exchange).await {
+        Ok(result) => result,
+        Err(_) => Err(String::from("remote DNS lookup timed out")),
+    }
+}
+
 /// One parsed question section.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Question {
