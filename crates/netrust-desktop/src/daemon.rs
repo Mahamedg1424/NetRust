@@ -1969,7 +1969,7 @@ mod tests {
         let exited = wait_for_daemon_exit_until(
             || {
                 probes += 1;
-                probes >= 3
+                probes < 3
             },
             Duration::from_millis(250),
             Duration::from_millis(5),
