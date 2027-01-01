@@ -47,6 +47,7 @@ use crate::core::host_checker;
 use crate::core::lifecycle::LifecycleReason;
 use crate::core::lifetime_traffic::LifetimeTrafficAccumulator;
 use crate::core::outbound_iface;
+use crate::core::process_lookup;
 use crate::core::proxy_server;
 use crate::core::socket_config;
 use crate::core::socket_protect;
@@ -57,7 +58,7 @@ use crate::core::tun_mode;
 use crate::models::{
     CompiledRoutingPolicy, ConnectionMode, HostCheckResult, LifetimeTrafficSnapshot, LogLevel,
     NetworkOptions, PROBE_CONCURRENCY, ProbeKind, ProbeOutcome, ProbeRequest, ProcessIdentity,
-    Profile, Protocol, RouteAction, RoutingPolicyHandle, Security, SplitDnsRule, Transport,
+    Profile, Protocol, RouteAction, RoutingPolicyHandle, Security, Transport,
     normalize_connection_id, normalize_vless_flow, standard_uuid_bytes,
 };
 
@@ -7470,7 +7471,7 @@ async fn direct_connect_configured(
             && is_unreachable_error(error)
         {
             if direct_ipv6_unavailable(activity_clock_ms()) {
-                return Err(error);
+                return Err(io::Error::new(error.kind(), error.to_string()));
             }
             resolver.invalidate(&target.host);
             let fresh = resolver.resolve_direct(&target.host, target.port).await?;
@@ -9693,7 +9694,7 @@ mod tests {
         assert!(error.contains("REALITY public key"));
     }
 
-    use crate::models::{RoutingPolicy, RoutingRule, RuleMatchType};
+    use crate::models::{RoutingPolicy, RoutingRule, RuleMatchType, SplitDnsRule};
 
     /// Tunnel stub that fails loudly: a routing decision that reaches it by
     /// mistake fails the test instead of silently succeeding.
