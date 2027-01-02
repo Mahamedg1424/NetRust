@@ -390,7 +390,8 @@ fn tun_mtu_row(ui: &mut Ui, state: &mut AppState) {
         }
         ui.label(RichText::new(MTU_HELP).size(10.0).color(FAINT));
     });
-    if state.status != ConnectionStatus::Disconnected && state.mode == crate::models::ConnectionMode::Tun
+    if state.status != ConnectionStatus::Disconnected
+        && state.mode == crate::models::ConnectionMode::Tun
     {
         ui.label(
             RichText::new("Reconnect to apply new MTU")
@@ -403,7 +404,12 @@ fn tun_mtu_row(ui: &mut Ui, state: &mut AppState) {
 
 fn profile_tuning_card(ui: &mut Ui, state: &mut AppState) {
     card(ui, |ui| {
-        card_header(ui, SHIELD_CHECK, "ACTIVE PROFILE TUNING", Some(("HOME QUICK CONTROLS", FAINT)));
+        card_header(
+            ui,
+            SHIELD_CHECK,
+            "ACTIVE PROFILE TUNING",
+            Some(("HOME QUICK CONTROLS", FAINT)),
+        );
         let selected = state.selected_profile();
         let Some(profile) = selected else {
             ui.label(
@@ -421,7 +427,11 @@ fn profile_tuning_card(ui: &mut Ui, state: &mut AppState) {
         let fragment_tooltip =
             crate::ui::dashboard::tls_fragment_chip_tooltip(Some(profile), fragment, connected);
         ui.label(
-            RichText::new(format!("{profile_name} · {} / {}", profile.transport.display(), profile.security.label()))
+            RichText::new(format!(
+                "{profile_name} · {} / {}",
+                profile.transport.display(),
+                profile.security.label()
+            ))
                 .size(11.0)
                 .strong()
                 .color(TEXT),
