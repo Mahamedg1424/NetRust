@@ -40,7 +40,9 @@ def main():
             origin, obfuscated = match.groups()
             descriptor = "L" + obfuscated.replace(".", "/") + ";"
             if origin.startswith(
-                "com.netrust.app.Api28Reachability$$ExternalSyntheticApiModelOutline"
+                "com.netrust.app.Api28Reachability"
+            ) or origin.startswith(
+                "com.netrust.app.ReachabilityCompat"
             ):
                 allowed_reachability.add(descriptor)
                 print(

@@ -41,7 +41,7 @@ if ! [[ "$API_LEVEL" =~ ^[0-9]+$ ]] || (( API_LEVEL < 21 || API_LEVEL > 35 )); t
     exit 1
 fi
 if [[ "$JNI_DIR" != /* ]]; then
-    JNI_DIR="$ROOT/$JNI_DIR"
+    JNI_DIR="$ROOT/android/$JNI_DIR"
 fi
 
 if [[ -n "${NETRUST_ANDROID_ABI:-}" ]]; then
