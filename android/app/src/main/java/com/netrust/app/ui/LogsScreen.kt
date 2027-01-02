@@ -237,6 +237,7 @@ private fun ColumnScope.InfoSegmentContent(
 ) {
     val context = LocalContext.current
     val nightlyBuild = UpdatePolicy.isNightlyBuild(BuildConfig.VERSION_NAME)
+    val legacyBuild = BuildConfig.LEGACY_EDITION
     val busy = updateState.checking || updateState.downloading
     Column(
         modifier = Modifier
@@ -250,14 +251,26 @@ private fun ColumnScope.InfoSegmentContent(
                 Text("NetRust", fontSize = 18.sp, fontWeight = FontWeight.Bold)
                 Text(ltr("v${BuildConfig.VERSION_NAME}"), fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                 Surface(
-                    color = (if (nightlyBuild) NetRustOrange else NetRustGreen).copy(alpha = 0.18f),
+                    color = when {
+                        legacyBuild -> NetRustBlue
+                        nightlyBuild -> NetRustOrange
+                        else -> NetRustGreen
+                    }.copy(alpha = 0.18f),
                     shape = RoundedCornerShape(50),
                 ) {
                     Text(
-                        if (nightlyBuild) "NIGHTLY" else "STABLE",
+                        when {
+                            legacyBuild -> "LEGACY"
+                            nightlyBuild -> "NIGHTLY"
+                            else -> "STABLE"
+                        },
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Bold,
-                        color = if (nightlyBuild) NetRustOrange else NetRustGreen,
+                        color = when {
+                            legacyBuild -> NetRustBlue
+                            nightlyBuild -> NetRustOrange
+                            else -> NetRustGreen
+                        },
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                     )
                 }
@@ -277,6 +290,26 @@ private fun ColumnScope.InfoSegmentContent(
         }
 
         InfoCard("UPDATES") {
+            if (legacyBuild) {
+                Text(
+                    UpdatePolicy.LEGACY_MANUAL_UPDATE_NOTE,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = NetRustMuted,
+                )
+                Text(
+                    "This legacy edition does not check for or install updates automatically. Download newer legacy APKs manually from GitHub Releases.",
+                    fontSize = 10.sp,
+                    color = NetRustMuted,
+                )
+                OutlinedButton(
+                    onClick = {
+                        UpdateManager.openExternal(context, UpdateManager.releasesUrl())
+                    },
+                ) {
+                    Text("Open Releases", fontSize = 12.sp)
+                }
+            } else {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Experimental (Nightly) updates", fontSize = 13.sp, fontWeight = FontWeight.Medium)
@@ -361,6 +394,7 @@ private fun ColumnScope.InfoSegmentContent(
                         Text("Releases", fontSize = 12.sp)
                     }
                 }
+            }
             }
         }
 

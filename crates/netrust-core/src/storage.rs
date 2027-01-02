@@ -15,8 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::models::{
-    AppSettings, ConnectionMode, Profile, RouteAction, RoutingRule, SecondaryAppEntry,
-    clean_display_name,
+    AppSettings, ConnectionMode, LatencyMode, Profile, RouteAction, RoutingRule, SecondaryAppEntry,
+    SplitDnsRule, clean_display_name,
 };
 
 const SCHEMA_VERSION: u32 = 2;
@@ -64,6 +64,11 @@ struct SettingsDocument<'a> {
     bypass_lan: bool,
     block_ipv6_in_tun: bool,
     block_quic_udp: bool,
+    tun_mtu: u16,
+    latency_mode: LatencyMode,
+    split_dns_rules: &'a [SplitDnsRule],
+    auto_failover_enabled: bool,
+    auto_failover_profile_ids: &'a [u64],
     minimize_to_tray_on_close: bool,
     connection_mode: ConnectionMode,
     auto_connect_on_startup: bool,
@@ -116,10 +121,21 @@ struct LoadedSettings {
     bypass_lan: bool,
     #[serde(default = "default_block_ipv6_in_tun")]
     block_ipv6_in_tun: bool,
-    /// Added after schema 4 shipped; a file without this key keeps the
-    /// QUIC-blocking default.
+    /// Added after schema 4 shipped; a file without this key keeps QUIC
+    /// forwarding enabled by default.
     #[serde(default = "default_block_quic_udp")]
     block_quic_udp: bool,
+    /// Additive schema 9 field; older files fall back to the existing 1380 MTU.
+    #[serde(default = "default_tun_mtu")]
+    tun_mtu: u16,
+    #[serde(default)]
+    latency_mode: LatencyMode,
+    #[serde(default)]
+    split_dns_rules: Vec<SplitDnsRule>,
+    #[serde(default)]
+    auto_failover_enabled: bool,
+    #[serde(default)]
+    auto_failover_profile_ids: Vec<u64>,
     #[serde(default = "default_minimize_to_tray")]
     minimize_to_tray_on_close: bool,
     #[serde(default)]
@@ -167,7 +183,11 @@ fn default_block_ipv6_in_tun() -> bool {
 }
 
 fn default_block_quic_udp() -> bool {
-    true
+    false
+}
+
+fn default_tun_mtu() -> u16 {
+    crate::models::DEFAULT_TUN_MTU
 }
 
 fn default_minimize_to_tray() -> bool {
@@ -315,6 +335,11 @@ fn load_settings_from(path: &Path) -> Result<Option<AppSettings>, String> {
         bypass_lan: loaded.bypass_lan,
         block_ipv6_in_tun: loaded.block_ipv6_in_tun,
         block_quic_udp: loaded.block_quic_udp,
+        tun_mtu: loaded.tun_mtu,
+        latency_mode: loaded.latency_mode,
+        split_dns_rules: loaded.split_dns_rules,
+        auto_failover_enabled: loaded.auto_failover_enabled,
+        auto_failover_profile_ids: loaded.auto_failover_profile_ids,
         minimize_to_tray_on_close: loaded.minimize_to_tray_on_close,
         connection_mode: loaded.connection_mode,
         auto_connect_on_startup: loaded.auto_connect_on_startup,
@@ -380,6 +405,11 @@ fn save_settings_to(path: &Path, settings: &AppSettings) -> Result<(), String> {
         bypass_lan: settings.bypass_lan,
         block_ipv6_in_tun: settings.block_ipv6_in_tun,
         block_quic_udp: settings.block_quic_udp,
+        tun_mtu: settings.tun_mtu,
+        latency_mode: settings.latency_mode,
+        split_dns_rules: settings.split_dns_rules.as_slice(),
+        auto_failover_enabled: settings.auto_failover_enabled,
+        auto_failover_profile_ids: settings.auto_failover_profile_ids.as_slice(),
         minimize_to_tray_on_close: settings.minimize_to_tray_on_close,
         connection_mode: settings.connection_mode,
         auto_connect_on_startup: settings.auto_connect_on_startup,
@@ -1313,6 +1343,43 @@ mod tests {
             .expect("settings load should work")
             .expect("file exists");
         assert_eq!(loaded, settings, "routing rules survive a save/load cycle");
+        let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn missing_quic_and_mtu_keys_use_safe_defaults_and_clamp_mtu() {
+        let path = temp_path().with_file_name(SETTINGS_FILE);
+        let parent = path.parent().expect("parent should exist");
+        fs::create_dir_all(parent).expect("test directory should be created");
+
+        fs::write(
+            &path,
+            r#"{"schema_version":9,"primary_dns":"203.0.113.53","secondary_dns":"203.0.113.54"}"#,
+        )
+        .expect("write settings without additive keys");
+        let loaded = load_settings_from(&path)
+            .expect("settings load should work")
+            .expect("settings file should exist");
+        assert!(!loaded.block_quic_udp, "QUIC blocking defaults to off");
+        assert_eq!(loaded.tun_mtu, crate::models::DEFAULT_TUN_MTU);
+        assert_eq!(loaded.tun_mtu, 1380);
+
+        fs::write(
+            &path,
+            r#"{"schema_version":9,"block_quic_udp":true,"tun_mtu":9999}"#,
+        )
+        .expect("write high mtu");
+        let loaded = load_settings_from(&path)
+            .expect("settings load should work")
+            .expect("settings file should exist");
+        assert!(loaded.block_quic_udp, "saved opt-in must be preserved");
+        assert_eq!(loaded.tun_mtu, crate::models::MAX_TUN_MTU);
+
+        fs::write(&path, r#"{"schema_version":9,"tun_mtu":100}"#).expect("write low mtu");
+        let loaded = load_settings_from(&path)
+            .expect("settings load should work")
+            .expect("settings file should exist");
+        assert_eq!(loaded.tun_mtu, crate::models::MIN_TUN_MTU);
         let _ = fs::remove_dir_all(parent);
     }
 }

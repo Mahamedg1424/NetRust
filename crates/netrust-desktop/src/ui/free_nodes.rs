@@ -27,6 +27,7 @@ use crate::free_nodes::{
 use crate::models::{
     AppState, ConnectionStatus, LogLevel, Protocol, Security, ToastKind, Transport,
 };
+use crate::ui::profiles::{connect_profile_button, disconnect_profile_button, live_switch_button};
 use crate::ui::{
     ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, BORDER, CARD, CARD_ALT, CHART_LINE, CYAN, FAINT,
     FLAG_HEIGHT, FLAG_WIDTH, GLOBE, GREEN, INPUT, MUTED, PLUS, RED, TEXT, TRASH, chip, field_label,
@@ -403,6 +404,8 @@ enum NodeAction {
     Details,
     Save,
     Connect,
+    Disconnect,
+    Switch,
 }
 
 pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
@@ -908,6 +911,12 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
             );
         });
     } else {
+        let active_node_id = state
+            .active_profile_id()
+            .and_then(|id| state.profiles.iter().find(|profile| profile.id == id))
+            .map(free_node_id);
+        let switching = state.switching_profile_id.is_some();
+        let disconnected = state.status == ConnectionStatus::Disconnected;
         let height = ui.available_height().max(160.0);
         ScrollArea::vertical()
             .id_salt("free_nodes_list")
@@ -924,7 +933,17 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                     let saved = this.saved_node_ids.contains(&*node.id);
                     let speed = this.downloads.get(&*node.id).copied();
                     let dead = this.dead_ids.contains(&*node.id);
-                    if let Some(action) = node_card(ui, &node, saved, speed, dead) {
+                    let active = active_node_id.as_deref() == Some(node.id.as_ref());
+                    if let Some(action) = node_card(
+                        ui,
+                        &node,
+                        saved,
+                        speed,
+                        dead,
+                        active,
+                        switching,
+                        disconnected,
+                    ) {
                         match action {
                             NodeAction::Details => {
                                 this.details = Some(node.clone());
@@ -934,6 +953,13 @@ pub fn show(ui: &mut Ui, state: &mut AppState, this: &mut FreeNodesUi) {
                             }
                             NodeAction::Connect => {
                                 connect_node(state, &node);
+                            }
+                            NodeAction::Disconnect => {
+                                state.stop_connection();
+                                ui.ctx().request_repaint();
+                            }
+                            NodeAction::Switch => {
+                                this.switch_node_live(state, &node);
                             }
                         }
                     }
@@ -1893,6 +1919,41 @@ pub fn show_sources_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
 }
 
 impl FreeNodesUi {
+    fn switch_node_live(&mut self, state: &mut AppState, node: &CompactFreeNode) {
+        match switch_free_node_live(state, node) {
+            FreeNodeSwitchOutcome::Switched {
+                profile_id,
+                created,
+            } => {
+                self.saved_node_ids.insert(node.id.to_string());
+                if created {
+                    self.persist_profiles_async(state);
+                }
+                let name = state
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id == profile_id)
+                    .map(|profile| profile.name.clone())
+                    .unwrap_or_else(|| node.name.to_string());
+                state.notify(ToastKind::Success, format!("Switching to {name}..."));
+            }
+            FreeNodeSwitchOutcome::NotConnected => state.notify(
+                ToastKind::Warning,
+                "Connect a tunnel before switching free nodes live",
+            ),
+            FreeNodeSwitchOutcome::Switching => state.notify(
+                ToastKind::Warning,
+                "A live profile switch is already in progress",
+            ),
+            FreeNodeSwitchOutcome::ImportFailed => {
+                state.notify(ToastKind::Error, "Could not import this free node");
+            }
+            FreeNodeSwitchOutcome::Rejected => {
+                state.notify(ToastKind::Warning, "Could not switch profile live");
+            }
+        }
+    }
+
     fn mark_saved(&mut self, state: &mut AppState, node: &CompactFreeNode) {
         let already_saved = self.saved_node_ids.contains(&*node.id);
         let Some((profile_id, created)) = save_node(state, node) else {
@@ -1907,9 +1968,9 @@ impl FreeNodesUi {
         state.notify(
             ToastKind::Success,
             if already_saved {
-                "Already saved to Profiles → Free Nodes"
+                "Already saved to Profiles / Free Nodes"
             } else {
-                "Saved to Profiles → Free Nodes"
+                "Saved to Profiles / Free Nodes"
             },
         );
     }
@@ -2177,7 +2238,7 @@ pub fn show_details_modal(ctx: &egui::Context, state: &mut AppState, this: &mut 
                     if primary_button(ui, "Connect").clicked() {
                         connect = true;
                     }
-                    let save_label = if saved { "✓ Saved" } else { "Save" };
+                    let save_label = if saved { "Saved" } else { "Save" };
                     if small_button(ui, save_label, if saved { GREEN } else { MUTED }).clicked() {
                         save = true;
                     }
@@ -2249,6 +2310,9 @@ fn node_card(
     saved: bool,
     speed: Option<u32>,
     dead: bool,
+    active: bool,
+    switching: bool,
+    disconnected: bool,
 ) -> Option<NodeAction> {
     let display_name = crate::models::sanitize_display_name(&node.name);
     let mut action = None;
@@ -2304,11 +2368,12 @@ fn node_card(
             });
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                // Reserve the action cluster's width first (3 buttons at
-                // their 64 px minimums plus spacing) so a long remark or
-                // hostname truncates inside its zone and can never push
-                // Details/Save/Connect past the card's right edge.
-                let text_width = (ui.available_width() - 216.0).max(120.0);
+                // Reserve the action cluster's width first (3 buttons,
+                // including the wider shared Disconnect/Switching label)
+                // so a long remark or hostname truncates inside its zone
+                // and can never push Details/Save/Connect past the card's
+                // right edge.
+                let text_width = (ui.available_width() - 252.0).max(120.0);
                 ui.allocate_ui_with_layout(
                     vec2(text_width, 36.0),
                     Layout::top_down(Align::Min),
@@ -2337,10 +2402,20 @@ fn node_card(
                     },
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if small_button(ui, "Connect", ACCENT_BRIGHT).clicked() {
-                        action = Some(NodeAction::Connect);
+                    if active {
+                        if disconnect_profile_button(ui).clicked() {
+                            action = Some(NodeAction::Disconnect);
+                        }
+                    } else if disconnected {
+                        if connect_profile_button(ui).clicked() {
+                            action = Some(NodeAction::Connect);
+                        }
+                    } else if switching {
+                        let _ = live_switch_button(ui, true);
+                    } else if live_switch_button(ui, false).clicked() {
+                        action = Some(NodeAction::Switch);
                     }
-                    let save_label = if saved { "✓ Saved" } else { "Save" };
+                    let save_label = if saved { "Saved" } else { "Save" };
                     if small_button(ui, save_label, if saved { GREEN } else { MUTED }).clicked() {
                         action = Some(NodeAction::Save);
                     }
@@ -2467,4 +2542,143 @@ fn connect_node(state: &mut AppState, node: &CompactFreeNode) {
     };
     state.select_profile(id);
     state.start_connection();
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FreeNodeSwitchOutcome {
+    Switched { profile_id: u64, created: bool },
+    NotConnected,
+    Switching,
+    ImportFailed,
+    Rejected,
+}
+
+/// Route a Free Nodes row through the same live switch path as Profiles:
+/// save the node if needed, then queue a hot upstream swap while keeping the
+/// tunnel and session alive. Never starts a fresh connection or reconnects.
+fn switch_free_node_live(state: &mut AppState, node: &CompactFreeNode) -> FreeNodeSwitchOutcome {
+    if state.status != ConnectionStatus::Connected {
+        return FreeNodeSwitchOutcome::NotConnected;
+    }
+    if state.switching_profile_id.is_some() {
+        return FreeNodeSwitchOutcome::Switching;
+    }
+    let Some((profile_id, created)) = save_node(state, node) else {
+        return FreeNodeSwitchOutcome::ImportFailed;
+    };
+    if state.switch_profile_live(profile_id) {
+        FreeNodeSwitchOutcome::Switched {
+            profile_id,
+            created,
+        }
+    } else {
+        FreeNodeSwitchOutcome::Rejected
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{ConnectionMode, Profile};
+
+    fn sample_free_node() -> (Profile, CompactFreeNode) {
+        let mut profile = Profile::new(2, Protocol::Vless, "Edge DE", "example.com", 443);
+        profile.credential = String::from("00000000-0000-4000-8000-000000000002");
+        profile.security = Security::Tls;
+        profile.set_group(FREE_NODES_GROUP);
+        let node = CompactFreeNode::from_profile(&profile, "DE", &[])
+            .expect("sample profile must export as a free node");
+        (profile, node)
+    }
+
+    fn connected_state(active_profile_id: u64) -> AppState {
+        let mut state = AppState::new();
+        assert_eq!(active_profile_id, state.allocate_profile_id());
+        let mut active = Profile::new(
+            active_profile_id,
+            Protocol::Trojan,
+            "Active",
+            "active.example.com",
+            443,
+        );
+        active.credential = String::from("secret");
+        state.profiles.push(active);
+        state.mode = ConnectionMode::Proxy;
+        state.select_profile(active_profile_id);
+        state.start_connection();
+        state.mark_connected_on_port(1080);
+        assert!(state.take_pending_connection().is_some());
+        state
+    }
+
+    #[test]
+    fn free_node_switch_uses_live_switch_without_reconnecting() {
+        let (profile, node) = sample_free_node();
+        let mut state = connected_state(1);
+        state.profiles.push(profile);
+        let session = state.connected_since;
+
+        let outcome = switch_free_node_live(&mut state, &node);
+
+        assert_eq!(
+            outcome,
+            FreeNodeSwitchOutcome::Switched {
+                profile_id: 2,
+                created: false,
+            }
+        );
+        assert_eq!(state.status, ConnectionStatus::Connected);
+        assert_eq!(state.connected_since, session);
+        assert_eq!(state.active_profile_id(), Some(2));
+        assert_eq!(state.switching_profile_id, Some(2));
+        assert!(state.take_pending_connection().is_none());
+        let request = state
+            .take_pending_hot_switch()
+            .expect("live switch must queue a hot-swap request");
+        assert_eq!(request.profile.id, 2);
+        assert_eq!(state.profiles.len(), 2);
+    }
+
+    #[test]
+    fn free_node_switch_saves_an_unsaved_node_before_switching() {
+        let (profile, node) = sample_free_node();
+        let mut state = connected_state(1);
+        assert!(!state.profiles.iter().any(|entry| entry.id == profile.id));
+
+        let outcome = switch_free_node_live(&mut state, &node);
+
+        assert_eq!(
+            outcome,
+            FreeNodeSwitchOutcome::Switched {
+                profile_id: 2,
+                created: true,
+            }
+        );
+        assert!(state.profiles.iter().any(|entry| entry.id == 2));
+        assert_eq!(state.status, ConnectionStatus::Connected);
+        assert!(state.take_pending_connection().is_none());
+        assert!(state.take_pending_hot_switch().is_some());
+    }
+
+    #[test]
+    fn free_node_switch_requires_a_connected_session_and_no_pending_switch() {
+        let (profile, node) = sample_free_node();
+        let mut idle = AppState::new();
+        idle.profiles.push(profile.clone());
+        assert_eq!(
+            switch_free_node_live(&mut idle, &node),
+            FreeNodeSwitchOutcome::NotConnected
+        );
+        assert!(idle.take_pending_hot_switch().is_none());
+        assert!(idle.switching_profile_id.is_none());
+
+        let mut switching = connected_state(1);
+        switching.profiles.push(profile);
+        switching.switching_profile_id = Some(9);
+        assert_eq!(
+            switch_free_node_live(&mut switching, &node),
+            FreeNodeSwitchOutcome::Switching
+        );
+        assert!(switching.take_pending_hot_switch().is_none());
+    }
 }

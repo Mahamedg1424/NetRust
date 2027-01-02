@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import org.json.JSONArray
@@ -116,6 +117,10 @@ private val uiJniExecutor = Executors.newFixedThreadPool(4) { runnable ->
 /** Hard upper bound for a UI-visible Disconnecting transition. */
 private const val DISCONNECT_WATCHDOG_MS = 2_500L
 
+/** Shared failure copy for synchronous and lifecycle-reported switch failures. */
+const val PROFILE_SWITCH_FAILURE_MESSAGE: String =
+    "Profile switch failed; previous upstream kept live"
+
 /** Group shown for profiles that are not assigned to a named group. */
 const val DEFAULT_PROFILE_GROUP = "Default"
 
@@ -135,6 +140,16 @@ data class VpnSnapshot(
     val connectedSinceEpochMs: Long? = null,
     /** Monotonic start of the current tunnel for rotation-safe uptime. */
     val connectedSinceElapsedMs: Long? = null,
+    /** Mean absolute consecutive probe RTT difference, when enough samples exist. */
+    val jitterMs: Int? = null,
+    /** Failed probe attempts as a whole percentage, when probes have run. */
+    val lossPct: Int? = null,
+    /** Profile that owns the current probe sample window, when one is bound. */
+    val probeProfileId: Long? = null,
+    /** Active Direct L3 UDP flows reported by the lock-free health snapshot. */
+    val activeUdpFlows: Long = 0L,
+    /** Cumulative ipstack UDP queue drops + bridge flow-cap drops. */
+    val udpDrops: Long = 0L,
 ) {
     val connected: Boolean get() = state == "connected"
     val reconnecting: Boolean get() = state == "reconnecting"
@@ -171,6 +186,19 @@ data class HotspotBridgeState(
     val detail: String = "",
 )
 
+/** Target of an in-flight live profile switch, shared by all screens/service. */
+data class ProfileSwitchTarget(
+    val id: Long,
+    val name: String,
+)
+
+/** One-shot success/failure feedback published when a switch settles. */
+data class ProfileSwitchFeedback(
+    val eventId: Long,
+    val success: Boolean,
+    val message: String,
+)
+
 /** Process-wide observable state. Rust callbacks write; Compose collects. */
 object NetRustState {
     private val _snapshot = MutableStateFlow(VpnSnapshot())
@@ -178,6 +206,17 @@ object NetRustState {
 
     private val _hotspot = MutableStateFlow(HotspotBridgeState())
     val hotspot: StateFlow<HotspotBridgeState> = _hotspot.asStateFlow()
+
+    private val _switchingProfile = MutableStateFlow<ProfileSwitchTarget?>(null)
+    val switchingProfile: StateFlow<ProfileSwitchTarget?> = _switchingProfile.asStateFlow()
+
+    private val _switchFeedback = MutableStateFlow<ProfileSwitchFeedback?>(null)
+    val switchFeedback: StateFlow<ProfileSwitchFeedback?> = _switchFeedback.asStateFlow()
+
+    private val _activeProfileId = MutableStateFlow<Long?>(null)
+    val activeProfileId: StateFlow<Long?> = _activeProfileId.asStateFlow()
+
+    private var switchFeedbackSeq = 0L
 
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
@@ -204,6 +243,48 @@ object NetRustState {
 
     private val disconnectScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var disconnectWatchdog: Job? = null
+    private val probeTelemetry = ProbeTelemetry()
+
+    /**
+     * Bind a manual ping to [profileId] before the FFI call starts and capture
+     * the epoch its result must carry. A different profile clears the previous
+     * server's JITTER/LOSS window immediately.
+     */
+    fun beginProbe(profileId: Long?): Long {
+        val epoch = probeTelemetry.beginProbe(profileId)
+        publishProbe(probeTelemetry.snapshot())
+        return epoch
+    }
+
+    /**
+     * Record one real single-profile ping outcome for the Home tiles.
+     *
+     * [latencyMs] is `null` for timeouts and errors so failures always count
+     * toward LOSS. [epoch] guards against an in-flight result from a previous
+     * profile or session resurrecting a cleared window.
+     */
+    fun recordProbeSample(
+        profileId: Long?,
+        latencyMs: Int?,
+        epoch: Long = probeTelemetry.currentEpoch(),
+    ) {
+        publishProbe(probeTelemetry.record(profileId, latencyMs, epoch))
+    }
+
+    /** Reset the Home probe window when the selected profile changes offline. */
+    fun selectProbeProfile(profileId: Long?) {
+        publishProbe(probeTelemetry.onActiveProfileChanged(profileId))
+    }
+
+    private fun publishProbe(probe: ProbeTelemetry.Snapshot) {
+        _snapshot.update { previous ->
+            previous.copy(
+                jitterMs = probe.jitterMs,
+                lossPct = probe.lossPct,
+                probeProfileId = probe.probeProfileId,
+            )
+        }
+    }
 
     /** Apply the Settings tab's minimum level to the in-memory log stream. */
     fun setLogLevel(level: String) {
@@ -224,8 +305,16 @@ object NetRustState {
         uptimeSeconds: Long? = null,
     ) {
         if (state != "disconnecting") clearDisconnectWatchdog()
+        if (state == "disconnected") {
+            _activeProfileId.value = null
+            _switchingProfile.value = null
+        }
+        // Clear the probe window on disconnect/reconnect/new-session
+        // transitions, but keep it across repeated same-state traffic events.
+        probeTelemetry.onConnectionState(state)
         _snapshot.update { previous ->
             val connected = state == "connected"
+            val probe = probeTelemetry.snapshot()
             // An automatic upstream rebuild keeps the same session clock so
             // uptime does not reset while the TUN stays attached.
             val keepSession = connected || state == "reconnecting"
@@ -278,6 +367,9 @@ object NetRustState {
                 } else {
                     null
                 },
+                jitterMs = probe.jitterMs,
+                lossPct = probe.lossPct,
+                probeProfileId = probe.probeProfileId,
             )
         }
     }
@@ -294,6 +386,16 @@ object NetRustState {
             state = state,
             uptimeSeconds = status.uptimeSecs.toLong(),
         )
+    }
+
+    /** Publish Direct L3 UDP flow/drop diagnostics from the engine health meter. */
+    fun stability(activeUdpFlows: Long, udpDrops: Long) {
+        _snapshot.update { previous ->
+            previous.copy(
+                activeUdpFlows = activeUdpFlows.coerceAtLeast(0L),
+                udpDrops = udpDrops.coerceAtLeast(0L),
+            )
+        }
     }
 
     /** Publish the service meter's cumulative totals and smoothed rates. */
@@ -359,6 +461,63 @@ object NetRustState {
         _hotspot.value = HotspotBridgeState(active = active, detail = detail)
     }
 
+    /** Publish the profile id that currently owns the connected tunnel. */
+    fun setActiveProfile(profileId: Long?) {
+        val normalized = profileId?.takeIf { it > 0L }
+        val previous = _activeProfileId.value
+        _activeProfileId.value = normalized
+        if (previous != normalized) {
+            publishProbe(probeTelemetry.onActiveProfileChanged(normalized))
+        }
+    }
+
+    /** Mark the start of a live switch before the FFI request is queued. */
+    fun beginProfileSwitch(profileId: Long, name: String) {
+        val display = sanitizeDisplayName(name).ifBlank { "profile" }
+        publishProbe(probeTelemetry.reset())
+        _switchingProfile.value = ProfileSwitchTarget(profileId, display)
+        _switchFeedback.value = null
+    }
+
+    /** Settle a successful live switch and publish shared feedback. */
+    fun completeProfileSwitch(profileId: Long? = null, name: String? = null) {
+        val target = _switchingProfile.value
+        val resolvedId = profileId ?: target?.id
+        val resolvedName = sanitizeDisplayName(name ?: target?.name.orEmpty()).ifBlank { "profile" }
+        if (target == null || resolvedId == null || target.id == resolvedId) {
+            _switchingProfile.value = null
+        }
+        if (resolvedId != null && resolvedId > 0L) {
+            _activeProfileId.value = resolvedId
+        }
+        publishProbe(probeTelemetry.onHotSwitch(resolvedId))
+        emitSwitchFeedback(true, "Switched to $resolvedName")
+    }
+
+    /** Settle a failed live switch; the previous upstream remains active. */
+    fun failProfileSwitch(
+        profileId: Long? = null,
+        message: String = PROFILE_SWITCH_FAILURE_MESSAGE,
+    ) {
+        val target = _switchingProfile.value
+        if (profileId == null || target == null || target.id == profileId) {
+            _switchingProfile.value = null
+        }
+        emitSwitchFeedback(false, message)
+    }
+
+    private fun emitSwitchFeedback(success: Boolean, message: String) {
+        switchFeedbackSeq += 1L
+        _switchFeedback.value = ProfileSwitchFeedback(switchFeedbackSeq, success, message)
+    }
+
+    /** Clear one displayed feedback event without disturbing a newer one. */
+    fun consumeProfileSwitchFeedback(eventId: Long) {
+        if (_switchFeedback.value?.eventId == eventId) {
+            _switchFeedback.value = null
+        }
+    }
+
     fun openProfileFile(uri: Uri?) {
         if (uri != null) _incomingProfileFile.value = uri
     }
@@ -397,11 +556,53 @@ object NetRustState {
     }
 
     fun reset() {
+        probeTelemetry.onServiceReset()
         _snapshot.value = VpnSnapshot()
         _hotspot.value = HotspotBridgeState()
+        _activeProfileId.value = null
+        _switchingProfile.value = null
+        _switchFeedback.value = null
         clearDisconnectWatchdog()
     }
 }
+
+/**
+ * Single live-switch entry point for Home, Profiles, and Free Nodes.
+ * Queues the hot switch through the existing FFI call, never starts a new
+ * connection/reconnect, and publishes shared progress/failure feedback.
+ */
+suspend fun switchProfileLiveWithFeedback(
+    context: Context,
+    profileId: Long,
+    profileName: String,
+    profileJson: String,
+    routingJson: String,
+): Boolean {
+    NetRustState.beginProfileSwitch(profileId, profileName)
+    withContext(Dispatchers.IO) { ProfileStore.select(context, profileId) }
+    val outcome = runFfiIo(UI_JNI_TIMEOUT_MS) {
+        EngineHolder.engine().switchProfileLive(
+            profileId.toULong(),
+            profileJson,
+            routingJson,
+        )
+    }
+    if (outcome != null && outcome.isSuccess) return true
+    val reason = outcome?.exceptionOrNull()?.message ?: "timed out"
+    NetRustState.log("warn", "VPN", "Profile switch request failed: ${reason.take(160)}")
+    NetRustState.failProfileSwitch(profileId, PROFILE_SWITCH_FAILURE_MESSAGE)
+    return false
+}
+
+/** Match the persisted profile identity used by Free Nodes saved-state reuse. */
+fun profileIdentityMatches(firstJson: String, secondJson: String): Boolean = runCatching {
+    val first = JSONObject(firstJson)
+    val second = JSONObject(secondJson)
+    first.optString("protocol") == second.optString("protocol") &&
+        first.optString("address") == second.optString("address") &&
+        first.optInt("port") == second.optInt("port") &&
+        first.optString("credential") == second.optString("credential")
+}.getOrDefault(false)
 
 internal fun logRank(level: String): Int = when (level.lowercase(Locale.US)) {
     "debug" -> 0
@@ -1123,6 +1324,20 @@ data class AppSettings(
     val lanPort: Int = SettingsStore.DEFAULT_LAN_PORT,
     val lanUsername: String = "",
     val lanPassword: String = "",
+    /** "balanced" or "low_latency" HTTP/2 flow-control profile. */
+    val latencyMode: String = "balanced",
+    /** Ordered Auto-Failover toggle and candidate profile ids. */
+    val autoFailover: Boolean = false,
+    val autoFailoverIds: List<Long> = emptyList(),
+    /** Split DNS suffix rules evaluated before the default resolver pair. */
+    val splitDnsRules: List<SplitDnsRule> = emptyList(),
+)
+
+/** One Split DNS suffix rule persisted with the app settings. */
+data class SplitDnsRule(
+    val enabled: Boolean = true,
+    val pattern: String = "",
+    val server: String = "",
 )
 
 /** One quick-pick resolver pair shown in the Settings tab. */
@@ -1171,11 +1386,16 @@ object SettingsStore {
     private const val KEY_LAN_PORT = "lan_port"
     private const val KEY_LAN_USERNAME = "lan_username"
     private const val KEY_LAN_PASSWORD = "lan_password"
+    private const val KEY_LATENCY_MODE = "latency_mode"
+    private const val KEY_AUTO_FAILOVER = "auto_failover"
+    private const val KEY_AUTO_FAILOVER_IDS = "auto_failover_ids"
+    private const val KEY_SPLIT_DNS = "split_dns_rules"
     const val DEFAULT_DNS = "1.1.1.1"
     const val DEFAULT_DNS_SECONDARY = "1.0.0.1"
     const val DEFAULT_MTU = 1380
     const val MIN_MTU = 1280
     const val MAX_MTU = 1500
+    val MTU_PRESETS = listOf(1280, 1350, 1380, 1420, 1500)
     const val DEFAULT_LAN_PORT = 10808
     const val MIN_LAN_PORT = 1024
     const val MAX_LAN_PORT = 65535
@@ -1195,7 +1415,7 @@ object SettingsStore {
         return AppSettings(
             primaryDns = primary,
             secondaryDns = secondary,
-            mtu = prefs.getInt(KEY_MTU, DEFAULT_MTU).coerceIn(MIN_MTU, MAX_MTU),
+            mtu = normalizeMtu(prefs.getInt(KEY_MTU, DEFAULT_MTU)),
             bypassPackages = prefs.getStringSet(KEY_BYPASS, emptySet()).orEmpty(),
             logLevel = prefs.getString(KEY_LOG_LEVEL, "info") ?: "info",
             autoReconnect = prefs.getBoolean(KEY_AUTO_RECONNECT, true),
@@ -1204,6 +1424,11 @@ object SettingsStore {
                 .coerceIn(MIN_LAN_PORT, MAX_LAN_PORT),
             lanUsername = prefs.getString(KEY_LAN_USERNAME, null)?.trim().orEmpty(),
             lanPassword = prefs.getString(KEY_LAN_PASSWORD, null).orEmpty(),
+            latencyMode = prefs.getString(KEY_LATENCY_MODE, "balanced")
+                ?.takeIf { it == "low_latency" || it == "balanced" } ?: "balanced",
+            autoFailover = prefs.getBoolean(KEY_AUTO_FAILOVER, false),
+            autoFailoverIds = decodeIdList(prefs.getString(KEY_AUTO_FAILOVER_IDS, null)),
+            splitDnsRules = decodeSplitDns(prefs.getString(KEY_SPLIT_DNS, null)),
         ).also { NetRustState.setLogLevel(it.logLevel) }
     }
 
@@ -1215,7 +1440,7 @@ object SettingsStore {
             .putString(KEY_PRIMARY_DNS, primary)
             .putString(KEY_SECONDARY_DNS, secondary)
             .remove(KEY_DNS)
-            .putInt(KEY_MTU, settings.mtu.coerceIn(MIN_MTU, MAX_MTU))
+            .putInt(KEY_MTU, normalizeMtu(settings.mtu))
             .putStringSet(KEY_BYPASS, settings.bypassPackages)
             .putString(KEY_LOG_LEVEL, settings.logLevel)
             .putBoolean(KEY_AUTO_RECONNECT, settings.autoReconnect)
@@ -1223,10 +1448,56 @@ object SettingsStore {
             .putInt(KEY_LAN_PORT, settings.lanPort.coerceIn(MIN_LAN_PORT, MAX_LAN_PORT))
             .putString(KEY_LAN_USERNAME, settings.lanUsername.trim())
             .putString(KEY_LAN_PASSWORD, settings.lanPassword)
+            .putString(KEY_LATENCY_MODE, if (settings.latencyMode == "low_latency") "low_latency" else "balanced")
+            .putBoolean(KEY_AUTO_FAILOVER, settings.autoFailover)
+            .putString(KEY_AUTO_FAILOVER_IDS, encodeIdList(settings.autoFailoverIds))
+            .putString(KEY_SPLIT_DNS, encodeSplitDns(settings.splitDnsRules))
             .apply()
         NetRustState.setLogLevel(settings.logLevel)
     }
+
+    private fun encodeIdList(ids: List<Long>): String = runCatching {
+        val array = JSONArray()
+        ids.distinct().take(16).forEach { array.put(it) }
+        array.toString()
+    }.getOrDefault("[]")
+
+    private fun decodeIdList(raw: String?): List<Long> = runCatching {
+        val array = JSONArray(raw ?: "[]")
+        (0 until array.length()).mapNotNull { index ->
+            array.optLong(index, -1L).takeIf { it > 0L }
+        }.distinct().take(16)
+    }.getOrDefault(emptyList())
+
+    private fun encodeSplitDns(rules: List<SplitDnsRule>): String = runCatching {
+        val array = JSONArray()
+        rules.take(64).forEach { rule ->
+            array.put(
+                JSONObject()
+                    .put("enabled", rule.enabled)
+                    .put("pattern", rule.pattern.trim())
+                    .put("server", rule.server.trim()),
+            )
+        }
+        array.toString()
+    }.getOrDefault("[]")
+
+    private fun decodeSplitDns(raw: String?): List<SplitDnsRule> = runCatching {
+        val array = JSONArray(raw ?: "[]")
+        (0 until array.length()).mapNotNull { index ->
+            val item = array.optJSONObject(index) ?: return@mapNotNull null
+            SplitDnsRule(
+                enabled = item.optBoolean("enabled", true),
+                pattern = item.optString("pattern", "").trim(),
+                server = item.optString("server", "").trim(),
+            )
+        }.take(64)
+    }.getOrDefault(emptyList())
 }
+
+/** Clamp a user-entered MTU into the safe 1280-1500 range. */
+fun normalizeMtu(value: Int): Int =
+    value.coerceIn(SettingsStore.MIN_MTU, SettingsStore.MAX_MTU)
 
 /** One active non-loopback IPv4 address shown in the LAN sharing card. */
 data class LanAddress(val name: String, val address: String)

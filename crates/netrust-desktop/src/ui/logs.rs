@@ -41,10 +41,6 @@ pub struct LogViewCache {
     indices: Vec<usize>,
     starts: Vec<f32>,
     heights: Vec<f32>,
-    /// Wrapped message lines for each entry in `indices`, aligned with
-    /// `heights`. Computed once per rebuild so a frame only paints the rows
-    /// inside the viewport instead of re-wrapping every visible message.
-    wrapped: Vec<Vec<String>>,
     total_height: f32,
     prefix_columns: usize,
     chars_per_line: usize,
@@ -85,7 +81,7 @@ impl LogViewCache {
             .indices
             .iter()
             .filter_map(|index| state.logs.get(*index))
-            .map(|entry| entry.target.chars().count())
+            .map(|entry| entry.target.chars().count() + 2)
             .max()
             .unwrap_or(6);
         self.prefix_columns = (8 + 1 + 5 + 1 + self.prefix_columns + 1).min(40);
@@ -96,21 +92,20 @@ impl LogViewCache {
 
         self.starts.clear();
         self.heights.clear();
-        self.wrapped.clear();
         let rows = self.indices.len();
         self.starts.reserve(rows);
         self.heights.reserve(rows);
-        self.wrapped.reserve(rows);
         let mut y = 0.0_f32;
         for index in &self.indices {
             let Some(entry) = state.logs.get(*index) else {
                 continue;
             };
-            let lines = wrap_message(&entry.message, self.chars_per_line);
-            let height = lines.len() as f32 * LINE_HEIGHT + ROW_PAD;
+            // Measure line count on rebuild, but retain no wrapped strings:
+            // only rows intersecting the viewport format/wrap on paint.
+            let line_count = wrap_message(&entry.message, self.chars_per_line).len();
+            let height = line_count as f32 * LINE_HEIGHT + ROW_PAD;
             self.starts.push(y);
             self.heights.push(height);
-            self.wrapped.push(lines);
             y += height;
         }
         self.total_height = y;
@@ -388,15 +383,12 @@ fn show_inner(
                             row += 1;
                             continue;
                         };
-                        let Some(lines) = cache.wrapped.get(row) else {
-                            row += 1;
-                            continue;
-                        };
+                        let lines = wrap_message(&entry.message, cache.chars_per_line);
                         paint_entry(
                             painter,
                             pos2(area.left(), area.top() + y),
                             entry,
-                            lines,
+                            &lines,
                             char_width,
                             cache.prefix_columns,
                         );
@@ -428,10 +420,11 @@ fn paint_entry(
 ) {
     let font = FontId::monospace(LOG_FONT);
     let baseline = origin + vec2(0.0, ROW_PAD * 0.5);
+    let time_label = entry.time_label();
     painter.text(
         baseline,
         Align2::LEFT_TOP,
-        entry.time.as_str(),
+        time_label.as_str(),
         font.clone(),
         FAINT,
     );
@@ -444,10 +437,11 @@ fn paint_entry(
         log_color(entry.level),
     );
     let target_x = level_x + 6.0 * char_width;
+    let target_label = entry.target_label();
     painter.text(
         pos2(target_x, baseline.y),
         Align2::LEFT_TOP,
-        entry.target.as_str(),
+        target_label.as_str(),
         font.clone(),
         MUTED,
     );

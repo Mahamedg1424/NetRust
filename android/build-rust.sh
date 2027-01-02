@@ -3,12 +3,47 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP="$ROOT/android/app"
-JNI_DIR="$APP/src/main/jniLibs"
 BINDINGS_DIR="$APP/src/main/java"
 
 PROFILE="${NETRUST_ANDROID_PROFILE:-release}"
 SKIP_ABIS="${NETRUST_ANDROID_SKIP_ABIS:-0}"
 SKIP_BINDGEN="${NETRUST_ANDROID_SKIP_BINDGEN:-0}"
+API_LEVEL="${NETRUST_ANDROID_API_LEVEL:-26}"
+JNI_DIR="${NETRUST_ANDROID_JNI_DIR:-$APP/src/main/jniLibs}"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --api-level)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --api-level requires a value" >&2
+                exit 2
+            fi
+            API_LEVEL="$2"
+            shift 2
+            ;;
+        --jni-dir)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --jni-dir requires a value" >&2
+                exit 2
+            fi
+            JNI_DIR="$2"
+            shift 2
+            ;;
+        *)
+            echo "error: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if ! [[ "$API_LEVEL" =~ ^[0-9]+$ ]] || (( API_LEVEL < 21 || API_LEVEL > 35 )); then
+    echo "error: invalid Android API level: $API_LEVEL (expected 21..35)" >&2
+    exit 1
+fi
+if [[ "$JNI_DIR" != /* ]]; then
+    JNI_DIR="$ROOT/$JNI_DIR"
+fi
+
 if [[ -n "${NETRUST_ANDROID_ABI:-}" ]]; then
     ABIS=("$NETRUST_ANDROID_ABI")
 else
@@ -40,11 +75,11 @@ if [[ "$SKIP_ABIS" != "1" ]]; then
         ndk_targets+=(-t "$abi")
     done
     if [[ "$PROFILE" == "release" ]]; then
-        cargo ndk --link-libcxx-shared \
+        cargo ndk -P "$API_LEVEL" --link-libcxx-shared \
             "${ndk_targets[@]}" \
             -o "$JNI_DIR" build --release -p netrust-ffi
     else
-        cargo ndk --link-libcxx-shared \
+        cargo ndk -P "$API_LEVEL" --link-libcxx-shared \
             "${ndk_targets[@]}" \
             -o "$JNI_DIR" build --profile "$PROFILE" -p netrust-ffi
     fi
@@ -74,12 +109,56 @@ if [[ "$SKIP_BINDGEN" != "1" ]]; then
     mkdir -p "$BINDINGS_DIR"
     cargo run -p netrust-ffi --features cli --bin uniffi-bindgen -- \
         generate --library "$HOST_LIB" --language kotlin --no-format --out-dir "$BINDINGS_DIR"
+
+    # UniFFI emits java.lang.ref.Reference.reachabilityFence(this) in every
+    # generated object's uniffiCloneHandle(). That method only exists on
+    # Android API 28+; route it through the API-guarded helper instead.
+    python3 - "$BINDINGS_DIR/uniffi" <<'PY'
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1])
+if not root.is_dir():
+    raise SystemExit(f"error: generated UniFFI directory not found: {root}")
+files = sorted(root.rglob("*.kt"))
+if not files:
+    raise SystemExit(f"error: no generated UniFFI Kotlin files under {root}")
+
+pattern = re.compile(r"(?:java\.lang\.ref\.)?Reference\.reachabilityFence\(")
+replacement = "com.netrust.app.ReachabilityCompat.keepAlive("
+total = 0
+for path in files:
+    text = path.read_text(encoding="utf-8")
+    updated, count = pattern.subn(replacement, text)
+    if count:
+        path.write_text(updated, encoding="utf-8")
+        total += count
+        print(f"Patched {count} reachabilityFence call(s) in {path}")
+
+if total == 0:
+    raise SystemExit(
+        "error: generated UniFFI bindings contained no reachabilityFence call; "
+        "update the compatibility patch in android/build-rust.sh for this UniFFI version"
+    )
+
+unpatched = []
+for path in files:
+    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if "reachabilityFence" in line and replacement not in line:
+            unpatched.append(f"{path}:{lineno}:{line.strip()}")
+if unpatched:
+    raise SystemExit(
+        "error: unpatched reachabilityFence reference(s) remain:\n" + "\n".join(unpatched)
+    )
+print(f"UNIFFI_REACHABILITY_PATCH_OK calls={total} files={len(files)}")
+PY
 fi
 
 if [[ "$SKIP_ABIS" == "1" ]]; then
     echo "Generated Kotlin bindings."
 elif [[ "$SKIP_BINDGEN" == "1" ]]; then
-    echo "Built libnetrust_ffi.so for ${ABIS[*]} (profile $PROFILE)."
+    echo "Built libnetrust_ffi.so for ${ABIS[*]} (profile $PROFILE, API $API_LEVEL, output $JNI_DIR)."
 else
-    echo "Built libnetrust_ffi.so for ${ABIS[*]} (profile $PROFILE), and generated Kotlin bindings."
+    echo "Built libnetrust_ffi.so for ${ABIS[*]} (profile $PROFILE, API $API_LEVEL, output $JNI_DIR), and generated Kotlin bindings."
 fi

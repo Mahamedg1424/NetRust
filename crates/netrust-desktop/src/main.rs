@@ -19,6 +19,9 @@
 
 mod autostart;
 mod crash;
+#[cfg(target_os = "linux")]
+mod daemon;
+mod ipc;
 mod lifecycle_diag;
 mod memory;
 mod ui;
@@ -96,6 +99,15 @@ fn install_fonts(ctx: &egui::Context) {
     }
 
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    // Ensure Phosphor glyphs are also a fallback in the proportional family:
+    // nav-rail icons and quick-control buttons paint with proportional text.
+    let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
+    if !proportional
+        .iter()
+        .any(|family| family.as_str() == "phosphor")
+    {
+        proportional.push("phosphor".to_owned());
+    }
     fonts
         .families
         .entry(FontFamily::Monospace)
@@ -110,6 +122,9 @@ fn load_first(candidates: &[&str]) -> Option<Vec<u8>> {
 }
 
 fn main() -> eframe::Result<()> {
+    // Configure bounded glibc arenas before any runtime or worker thread is
+    // created. This covers the daemon, the --ui window, and the TUN worker.
+    crate::core::memory::tune_process_allocator();
     crash::install_panic_hook();
     match crate::core::tun_mode::worker_options_from_env() {
         Ok(Some(options)) => return run_tun_worker(options),
@@ -119,13 +134,80 @@ fn main() -> eframe::Result<()> {
             std::process::exit(2);
         }
     }
+    #[cfg(target_os = "linux")]
+    if std::env::args().skip(1).any(|argument| argument == "--quit-daemon") {
+        return match ipc::quit_daemon_as_ui() {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                eprintln!("netrust: {error}");
+                std::process::exit(1);
+            }
+        };
+    }
 
     // A previous self-update can leave the old image behind while the new
     // process starts. Remove it before the window opens.
     let _ = updater::cleanup_previous_update();
 
-    // Claim the single-instance endpoint before any engine or listener exists.
-    // A second launch only asks the running window to come forward.
+    // On Linux the long-lived daemon owns the engine, tray, and system proxy;
+    // the window is an attachable `--ui` process. Windows and macOS keep the
+    // single-process model below.
+    #[cfg(target_os = "linux")]
+    let remote = {
+        enum Launch {
+            Daemon,
+            Hidden,
+            Ui,
+        }
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if daemon::post_update_restart_requested(&args)
+            && let Err(error) = daemon::wait_for_previous_daemon_exit()
+        {
+            eprintln!("netrust: {error}");
+            std::process::exit(1);
+        }
+        let launch = if args.iter().any(|argument| argument == "--daemon") {
+            Launch::Daemon
+        } else if args
+            .iter()
+            .any(|argument| argument == "--start-hidden" || argument == "--minimized")
+            && !args.iter().any(|argument| argument == "--ui")
+        {
+            Launch::Hidden
+        } else {
+            Launch::Ui
+        };
+        match launch {
+            Launch::Daemon => {
+                if let Err(error) = daemon::run_daemon() {
+                    eprintln!("netrust: {error}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            Launch::Hidden => {
+                if let Err(error) = daemon::ensure_daemon_running() {
+                    eprintln!("netrust: {error}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            Launch::Ui => {
+                if let Err(error) = daemon::ensure_daemon_running() {
+                    eprintln!("netrust: {error}");
+                    std::process::exit(1);
+                }
+                if ipc::request_show_ui() {
+                    println!("netrust: already running; asked the existing window to show");
+                    return Ok(());
+                }
+                true
+            }
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let remote = false;
+
     // `.nr` archives and QR PNGs supplied as arguments are forwarded to the
     // live window instead of spawning a second engine.
     let open_file = std::env::args_os().skip(1).find_map(|argument| {
@@ -138,21 +220,30 @@ fn main() -> eframe::Result<()> {
             });
         (supported && path.is_file()).then(|| std::fs::canonicalize(&path).unwrap_or(path))
     });
-    let instance = match crate::storage::config_dir() {
-        Ok(dir) => match crate::core::instance::claim_in_with_file(&dir, open_file.as_deref()) {
-            crate::core::instance::Claim::Primary(guard) => Some(guard),
-            crate::core::instance::Claim::Secondary => {
-                println!("netrust: already running; asked the existing window to show");
-                return Ok(());
+    // Claim the single-instance endpoint before any engine or listener exists
+    // for the in-process desktop builds. The Linux daemon socket already
+    // provides single-instance arbitration for `--ui` attachments.
+    let instance = if remote {
+        None
+    } else {
+        match crate::storage::config_dir() {
+            Ok(dir) => {
+                match crate::core::instance::claim_in_with_file(&dir, open_file.as_deref()) {
+                    crate::core::instance::Claim::Primary(guard) => Some(guard),
+                    crate::core::instance::Claim::Secondary => {
+                        println!("netrust: already running; asked the existing window to show");
+                        return Ok(());
+                    }
+                    crate::core::instance::Claim::Unavailable(error) => {
+                        eprintln!("netrust: single-instance guard unavailable: {error}");
+                        None
+                    }
+                }
             }
-            crate::core::instance::Claim::Unavailable(error) => {
-                eprintln!("netrust: single-instance guard unavailable: {error}");
+            Err(error) => {
+                eprintln!("netrust: {error}");
                 None
             }
-        },
-        Err(error) => {
-            eprintln!("netrust: {error}");
-            None
         }
     };
 
@@ -163,8 +254,8 @@ fn main() -> eframe::Result<()> {
             .with_app_id("netrust")
             // Titlebar, Alt-Tab, and taskbar icon from the embedded PNG.
             .with_icon(ui::icon::window_icon())
-            .with_inner_size([1020.0, 740.0])
-            .with_min_inner_size([1000.0, 640.0]),
+            .with_inner_size([1060.0, 740.0])
+            .with_min_inner_size([760.0, 640.0]),
         ..Default::default()
     };
 
@@ -173,7 +264,9 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
-            Ok(Box::new(ui::NetrustApp::new(cc, instance, open_file)))
+            Ok(Box::new(ui::NetrustApp::new(
+                cc, instance, open_file, remote,
+            )))
         }),
     );
     if let Err(error) = &result {
@@ -185,7 +278,7 @@ fn main() -> eframe::Result<()> {
 fn run_tun_worker(options: crate::core::tun_mode::WorkerOptions) -> eframe::Result<()> {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .max_blocking_threads(16)
+        .max_blocking_threads(8)
         .thread_stack_size(1024 * 1024)
         .enable_all()
         .build()

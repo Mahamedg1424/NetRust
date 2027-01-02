@@ -4,6 +4,7 @@ pub use self::tcp::IpStackTcpStream;
 pub use self::tcp::{TcpConfig, TcpOptions};
 pub use self::udp::IpStackUdpStream;
 pub use self::unknown::IpStackUnknownTransport;
+pub use self::udp::{UdpPacketReceiver, UdpPacketSender, bounded_udp_channel};
 
 mod seqnum;
 mod tcb;
@@ -86,10 +87,10 @@ impl IpStackStream {
         }
     }
 
-    pub(crate) fn stream_sender(&self) -> Result<crate::PacketSender, std::io::Error> {
+    pub(crate) fn stream_sender(&self) -> Result<crate::SessionSender, std::io::Error> {
         match self {
-            IpStackStream::Tcp(tcp) => Ok(tcp.stream_sender()),
-            IpStackStream::Udp(udp) => Ok(udp.stream_sender()),
+            IpStackStream::Tcp(tcp) => Ok(crate::SessionSender::Unbounded(tcp.stream_sender())),
+            IpStackStream::Udp(udp) => Ok(crate::SessionSender::Bounded(udp.stream_sender())),
             _ => Err(std::io::Error::other("Unknown transport stream does not have a sender")),
         }
     }

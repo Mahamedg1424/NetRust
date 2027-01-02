@@ -1,6 +1,6 @@
 //! DNS interception and answer filtering for TUN mode.
 //!
-//! tun2proxy converts every UDP port-53 packet that reaches the TUN into one
+//! Direct L3 bridge converts every UDP port-53 packet that reaches the TUN into one
 //! DNS-over-TCP stream to [`crate::core::tun_mode::DNS_ADDRESS`], which is the
 //! local mixed SOCKS5 listener. The listener recognises that destination and
 //! hands the connection here instead of opening a tunnel.
@@ -21,7 +21,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::time::timeout;
@@ -55,12 +55,21 @@ const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const DNS_RACE_STAGGER: Duration = Duration::from_millis(25);
 /// Bound on concurrent background stale refreshes across all sessions.
 const DNS_REFRESH_CONCURRENCY: usize = 8;
+/// Bound on concurrent resolver races across all intercepted connections.
+///
+/// A browser opening many tabs can start dozens of lookups at once; queueing
+/// them here prevents an unbounded fan-out of upstream DNS-over-TCP dials and
+/// cascading SERVFAIL responses.
+const DNS_RACE_CONCURRENCY: usize = 32;
+/// Maximum time one lookup waits for a resolver-race permit.
+const DNS_RACE_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Minimum spacing between duplicate short-circuit warning log lines.
 const UPSTREAM_FAILURE_WARNING_INTERVAL: Duration = Duration::from_secs(30);
 /// Reads sound one framed message per syscall in the common case.
 const READ_CHUNK: usize = 4 * 1024;
 
 static DNS_REFRESH_LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static DNS_RACE_LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static UPSTREAM_FAILURE_WARNING: OnceLock<std::sync::Mutex<WarningLimiter>> = OnceLock::new();
 
 #[derive(Default)]
@@ -95,6 +104,10 @@ fn refresh_limiter() -> Arc<Semaphore> {
     )
 }
 
+fn race_limiter() -> Arc<Semaphore> {
+    Arc::clone(DNS_RACE_LIMITER.get_or_init(|| Arc::new(Semaphore::new(DNS_RACE_CONCURRENCY))))
+}
+
 /// The routing decisions the interceptor applies to DNS answers.
 #[derive(Clone, Debug)]
 pub struct DnsIntercept {
@@ -110,10 +123,12 @@ pub struct DnsIntercept {
     /// Bounded TTL cache shared by every DNS connection of this session.
     pub cache: Arc<DnsCache>,
     /// One idle upstream DNS-over-TCP stream per resolver, shared across
-    /// short-lived tun2proxy client connections so sequential queries reuse
+    /// short-lived Direct L3 bridge client connections so sequential queries reuse
     /// the existing tunnel handshake instead of opening a fresh VLESS/WS/TLS
     /// connection for every lookup.
     pub upstream_pool: Arc<DnsUpstreamPool>,
+    /// Optional per-domain resolver overrides (Split DNS).
+    pub split_dns: Vec<crate::models::SplitDnsRule>,
 }
 
 /// Bounded idle pool for upstream DNS-over-TCP streams.
@@ -169,6 +184,59 @@ impl DnsIntercept {
     /// Whether this connection is the intercepted DNS endpoint.
     pub fn owns(&self, host: &str, port: u16) -> bool {
         port == DNS_PORT && host.parse::<Ipv4Addr>().is_ok_and(|ip| ip == self.address)
+    }
+
+    /// Resolver override selected by the first matching enabled Split DNS
+    /// rule, if any.
+    pub fn split_server_for(&self, host: &str) -> Option<IpAddr> {
+        self.split_dns
+            .iter()
+            .find(|rule| rule.matches(host))
+            .and_then(crate::models::SplitDnsRule::resolver)
+    }
+}
+
+/// Resolve one name through the configured remote resolver by dialing it
+/// through the tunnel with [`OutboundConnector::connect_service`]. This never
+/// touches the local OS resolver, and every dial/exchange is bounded by
+/// `budget` so a blackholed resolver cannot stall a connection.
+pub(crate) async fn resolve_via_connector(
+    connector: &Arc<dyn OutboundConnector>,
+    host: &str,
+    resolver: IpAddr,
+    qtype: u16,
+    budget: Duration,
+) -> Result<Vec<IpAddr>, String> {
+    let id = crate::core::dns::next_id();
+    let query = crate::core::dns::build_query(id, host, qtype)
+        .map_err(|error| format!("invalid remote DNS query: {error}"))?;
+    let target = Target::new(resolver.to_string(), DNS_PORT).map_err(|error| error.message)?;
+    let framed = frame(&query)?;
+    let exchange = async {
+        let mut stream = connector
+            .connect_service(&target)
+            .await
+            .map_err(|error| format!("remote DNS connect failed: {}", error.message))?;
+        stream
+            .write_all(&framed)
+            .await
+            .map_err(|error| format!("remote DNS write failed: {error}"))?;
+        stream
+            .flush()
+            .await
+            .map_err(|error| format!("remote DNS flush failed: {error}"))?;
+        let mut pending = Vec::new();
+        let mut chunk = [0u8; READ_CHUNK];
+        let response = read_frame(&mut stream, &mut pending, &mut chunk)
+            .await
+            .map_err(|error| format!("remote DNS read failed: {error}"))?
+            .ok_or_else(|| String::from("remote DNS resolver closed the connection"))?;
+        crate::core::dns::parse_response(&response, id, qtype)
+            .map_err(|error| format!("remote DNS response was invalid: {error}"))
+    };
+    match timeout(budget, exchange).await {
+        Ok(result) => result,
+        Err(_) => Err(String::from("remote DNS lookup timed out")),
     }
 }
 
@@ -286,7 +354,7 @@ fn message_flags(message: &[u8], rcode: u16) -> u16 {
 /// Answer one intercepted DNS-over-TCP session until the client closes it.
 ///
 /// Frames are the RFC 1035 2-byte length prefix followed by the message, which
-/// is what tun2proxy writes for `ArgDns::OverTcp`.
+/// is what Direct L3 bridge writes for `ArgDns::OverTcp`.
 pub(crate) async fn serve_stream(
     stream: &mut TcpStream,
     intercept: &DnsIntercept,
@@ -294,6 +362,17 @@ pub(crate) async fn serve_stream(
     events: &EventSender,
 ) -> Result<(), String> {
     socket_config::configure_tcp_best_effort(stream);
+    serve_stream_io(stream, intercept, connector, events).await
+}
+
+/// Serve DNS-over-TCP on any async stream (the Direct L3 Bridge feeds an
+/// `IpStackTcpStream` here instead of a loopback socket).
+pub(crate) async fn serve_stream_io<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    intercept: &DnsIntercept,
+    connector: &Arc<dyn OutboundConnector>,
+    events: &EventSender,
+) -> Result<(), String> {
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = [0u8; READ_CHUNK];
 
@@ -308,99 +387,118 @@ pub(crate) async fn serve_stream(
         let Some(message) = frame else {
             return Ok(());
         };
-        let Some(question) = parse_question(&message) else {
-            let response = servfail(&message)
-                .ok_or_else(|| String::from("DNS query was too short to answer"))?;
-            write_frame(stream, &response).await?;
-            continue;
+        let Some(response) = answer_message(&message, intercept, connector, events).await else {
+            return Err(String::from("DNS query was too short to answer"));
         };
-        let policy = intercept.policy.current();
-        let (action, index) = policy.action_for(&question.name);
-        if suppresses(question.query_type, action) {
-            let response = empty_answer(&message)
-                .ok_or_else(|| String::from("DNS query was too short to answer"))?;
-            note(
-                events,
-                LogLevel::Debug,
-                format!(
-                    "Answered {} {} with an empty NOERROR ({}).",
-                    question.name,
-                    record_label(question.query_type),
-                    policy.rule_label(index)
-                ),
+        write_frame(stream, &response).await?;
+    }
+}
+
+/// Resolve one raw DNS message (UDP datagram or DNS-over-TCP payload) through
+/// the policy filter, cache, Split DNS override, and upstream resolver race.
+pub(crate) async fn resolve_message(
+    message: &[u8],
+    intercept: &DnsIntercept,
+    connector: &Arc<dyn OutboundConnector>,
+    events: &EventSender,
+) -> Option<Vec<u8>> {
+    answer_message(message, intercept, connector, events).await
+}
+
+async fn answer_message(
+    message: &[u8],
+    intercept: &DnsIntercept,
+    connector: &Arc<dyn OutboundConnector>,
+    events: &EventSender,
+) -> Option<Vec<u8>> {
+    let Some(question) = parse_question(message) else {
+        return servfail(message);
+    };
+    let policy = intercept.policy.current();
+    let (action, index) = policy.action_for(&question.name);
+    if suppresses(question.query_type, action) {
+        let response = empty_answer(message)?;
+        note(
+            events,
+            LogLevel::Debug,
+            format!(
+                "Answered {} {} with an empty NOERROR ({}).",
+                question.name,
+                record_label(question.query_type),
+                policy.rule_label(index)
+            ),
+        );
+        return Some(response);
+    }
+    if let Some(hit) = intercept.cache.lookup_for_query(message, Instant::now()) {
+        if let Some(refresh) = hit.refresh {
+            spawn_cache_refresh(
+                intercept.clone(),
+                Arc::clone(connector),
+                message.to_vec(),
+                refresh,
             );
-            write_frame(stream, &response).await?;
-            continue;
         }
-        // A cache hit replays the raw upstream packet with this query's
-        // transaction ID written over the stored one. A stale hit also
-        // starts one bounded background refresh.
-        if let Some(hit) = intercept.cache.lookup_for_query(&message, Instant::now()) {
-            if let Some(refresh) = hit.refresh {
-                spawn_cache_refresh(
-                    intercept.clone(),
-                    Arc::clone(connector),
-                    message.clone(),
-                    refresh,
+        note(
+            events,
+            LogLevel::Debug,
+            if hit.stale {
+                format!(
+                    "Answered {} {} from the stale DNS cache while refreshing.",
+                    question.name,
+                    record_label(question.query_type)
+                )
+            } else {
+                format!(
+                    "Answered {} {} from the DNS cache.",
+                    question.name,
+                    record_label(question.query_type)
+                )
+            },
+        );
+        return Some(hit.response);
+    }
+
+    let direct = action == RouteAction::Direct;
+    let scoped = intercept.split_server_for(&question.name).map(|server| {
+        let mut scoped = intercept.clone();
+        scoped.upstream = server;
+        scoped.upstream_secondary = server;
+        // A split resolver must never reuse a pooled stream connected to the
+        // default upstream.
+        scoped.upstream_pool = Arc::new(DnsUpstreamPool::new());
+        scoped
+    });
+    let effective = scoped.as_ref().unwrap_or(intercept);
+    let race = race_resolvers(connector, effective, message, direct).await;
+    let short_circuited = race.short_circuited;
+    if !direct {
+        if let Some(stream) = race.primary {
+            effective.upstream_pool.put_primary(stream).await;
+        }
+        if let Some(stream) = race.secondary {
+            effective.upstream_pool.put_secondary(stream).await;
+        }
+    }
+    match race.result {
+        Ok(response) => {
+            let _ = intercept
+                .cache
+                .cache_response(message, &response, Instant::now());
+            Some(response)
+        }
+        Err(error) => {
+            if !short_circuited || allow_upstream_failure_warning(Instant::now()) {
+                note(
+                    events,
+                    LogLevel::Warn,
+                    format!(
+                        "DNS lookup for {} failed ({}); answering SERVFAIL.",
+                        question.name, error
+                    ),
                 );
             }
-            note(
-                events,
-                LogLevel::Debug,
-                if hit.stale {
-                    format!(
-                        "Answered {} {} from the stale DNS cache while refreshing.",
-                        question.name,
-                        record_label(question.query_type)
-                    )
-                } else {
-                    format!(
-                        "Answered {} {} from the DNS cache.",
-                        question.name,
-                        record_label(question.query_type)
-                    )
-                },
-            );
-            write_frame(stream, &hit.response).await?;
-            continue;
-        }
-
-        let direct = action == RouteAction::Direct;
-        let race = race_resolvers(connector, intercept, &message, direct).await;
-        let short_circuited = race.short_circuited;
-        if !direct {
-            if let Some(stream) = race.primary {
-                intercept.upstream_pool.put_primary(stream).await;
-            }
-            if let Some(stream) = race.secondary {
-                intercept.upstream_pool.put_secondary(stream).await;
-            }
-        }
-        match race.result {
-            Ok(response) => {
-                // Cache only well-formed answers that match the question and
-                // carry a usable rcode/TTL; the first client gets the packet
-                // untouched, later clients get the ID-rewritten copy.
-                let _ = intercept
-                    .cache
-                    .cache_response(&message, &response, Instant::now());
-                write_frame(stream, &response).await?
-            }
-            Err(error) => {
-                if !short_circuited || allow_upstream_failure_warning(Instant::now()) {
-                    note(
-                        events,
-                        LogLevel::Warn,
-                        format!(
-                            "DNS lookup for {} failed ({}); answering SERVFAIL.",
-                            question.name, error
-                        ),
-                    );
-                }
-                let response = servfail(&message)
-                    .ok_or_else(|| String::from("DNS query was too short to answer"))?;
-                write_frame(stream, &response).await?;
-            }
+            servfail(message)
         }
     }
 }
@@ -424,6 +522,35 @@ async fn race_resolvers(
     message: &[u8],
     direct: bool,
 ) -> RaceResult {
+    race_resolvers_limited(connector, intercept, message, direct, &race_limiter()).await
+}
+
+async fn race_resolvers_limited(
+    connector: &Arc<dyn OutboundConnector>,
+    intercept: &DnsIntercept,
+    message: &[u8],
+    direct: bool,
+    limiter: &Arc<Semaphore>,
+) -> RaceResult {
+    let _permit = match timeout(DNS_RACE_QUEUE_TIMEOUT, Arc::clone(limiter).acquire_owned()).await {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => {
+            return RaceResult {
+                primary: None,
+                secondary: None,
+                result: Err(String::from("DNS resolver concurrency limiter closed")),
+                short_circuited: false,
+            };
+        }
+        Err(_) => {
+            return RaceResult {
+                primary: None,
+                secondary: None,
+                result: Err(String::from("DNS resolver concurrency queue timed out")),
+                short_circuited: false,
+            };
+        }
+    };
     let primary = if direct {
         None
     } else {
@@ -785,7 +912,10 @@ fn frame(message: &[u8]) -> Result<Vec<u8>, String> {
     Ok(framed)
 }
 
-async fn write_frame(stream: &mut TcpStream, message: &[u8]) -> Result<(), String> {
+async fn write_frame<W: tokio::io::AsyncWrite + Unpin>(
+    stream: &mut W,
+    message: &[u8],
+) -> Result<(), String> {
     let framed = frame(message)?;
     stream
         .write_all(&framed)
@@ -1130,7 +1260,27 @@ mod tests {
             )),
             cache: Arc::new(DnsCache::new(8)),
             upstream_pool: Arc::new(DnsUpstreamPool::new()),
+            split_dns: Vec::new(),
         }
+    }
+
+    #[test]
+    fn split_dns_selects_only_matching_domains() {
+        let mut intercept = test_intercept();
+        intercept.split_dns = vec![crate::models::SplitDnsRule {
+            enabled: true,
+            pattern: String::from("corp.example.com"),
+            server: String::from("203.0.113.53"),
+        }];
+        assert_eq!(
+            intercept.split_server_for("api.corp.example.com"),
+            Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 53)))
+        );
+        assert_eq!(
+            intercept.split_server_for("corp.example.com.evil.example.com"),
+            None
+        );
+        assert_eq!(intercept.split_server_for("example.com"), None);
     }
 
     fn response_with_rcode(request: &[u8], rcode: u8) -> Vec<u8> {
@@ -1201,6 +1351,27 @@ mod tests {
         dialed: std::sync::Mutex<Vec<Target>>,
         primary: std::sync::Mutex<Option<tokio::io::DuplexStream>>,
         secondary: std::sync::Mutex<Option<tokio::io::DuplexStream>>,
+    }
+
+    struct SlowFailingTransport {
+        active: std::sync::atomic::AtomicUsize,
+        max_active: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl OutboundConnector for SlowFailingTransport {
+        async fn connect(&self, _target: &Target) -> Result<BoxedStream, ConnectError> {
+            use std::sync::atomic::Ordering;
+            let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(current, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Err(ConnectError::new("test", "resolver unavailable"))
+        }
+
+        fn describe(&self) -> String {
+            String::from("slow failing resolver")
+        }
     }
 
     #[async_trait]
@@ -1347,6 +1518,44 @@ mod tests {
         assert_eq!(dialed[0].host, "1.1.1.1");
         assert_eq!(dialed[1].host, "1.0.0.1");
         drop((primary_peer, secondary_peer));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn resolver_races_are_bounded_by_the_global_semaphore() {
+        let connector = Arc::new(SlowFailingTransport {
+            active: std::sync::atomic::AtomicUsize::new(0),
+            max_active: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let upstream: Arc<dyn OutboundConnector> = connector.clone();
+        let mut intercept = test_intercept();
+        intercept.upstream_secondary = intercept.upstream;
+        let limiter = Arc::new(Semaphore::new(2));
+        let request = Arc::new(query("example.com", TYPE_A));
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let upstream = Arc::clone(&upstream);
+            let intercept = intercept.clone();
+            let request = Arc::clone(&request);
+            let limiter = Arc::clone(&limiter);
+            tasks.push(tokio::spawn(async move {
+                race_resolvers_limited(&upstream, &intercept, &request, false, &limiter)
+                    .await
+                    .result
+                    .is_err()
+            }));
+        }
+        for task in tasks {
+            assert!(task.await.expect("race task"));
+        }
+        let max = connector
+            .max_active
+            .load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            max <= 2,
+            "at most two resolver races may run at once, saw {max}"
+        );
+        assert_eq!(max, 2, "the limiter should keep both permits busy");
+        assert_eq!(limiter.available_permits(), 2, "all permits returned");
     }
 
     #[test]

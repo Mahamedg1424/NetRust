@@ -43,7 +43,7 @@ fn show_inner(
         ui,
         GLOBE,
         "Profiles",
-        "Saved endpoints for proxies, tunnels, and local gateways.",
+        "Saved endpoints for proxies, tunnels, and local gateways. Press Ctrl+V to import.",
     );
     ui.add_space(12.0);
     // Actions get two deliberate toolbar rows with uniform button heights so
@@ -163,7 +163,7 @@ fn show_inner(
             );
             ui.label(
                 RichText::new(
-                    "Copy a vless, vmess, trojan, ss, ssh, socks5, or http URI and import it, or build a profile by hand.",
+                    "Copy a vless, vmess, trojan, ss, ssh, socks5, or http URI and press Ctrl+V to import, or build a profile by hand.",
                 )
                 .size(11.5)
                 .color(MUTED),
@@ -215,11 +215,12 @@ fn show_inner(
                 vec2(search_width, 32.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    search_input(
+                    let search_response = search_input(
                         ui,
                         &mut state.profile_search,
                         "Search name, host, or protocol...",
                     );
+                    state.profile_search_focused = search_response.has_focus();
                 },
             );
             ui.add_space(8.0);
@@ -882,39 +883,29 @@ fn actions_zone(
     // The active row must offer the matching action: a connected profile shows
     // Disconnect, never Connect.
     if active {
-        if row_action(
-            ui,
-            POWER,
-            Some("Disconnect"),
-            "Stop the tunnel",
-            ButtonTone::Stop,
-        )
-        .clicked()
-        {
+        if disconnect_profile_button(ui).clicked() {
             state.stop_connection();
             ui.ctx().request_repaint();
         }
     } else if state.status == ConnectionStatus::Disconnected {
-        if row_action(
-            ui,
-            POWER,
-            Some("Connect"),
-            "Start this profile",
-            ButtonTone::Primary,
-        )
-        .clicked()
-        {
+        if connect_profile_button(ui).clicked() {
             state.select_profile(profile.id);
             state.page = Page::Home;
             state.start_connection();
             ui.ctx().request_repaint();
         }
-    } else {
-        ui.add_enabled(
-            false,
-            action_button(POWER, Some("Connect"), ButtonTone::Neutral),
-        )
-        .on_disabled_hover_text("Stop the current tunnel before switching profiles");
+    } else if live_switch_button(ui, state.switching_profile_id.is_some()).clicked() {
+        if state.switch_profile_live(profile.id) {
+            state.notify(
+                crate::models::ToastKind::Success,
+                format!("Switching to {}...", profile.name),
+            );
+        } else {
+            state.notify(
+                crate::models::ToastKind::Warning,
+                "Could not switch profile live",
+            );
+        }
     }
 
     let mut copy = false;
@@ -998,6 +989,49 @@ fn actions_zone(
     if show_qr {
         open_qr(state, profile.id);
     }
+}
+
+/// Inline live-switch control shared by Profiles and Free Nodes rows. The
+/// same icon, label, tone, and disabled state guarantee the two pages expose
+/// an identical Switch affordance.
+pub(crate) fn live_switch_button(ui: &mut Ui, switching: bool) -> Response {
+    if switching {
+        ui.add_enabled(
+            false,
+            action_button(POWER, Some("Switching..."), ButtonTone::Neutral),
+        )
+        .on_disabled_hover_text("A live profile switch is already in progress")
+    } else {
+        row_action(
+            ui,
+            POWER,
+            Some("Switch"),
+            "Switch upstream live without dropping the tunnel",
+            ButtonTone::Primary,
+        )
+    }
+}
+
+/// Inline Connect control shared by Profiles and Free Nodes rows.
+pub(crate) fn connect_profile_button(ui: &mut Ui) -> Response {
+    row_action(
+        ui,
+        POWER,
+        Some("Connect"),
+        "Start this profile",
+        ButtonTone::Primary,
+    )
+}
+
+/// Inline Disconnect control shared by Profiles and Free Nodes rows.
+pub(crate) fn disconnect_profile_button(ui: &mut Ui) -> Response {
+    row_action(
+        ui,
+        POWER,
+        Some("Disconnect"),
+        "Stop the tunnel",
+        ButtonTone::Stop,
+    )
 }
 
 /// Fixed-height row action. `label` adds a short caption; without one the
@@ -1792,6 +1826,7 @@ fn editor_transport_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
     if transport_before == Transport::Ws && editor.profile.transport != Transport::Ws {
         editor.profile.host.clear();
         editor.profile.path.clear();
+        editor.profile.ws_early_data = 0;
     }
     ui.add_space(8.0);
 
@@ -1823,6 +1858,21 @@ fn editor_transport_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
             },
         );
         ui.add_space(8.0);
+        if transport == Transport::Ws {
+            ui.horizontal(|ui| {
+                field_label(ui, "WS EARLY DATA (BYTES, 0 = OFF)");
+                ui.add(
+                    egui::DragValue::new(&mut editor.profile.ws_early_data)
+                        .range(0..=crate::models::MAX_WS_EARLY_DATA_BYTES)
+                        .speed(16.0),
+                );
+            });
+            editor_hint(
+                ui,
+                "0 disables early data. Share links with ?ed=<bytes> set this automatically (clamped to 4096); some CDNs drop streams that send early data.",
+            );
+            ui.add_space(8.0);
+        }
     }
 
     if transport == Transport::Grpc {
@@ -1991,6 +2041,18 @@ fn editor_security_tab(ui: &mut Ui, editor: &mut ProfileEditor, gap: f32) {
         );
     }
 
+    if security != Security::None {
+        ui.add_space(8.0);
+        ui.checkbox(
+            &mut editor.profile.tls_client_hello_fragment,
+            "Fragment TLS ClientHello (anti-DPI)",
+        );
+        editor_hint(
+            ui,
+            "Opt-in: splits only the initial TLS ClientHello into small paced chunks. Certificate verification, SNI, and ALPN are unchanged.",
+        );
+    }
+
     if security == Security::Reality {
         ui.add_space(6.0);
         editor_section(ui, GLOBE, "REALITY");
@@ -2043,7 +2105,7 @@ fn editor_advanced_tab(ui: &mut Ui, editor: &mut ProfileEditor) {
     });
     editor_hint(
         ui,
-        "gRPC and HTTP/2 already multiplex, so mux is skipped there; SSH, SOCKS5, and HTTP use single streams.",
+        "Opt-in. VLESS, VMess, Trojan, and Shadowsocks over TCP/WS use a sing-mux (h2mux) session that can also carry UDP flows, lowering game-flow setup latency when the server supports Mux. gRPC, HTTP/2, and XHTTP already multiplex and skip this layer; SSH, SOCKS5, and HTTP use single streams.",
     );
 }
 /// Keep dependent fields consistent when the editor switches protocols.
@@ -2078,6 +2140,8 @@ fn normalize_protocol_change(profile: &mut Profile, previous: Protocol) {
     profile.reality_spider_x.clear();
     profile.xhttp_mode = None;
     profile.xhttp_extra = None;
+    profile.ws_early_data = 0;
+    profile.tls_client_hello_fragment = false;
     profile.grpc_authority.clear();
     profile.grpc_mode.clear();
     profile.custom_payload.clear();

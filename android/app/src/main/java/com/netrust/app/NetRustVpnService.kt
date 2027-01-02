@@ -1,5 +1,6 @@
 package com.netrust.app
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
@@ -8,6 +9,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.IpPrefix
 import android.net.LinkProperties
@@ -24,9 +26,11 @@ import android.os.Process
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import com.netrust.app.ui.EngineHolder
 import com.netrust.app.ui.HotspotStore
 import com.netrust.app.ui.NetRustState
+import com.netrust.app.ui.PROFILE_SWITCH_FAILURE_MESSAGE
 import com.netrust.app.ui.ProfileStore
 import com.netrust.app.ui.RoutingStore
 import com.netrust.app.ui.SettingsStore
@@ -59,6 +63,8 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.util.concurrent.atomic.AtomicLong
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Wi-Fi lock mode for the connected tunnel. API 29+ uses the low-latency lock
@@ -532,7 +538,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 )
             }
         }
-        createNotificationChannel()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            createNotificationChannel()
+        }
         // Android 8+ requires a foreground service to post within five
         // seconds. Claim the slot before reading profile JSON or establishing
         // the TUN, so a slow disk or a sticky restart cannot ANR the service.
@@ -748,12 +756,14 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
 
     private fun isUsablePhysicalNetwork(capabilities: NetworkCapabilities?): Boolean {
         if (capabilities == null) return false
+        val wifiAware = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
         val supportedTransport =
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) ||
-                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+                wifiAware
         val notSuspended =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
@@ -794,12 +804,14 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         links: LinkProperties?,
     ): Boolean {
         if (capabilities == null || links == null) return false
+        val wifiAware = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
         val supportedTransport =
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
                 capabilities.hasTransport(NetworkCapabilities.TRANSPORT_BLUETOOTH) ||
-                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
+                wifiAware
         val notSuspended =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
@@ -1706,6 +1718,25 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 var descriptorDetached = false
                 var descriptorClosed = false
                 var startedHere = false
+                val failoverProfiles = if (settings.autoFailover) {
+                    withContext(Dispatchers.IO) {
+                        ProfileStore.all(this@NetRustVpnService)
+                    }.filter { it.id in settings.autoFailoverIds }
+                        .sortedBy { settings.autoFailoverIds.indexOf(it.id) }
+                        .map { it.json }
+                } else {
+                    emptyList()
+                }
+                val splitDnsJson = JSONArray().apply {
+                    settings.splitDnsRules.forEach { rule ->
+                        put(
+                            JSONObject()
+                                .put("enabled", rule.enabled)
+                                .put("pattern", rule.pattern.trim())
+                                .put("server", rule.server.trim()),
+                        )
+                    }
+                }.toString()
                 try {
                     engineMutex.withLock {
                         // A stop or newer start may have landed while the interface
@@ -1753,6 +1784,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                             engine.setPhysicalIpv6Available(
                                 networkTracker.currentIdentity()?.hasIpv6 ?: true,
                             )
+                            engine.setLatencyMode(settings.latencyMode)
+                            engine.setSplitDnsRules(splitDnsJson)
+                            engine.setAutoFailoverProfiles(failoverProfiles)
                             engine.startVpnWithLifecycle(
                                 profileJson,
                                 routingJson,
@@ -1838,6 +1872,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                     lastNotificationAt = 0L
                     acquireSessionLocks(token)
                     ProfileStore.markConnected(this@NetRustVpnService, lastProfileId)
+                    NetRustState.setActiveProfile(lastProfileId)
                     updateNotification()
                     startMeter(token)
                     if (HotspotStore.enabled(this@NetRustVpnService)) {
@@ -1975,6 +2010,10 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                 if (now - lastStabilityLogAt >= STABILITY_LOG_INTERVAL_MS) {
                     lastStabilityLogAt = now
                     runEngineIo { it.stabilitySnapshot() }?.getOrNull()?.let { health ->
+                        NetRustState.stability(
+                            health.activeUdp.toLong(),
+                            health.udpQueueDrops.toLong() + health.droppedFlowsFull.toLong(),
+                        )
                         LifecycleDiag.record(
                             this@NetRustVpnService,
                             "stability",
@@ -1994,6 +2033,12 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
                                 "backoff_ms=${health.backoffMs} mtu=${health.mtu} " +
                                 "active_tcp=${health.activeTcp} " +
                                 "active_udp=${health.activeUdp} " +
+                                "udp_queue_drops=${health.udpQueueDrops} " +
+                                "accept_overflow=${health.acceptOverflow} " +
+                                "max_active_udp_flows=${health.maxActiveUdpFlows} " +
+                                "max_active_tcp_flows=${health.maxActiveTcpFlows} " +
+                                "tcp_read_buffer_bytes=${health.tcpReadBufferBytes} " +
+                                "tcp_max_unacked_bytes=${health.tcpMaxUnackedBytes} " +
                                 "udp_err=${health.udpErr} " +
                                 "quic_drop=${health.quicDrop} " +
                                 "tun_write_err=${health.tunWriteErr} " +
@@ -2095,7 +2140,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         // and a privileged binder. Keep both off the main thread so a Cancel
         // tap never waits on hotspot cleanup.
         scope.launch(Dispatchers.IO) {
-            runCatching { ShizukuHotspotManager.stop() }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                runCatching { ShizukuHotspotManager.stop() }
+            }
         }
     }
 
@@ -2105,7 +2152,9 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         hotspotJob = null
         Thread(
             {
-                runCatching { ShizukuHotspotManager.stop() }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    runCatching { ShizukuHotspotManager.stop() }
+                }
             },
             "netrust-hotspot-stop",
         ).start()
@@ -2162,7 +2211,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             isRunning = false
             // The lock also covers establish(), so a descriptor published by a
             // racing start is closed here before onStartCommand returns. This
-            // unblocks any native tun2proxy read/write right away.
+            // unblocks any native Direct L3 bridge read/write right away.
             closeTunInterface(previousGeneration)
             NetRustState.stats(0uL, 0uL, "disconnecting")
             next
@@ -2800,6 +2849,37 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         if (reason != "WakeClockJumpIgnored" && reason != "NetworkCallbackIgnored") {
             NetRustState.log("info", "VPN", "Lifecycle $reason: ${detail.take(160)}")
         }
+        when (reason) {
+            "ProfileSwitching" -> {
+                // The shared switching target was set by the UI before the
+                // FFI request; show it immediately in the ongoing shade entry.
+                updateNotification(force = true)
+            }
+            "ProfileSwitched" -> {
+                val target = NetRustState.switchingProfile.value
+                NetRustState.completeProfileSwitch(target?.id, target?.name)
+                if (target != null) {
+                    lastProfileId = target.id
+                    lastProfileName = target.name
+                    runCatching {
+                        ProfileStore.all(this@NetRustVpnService)
+                            .firstOrNull { it.id == target.id }
+                            ?.let { lastProfileJson = it.json }
+                    }
+                    ProfileStore.markConnected(this@NetRustVpnService, target.id)
+                    NetRustState.setActiveProfile(target.id)
+                }
+                updateNotification(force = true)
+            }
+            "ProfileSwitchFailed" -> {
+                val target = NetRustState.switchingProfile.value
+                NetRustState.failProfileSwitch(target?.id)
+                updateNotification(
+                    overrideText = PROFILE_SWITCH_FAILURE_MESSAGE,
+                    force = true,
+                )
+            }
+        }
     }
 
     // --- AndroidVpnHost -----------------------------------------------------
@@ -3011,6 +3091,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             "disconnected" -> {
                 isRunning = false
                 releaseSessionLocks()
+                NetRustState.setActiveProfile(null)
                 updateNotification()
                 NetRustTileService.requestTileRefresh(this)
             }
@@ -3025,6 +3106,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
     // --- Notification -------------------------------------------------------
 
     private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val manager = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -3042,6 +3124,7 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         overrideText: String? = null,
         speedUpdate: Boolean = false,
         allowWhileStopping: Boolean = false,
+        force: Boolean = false,
     ) {
         val snapshot = NetRustState.snapshot.value
         // A late meter tick must never resurrect the shade entry after the
@@ -3049,10 +3132,19 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
         // user sees why the tunnel is about to disappear.
         if (speedUpdate && (stopping || !isRunning || snapshot.state != "connected")) return
         if (stopping && !allowWhileStopping) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
         val now = SystemClock.elapsedRealtime()
-        if (!speedUpdate && overrideText == null && now - lastNotificationAt < 1_000L) return
+        if (!force && !speedUpdate && overrideText == null && now - lastNotificationAt < 1_000L) return
         lastNotificationAt = now
-        val title = when (snapshot.state) {
+        val switching = NetRustState.switchingProfile.value
+        val title = if (snapshot.state == "connected" && switching != null) {
+            "NetRust · Switching"
+        } else when (snapshot.state) {
             "connected" -> "NetRust · Connected"
             "connecting" -> "NetRust · Connecting"
             "reconnecting" -> "NetRust · Reconnecting"
@@ -3060,13 +3152,17 @@ class NetRustVpnService : VpnService(), AndroidVpnHost {
             "error" -> "NetRust · Error"
             else -> "NetRust · Disconnected"
         }
-        val detail = overrideText ?: when (snapshot.state) {
-            "connected" -> connectedDetail()
+        val detail = overrideText ?: when {
+            snapshot.state == "connected" && switching != null ->
+                "Switching to ${sanitizeDisplayName(switching.name)}…"
+            snapshot.state == "connected" -> connectedDetail()
+            else -> when (snapshot.state) {
             "connecting" -> "Starting the tunnel"
             "reconnecting" -> "Rebuilding the upstream session"
             "disconnecting" -> "Closing the tunnel"
             "error" -> "The tunnel stopped unexpectedly"
             else -> "No active tunnel"
+            }
         }
         runCatching {
             NotificationManagerCompat.from(this).notify(

@@ -42,6 +42,168 @@ pub const MIN_LOCAL_PORT: u16 = 1024;
 pub const DEFAULT_TUN_DNS: &str = "1.1.1.1";
 /// Default fallback resolver used when the primary DNS server cannot answer.
 pub const DEFAULT_TUN_DNS_SECONDARY: &str = "1.0.0.1";
+/// Safe TUN MTU presets exposed by Desktop and Android settings.
+pub const TUN_MTU_PRESETS: [u16; 5] = [1280, 1350, 1380, 1420, 1500];
+/// Lowest accepted TUN MTU (the IPv6 minimum link MTU).
+pub const MIN_TUN_MTU: u16 = 1280;
+/// Highest accepted TUN MTU.
+pub const MAX_TUN_MTU: u16 = 1500;
+/// Default TUN MTU kept from earlier releases.
+pub const DEFAULT_TUN_MTU: u16 = 1380;
+/// Largest `?ed=` WebSocket early-data hint accepted from a share link.
+pub const MAX_WS_EARLY_DATA_BYTES: u16 = 4096;
+
+/// Adaptive HTTP/2 flow-control profile selected in Settings.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LatencyMode {
+    /// Proxy-sized 4 MiB stream / 16 MiB connection receive windows.
+    #[default]
+    Balanced,
+    /// Smaller 512 KiB stream / 2 MiB connection windows for smoother
+    /// interactive latency on congested links and shared h2mux connections.
+    LowLatency,
+}
+
+impl LatencyMode {
+    pub const ALL: [Self; 2] = [Self::Balanced, Self::LowLatency];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "Balanced",
+            Self::LowLatency => "Low Latency",
+        }
+    }
+
+    pub const fn detail(self) -> &'static str {
+        match self {
+            Self::Balanced => "Large HTTP/2 receive windows for maximum bulk throughput.",
+            Self::LowLatency => {
+                "Smaller HTTP/2 windows reduce head-of-line buffering for games and calls."
+            }
+        }
+    }
+}
+
+/// One Split DNS rule: names matching `pattern` are resolved by `server`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SplitDnsRule {
+    pub enabled: bool,
+    /// Domain suffix (for example `corp.example.com` matches the domain and its
+    /// subdomains).
+    pub pattern: String,
+    /// IPv4/IPv6 resolver address.
+    pub server: String,
+}
+
+impl Default for SplitDnsRule {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pattern: String::new(),
+            server: String::new(),
+        }
+    }
+}
+
+impl SplitDnsRule {
+    /// Whether this rule applies to `host` (case-insensitive suffix match).
+    pub fn matches(&self, host: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let pattern = self
+            .pattern
+            .trim()
+            .trim_start_matches("*.")
+            .trim_end_matches('.');
+        if pattern.is_empty() {
+            return false;
+        }
+        let host = host.trim().trim_end_matches('.');
+        if host.eq_ignore_ascii_case(pattern) {
+            return true;
+        }
+        let Some(start) = host.len().checked_sub(pattern.len()) else {
+            return false;
+        };
+        host.len() > pattern.len()
+            && host.as_bytes().get(start - 1) == Some(&b'.')
+            && host
+                .get(start..)
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(pattern))
+    }
+
+    /// Parsed resolver address when the rule is valid.
+    pub fn resolver(&self) -> Option<IpAddr> {
+        self.enabled
+            .then(|| self.server.trim().parse::<IpAddr>().ok())
+            .flatten()
+    }
+}
+
+/// Clamp a persisted or user-entered TUN MTU into the safe IPv4/IPv6 range.
+pub fn normalize_tun_mtu(mtu: u16) -> u16 {
+    mtu.clamp(MIN_TUN_MTU, MAX_TUN_MTU)
+}
+
+/// Inline validation message for rejected manual TUN MTU input.
+pub const TUN_MTU_RANGE_ERROR: &str = "Enter 1280–1500";
+
+/// Validate a user-entered TUN MTU without clamping it.
+///
+/// Persisted and worker-supplied values still go through [`normalize_tun_mtu`]
+/// so an old or hand-edited file can never hand an invalid MTU to the OS, while
+/// the Settings editor can reject the draft and keep the last saved value.
+pub fn validate_tun_mtu(mtu: u16) -> Result<u16, String> {
+    if (MIN_TUN_MTU..=MAX_TUN_MTU).contains(&mtu) {
+        Ok(mtu)
+    } else {
+        Err(String::from(TUN_MTU_RANGE_ERROR))
+    }
+}
+
+/// Parse and validate the manual Settings MTU field.
+pub fn parse_tun_mtu(raw: &str) -> Result<u16, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(String::from(TUN_MTU_RANGE_ERROR));
+    }
+    let parsed = trimmed
+        .parse::<u16>()
+        .map_err(|_| String::from(TUN_MTU_RANGE_ERROR))?;
+    validate_tun_mtu(parsed)
+}
+
+fn default_tun_mtu() -> u16 {
+    DEFAULT_TUN_MTU
+}
+
+/// Parse Xray's `?ed=<bytes>` early-data hint from a WebSocket request path.
+///
+/// Missing, malformed, or zero values mean early data stays disabled; values
+/// above [`MAX_WS_EARLY_DATA_BYTES`] are clamped instead of rejected.
+pub fn parse_ws_early_data_query(path: &str) -> u16 {
+    let Some((_, query)) = path.split_once('?') else {
+        return 0;
+    };
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key == "ed" {
+            return value
+                .trim()
+                .parse::<u64>()
+                .map(|value| value.min(u64::from(MAX_WS_EARLY_DATA_BYTES)) as u16)
+                .unwrap_or(0);
+        }
+    }
+    0
+}
 /// Maximum in-flight steady-state RTT probes for one Test All batch.
 ///
 /// Four keeps a group finishing in a couple of waves while limiting how much
@@ -361,7 +523,29 @@ pub struct AppSettings {
     /// Drop UDP port 443 (QUIC/HTTP3) while the outbound is TCP-based, so the
     /// browser falls back to TLS/TCP instead of reporting
     /// `ERR_QUIC_PROTOCOL_ERROR`.
+    #[serde(default)]
     pub block_quic_udp: bool,
+    /// TUN interface MTU, clamped to `1280..=1500` on load and save.
+    #[serde(default = "default_tun_mtu")]
+    pub tun_mtu: u16,
+    /// HTTP/2 flow-control profile. `Balanced` keeps the proxy-sized 4 MiB
+    /// stream / 16 MiB connection windows; `LowLatency` uses smaller windows
+    /// so a single bulk stream cannot buffer megabytes ahead of interactive
+    /// traffic on a shared connection.
+    #[serde(default)]
+    pub latency_mode: LatencyMode,
+    /// Optional Split DNS rules. The first enabled suffix match selects its
+    /// resolver for that name while keeping the same policy-filtered A/AAAA
+    /// answers; unmatched names use `primary_dns`/`secondary_dns`.
+    #[serde(default)]
+    pub split_dns_rules: Vec<SplitDnsRule>,
+    /// Ordered Auto-Failover candidates (profile ids). When enabled, a route
+    /// that repeatedly fails its health probe or rebuild handshake rotates to
+    /// the next candidate in this order.
+    #[serde(default)]
+    pub auto_failover_enabled: bool,
+    #[serde(default)]
+    pub auto_failover_profile_ids: Vec<u64>,
     /// Hide the window to the tray instead of quitting when it is closed.
     pub minimize_to_tray_on_close: bool,
     /// Routing mode restored on startup and persisted on every switch.
@@ -420,7 +604,12 @@ impl Default for AppSettings {
             last_connected_profile_id: None,
             bypass_lan: true,
             block_ipv6_in_tun: true,
-            block_quic_udp: true,
+            block_quic_udp: false,
+            tun_mtu: DEFAULT_TUN_MTU,
+            latency_mode: LatencyMode::Balanced,
+            split_dns_rules: Vec::new(),
+            auto_failover_enabled: false,
+            auto_failover_profile_ids: Vec::new(),
             minimize_to_tray_on_close: true,
             connection_mode: ConnectionMode::Proxy,
             auto_connect_on_startup: false,
@@ -469,10 +658,43 @@ impl AppSettings {
             .map(|value| value.trim().to_owned())
             .filter(|value| !value.is_empty());
         self.lan_password = self.lan_password.take().filter(|value| !value.is_empty());
+        self.tun_mtu = normalize_tun_mtu(self.tun_mtu);
+        self.normalize_split_dns_rules();
+        self.normalize_auto_failover_profiles();
         let (primary, secondary) = self.validated_dns_pair();
         self.primary_dns = primary.to_string();
         self.secondary_dns = secondary.to_string();
         self.normalize_routing_rules();
+    }
+
+    fn normalize_split_dns_rules(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.split_dns_rules.retain_mut(|rule| {
+            let pattern = rule
+                .pattern
+                .trim()
+                .trim_start_matches("*.")
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            let server = rule.server.trim().to_owned();
+            if pattern.is_empty() || server.parse::<IpAddr>().is_err() {
+                return false;
+            }
+            if !seen.insert((pattern.clone(), server.clone())) {
+                return false;
+            }
+            rule.pattern = pattern;
+            rule.server = server;
+            true
+        });
+        self.split_dns_rules.truncate(64);
+    }
+
+    fn normalize_auto_failover_profiles(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        self.auto_failover_profile_ids
+            .retain(|id| *id != 0 && seen.insert(*id));
+        self.auto_failover_profile_ids.truncate(16);
     }
 
     /// Trim, drop blank paths, dedupe, and cap the secondary launch apps.
@@ -657,7 +879,7 @@ impl std::fmt::Debug for AppSettings {
 }
 
 /// Optional username/password applied to non-loopback proxy clients.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LanCredentials {
     pub username: String,
     pub password: String,
@@ -694,7 +916,7 @@ impl LanInterfaceInfo {
 
 /// Network choices snapshotted for one connection attempt. The engine never
 /// reads settings itself, so a running route keeps the values it started with.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NetworkOptions {
     /// Effective mixed-listener port. When `allow_lan` is set this is the
     /// validated LAN port; otherwise it is the loopback listener port.
@@ -712,6 +934,12 @@ pub struct NetworkOptions {
     pub block_ipv6_in_tun: bool,
     /// Drop UDP port 443 while TUN runs over a TCP-only outbound.
     pub block_quic: bool,
+    /// TUN interface MTU used for the device, routes, and bridge MSS.
+    pub tun_mtu: u16,
+    /// Adaptive HTTP/2 window profile applied before building connectors.
+    pub latency_mode: LatencyMode,
+    /// Split DNS overrides snapshotted for this session.
+    pub split_dns_rules: Vec<SplitDnsRule>,
 }
 
 impl NetworkOptions {
@@ -726,6 +954,9 @@ impl NetworkOptions {
             bypass_lan: settings.bypass_lan,
             block_ipv6_in_tun: settings.block_ipv6_in_tun,
             block_quic: settings.block_quic_udp,
+            tun_mtu: normalize_tun_mtu(settings.tun_mtu),
+            latency_mode: settings.latency_mode,
+            split_dns_rules: settings.split_dns_rules.clone(),
         }
     }
 }
@@ -789,6 +1020,10 @@ pub struct RoutingRuleEditor {
     pub action: RouteAction,
     pub error: Option<String>,
     pub focus_requested: bool,
+    /// Running user applications queried on demand for the app picker.
+    pub running_apps: Option<Vec<ProcessIdentity>>,
+    /// Whether the on-demand running-app scan already ran for this dialog.
+    pub running_apps_queried: bool,
 }
 
 impl RoutingRuleEditor {
@@ -803,6 +1038,8 @@ impl RoutingRuleEditor {
             action: RouteAction::ProxyIpv4Only,
             error: None,
             focus_requested: false,
+            running_apps: None,
+            running_apps_queried: false,
         }
     }
 
@@ -816,6 +1053,8 @@ impl RoutingRuleEditor {
             action: rule.action,
             error: None,
             focus_requested: false,
+            running_apps: None,
+            running_apps_queried: false,
         }
     }
 
@@ -1079,14 +1318,23 @@ pub enum RuleMatchType {
     DomainKeyword,
     /// The host must be a literal IP inside the pattern (`10.0.0.0/8`).
     IpCidr,
+    /// The connecting application's executable basename (`discord`).
+    ProcessName,
+    /// The connecting application's executable path (`/usr/bin/firefox`).
+    ProcessPath,
+    /// A case-insensitive substring of the application name or path (`browser`).
+    ProcessKeyword,
 }
 
 impl RuleMatchType {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 7] = [
         Self::DomainSuffix,
         Self::DomainExact,
         Self::DomainKeyword,
         Self::IpCidr,
+        Self::ProcessName,
+        Self::ProcessPath,
+        Self::ProcessKeyword,
     ];
 
     pub const fn label(self) -> &'static str {
@@ -1095,7 +1343,19 @@ impl RuleMatchType {
             Self::DomainExact => "Domain exact",
             Self::DomainKeyword => "Domain keyword",
             Self::IpCidr => "IP / CIDR",
+            Self::ProcessName => "App / Process",
+            Self::ProcessPath => "App / Process path",
+            Self::ProcessKeyword => "App / Process keyword",
         }
+    }
+
+    /// Whether this rule matches the connecting application rather than the
+    /// destination host.
+    pub const fn is_process(self) -> bool {
+        matches!(
+            self,
+            Self::ProcessName | Self::ProcessPath | Self::ProcessKeyword
+        )
     }
 
     /// Example shown as the pattern field's hint.
@@ -1105,6 +1365,36 @@ impl RuleMatchType {
             Self::DomainExact => "gemini.google.com",
             Self::DomainKeyword => "google",
             Self::IpCidr => "192.168.0.0/16",
+            Self::ProcessName => "firefox or discord",
+            Self::ProcessPath => "/usr/bin/firefox",
+            Self::ProcessKeyword => "browser",
+        }
+    }
+}
+
+/// The connecting application's identity for App / Process routing rules.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ProcessIdentity {
+    /// Executable basename (for example `firefox`).
+    pub name: String,
+    /// Full executable path when the platform can read it.
+    pub path: Option<String>,
+}
+
+impl ProcessIdentity {
+    /// Build an identity from a name and optional path.
+    pub fn new(name: impl Into<String>, path: Option<String>) -> Self {
+        Self {
+            name: name.into(),
+            path,
+        }
+    }
+
+    /// Human-readable label for the running-app picker.
+    pub fn display_label(&self) -> String {
+        match self.path.as_deref().filter(|path| !path.is_empty()) {
+            Some(path) => format!("{}  ·  {path}", self.name),
+            None => self.name.clone(),
         }
     }
 }
@@ -1209,6 +1499,22 @@ impl RoutingRule {
         self.enabled && Self::pattern_matches(self.match_type, &self.pattern, host)
     }
 
+    /// Whether this enabled rule applies to `process`.
+    pub fn matches_process(&self, process: &ProcessIdentity) -> bool {
+        self.enabled && Self::process_matches(self.match_type, &self.pattern, process)
+    }
+
+    /// Whether this enabled rule applies to the pair of destination host and
+    /// connecting process. Domain/IP rules inspect only `host`; process rules
+    /// inspect only `process`.
+    pub fn matches_target(&self, host: &str, process: Option<&ProcessIdentity>) -> bool {
+        if self.match_type.is_process() {
+            process.is_some_and(|process| self.matches_process(process))
+        } else {
+            self.matches(host)
+        }
+    }
+
     /// Pure matcher, independent of the rule's `enabled` flag.
     pub fn pattern_matches(match_type: RuleMatchType, pattern: &str, host: &str) -> bool {
         let Ok(pattern) = normalize_rule_pattern(match_type, pattern) else {
@@ -1228,6 +1534,59 @@ impl RoutingRule {
                     .is_ok_and(|address| ip_in_prefix(prefix, bits, address)),
                 None => false,
             },
+            RuleMatchType::ProcessName
+            | RuleMatchType::ProcessPath
+            | RuleMatchType::ProcessKeyword => false,
+        }
+    }
+
+    /// Pure process matcher, independent of the rule's `enabled` flag.
+    pub fn process_matches(
+        match_type: RuleMatchType,
+        pattern: &str,
+        process: &ProcessIdentity,
+    ) -> bool {
+        if !match_type.is_process() {
+            return false;
+        }
+        let Ok(pattern) = normalize_rule_pattern(match_type, pattern) else {
+            return false;
+        };
+        let pattern = pattern.to_ascii_lowercase();
+        let name = process.name.trim().to_ascii_lowercase();
+        let path = process
+            .path
+            .as_deref()
+            .map(|path| path.trim().replace('\\', "/").to_ascii_lowercase())
+            .unwrap_or_default();
+        if pattern.is_empty() {
+            return false;
+        }
+        match match_type {
+            RuleMatchType::ProcessName => {
+                if let Some(prefix) = pattern.strip_suffix('*') {
+                    !prefix.is_empty() && name.starts_with(prefix)
+                } else {
+                    name == pattern
+                }
+            }
+            RuleMatchType::ProcessPath => {
+                if path.is_empty() {
+                    return false;
+                }
+                if let Some(prefix) = pattern.strip_suffix('*') {
+                    !prefix.is_empty() && path.starts_with(prefix)
+                } else {
+                    path == pattern
+                }
+            }
+            RuleMatchType::ProcessKeyword => {
+                name.contains(&pattern) || (!path.is_empty() && path.contains(&pattern))
+            }
+            RuleMatchType::DomainSuffix
+            | RuleMatchType::DomainExact
+            | RuleMatchType::DomainKeyword
+            | RuleMatchType::IpCidr => false,
         }
     }
 
@@ -1320,10 +1679,11 @@ pub fn normalize_rule_pattern(match_type: RuleMatchType, pattern: &str) -> Resul
     if pattern.len() > 255 {
         return Err(String::from("Pattern is longer than 255 bytes"));
     }
-    let has_control = pattern
-        .chars()
-        .any(|character| character.is_whitespace() || character.is_control());
+    let has_control = pattern.chars().any(char::is_control);
     if has_control {
+        return Err(String::from("Pattern cannot contain control characters"));
+    }
+    if !match_type.is_process() && pattern.chars().any(char::is_whitespace) {
         return Err(String::from(
             "Pattern cannot contain spaces or control characters",
         ));
@@ -1337,6 +1697,30 @@ pub fn normalize_rule_pattern(match_type: RuleMatchType, pattern: &str) -> Resul
             }
             Ok(pattern.to_owned())
         }
+        RuleMatchType::ProcessName => {
+            if pattern.contains(['/', '\\']) {
+                return Err(String::from(
+                    "An app name cannot contain path separators; use App / Process path for a full path",
+                ));
+            }
+            let name = pattern.strip_suffix('*').unwrap_or(pattern);
+            if name.is_empty() {
+                return Err(String::from("Enter an executable name such as firefox"));
+            }
+            Ok(name.to_ascii_lowercase() + if pattern.ends_with('*') { "*" } else { "" })
+        }
+        RuleMatchType::ProcessPath => {
+            let path = pattern.replace('\\', "/");
+            let path = path.trim_end_matches('/');
+            let stem = path.strip_suffix('*').unwrap_or(path);
+            if stem.is_empty() {
+                return Err(String::from(
+                    "Enter an executable path such as /usr/bin/firefox",
+                ));
+            }
+            Ok(path.to_ascii_lowercase())
+        }
+        RuleMatchType::ProcessKeyword => Ok(pattern.to_ascii_lowercase()),
         RuleMatchType::DomainSuffix | RuleMatchType::DomainExact | RuleMatchType::DomainKeyword => {
             let candidate = if pattern.contains("://") {
                 let url = url::Url::parse(pattern).map_err(|_| {
@@ -1394,7 +1778,7 @@ pub fn normalize_rule_pattern(match_type: RuleMatchType, pattern: &str) -> Resul
 
 /// The ordered rule list plus the fallback action, compiled into the plan
 /// shared with a running route through [`RoutingPolicyHandle`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RoutingPolicy {
     pub default_action: RouteAction,
     pub rules: Vec<RoutingRule>,
@@ -1422,10 +1806,34 @@ impl RoutingPolicy {
             .find(|(_, rule)| rule.matches(host))
     }
 
+    /// First enabled rule that matches the destination and connecting app.
+    pub fn rule_for_target(
+        &self,
+        host: &str,
+        process: Option<&ProcessIdentity>,
+    ) -> Option<(usize, &RoutingRule)> {
+        self.rules
+            .iter()
+            .enumerate()
+            .find(|(_, rule)| rule.matches_target(host, process))
+    }
+
     /// Effective action for `host`: the first match, else the default. The
     /// index identifies the winning rule for logging.
     pub fn action_for(&self, host: &str) -> (RouteAction, Option<usize>) {
         match self.rule_for(host) {
+            Some((index, rule)) => (rule.action, Some(index)),
+            None => (self.default_action, None),
+        }
+    }
+
+    /// Effective action for a destination and optional connecting application.
+    pub fn action_for_target(
+        &self,
+        host: &str,
+        process: Option<&ProcessIdentity>,
+    ) -> (RouteAction, Option<usize>) {
+        match self.rule_for_target(host, process) {
             Some((index, rule)) => (rule.action, Some(index)),
             None => (self.default_action, None),
         }
@@ -1447,6 +1855,9 @@ enum CompiledRouteMatcher {
     DomainExact(String),
     DomainKeyword(String),
     IpCidr(IpAddr, u8),
+    ProcessName(String),
+    ProcessPath(String),
+    ProcessKeyword(String),
 }
 
 /// Snapshot of a routing policy with every pattern pre-parsed.
@@ -1459,6 +1870,9 @@ enum CompiledRouteMatcher {
 pub struct CompiledRoutingPolicy {
     pub default_action: RouteAction,
     rules: Vec<CompiledRouteRule>,
+    /// Original serializable policy retained for the privileged Linux worker
+    /// handshake and diagnostics.
+    source: RoutingPolicy,
 }
 
 impl CompiledRoutingPolicy {
@@ -1485,7 +1899,13 @@ impl CompiledRoutingPolicy {
         Self {
             default_action: policy.default_action,
             rules,
+            source: policy.clone(),
         }
+    }
+
+    /// Original ordered policy before compilation.
+    pub fn source(&self) -> &RoutingPolicy {
+        &self.source
     }
 
     /// True when no enabled rule can change the default tunnel path.
@@ -1537,8 +1957,28 @@ impl CompiledRoutingPolicy {
 
     /// First enabled match, else the default action.
     pub fn action_for(&self, host: &str) -> (RouteAction, Option<usize>) {
+        self.action_for_target(host, None)
+    }
+
+    /// Whether any enabled rule needs socket-to-process attribution.
+    pub fn has_process_rules(&self) -> bool {
+        self.rules.iter().any(|rule| {
+            rule.enabled
+                && rule
+                    .matcher
+                    .as_ref()
+                    .is_some_and(|matcher| matcher.is_process())
+        })
+    }
+
+    /// First enabled match for a destination and optional connecting process.
+    pub fn action_for_target(
+        &self,
+        host: &str,
+        process: Option<&ProcessIdentity>,
+    ) -> (RouteAction, Option<usize>) {
         let host = trim_fqdn_dot(host.trim());
-        if host.is_empty() {
+        if host.is_empty() && process.is_none() {
             return (self.default_action, None);
         }
         for (index, rule) in self.rules.iter().enumerate() {
@@ -1546,7 +1986,7 @@ impl CompiledRoutingPolicy {
                 && rule
                     .matcher
                     .as_ref()
-                    .is_some_and(|matcher| matcher.matches(host))
+                    .is_some_and(|matcher| matcher.matches(host, process))
             {
                 return (rule.action, Some(index));
             }
@@ -1596,7 +2036,14 @@ impl Default for RoutingPolicyHandle {
 }
 
 impl CompiledRouteMatcher {
-    fn matches(&self, host: &str) -> bool {
+    fn is_process(&self) -> bool {
+        matches!(
+            self,
+            Self::ProcessName(_) | Self::ProcessPath(_) | Self::ProcessKeyword(_)
+        )
+    }
+
+    fn matches(&self, host: &str, process: Option<&ProcessIdentity>) -> bool {
         match self {
             Self::DomainSuffix(suffix) => domain_suffix_matches(host, suffix),
             Self::DomainExact(pattern) => host.eq_ignore_ascii_case(pattern),
@@ -1604,6 +2051,15 @@ impl CompiledRouteMatcher {
             Self::IpCidr(prefix, bits) => host
                 .parse::<IpAddr>()
                 .is_ok_and(|address| ip_in_prefix(*prefix, *bits, address)),
+            Self::ProcessName(pattern) => process.is_some_and(|process| {
+                RoutingRule::process_matches(RuleMatchType::ProcessName, pattern, process)
+            }),
+            Self::ProcessPath(pattern) => process.is_some_and(|process| {
+                RoutingRule::process_matches(RuleMatchType::ProcessPath, pattern, process)
+            }),
+            Self::ProcessKeyword(pattern) => process.is_some_and(|process| {
+                RoutingRule::process_matches(RuleMatchType::ProcessKeyword, pattern, process)
+            }),
         }
     }
 }
@@ -1617,6 +2073,9 @@ fn compile_route_matcher(match_type: RuleMatchType, pattern: &str) -> Option<Com
         RuleMatchType::IpCidr => {
             parse_ip_cidr(&pattern).map(|(prefix, bits)| CompiledRouteMatcher::IpCidr(prefix, bits))
         }
+        RuleMatchType::ProcessName => Some(CompiledRouteMatcher::ProcessName(pattern)),
+        RuleMatchType::ProcessPath => Some(CompiledRouteMatcher::ProcessPath(pattern)),
+        RuleMatchType::ProcessKeyword => Some(CompiledRouteMatcher::ProcessKeyword(pattern)),
     }
 }
 
@@ -1683,7 +2142,7 @@ fn ip_in_prefix(network: std::net::IpAddr, bits: u8, address: std::net::IpAddr) 
 }
 
 /// Route used by the Host Checker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum HostCheckMode {
     #[default]
     Direct,
@@ -1700,7 +2159,8 @@ impl HostCheckMode {
 }
 
 /// Severity used by the terminal log view.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LogLevel {
     #[default]
     Info,
@@ -1777,6 +2237,13 @@ pub struct Profile {
     pub path: String,
     #[serde(default)]
     pub host: String,
+    /// WebSocket early-data byte limit parsed from `?ed=` in `path`.
+    /// `0` (the default) keeps early data disabled for existing profiles.
+    #[serde(default)]
+    pub ws_early_data: u16,
+    /// Opt-in anti-DPI split of the initial TLS ClientHello write.
+    #[serde(default)]
+    pub tls_client_hello_fragment: bool,
     /// Last resolved exit-node country (ISO 3166-1 alpha-2). Filled by the
     /// Bulk Server Tester when a working server is imported, and optional so
     /// existing profile files deserialize unchanged.
@@ -1857,6 +2324,8 @@ impl std::fmt::Debug for Profile {
             .field("reality_spider_x", &self.reality_spider_x)
             .field("path", &self.path)
             .field("host", &self.host)
+            .field("ws_early_data", &self.ws_early_data)
+            .field("tls_client_hello_fragment", &self.tls_client_hello_fragment)
             .field("country_code", &self.country_code)
             .field("xhttp_mode", &self.xhttp_mode)
             .field("xhttp_extra", &self.xhttp_extra)
@@ -1900,6 +2369,8 @@ impl Profile {
             reality_spider_x: String::new(),
             path: String::new(),
             host: String::new(),
+            ws_early_data: 0,
+            tls_client_hello_fragment: false,
             country_code: None,
             xhttp_mode: None,
             xhttp_extra: None,
@@ -1996,6 +2467,22 @@ impl Profile {
             .map(str::trim)
             .filter(|mode| !mode.is_empty())
             .unwrap_or("auto")
+    }
+
+    /// Whether the current protocol/transport combination can use the mux
+    /// layer. gRPC/HTTP2/XHTTP already multiplex streams, and SSH/SOCKS5/HTTP
+    /// use single streams, so the saved preference is intentionally preserved
+    /// even when it is skipped on this profile.
+    pub fn mux_applies(&self) -> bool {
+        matches!(
+            self.protocol,
+            Protocol::Vless | Protocol::Vmess | Protocol::Trojan | Protocol::Shadowsocks
+        ) && matches!(self.transport, Transport::Tcp | Transport::Ws)
+    }
+
+    /// Whether the initial TLS ClientHello is actually split on this profile.
+    pub fn tls_fragment_applies(&self) -> bool {
+        matches!(self.security, Security::Tls | Security::Reality)
     }
 
     pub fn summary(&self) -> String {
@@ -2117,7 +2604,7 @@ impl ProfileEditor {
 /// travels with the request because a disconnected profile needs its real
 /// outbound connector; a profile that is already the active route instead
 /// carries its loopback listener port so the engine reuses that tunnel.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProbeTarget {
     pub profile_id: u64,
     pub profile: Profile,
@@ -2127,14 +2614,14 @@ pub struct ProbeTarget {
 }
 
 /// Which latency action produced a result.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProbeKind {
     Single,
     All,
 }
 
 /// Probe work queued from the UI to the engine.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ProbeRequest {
     Profiles {
         batch: u64,
@@ -2153,7 +2640,7 @@ pub enum ProbeRequest {
 }
 
 /// Steady-state tunnel RTT result returned by the engine.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProbeOutcome {
     Latency(u32),
     Timeout,
@@ -2174,6 +2661,73 @@ impl ProbeOutcome {
             Self::Timeout => String::from("timeout"),
             Self::Unreachable(_) => String::from("error"),
         }
+    }
+}
+
+/// Capacity of the rolling successful-RTT window used for Home JITTER.
+pub const PROBE_WINDOW_SAMPLES: usize = 8;
+
+/// Bounded single-profile probe telemetry shared by Desktop's Home tiles.
+///
+/// Successful RTT samples stay in a rolling window of [`PROBE_WINDOW_SAMPLES`];
+/// jitter is the mean absolute difference between consecutive samples. Every
+/// attempt, including timeouts, unreachable results, and task/queue failures,
+/// increments the attempt count, and every failure increments the failure
+/// count so LOSS is never computed from successful samples alone.
+#[derive(Clone, Debug, Default)]
+pub struct ProbeWindow {
+    recent_latency_ms: VecDeque<u32>,
+    attempts: u32,
+    failures: u32,
+}
+
+impl ProbeWindow {
+    /// Record one probe attempt; `None` always counts as a failed attempt.
+    pub fn record(&mut self, latency_ms: Option<u32>) {
+        self.attempts = self.attempts.saturating_add(1);
+        if let Some(latency) = latency_ms {
+            if self.recent_latency_ms.len() >= PROBE_WINDOW_SAMPLES {
+                self.recent_latency_ms.pop_front();
+            }
+            self.recent_latency_ms.push_back(latency);
+        } else {
+            self.failures = self.failures.saturating_add(1);
+        }
+    }
+
+    /// Mean absolute difference between consecutive recent successful RTTs.
+    pub fn jitter_ms(&self) -> Option<u32> {
+        if self.recent_latency_ms.len() < 2 {
+            return None;
+        }
+        let mut total = 0u64;
+        let mut count = 0u64;
+        let mut previous = None;
+        for sample in &self.recent_latency_ms {
+            if let Some(last) = previous {
+                total += u64::from(sample.abs_diff(last));
+                count += 1;
+            }
+            previous = Some(*sample);
+        }
+        (count > 0).then(|| (total / count) as u32)
+    }
+
+    /// Failed probes as a whole percentage, rounded half up.
+    pub fn loss_pct(&self) -> Option<u8> {
+        if self.attempts == 0 {
+            return None;
+        }
+        let pct = (u64::from(self.failures) * 100 + u64::from(self.attempts) / 2)
+            / u64::from(self.attempts);
+        Some(pct.min(100) as u8)
+    }
+
+    /// Clear the RTT window and the current profile/session counters.
+    pub fn reset(&mut self) {
+        self.recent_latency_ms.clear();
+        self.attempts = 0;
+        self.failures = 0;
     }
 }
 
@@ -2198,7 +2752,7 @@ pub struct PingAllState {
 }
 
 /// Result rendered by the Host Checker.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct HostCheckResult {
     pub target: String,
     pub mode: HostCheckMode,
@@ -2339,22 +2893,40 @@ impl LogFilters {
     }
 }
 
-/// One line in the terminal log.
+/// One structured line in the bounded terminal log ring.
+///
+/// Time and target formatting are deferred until a row is painted or exported,
+/// so appending a log entry never allocates timestamp or `[TARGET]` strings.
 #[derive(Clone, Debug)]
 pub struct LogEntry {
-    pub time: String,
+    /// Seconds since the Unix epoch; formatted as `HH:MM:SS` lazily.
+    pub time_secs: u64,
     pub level: LogLevel,
-    /// Already bracketed for display, e.g. `[CORE]`.
-    pub target: String,
+    /// Raw module label such as `CORE`; bracketed lazily for display/export.
+    pub target: &'static str,
     pub message: String,
 }
 
 impl LogEntry {
+    /// `HH:MM:SS` timestamp formatted on demand for visible rows or export.
+    pub fn time_label(&self) -> String {
+        let seconds = self.time_secs;
+        let hours = (seconds / 3_600) % 24;
+        let minutes = (seconds / 60) % 60;
+        let seconds = seconds % 60;
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    }
+
+    /// Bracketed module label formatted on demand for visible rows or export.
+    pub fn target_label(&self) -> String {
+        format!("[{}]", self.target)
+    }
+
     pub fn write_formatted(&self, out: &mut String) {
         let _ = write!(
             out,
-            "{} {:<5} {} {}",
-            self.time,
+            "{} {:<5} [{}] {}",
+            self.time_label(),
             self.level.label(),
             self.target,
             self.message
@@ -2401,6 +2973,37 @@ pub struct BulkImportSummary {
     pub skipped: usize,
 }
 
+/// App-lifetime traffic attributed to one profile since the process started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ProfileTraffic {
+    pub profile_id: u64,
+    /// Bytes downloaded from the tunnel (RX).
+    pub rx_bytes: u64,
+    /// Bytes uploaded into the tunnel (TX).
+    pub tx_bytes: u64,
+}
+
+/// App-lifetime cumulative traffic across every server, reconnect, and
+/// hot-switch since the process started. Only a full process exit resets it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct LifetimeTrafficSnapshot {
+    /// Cumulative downloaded bytes across the whole app lifetime (RX).
+    pub rx_bytes: u64,
+    /// Cumulative uploaded bytes across the whole app lifetime (TX).
+    pub tx_bytes: u64,
+    /// Per-profile lifetime bytes, sorted by `profile_id`.
+    pub profiles: Vec<ProfileTraffic>,
+}
+
+impl LifetimeTrafficSnapshot {
+    /// Combined download + upload bytes for the `TOTAL` tile and tooltip.
+    pub fn combined_bytes(&self) -> u64 {
+        self.rx_bytes.saturating_add(self.tx_bytes)
+    }
+}
+
 pub struct AppState {
     pub page: Page,
     pub profiles: Vec<Profile>,
@@ -2413,6 +3016,10 @@ pub struct AppState {
     pub connected_since: Option<Instant>,
     pub session_uploaded: u64,
     pub session_downloaded: u64,
+    /// Monotonic app-lifetime totals owned by the daemon/core, mirrored here
+    /// for the Home `TOTAL` tile. Disconnect, reconnect, and hot-switch never
+    /// clear these values; closing/reopening the UI reattaches to the daemon.
+    pub lifetime: LifetimeTrafficSnapshot,
     pub upload_kbps: f32,
     pub download_kbps: f32,
     pub logs: VecDeque<LogEntry>,
@@ -2424,7 +3031,13 @@ pub struct AppState {
     pub qr_request: Option<QrRequest>,
     pub ping: PingState,
     pub ping_all: PingAllState,
+    /// Bounded single-profile probe telemetry for the JITTER / LOSS tiles.
+    pub probe_window: ProbeWindow,
     pub profile_search: String,
+    /// True while the Profiles page search field owns keyboard focus. The
+    /// global Ctrl+V importer must not steal paste from an active TextEdit,
+    /// while still working when only a button or tab has focus.
+    pub profile_search_focused: bool,
     /// Optional protocol filter applied to the Profiles list.
     pub profile_protocol_filter: Option<Protocol>,
     /// Multi-line bulk import modal and its last result.
@@ -2443,6 +3056,8 @@ pub struct AppState {
     pub tray_available: bool,
     pub clipboard_import_pending: bool,
     pub clipboard_requested_at: Option<Instant>,
+    /// Profile id currently being swapped live while the tunnel stays up.
+    pub switching_profile_id: Option<u64>,
     pub settings: AppSettings,
     /// Polled desktop/Android status of the independent secondary listener.
     pub secondary_proxy_active: bool,
@@ -2469,6 +3084,9 @@ pub struct AppState {
     ping_all_batch: Option<u64>,
     host_check_batch: Option<u64>,
     pending_connect: Option<ConnectionRequest>,
+    pending_hot_switch: Option<ConnectionRequest>,
+    hot_switch_previous_running: Option<u64>,
+    hot_switch_previous_selected: Option<u64>,
     last_auth_request: Option<ConnectionRequest>,
     pending_disconnect: bool,
     /// Status to restore if the disconnect command could not be queued.
@@ -2532,6 +3150,7 @@ impl AppState {
             connected_since: None,
             session_uploaded: 0,
             session_downloaded: 0,
+            lifetime: LifetimeTrafficSnapshot::default(),
             upload_kbps: 0.0,
             download_kbps: 0.0,
             logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
@@ -2543,7 +3162,9 @@ impl AppState {
             qr_request: None,
             ping: PingState::default(),
             ping_all: PingAllState::default(),
+            probe_window: ProbeWindow::default(),
             profile_search: String::new(),
+            profile_search_focused: false,
             profile_protocol_filter: None,
             import: BulkImportForm::default(),
             collapsed_groups: BTreeSet::new(),
@@ -2556,6 +3177,7 @@ impl AppState {
             tray_available: false,
             clipboard_import_pending: false,
             clipboard_requested_at: None,
+            switching_profile_id: None,
             settings: AppSettings::default(),
             secondary_proxy_active: false,
             secondary_proxy_name: String::new(),
@@ -2575,6 +3197,9 @@ impl AppState {
             ping_all_batch: None,
             host_check_batch: None,
             pending_connect: None,
+            pending_hot_switch: None,
+            hot_switch_previous_running: None,
+            hot_switch_previous_selected: None,
             last_auth_request: None,
             pending_disconnect: false,
             stop_resume: None,
@@ -2647,7 +3272,7 @@ impl AppState {
             return true;
         }
         contains_ascii_case_insensitive(&entry.message, needle)
-            || contains_ascii_case_insensitive(&entry.target, needle)
+            || contains_ascii_case_insensitive(entry.target, needle)
             || contains_ascii_case_insensitive(entry.level.label(), needle)
     }
 
@@ -2771,8 +3396,6 @@ impl AppState {
     pub fn shrink_log_buffers(&mut self) {
         self.logs.shrink_to_fit();
         for entry in &mut self.logs {
-            entry.time.shrink_to_fit();
-            entry.target.shrink_to_fit();
             entry.message.shrink_to_fit();
         }
     }
@@ -2939,6 +3562,63 @@ impl AppState {
 
     pub fn set_block_quic_udp(&mut self, enabled: bool) {
         self.settings.block_quic_udp = enabled;
+    }
+
+    pub fn set_tun_mtu(&mut self, mtu: u16) {
+        self.settings.tun_mtu = normalize_tun_mtu(mtu);
+    }
+
+    /// Update the selected profile's persisted Mux preference. Returns the new
+    /// value, or `None` when no profile is selected.
+    pub fn set_selected_profile_mux(&mut self, enabled: bool) -> Option<bool> {
+        let id = self.selected_profile_id?;
+        let profile = self.profiles.iter_mut().find(|profile| profile.id == id)?;
+        if profile.mux_enabled == enabled {
+            return Some(enabled);
+        }
+        profile.mux_enabled = enabled;
+        self.bump_profile_revision();
+        self.push_log(
+            LogLevel::Info,
+            "PROFILES",
+            format!(
+                "Mux {} for the selected profile",
+                if enabled { "enabled" } else { "disabled" }
+            ),
+        );
+        Some(enabled)
+    }
+
+    /// Toggle the selected profile's Mux preference.
+    pub fn toggle_selected_profile_mux(&mut self) -> Option<bool> {
+        let current = self.selected_profile()?.mux_enabled;
+        self.set_selected_profile_mux(!current)
+    }
+
+    /// Update the selected profile's persisted TLS Fragment preference.
+    pub fn set_selected_profile_tls_fragment(&mut self, enabled: bool) -> Option<bool> {
+        let id = self.selected_profile_id?;
+        let profile = self.profiles.iter_mut().find(|profile| profile.id == id)?;
+        if profile.tls_client_hello_fragment == enabled {
+            return Some(enabled);
+        }
+        profile.tls_client_hello_fragment = enabled;
+        self.bump_profile_revision();
+        self.push_log(
+            LogLevel::Info,
+            "PROFILES",
+            format!(
+                "TLS Fragment {} for the selected profile",
+                if enabled { "enabled" } else { "disabled" }
+            ),
+        );
+        Some(enabled)
+    }
+
+    /// Toggle the selected profile's TLS Fragment preference.
+    pub fn toggle_selected_profile_tls_fragment(&mut self) -> Option<bool> {
+        let current = self.selected_profile()?.tls_client_hello_fragment;
+        self.set_selected_profile_tls_fragment(!current)
     }
 
     pub fn set_minimize_to_tray(&mut self, enabled: bool) {
@@ -3133,6 +3813,7 @@ impl AppState {
         self.upload_kbps = 0.0;
         self.download_kbps = 0.0;
         self.pending_disconnect = false;
+        self.pending_hot_switch = None;
         self.running_profile_id = Some(profile.id);
         self.settings.selected_profile_id = Some(profile.id);
         self.running_local_port = Some(request.network.local_port);
@@ -3186,9 +3867,15 @@ impl AppState {
                 if let Some(previous) = self.ping.profile_id {
                     self.ping_all.probing.remove(&previous);
                 }
-                self.ping = PingState::default();
+                self.reset_probe_telemetry();
             }
         }
+    }
+
+    fn reset_probe_telemetry(&mut self) {
+        self.ping = PingState::default();
+        self.ping_batch = None;
+        self.probe_window.reset();
     }
 
     /// Monotonic change counter for the profile list and its searchable
@@ -3596,6 +4283,17 @@ impl AppState {
         );
     }
 
+    /// Begin a clipboard import from the global Ctrl+V shortcut. Returns false
+    /// when an import is already waiting for the OS paste event so repeated
+    /// shortcuts cannot queue prompt loops or double-import the same text.
+    pub fn begin_clipboard_import_shortcut(&mut self) -> bool {
+        if self.clipboard_import_pending {
+            return false;
+        }
+        self.request_clipboard_import();
+        true
+    }
+
     /// Import every server in a pasted block, one URI per line.
     ///
     /// Valid lines are added to `group` (blank means ungrouped) and each bad
@@ -3681,6 +4379,24 @@ impl AppState {
         self.clipboard_requested_at = None;
         let group = self.import.group.clone();
         let summary = self.import_profiles(text, &group);
+        if summary.imported == 1 {
+            let name = self
+                .profiles
+                .last()
+                .map(|profile| profile.name.chars().take(64).collect::<String>())
+                .unwrap_or_default();
+            self.notify(ToastKind::Success, format!("Imported 1 profile: {name}"));
+        } else if summary.imported > 1 {
+            self.notify(
+                ToastKind::Success,
+                format!("Imported {} profiles", summary.imported),
+            );
+        } else {
+            self.notify(
+                ToastKind::Warning,
+                "Clipboard did not contain a supported profile",
+            );
+        }
         summary.imported > 0
     }
 
@@ -4005,6 +4721,7 @@ impl AppState {
                     ProbeOutcome::Unreachable(String::from("engine command queue is full"));
                 self.ping.in_progress = false;
                 self.ping.result = Some(outcome.clone());
+                self.probe_window.record(None);
                 if let Some(profile_id) = self.ping.profile_id {
                     self.ping_all.results.insert(profile_id, outcome);
                     self.ping_all.probing.remove(&profile_id);
@@ -4047,6 +4764,21 @@ impl AppState {
         }
     }
 
+    /// Latest single-profile RTT in milliseconds, if a probe succeeded.
+    pub fn latest_probe_latency_ms(&self) -> Option<u32> {
+        self.ping.result.as_ref().and_then(ProbeOutcome::latency)
+    }
+
+    /// Mean absolute difference between consecutive recent probe samples.
+    pub fn probe_jitter_ms(&self) -> Option<u32> {
+        self.probe_window.jitter_ms()
+    }
+
+    /// Failed single-profile probes as a whole percentage, if any ran.
+    pub fn probe_loss_pct(&self) -> Option<u8> {
+        self.probe_window.loss_pct()
+    }
+
     pub fn apply_probe_result(&mut self, batch: u64, profile_id: u64, outcome: ProbeOutcome) {
         if self.ping_batch == Some(batch) && self.ping.profile_id == Some(profile_id) {
             let level = if outcome.latency().is_some() {
@@ -4054,6 +4786,7 @@ impl AppState {
             } else {
                 LogLevel::Warn
             };
+            self.probe_window.record(outcome.latency());
             self.ping.result = Some(outcome.clone());
             self.ping.in_progress = false;
             self.ping_batch = None;
@@ -4089,6 +4822,7 @@ impl AppState {
                 if failed > 0 && self.ping.result.is_none() {
                     self.ping.result =
                         Some(ProbeOutcome::Unreachable(String::from("probe task failed")));
+                    self.probe_window.record(None);
                 }
                 if let Some(profile_id) = self.ping.profile_id {
                     if let Some(outcome) = self.ping.result.clone() {
@@ -4171,9 +4905,9 @@ impl AppState {
             self.logs.pop_front();
         }
         self.logs.push_back(LogEntry {
-            time: clock_now(),
+            time_secs: clock_now_secs(),
             level,
-            target: format!("[{target}]"),
+            target,
             message: bounded_log_message(message.into()),
         });
         self.log_revision = self.log_revision.wrapping_add(1);
@@ -4269,6 +5003,77 @@ impl AppState {
         self.pending_connect.take()
     }
 
+    /// Queue a live profile swap while connected. The engine keeps the TUN,
+    /// VpnService descriptor, and loopback listener alive; existing flows drain
+    /// on the old upstream and new flows use the replacement.
+    pub fn switch_profile_live(&mut self, id: u64) -> bool {
+        if self.status != ConnectionStatus::Connected
+            || self.running_profile_id == Some(id)
+            || self.pending_hot_switch.is_some()
+        {
+            return false;
+        }
+        let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|profile| profile.id == id)
+            .cloned()
+        else {
+            return false;
+        };
+        self.hot_switch_previous_running = self.running_profile_id;
+        self.hot_switch_previous_selected = self.settings.selected_profile_id;
+        self.select_profile(id);
+        self.switching_profile_id = Some(id);
+        let routing_plan = self.compiled_routing();
+        let request = ConnectionRequest {
+            profile: profile.clone(),
+            mode: self.mode,
+            network: NetworkOptions::from_settings(&self.settings),
+            routing_plan,
+            sudo_password: None,
+        };
+        self.running_profile_id = Some(id);
+        self.pending_hot_switch = Some(request);
+        self.push_log(
+            LogLevel::Info,
+            "CORE",
+            format!(
+                "Switching upstream profile live ({}, {})",
+                profile.protocol.label(),
+                profile.transport.display()
+            ),
+        );
+        true
+    }
+
+    pub fn take_pending_hot_switch(&mut self) -> Option<ConnectionRequest> {
+        self.pending_hot_switch.take()
+    }
+
+    pub fn finish_hot_switch(&mut self) {
+        if let Some(id) = self.switching_profile_id.take() {
+            self.running_profile_id = Some(id);
+        }
+        // Telemetry belongs to the previous upstream; clear stale PING /
+        // JITTER / LOSS values so the new profile starts from a clean state.
+        self.reset_probe_telemetry();
+        self.hot_switch_previous_running = None;
+        self.hot_switch_previous_selected = None;
+    }
+
+    pub fn fail_hot_switch(&mut self) {
+        if self.switching_profile_id.take().is_some() {
+            self.running_profile_id = self.hot_switch_previous_running;
+            if let Some(previous) = self.hot_switch_previous_selected {
+                self.select_profile(previous);
+            }
+        }
+        self.hot_switch_previous_running = None;
+        self.hot_switch_previous_selected = None;
+        self.pending_hot_switch = None;
+    }
+
     pub fn take_pending_disconnect(&mut self) -> bool {
         let pending = self.pending_disconnect;
         self.pending_disconnect = false;
@@ -4326,6 +5131,10 @@ impl AppState {
 
     fn mark_route_disconnected(&mut self) {
         self.status = ConnectionStatus::Disconnected;
+        self.pending_hot_switch = None;
+        self.switching_profile_id = None;
+        self.hot_switch_previous_running = None;
+        self.hot_switch_previous_selected = None;
         self.stop_resume = None;
         self.stop_resume_connect = None;
         self.running_profile_id = None;
@@ -4349,6 +5158,15 @@ impl AppState {
         self.mark_disconnected_preserving_session();
         self.push_log(LogLevel::Error, "CORE", message.clone());
         self.notify(ToastKind::Warning, "Tunnel interrupted; recovering session");
+    }
+
+    /// Mirror the core/daemon app-lifetime traffic snapshot into the UI.
+    ///
+    /// The daemon owns the accumulator, so a reopened `--ui` window receives
+    /// the exact totals accumulated while the window was closed. This never
+    /// resets the values: only a full Quit/process exit starts them from zero.
+    pub fn apply_lifetime_traffic(&mut self, snapshot: LifetimeTrafficSnapshot) {
+        self.lifetime = snapshot;
     }
 
     pub fn apply_traffic(
@@ -4449,15 +5267,11 @@ fn bounded_log_message(mut message: String) -> String {
     message
 }
 
-fn clock_now() -> String {
-    let seconds = SystemTime::now()
+fn clock_now_secs() -> u64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    let hours = (seconds / 3_600) % 24;
-    let minutes = (seconds / 60) % 60;
-    let seconds = seconds % 60;
-    format!("{hours:02}:{minutes:02}:{seconds:02}")
+        .as_secs()
 }
 
 /// Drop chart values toward zero after the tunnel stops, without snapping the
@@ -5232,6 +6046,17 @@ mod tests {
         }
     }
 
+    fn single_probe_batch(request: ProbeRequest) -> u64 {
+        match request {
+            ProbeRequest::Profiles {
+                batch,
+                kind: ProbeKind::Single,
+                ..
+            } => batch,
+            other => panic!("expected a single-profile probe, got {other:?}"),
+        }
+    }
+
     #[test]
     fn group_ping_only_resets_and_marks_its_own_rows() {
         let mut state = AppState::new();
@@ -5601,6 +6426,106 @@ mod tests {
     }
 
     #[test]
+    fn process_rules_match_case_insensitively_and_combine_with_domain_rules() {
+        let process = ProcessIdentity::new(
+            "Example-App",
+            Some(String::from("C:\\Program Files\\Example\\example-app.exe")),
+        );
+        let name_rule = rule(
+            "example-app",
+            RuleMatchType::ProcessName,
+            RouteAction::Block,
+        );
+        assert!(name_rule.matches_process(&process));
+        assert!(!name_rule.matches_process(&ProcessIdentity::new("other", None)));
+        assert!(name_rule.matches_target("example.com", Some(&process)));
+        assert!(!name_rule.matches_target("example.com", None));
+
+        let path_rule = rule(
+            "C:\\Program Files\\Example\\example-app.exe",
+            RuleMatchType::ProcessPath,
+            RouteAction::Direct,
+        );
+        assert!(path_rule.matches_process(&process));
+        let prefix = rule(
+            "c:/program files/example/*",
+            RuleMatchType::ProcessPath,
+            RouteAction::Direct,
+        );
+        assert!(prefix.matches_process(&process));
+        let keyword = rule(
+            "example",
+            RuleMatchType::ProcessKeyword,
+            RouteAction::Direct,
+        );
+        assert!(keyword.matches_process(&process));
+
+        let policy = RoutingPolicy {
+            default_action: RouteAction::ProxyAuto,
+            rules: vec![
+                rule(
+                    "blocked.example",
+                    RuleMatchType::DomainExact,
+                    RouteAction::Block,
+                ),
+                rule(
+                    "example-app",
+                    RuleMatchType::ProcessName,
+                    RouteAction::Direct,
+                ),
+                rule(
+                    "example.com",
+                    RuleMatchType::DomainSuffix,
+                    RouteAction::ProxyIpv4Only,
+                ),
+            ],
+        };
+        let compiled = CompiledRoutingPolicy::compile(&policy);
+        assert_eq!(
+            compiled.action_for_target("www.example.com", Some(&process)),
+            (RouteAction::Direct, Some(1)),
+            "the first matching app rule wins over later domain rules"
+        );
+        assert_eq!(
+            compiled.action_for_target("blocked.example", Some(&process)),
+            (RouteAction::Block, Some(0)),
+            "earlier domain Block wins before an app Direct rule"
+        );
+        assert_eq!(
+            compiled.action_for_target("www.example.com", None),
+            (RouteAction::ProxyIpv4Only, Some(2)),
+            "without process attribution the domain rule still applies"
+        );
+        assert_eq!(
+            compiled.action_for_target("unmatched.example", Some(&process)),
+            (RouteAction::Direct, Some(1))
+        );
+    }
+
+    #[test]
+    fn routing_rules_json_is_backwards_compatible_and_accepts_process_variants() {
+        let legacy: RoutingPolicy = serde_json::from_str(
+            r#"{"default_action":"proxy_auto","rules":[{"id":1,"enabled":true,"name":"Legacy","match_type":"domain_suffix","pattern":"example.com","action":"direct"}]}"#,
+        )
+        .expect("legacy rule JSON must deserialize");
+        assert_eq!(legacy.rules.len(), 1);
+        assert_eq!(legacy.rules[0].match_type, RuleMatchType::DomainSuffix);
+        assert_eq!(legacy.rules[0].pattern, "example.com");
+
+        let process: RoutingPolicy = serde_json::from_str(
+            r#"{"default_action":"proxy_auto","rules":[{"id":2,"enabled":true,"name":"","match_type":"process_name","pattern":"example-app","action":"direct"},{"id":3,"enabled":true,"name":"","match_type":"process_path","pattern":"/usr/bin/example-app","action":"block"},{"id":4,"enabled":true,"name":"","match_type":"process_keyword","pattern":"example","action":"proxy_auto"}]}"#,
+        )
+        .expect("process rule JSON must deserialize");
+        assert_eq!(process.rules[0].match_type, RuleMatchType::ProcessName);
+        assert_eq!(process.rules[1].match_type, RuleMatchType::ProcessPath);
+        assert_eq!(process.rules[2].match_type, RuleMatchType::ProcessKeyword);
+        let json = serde_json::to_string(&process).expect("serialize process rules");
+        let round_trip: RoutingPolicy =
+            serde_json::from_str(&json).expect("round-trip process rules");
+        assert_eq!(round_trip, process);
+    }
+
+    #[test]
     fn google_preset_covers_the_required_domains_with_ipv4_only() {
         let rules = RoutingRule::google_gemini_ipv4_rules(10);
         let patterns: Vec<&str> = rules.iter().map(|rule| rule.pattern.as_str()).collect();
@@ -5906,6 +6831,193 @@ mod tests {
     }
 
     #[test]
+    fn tun_mtu_presets_and_defaults_are_clamped_to_the_safe_range() {
+        assert_eq!(TUN_MTU_PRESETS, [1280, 1350, 1380, 1420, 1500]);
+        assert_eq!(DEFAULT_TUN_MTU, 1380);
+        for preset in TUN_MTU_PRESETS {
+            assert_eq!(normalize_tun_mtu(preset), preset);
+        }
+        assert_eq!(normalize_tun_mtu(0), MIN_TUN_MTU);
+        assert_eq!(normalize_tun_mtu(9000), MAX_TUN_MTU);
+        let mut settings = AppSettings {
+            tun_mtu: 700,
+            ..AppSettings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.tun_mtu, MIN_TUN_MTU);
+        assert!(!AppSettings::default().block_quic_udp);
+    }
+
+    #[test]
+    fn tun_mtu_validation_accepts_bounds_and_rejects_out_of_range_or_text() {
+        for mtu in [1280, 1380, 1420, 1500] {
+            assert_eq!(validate_tun_mtu(mtu), Ok(mtu));
+            assert_eq!(parse_tun_mtu(&mtu.to_string()), Ok(mtu));
+        }
+        for mtu in [0, 576, 1279, 1501, 9000] {
+            assert_eq!(validate_tun_mtu(mtu), Err(String::from(TUN_MTU_RANGE_ERROR)));
+            assert_eq!(
+                parse_tun_mtu(&mtu.to_string()),
+                Err(String::from(TUN_MTU_RANGE_ERROR))
+            );
+        }
+        for raw in ["", "   ", "abc", "-1", "12x0", "1280.0"] {
+            assert_eq!(
+                parse_tun_mtu(raw),
+                Err(String::from(TUN_MTU_RANGE_ERROR)),
+                "raw input {raw:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn old_settings_without_tun_mtu_load_with_default_and_custom_mtu_is_preserved() {
+        let old: AppSettings =
+            serde_json::from_str(r#"{"schema_version":9,"block_quic_udp":true}"#)
+                .expect("old settings JSON must deserialize");
+        assert_eq!(old.tun_mtu, DEFAULT_TUN_MTU);
+        assert_eq!(old.tun_mtu, 1380);
+
+        let custom: AppSettings = serde_json::from_str(r#"{"tun_mtu":1420}"#)
+            .expect("custom MTU JSON must deserialize");
+        assert_eq!(custom.tun_mtu, 1420);
+        let network = NetworkOptions::from_settings(&AppSettings {
+            tun_mtu: 1280,
+            ..AppSettings::default()
+        });
+        assert_eq!(network.tun_mtu, 1280);
+        let network = NetworkOptions::from_settings(&custom);
+        assert_eq!(network.tun_mtu, 1420);
+    }
+
+    #[test]
+    fn selected_profile_mux_and_tls_fragment_toggles_persist_in_the_profile() {
+        let mut state = AppState::new();
+        let mut first = Profile::new(1, Protocol::Vless, "Profile A", "example.com", 443);
+        first.transport = Transport::Grpc;
+        first.security = Security::None;
+        let second = Profile::new(2, Protocol::Vless, "Profile B", "example.net", 443);
+        state.profiles.push(first);
+        state.profiles.push(second);
+        state.selected_profile_id = Some(1);
+
+        assert!(!state.selected_profile().expect("selected").mux_enabled);
+        assert!(!state.selected_profile().expect("selected").tls_fragment_applies());
+        assert!(!state.selected_profile().expect("selected").mux_applies());
+        assert_eq!(state.toggle_selected_profile_mux(), Some(true));
+        assert!(state.selected_profile().expect("selected").mux_enabled);
+        assert!(!state.profiles[1].mux_enabled);
+        assert_eq!(state.set_selected_profile_mux(false), Some(false));
+        assert!(!state.selected_profile().expect("selected").mux_enabled);
+        assert_eq!(state.toggle_selected_profile_mux(), Some(true));
+
+        assert_eq!(state.toggle_selected_profile_tls_fragment(), Some(true));
+        assert!(
+            state
+                .selected_profile()
+                .expect("selected")
+                .tls_client_hello_fragment
+        );
+        assert!(!state.profiles[1].tls_client_hello_fragment);
+        assert_eq!(state.set_selected_profile_tls_fragment(false), Some(false));
+        assert!(
+            !state
+                .selected_profile()
+                .expect("selected")
+                .tls_client_hello_fragment
+        );
+
+        let mut plain = Profile::new(3, Protocol::Vless, "Plain", "example.org", 443);
+        plain.security = Security::None;
+        assert!(!plain.tls_fragment_applies());
+        plain.security = Security::Tls;
+        assert!(plain.tls_fragment_applies());
+        plain.transport = Transport::Ws;
+        assert!(plain.mux_applies());
+        plain.transport = Transport::Xhttp;
+        assert!(!plain.mux_applies());
+        plain.protocol = Protocol::Ssh;
+        plain.transport = Transport::Tcp;
+        assert!(!plain.mux_applies());
+
+        state.selected_profile_id = None;
+        assert_eq!(state.toggle_selected_profile_mux(), None);
+        assert_eq!(state.toggle_selected_profile_tls_fragment(), None);
+    }
+
+    #[test]
+    fn latency_mode_defaults_to_balanced_and_round_trips_low_latency() {
+        let settings: AppSettings = serde_json::from_str("{}").expect("legacy settings must load");
+        assert_eq!(settings.latency_mode, LatencyMode::Balanced);
+        assert!(!settings.auto_failover_enabled);
+        let low: LatencyMode = serde_json::from_str("\"low_latency\"").expect("low latency mode");
+        assert_eq!(low, LatencyMode::LowLatency);
+        assert_eq!(
+            NetworkOptions::from_settings(&AppSettings {
+                latency_mode: low,
+                ..AppSettings::default()
+            })
+            .latency_mode,
+            LatencyMode::LowLatency
+        );
+    }
+
+    #[test]
+    fn split_dns_rules_match_suffixes_and_drop_invalid_entries() {
+        let rule = SplitDnsRule {
+            enabled: true,
+            pattern: String::from("corp.example.com"),
+            server: String::from("203.0.113.53"),
+        };
+        assert!(rule.matches("corp.example.com"));
+        assert!(rule.matches("API.CORP.EXAMPLE.COM."));
+        assert!(!rule.matches("notcorp.example.com"));
+        assert_eq!(
+            rule.resolver(),
+            Some("203.0.113.53".parse().expect("valid IP"))
+        );
+        assert!(
+            !SplitDnsRule {
+                enabled: false,
+                ..rule.clone()
+            }
+            .matches("corp.example.com")
+        );
+
+        let mut settings = AppSettings {
+            split_dns_rules: vec![
+                SplitDnsRule {
+                    pattern: String::from("*.Corp.Example.Com."),
+                    server: String::from(" 203.0.113.53 "),
+                    ..SplitDnsRule::default()
+                },
+                SplitDnsRule {
+                    pattern: String::from("bad.example.com"),
+                    server: String::from("not-an-ip"),
+                    ..SplitDnsRule::default()
+                },
+            ],
+            ..AppSettings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.split_dns_rules.len(), 1);
+        assert_eq!(settings.split_dns_rules[0].pattern, "corp.example.com");
+        assert_eq!(settings.split_dns_rules[0].server, "203.0.113.53");
+    }
+
+    #[test]
+    fn auto_failover_candidates_are_deduplicated_and_capped() {
+        let mut settings = AppSettings {
+            auto_failover_enabled: true,
+            auto_failover_profile_ids: vec![3, 0, 3, 7, 7, 9],
+            ..AppSettings::default()
+        };
+        settings.normalize();
+        assert!(settings.auto_failover_enabled);
+        assert_eq!(settings.auto_failover_profile_ids, vec![3, 7, 9]);
+    }
+
+    #[test]
     fn soft_route_rebuilds_keep_the_monotonic_user_session_anchor() {
         let mut state = AppState::new();
         state.mark_connected_on_port(1080);
@@ -5970,5 +7082,250 @@ mod tests {
         state.mark_disconnected();
         assert!(state.connected_since.is_none());
         assert_eq!(state.session_duration(), Duration::ZERO);
+    }
+
+    #[test]
+    fn live_profile_switch_queues_a_swap_without_tearing_down_the_session() {
+        let mut state = AppState::new();
+        state.profiles.push(Profile::new(
+            1,
+            Protocol::Vless,
+            "First",
+            "edge.example.com",
+            443,
+        ));
+        state.profiles.push(Profile::new(
+            2,
+            Protocol::Trojan,
+            "Second",
+            "alt.example.com",
+            8443,
+        ));
+        state.selected_profile_id = Some(1);
+        state.running_profile_id = Some(1);
+        state.mark_connected_on_port(1080);
+        let started = state.connected_since.expect("session anchor");
+        assert!(state.switch_profile_live(2));
+        assert_eq!(state.status, ConnectionStatus::Connected);
+        assert_eq!(state.connected_since, Some(started));
+        assert_eq!(state.selected_profile_id, Some(2));
+        assert_eq!(state.running_profile_id, Some(2));
+        let request = state.take_pending_hot_switch().expect("hot-switch request");
+        assert_eq!(request.profile.id, 2);
+        assert_eq!(request.mode, state.mode);
+        assert!(state.take_pending_hot_switch().is_none());
+        assert!(!state.switch_profile_live(2));
+        state.mark_disconnected();
+        assert!(!state.switch_profile_live(1));
+    }
+
+    #[test]
+    fn clipboard_import_toasts_without_leaking_uri_and_rejects_unrecognized_text() {
+        let mut state = AppState::new();
+        assert!(state.complete_clipboard_import(
+            "vless://11111111-1111-4111-8111-111111111111@edge.example.com:443?security=tls#Example"
+        ));
+        let toast = state.toast.as_ref().expect("success toast");
+        assert!(toast.message.starts_with("Imported 1 profile:"));
+        assert!(!toast.message.contains("vless://"));
+        state.toast = None;
+        assert!(!state.complete_clipboard_import("not a supported profile"));
+        assert!(state.toast.as_ref().is_some_and(|toast| {
+            toast
+                .message
+                .contains("did not contain a supported profile")
+        }));
+    }
+
+    #[test]
+    fn clipboard_shortcut_does_not_requeue_while_a_paste_is_pending() {
+        let mut state = AppState::new();
+        assert!(state.begin_clipboard_import_shortcut());
+        assert!(state.clipboard_import_pending);
+        assert!(!state.begin_clipboard_import_shortcut());
+        state.clipboard_import_pending = false;
+        state.clipboard_requested_at = None;
+        assert!(state.begin_clipboard_import_shortcut());
+    }
+
+    #[test]
+    fn hot_switch_guard_blocks_overlap_and_failure_restores_previous_profile() {
+        let mut state = AppState::new();
+        state.profiles.push(Profile::new(
+            1,
+            Protocol::Vless,
+            "First",
+            "edge.example.com",
+            443,
+        ));
+        state.profiles.push(Profile::new(
+            2,
+            Protocol::Trojan,
+            "Second",
+            "alt.example.com",
+            8443,
+        ));
+        state.select_profile(1);
+        state.running_profile_id = Some(1);
+        state.mark_connected_on_port(1080);
+        assert!(state.switch_profile_live(2));
+        assert_eq!(state.switching_profile_id, Some(2));
+        assert!(!state.switch_profile_live(1));
+        state.fail_hot_switch();
+        assert_eq!(state.selected_profile_id, Some(1));
+        assert_eq!(state.running_profile_id, Some(1));
+        assert_eq!(state.switching_profile_id, None);
+        assert!(state.pending_hot_switch.is_none());
+        assert!(state.switch_profile_live(2));
+        state.finish_hot_switch();
+        assert_eq!(state.running_profile_id, Some(2));
+        assert_eq!(state.switching_profile_id, None);
+    }
+
+    #[test]
+    fn probe_window_matches_home_jitter_and_loss_semantics() {
+        let mut window = ProbeWindow::default();
+        assert_eq!(window.jitter_ms(), None);
+        assert_eq!(window.loss_pct(), None);
+
+        window.record(Some(42));
+        assert_eq!(window.jitter_ms(), None);
+        assert_eq!(window.loss_pct(), Some(0));
+
+        window.record(Some(52));
+        window.record(Some(46));
+        // |52-42| = 10, |46-52| = 6, mean = 8 ms.
+        assert_eq!(window.jitter_ms(), Some(8));
+        assert_eq!(window.loss_pct(), Some(0));
+
+        window.record(None);
+        window.record(Some(56));
+        window.record(None);
+        // |52-42| + |46-52| + |56-46| = 26 over 3 deltas -> 8 ms.
+        assert_eq!(window.jitter_ms(), Some(8));
+        // 2 failures out of 6 attempts -> 33%.
+        assert_eq!(window.loss_pct(), Some(33));
+
+        window.reset();
+        assert_eq!(window.jitter_ms(), None);
+        assert_eq!(window.loss_pct(), None);
+        window.record(None);
+        window.record(None);
+        assert_eq!(window.jitter_ms(), None);
+        assert_eq!(window.loss_pct(), Some(100));
+    }
+
+    #[test]
+    fn probe_window_keeps_only_the_latest_eight_successful_samples() {
+        let mut window = ProbeWindow::default();
+        for sample in 0..10 {
+            window.record(Some(sample * 10));
+        }
+        // Latest 8 samples are 20..90, so every consecutive delta is 10 ms.
+        assert_eq!(window.jitter_ms(), Some(10));
+        assert_eq!(window.loss_pct(), Some(0));
+    }
+
+    #[test]
+    fn single_probe_timeouts_and_task_failures_count_toward_loss() {
+        let mut state = AppState::new();
+        state
+            .profiles
+            .push(Profile::new(1, Protocol::Vless, "One", "example.com", 443));
+
+        state.start_ping_profile(1);
+        let batch = single_probe_batch(state.take_pending_probe().expect("first probe queued"));
+        state.apply_probe_result(batch, 1, ProbeOutcome::Latency(40));
+        assert_eq!(state.probe_jitter_ms(), None);
+        assert_eq!(state.probe_loss_pct(), Some(0));
+
+        state.start_ping_profile(1);
+        let batch = single_probe_batch(state.take_pending_probe().expect("second probe queued"));
+        state.apply_probe_result(batch, 1, ProbeOutcome::Timeout);
+        assert_eq!(state.probe_jitter_ms(), None);
+        assert_eq!(state.probe_loss_pct(), Some(50));
+
+        state.start_ping_profile(1);
+        let batch = single_probe_batch(state.take_pending_probe().expect("third probe queued"));
+        state.apply_probe_result(batch, 1, ProbeOutcome::Unreachable(String::from("boom")));
+        assert_eq!(state.probe_loss_pct(), Some(67));
+
+        state.start_ping_profile(1);
+        let batch = single_probe_batch(state.take_pending_probe().expect("fourth probe queued"));
+        state.apply_probe_finished(batch, ProbeKind::Single, 1, 0, 1, false);
+        assert_eq!(state.probe_loss_pct(), Some(75));
+        assert!(matches!(
+            state.ping.result,
+            Some(ProbeOutcome::Unreachable(_))
+        ));
+    }
+
+    #[test]
+    fn queue_full_and_task_failed_single_probes_count_as_losses() {
+        let mut state = AppState::new();
+        state
+            .profiles
+            .push(Profile::new(1, Protocol::Vless, "One", "example.com", 443));
+
+        state.start_ping_profile(1);
+        let queued = state.take_pending_probe().expect("probe queued");
+        state.fail_probe_request(&queued);
+        assert_eq!(state.probe_jitter_ms(), None);
+        assert_eq!(state.probe_loss_pct(), Some(100));
+
+        state.start_ping_profile(1);
+        let batch = single_probe_batch(state.take_pending_probe().expect("second probe queued"));
+        state.apply_probe_finished(batch, ProbeKind::Single, 1, 0, 1, false);
+        assert_eq!(state.probe_jitter_ms(), None);
+        assert_eq!(state.probe_loss_pct(), Some(100));
+        assert!(matches!(
+            state.ping.result,
+            Some(ProbeOutcome::Unreachable(_))
+        ));
+    }
+
+    #[test]
+    fn probe_window_resets_on_profile_change_and_hot_switch() {
+        let mut state = AppState::new();
+        state
+            .profiles
+            .push(Profile::new(1, Protocol::Vless, "One", "example.com", 443));
+        state.profiles.push(Profile::new(
+            2,
+            Protocol::Vless,
+            "Two",
+            "alt.example.com",
+            443,
+        ));
+        state.select_profile(1);
+
+        state.start_ping_profile(1);
+        let batch = single_probe_batch(state.take_pending_probe().expect("first probe queued"));
+        state.apply_probe_result(batch, 1, ProbeOutcome::Latency(40));
+        state.start_ping_profile(1);
+        let batch = single_probe_batch(state.take_pending_probe().expect("second probe queued"));
+        state.apply_probe_result(batch, 1, ProbeOutcome::Latency(50));
+        assert_eq!(state.probe_jitter_ms(), Some(10));
+        assert_eq!(state.probe_loss_pct(), Some(0));
+
+        state.select_profile(2);
+        assert_eq!(state.probe_jitter_ms(), None);
+        assert_eq!(state.probe_loss_pct(), None);
+
+        state.start_ping_profile(2);
+        let batch = single_probe_batch(state.take_pending_probe().expect("third probe queued"));
+        state.apply_probe_result(batch, 2, ProbeOutcome::Latency(30));
+        state.start_ping_profile(2);
+        let batch = single_probe_batch(state.take_pending_probe().expect("fourth probe queued"));
+        state.apply_probe_result(batch, 2, ProbeOutcome::Latency(50));
+        assert_eq!(state.probe_jitter_ms(), Some(20));
+
+        state.running_profile_id = Some(2);
+        state.status = ConnectionStatus::Connected;
+        state.mark_connected_on_port(1080);
+        assert!(state.switch_profile_live(1));
+        state.finish_hot_switch();
+        assert_eq!(state.probe_jitter_ms(), None);
+        assert_eq!(state.probe_loss_pct(), None);
     }
 }

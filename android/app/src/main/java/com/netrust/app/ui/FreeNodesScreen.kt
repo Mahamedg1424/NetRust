@@ -460,8 +460,25 @@ fun FreeNodesScreen(active: Boolean, onConnect: () -> Unit) {
     var countryMenu by remember { mutableStateOf(false) }
     var sourcesDialog by remember { mutableStateOf(false) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val snapshot by NetRustState.snapshot.collectAsState()
+    val activeProfileId by NetRustState.activeProfileId.collectAsState()
+    val switchingProfile by NetRustState.switchingProfile.collectAsState()
+    val switchFeedback by NetRustState.switchFeedback.collectAsState()
+    var activeProfileJson by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) { controller.ensureStarted(scope, context) }
+    LaunchedEffect(activeProfileId) {
+        activeProfileJson = withContext(Dispatchers.IO) {
+            activeProfileId?.let { id ->
+                ProfileStore.all(context).firstOrNull { it.id == id }?.json
+            }
+        }
+    }
+    LaunchedEffect(switchFeedback?.eventId) {
+        val feedback = switchFeedback ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(feedback.message)
+        NetRustState.consumeProfileSwitchFeedback(feedback.eventId)
+    }
 
     fun notify(message: String) {
         scope.launch { snackbarHostState.showSnackbar(message) }
@@ -469,7 +486,7 @@ fun FreeNodesScreen(active: Boolean, onConnect: () -> Unit) {
 
     fun saveNode(node: UiFreeNode) {
         controller.markSaved(node.id)
-        notify("Saved to Profiles → Free Nodes")
+        notify("Saved to Profiles / Free Nodes")
         scope.launch(Dispatchers.IO) {
             val result = runCatching {
                 ProfileStore.saveFreeNode(context, profileWithGroup(node.profileJson, FREE_NODES_GROUP))
@@ -494,6 +511,36 @@ fun FreeNodesScreen(active: Boolean, onConnect: () -> Unit) {
             }.onFailure {
                 NetRustState.log("error", "FREE_NODES", describeThrowable(it))
             }
+        }
+    }
+
+    fun switchNode(node: UiFreeNode) {
+        if (!snapshot.connected || switchingProfile != null) return
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                runCatching {
+                    ProfileStore.saveFreeNode(
+                        context,
+                        profileWithGroup(node.profileJson, FREE_NODES_GROUP),
+                    )
+                }.getOrNull()
+            }
+            if (saved == null) {
+                NetRustState.log("error", "FREE_NODES", "Could not save free node for live switch")
+                notify("Could not save free node")
+                return@launch
+            }
+            controller.markSaved(node.id)
+            val routingJson = withContext(Dispatchers.IO) {
+                RoutingStore.load(context).policy.toJson()
+            }
+            switchProfileLiveWithFeedback(
+                context,
+                saved.id,
+                saved.name,
+                saved.json,
+                routingJson,
+            )
         }
     }
 
@@ -703,14 +750,21 @@ fun FreeNodesScreen(active: Boolean, onConnect: () -> Unit) {
                     }
                 }
                 items(visibleNodes, key = { it.id }) { node ->
+                    val activeNode = activeProfileJson?.let { json ->
+                        profileIdentityMatches(json, node.profileJson)
+                    } == true
                     FreeNodeCard(
                         node = node,
                         latency = controller.latency(node.id),
                         saved = controller.isSaved(node.id),
-                        canConnect = !active,
+                        connected = snapshot.connected,
+                        active = snapshot.active,
+                        activeNode = activeNode,
+                        switching = switchingProfile != null,
                         onDetails = { controller.openDetails(scope, node) },
                         onSave = { saveNode(node) },
                         onConnect = { connectNode(node) },
+                        onSwitch = { switchNode(node) },
                     )
                 }
             }
@@ -858,11 +912,16 @@ private fun FreeNodeCard(
     node: UiFreeNode,
     latency: UInt?,
     saved: Boolean,
-    canConnect: Boolean,
+    connected: Boolean,
+    active: Boolean,
+    activeNode: Boolean,
+    switching: Boolean,
     onDetails: () -> Unit,
     onSave: () -> Unit,
     onConnect: () -> Unit,
+    onSwitch: () -> Unit,
 ) {
+    val actionState = freeNodeActionState(connected, active, activeNode, switching)
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = NetRustSurface,
@@ -934,12 +993,22 @@ private fun FreeNodeCard(
                 ) {
                     Text(if (saved) "✓ Saved" else "Save", fontSize = 11.sp, maxLines = 1)
                 }
-                Button(
-                    onClick = onConnect,
-                    enabled = canConnect,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                ) {
-                    Text("Connect", fontSize = 11.sp)
+                if (actionState.showSwitch) {
+                    Button(
+                        onClick = onSwitch,
+                        enabled = actionState.switchEnabled,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text(actionState.label, fontSize = 11.sp, maxLines = 1, softWrap = false)
+                    }
+                } else {
+                    Button(
+                        onClick = onConnect,
+                        enabled = actionState.connectEnabled,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
+                    ) {
+                        Text(actionState.label, fontSize = 11.sp, maxLines = 1, softWrap = false)
+                    }
                 }
             }
         }

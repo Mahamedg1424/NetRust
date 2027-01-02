@@ -14,7 +14,8 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::core::xray_engine::{EngineHandle, StabilitySnapshot};
+use crate::core::xray_engine::StabilitySnapshot;
+use crate::ipc::EngineClient;
 use crate::models::AppState;
 
 const DIAG_FILE: &str = "lifecycle_diag.log";
@@ -236,7 +237,7 @@ impl LifecycleDiag {
 
     /// Emit at most one periodic health sample per minute while connected.
     /// Reads only lock-free atomics and never touches the network or disk.
-    pub(crate) fn periodic_health(&mut self, state: &AppState, engine: &EngineHandle) {
+    pub(crate) fn periodic_health(&mut self, state: &AppState, engine: &EngineClient) {
         if state.status != crate::models::ConnectionStatus::Connected {
             return;
         }
@@ -265,7 +266,7 @@ impl LifecycleDiag {
 
     /// Compact, lock-free snapshot embedded in Logs → Copy diag. Contains only
     /// counters and the local session ordinal, never profile or network data.
-    pub(crate) fn copy_summary(&self, state: &AppState, engine: &EngineHandle) -> String {
+    pub(crate) fn copy_summary(&self, state: &AppState, engine: &EngineClient) -> String {
         let snapshot = engine.stability_snapshot();
         let session = self
             .active_session_id
@@ -286,7 +287,9 @@ fn health_fields(snapshot: &StabilitySnapshot, uptime_s: u64) -> String {
          dropped_flows_full={} backoff_ms={} mtu={} active_tcp={} active_udp={} \
          udp_err={} quic_drop={} dns_timeout={} tun_write_err={} \
          route_rebuild_count={} enetunreach_count={} direct_v6_unreach={} \
-         dial_family={} dial_stage={} server_pin={} last_err_class={}",
+         dial_family={} dial_stage={} server_pin={} last_err_class={} \
+         udp_queue_drops={} accept_overflow={} max_active_udp_flows={} \
+         max_active_tcp_flows={} tcp_read_buffer_bytes={} tcp_max_unacked_bytes={}",
         snapshot.reconnect_count,
         snapshot.protect_fail,
         snapshot.bind_fail,
@@ -310,7 +313,13 @@ fn health_fields(snapshot: &StabilitySnapshot, uptime_s: u64) -> String {
         snapshot.dial_family,
         snapshot.dial_stage,
         snapshot.server_pin,
-        snapshot.last_err_class
+        snapshot.last_err_class,
+        snapshot.udp_queue_drops,
+        snapshot.accept_overflow,
+        snapshot.max_active_udp_flows,
+        snapshot.max_active_tcp_flows,
+        snapshot.tcp_read_buffer_bytes,
+        snapshot.tcp_max_unacked_bytes
     )
 }
 
@@ -401,6 +410,12 @@ mod tests {
                 dial_stage: "connect",
                 server_pin: true,
                 last_err_class: "udp_error",
+                udp_queue_drops: 20,
+                accept_overflow: 21,
+                max_active_udp_flows: 1024,
+                max_active_tcp_flows: 2048,
+                tcp_read_buffer_bytes: 16384,
+                tcp_max_unacked_bytes: 16384,
             },
             3661,
         );
@@ -430,6 +445,12 @@ mod tests {
             "dial_stage=connect",
             "server_pin=true",
             "last_err_class=udp_error",
+            "udp_queue_drops=20",
+            "accept_overflow=21",
+            "max_active_udp_flows=1024",
+            "max_active_tcp_flows=2048",
+            "tcp_read_buffer_bytes=16384",
+            "tcp_max_unacked_bytes=16384",
         ] {
             assert!(fields.contains(expected), "missing {expected}: {fields}");
         }

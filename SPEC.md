@@ -4,7 +4,7 @@
 |---|---|
 | Status | Native engine wired for VLESS/VMess/Trojan/Shadowsocks/SSH/SOCKS5/HTTP over tcp, ws, grpc, and h2; SSH supports password and private-key auth with per-connection `direct-tcpip`; the mixed listener serves SOCKS5, HTTP CONNECT, and plain-HTTP absolute-form requests; TUN mode uses a privileged sudo worker, answers intercepted DNS itself (policy-filtered A/AAAA), sniffs TLS SNI/HTTP Host so domain rules match raw IP destinations, and either forwards dual-stack IPv6 or blackholes it on Linux and Windows; eight UI pages, including a Free Nodes country browser that merges the built-in V2Nodes source with 563 curated subscription feeds and benchmarks end-to-end HTTP 204 latency, with an ordered domain/IP routing-rule engine that can pin a destination to IPv4 or IPv6, profile QR export, a single-instance guard, and a system tray; per-profile mux, persisted routing mode with optional auto-connect, a two-phase steady-state RTT test for Profiles/Bulk, and a 2.5-second fail-fast Free Nodes Alive Check; the separate SSH tunnel page remains a stub; the mixed listener can bind `0.0.0.0:<lan_port>` with optional SOCKS5/HTTP Basic auth for rootless Wi-Fi or hotspot sharing; `crates/netrust-ffi` exposes the engine to Android over UniFFI (callback interface plus controller object), and `android/` is a Compose Material 3 shell with a foreground `VpnService`, Quick Settings tile, Gemini/private routing presets, and a cargo-ndk binding pipeline; the 0.32.0 release adds virtualized Profiles and Logs lists with cached filtered rows, a tabbed profile editor with a sticky action header, immediate Starting/Stopping feedback, a 200 ms relay abort grace period with concurrent TUN teardown, and event-driven Win32 tray callbacks with synchronous window restore; the 0.40.2 release adds a lock-free native tunnel stop that signals the engine/TUN/event pump before any join, a 1.5-second Android JNI bound with a 2.5-second repository Disconnecting watchdog, and unconditional duplicate-stop state reset; the 0.41.0 release strips regional-indicator flags, pictographs, and broken leading bracket artifacts from node/profile display names, maps Cloudflare HTTP 520-526 origin failures to named diagnostics that fail free-node pings, persists a list of secondary-proxy launch apps in settings schema 8 (migrating the single `secondary_app_path`), and closes the remaining Android stop paths that could still block on a lock or join; the 0.41.1 release fixes right-edge horizontal clipping on Home and Free Nodes by bounding every selector and toolbar row to the available column width; the 0.41.2 release hard-clamps the Home dashboard to one shared page-width budget with explicit 31/26/43 column allocations and fixed-width ellipsized profile selectors; the 0.41.3 release aligns the Home control strip and LIVE TRAFFIC card to the exact same outer width with columns summing flush to the inner budget, fills the ENDPOINT column with a compact endpoint/gateway info block, and vertically centers the SESSION orb block; the 0.41.4 release removes a ~32 px right-edge overhang on the Home control strip caused by egui item spacing stacking on explicit column gaps; the 0.42.0 release adds bounded TCP keep-alive, a stale-while-revalidate DNS cache with a 25 ms primary/secondary resolver race, a 1380-byte TUN MTU with an MSS clamp, optional 256 KiB download sampling in Free Nodes and the Bulk Tester, and automatic loopback listener port fallback for WinNAT/address-in-use failures; the 0.43.6 release cuts Free Nodes memory with a process-wide interned source table and compact `u16` source ids, 48-way/192 KiB/120-node streaming inside the same 9.5-second network and 10-second Refresh cap, a top-2,500 score-and-country retention cap, a single UI node list, lazy tab unload, and immediate working-set trims; the 0.44.0 release removes fixed 200 ms TUN/hotspot startup sleeps in favor of a first-device-poll readiness signal, runs independent route, interface-index, and DNS commands concurrently with a 1.5-second disconnect cleanup bound, tags every TUN session with a monotonic epoch so a late stop cannot clear its replacement, serializes route-table install/teardown through a lifecycle gate so a timed-out cleanup cannot race a fast restart, and caps the per-country Free Nodes source cache at 8,000 retained nodes with shrink-on-clear; the 0.44.1 release adds a Host/SNI absence filter (All Host / SNI, No Host, No SNI, No Host & No SNI), restores V2Nodes in the desktop Refresh catalog and source picker, and resets every toolbar filter with Clear Filters; the 0.44.2 release gives V2Nodes a Wave-1 4.5-second browser-UA fetch with HTML inline-URI scraping and 300 guaranteed retention slots (plus 300 for custom feeds), logs empty V2Nodes fetches to Logs, and splits the Free Nodes protocol pills onto their own wrapped toolbar row at 1000x700; the 0.44.3 release scales V2Nodes from one 25-row subscription page to 12 concurrent server-list pages plus concurrent detail-page extraction (up to 300 nodes) inside the same Refresh budget; the 0.43.4 release adds exact technical-config deduplication that ignores only the display name, a 9.5-second network/10-second total refresh pipeline over one 128-way HTTP/2 pooled client with 1.2/2.2-second timeouts, 384 KiB bodies, 200 nodes per source, priority custom/verified/REALITY ordering, ETag conditional reuse, and a live elapsed timer with Stop; the 0.43.3 release ships 563 curated HTTPS URI feeds with canonical-URL deduplication, multi-source attribution that keeps every contributing feed id so per-source counts no longer show zero, and a searchable virtualized source picker with counts and greyed zero rows; the 0.43.2 release adds a 2.5-second two-stage fail-fast Alive Check with 48 concurrent streaming/cancellable probes, Recommended heuristic liveness ranking with Hide Dead and automatic top-48 probing, and availability-aware country pickers with disabled zero-count entries and automatic empty-country fallback; the 0.43.1 release adds an instant disk snapshot for Free Nodes, bounds catalog fetches to 10 concurrent 5-second requests with 1.5 MiB bodies and 350 nodes per source, memoizes filtered/sorted rows behind a filter fingerprint, and refetches only selected sources; the 0.43.0 release replaces the desktop source list with 25 curated GitHub URI feeds, adds a multi-select source filter with quick actions and per-source counts, and adds a separate Reality-only selector plus compound Reality/TLS transport filters with a distinct REALITY badge; the 0.40.1 release added a full task/socket and memory lifecycle audit, Android session uptime on Home and Server Details, and a notification speed/teardown path that shares the service StateFlow; the 0.40.0-era Secondary Proxy Outbound work adds the bounded V2Nodes source cache, and the independent Secondary Proxy Outbound listener with a parallel-exit TUN bypass and app launcher; the 0.39.0 release adds Free Nodes source badges and toggles on both hosts and accepts non-standard VLESS ids; the 0.38.0 release hardens `ss://` parsing for every SIP002 and legacy Base64 form, keeps the supported AEAD/2022 ciphers explicit, probes Free Nodes end to end through each proxy transport, and restores Wintun DNS/routes before closing the adapter; the 0.36.0 release discovers the live country set from the V2Nodes homepage, removes the legacy 404 fallback feeds, adds automatic startup update banners on both hosts, fixes the remaining compiler deprecation warnings, and expands the Free Nodes pool with a parallel global/country fan-out, cleans leading flag emojis from remarks, exposes a full Server Details inspector on desktop and Android, and makes Save acknowledge immediately before the asynchronous profiles.json write; earlier work added a desktop Info page, serialized Android VPN restarts with listener address reuse, update banners, Windows TUN upstream source binding, WebSocket path normalization, rate-limited outbound errors, first-resolver RCODE logging, two-layer WS path decoding, Xray-compatible upgrade headers, IPv4-first happy-eyeballs dialing, and 64 KiB relay buffers; the 0.44.6 release adds a persistent sanitized `crash.log` panic hook, a 15-second session watchdog with a monotonic epoch and 2/5/15-second bounded recovery, Windows execution-state and Android wake/Wi-Fi locks, 45/30-second TCP keepalive, and automatic Android default-network session rebuilds; the 0.44.6 release stops the DNS cache from degrading a stored answer on a stale hit and releases an abandoned refresh slot so a name can be revalidated again, keeps a feed's cached Free Nodes rows when a `200 OK` arrives with an unparseable or empty body, decodes named and numeric HTML character references in feed payloads in one non-recursive left-to-right pass, and caches the wrapped log rows plus borrows the memoized Free Nodes view instead of re-wrapping or copying them on every repaint; the 0.44.7 release moves Android resume, status, stats, and log reads off the main thread onto bounded background coroutines, serves UI status from lock-free Rust atomics and watch snapshots with log tails capped at 100 lines, bounds the Rust and Android log rings, runs 60-second TUN/DNS maintenance with a 1,024-entry DNS cache cap and reusable TUN packet buffers, and restores fallback Android release signing with arm64/armv7 APK aliases; the 0.44.8 release builds Linux inside Ubuntu 22.04 with a verified GLIBC 2.35 ceiling and AppImage packaging, and adds a Windows Inno Setup installer with optional desktop shortcut and per-user scheduled-task autostart while preserving the existing ZIP updater targets. |
 | Spec version | 0.30 |
-| Application version | 0.45.6 |
+| Application version | 0.50.0-nightly.1 (nightly pre-release; stable remains 0.45.6) |
 | Primary platforms | Linux, Windows 10/11, Android 8.0+ (scaffold) |
 | Language | Rust, 2024 edition, MSRV 1.95 |
 | GUI | eframe/egui with glow (desktop), Jetpack Compose Material 3 (Android) |
@@ -90,7 +90,7 @@ These rules are requirements, not suggestions. Any change requires a SPEC update
                               v
 +--------------------------------------------------------------+
 | netrust-engine thread (std::thread, fixed name)              |
-| Tokio multi-thread runtime, 2 workers, 16 blocking threads,  |
+| Tokio multi-thread runtime, 2 workers, 8 blocking threads,   |
 | 1 MiB worker stacks, enable_all()                            |
 | engine supervisor + native outbound connectors + ingress     |
 +--------------------------------------------------------------+
@@ -351,6 +351,9 @@ models ---> std, serde, serde_json
   lock the user out.
 - The primary drains the wake-up signal on the UI thread and raises the window (visible, not
   minimized, focused).
+- On Linux, single-instance arbitration for `--ui` attachments is provided by the owner-only
+  daemon socket described in section 3.2.1; a second UI receives `UiAlreadyRunning`, asks the
+  existing window to show itself, and exits without binding a listener.
 
 ### 2.11 Error policy
 
@@ -392,7 +395,8 @@ netrust/                       Cargo workspace, resolver = "2"
 |   |           |-- xray_engine.rs   OutboundConnector, VLESS/VMess/SOCKS5/HTTP engine
 |   |           |-- system_proxy.rs  desktop system-proxy integration
 |   |           |-- tun_mode.rs      TUN adapter, route lifecycle, sudo worker, Android fd attach
-|   |           |-- hotspot.rs       secondary tun2proxy bridge for the Shizuku test network
+|   |           |-- hotspot.rs       secondary Direct L3 bridge for the Shizuku test network
+|   |           |-- direct_bridge.rs Direct In-Core L3 Bridge (TUN -> ipstack -> netrust-core)
 |   |           |-- tun_dns.rs       TUN DNS-over-TCP interceptor and A/AAAA policy filter
 |   |           |-- dns_cache.rs     bounded TTL cache for intercepted DNS answers
 |   |           |-- tun_sniff.rs     TLS SNI / HTTP Host sniffing for raw TUN destinations
@@ -458,8 +462,9 @@ tree for prototypes; the layout above is canonical.
   protected sockets on an interface with no route; bind failure is telemetry only. The SSH outbound is the one exception: `russh-extra`
   opens its own TCP stream and exposes no connector hook (see the bridge section below).
 - `tun_mode::start_with_fd(fd, options, logs)` (compiled only for `target_os = "android"`)
-  attaches tun2proxy to the descriptor from `VpnService.establish()` with no `sudo`, `wintun`,
-  or route-table edits. The descriptor is owned by the bridge and closed when it stops.
+  attaches the Direct In-Core L3 Bridge to the descriptor from `VpnService.establish()` with
+  no `sudo`, `wintun`, or route-table edits. The descriptor is owned by the bridge and closed
+  when it stops.
 
 ### 3.1 Android bridge (`crates/netrust-ffi`)
 
@@ -532,7 +537,7 @@ protector installation, idempotent stop, and argument rejection without a real `
 The TUN descriptor is passed to `tun_mode::start_with_fd(fd, mtu, options, logs)`, which takes
 ownership and closes it on stop; hosts must pass `ParcelFileDescriptor.detachFd()` and must not
 close the descriptor themselves. The MTU must match `VpnService.Builder.setMtu`, so the
-Android interface, `tun` device buffer, and tun2proxy all agree (1280–1500). `start_with_fd`
+Android interface, `tun` device buffer, and Direct L3 Bridge all agree (1280–1500). `start_with_fd`
 wraps the raw fd in a `std::fs::File` guard before `create_as_async` can fail and configures
 the `tun` crate with `close_fd_on_drop(false)`. `TunRuntime::stop` and `Drop` close that
 guard first, before cancelling or waiting for tun2proxy; a wedged or aborted bridge task can no
@@ -572,7 +577,75 @@ VpnService descriptor. Bindings are generated from the compiled cdylib with the 
 `cargo run -p netrust-ffi --features cli --bin uniffi-bindgen -- generate --library <lib.so>
 --language kotlin --no-format --out-dir <dir>`. `xray_engine::probe_profile_latency` is the host-facing wrapper over the engine's own RTT probe.
 
-### 3.2 Android app (`android/`)
+### 3.2 Direct In-Core L3 Bridge (v0.50.0)
+
+v0.50.0 removes `tun2proxy` and the loopback SOCKS5 forwarding hop completely. TUN packets
+flow `TUN -> vendor/ipstack -> core::direct_bridge -> OutboundConnector`; the bridge is the
+only consumer of `IpStack::accept()` and never dials `127.0.0.1`. Desktop, Android
+`VpnService`, and the Shizuku hotspot share one process-wide Tokio runtime (`core::runtime`);
+the privileged Linux sudo worker remains a separate elevated process with its own isolated
+runtime, receiving a redacted profile/routing JSON handshake on stdin (never argv).
+
+- `vendor/ipstack` per-flow UDP queues are bounded to 64 datagrams with drop-oldest
+  semantics, a per-flow drop counter, and process-wide caps of 4096 datagrams / 8 MiB.
+  The accept queue is bounded to 256 streams; excess streams are dropped and counted rather
+  than growing memory without bound. TCP streams support non-blocking half-close
+  (`poll_shutdown` sends FIN after in-flight data is acknowledged; the peer's FIN enters
+  CLOSE_WAIT until the application closes its write half or the bounded timeout fires).
+- `direct_bridge` routes TCP through `OutboundConnector::connect_with_process`, UDP through
+  `OutboundConnector::connect_udp_with_process` with one bounded flow per 5-tuple and a global
+  active-flow cap, and DNS (`:53`) through `tun_dns` policy resolution. Process attribution
+  happens inside the privileged worker for TUN mode; Direct-matched flows keep the existing
+  physical-bind bypass path so they never loop back into TUN. Optional `block_quic_udp` drops
+  outbound UDP:443 immediately without touching TCP:443 or other UDP ports. Optional Split
+  DNS rules override the resolver for matching domains while keeping the existing resolver
+  race and policy-filtered A/AAAA answers.
+- `IpStackConfig` MTU is clamped to `1280..=1500` (default 1380) across Desktop and Android.
+  `AppSettings` adds `#[serde(default)]` fields for QUIC blocking, per-profile WS early
+  data, MTU preset, latency mode, Split DNS rules, and ordered auto-failover profiles;
+  persisted schema 9 remains backward compatible.
+- `core::runtime` provides a shared multi-thread Tokio runtime for engine and bridge tasks;
+  stopping a route cancels its `watch` channel and waits for `IpStack::shutdown()` so device
+  loops, sessions, and queue counters are released deterministically.
+- Linux GNU processes cap glibc at two arenas with a 128 KiB trim threshold and call
+  `malloc_trim(0)` at route stop, hot-switch, periodic maintenance, and UI hide/connect trim
+  boundaries; runtime blocking pools are capped at 8 threads (bulk/free-node pools at 2
+  workers) and the idle disconnected daemon loop polls at 100 ms. `/proc/self/status`
+  `VmRSS`/`VmHWM`/`Threads` are covered by the bounded burst-cycle test in `core::memory`.
+- Android UniFFI bindings keep API 26/27 safe via the `ReachabilityCompat` keep-alive shim
+  (`android_cleaner = true`) applied by `android/build-rust.sh`.
+
+### 3.2.1 Linux daemon and `--ui` split (v0.50.0 Phase 3)
+
+- `netrust --daemon` runs the headless long-lived process: it owns the single `EngineHandle`,
+  the StatusNotifierItem tray (`ksni`), the system-proxy controller, daemon-side startup
+  auto-connect, and a bounded reconnect watchdog (2 s / 5 s / 15 s delays, three attempts per
+  disconnect episode, reset on `Connected`). It never creates an eframe window or OpenGL
+  context.
+- `netrust` (no flag) and `netrust --ui` ensure a daemon is running (spawning a detached
+  `--daemon` process if needed) and attach an eframe window over a local Unix socket at
+  `$XDG_RUNTIME_DIR/netrust/daemon.sock` (fallback per-user temp directory). The runtime
+  directory is mode `0700`, the socket is mode `0600`, and the daemon verifies the peer UID
+  matches the directory owner before accepting a connection.
+- IPC uses length-prefixed JSON frames capped at 8 MiB. `Hello { role }` distinguishes a UI
+  attachment from a liveness ping; the daemon admits one UI at a time. Closing the UI window
+  exits the UI process completely (no hide-to-tray, no ghost Wayland surface, no dock entry);
+  the daemon and tunnel continue. A second launch asks the attached UI to show itself.
+- The UI never opens sockets, TUN devices, or privileged resources in remote mode. It sends
+  `Connect`, `Disconnect`, `UpdateRouting`, `Probe`, and `SetSystemProxy` commands; the daemon
+  streams `Engine` events, periodic `Snapshot` frames (stability counters + traffic), log ring
+  replay, and lifecycle state replay to a newly attached UI. A one-time sudo password may
+  accompany a TUN `Connect` over the owner-only socket and is never logged, persisted, or
+  broadcast; when omitted the daemon uses the saved password from `settings.json`.
+- The UI-side client reconnects with bounded backoff if the daemon restarts, keeping a bounded
+  64-command queue and clearing the cached `running` flag while disconnected. Daemon `Quit`
+  (tray or command) stops the engine, restores the desktop proxy, broadcasts `Shutdown`, and
+  removes the socket.
+- `--start-hidden` / `--minimized` ensure the daemon is running and exit without a window;
+  `--daemon` on a live daemon exits cleanly. Windows and macOS keep the single-process
+  in-process engine model.
+
+### 3.3 Android app (`android/`)
 
 A Gradle Kotlin DSL project with `minSdk = 26`, `targetSdk = 35`, Compose and Material 3 (no
 networking, DI, image, or analytics libraries). Package `com.netrust.app`. The checked-in Gradle
@@ -908,8 +981,8 @@ bridge, and `hiddenapibypass` to reach the hidden `android.net` test-network cla
 
 ### 3.3 Release updates and About branding
 
-Both applications report version `0.45.6` (Android `versionCode = 4525`,
-`versionName = "0.45.6"`, with `buildConfig = true`). The Info screen
+Both applications report version `0.50.0-nightly.1` (Android `versionCode = 4901`,
+`versionName = "0.50.0-nightly.1"`, with `buildConfig = true`). The Info screen
 shows the project name `NetRust`, that version, a `NIGHTLY`/`STABLE` badge, the
 GitHub repository `https://github.com/Mahamedg1424/NetRust`, the Releases page
 `https://github.com/Mahamedg1424/NetRust/releases`, and the official Telegram
@@ -1162,6 +1235,15 @@ sends `UpdateRouting` whenever saved rules change while a route is active, so ed
 new connections and DNS queries immediately without reconnecting. An empty plan with the
 `ProxyAuto` default takes the fast path: no destination sniffing is performed and every
 destination uses the ordinary proxy path.
+Routing rules also support case-insensitive `process_name`, `process_path`, and
+`process_keyword` matchers with `#[serde(default)]`-compatible additive enum variants. Proxy
+and TUN flows attribute client sockets through a bounded (256-entry, 5-second TTL) lookup
+using Linux `NETLINK_SOCK_DIAG` with a `/proc/net/*` fallback or Windows extended TCP/UDP
+tables plus process image names; attribution runs only when an enabled process rule exists.
+In Proxy mode, `Direct` rules resolve through the configured primary/secondary or Split DNS
+servers instead of the OS resolver, while `ProxyIpv4Only`/`ProxyIpv6Only` resolve through the
+tunnel to the configured/Split resolver and `ProxyAuto` preserves the hostname for upstream
+resolution. System-proxy environment URLs use `socks5h://` so SOCKS clients send hostnames.
 The optional string is the sudo password for a Linux TUN worker. It is never placed in argv,
 logged, or returned in an event. `EngineEvent::SudoAuthFailed` distinguishes rejected sudo
 credentials from a generic start failure. Other events carry lifecycle transitions, traffic
@@ -1180,7 +1262,8 @@ holding `save_sudo_password`, the optional plaintext sudo password,
 `auto_set_system_proxy`, `local_socks_port`, `allow_lan`, `lan_port`, optional
 `lan_username`/`lan_password`, `primary_dns`, `secondary_dns`,
 `selected_profile_id`, `last_connected_profile_id`, `bypass_lan`,
-`block_ipv6_in_tun`, `block_quic_udp`, `minimize_to_tray_on_close`, `connection_mode`,
+`block_ipv6_in_tun`, `block_quic_udp` (default `false`), `tun_mtu` (default `1380`, clamped to
+`1280..=1500`), `minimize_to_tray_on_close`, `connection_mode`,
 `auto_connect_on_startup`, `launch_on_startup`, `default_route_action`, `routing_rules`,
 `secondary_proxy_enabled`, `secondary_profile_id`, `secondary_proxy_port`, and
 `secondary_apps` (a list of `{path, name}` launch entries with optional `desktop_id`,
@@ -1189,12 +1272,15 @@ including `secondary_proxy_enabled = false`, `secondary_profile_id = None`,
 `secondary_proxy_port = 10809`, and an empty `secondary_apps` list. Schema 9 adds the optional
 desktop-entry metadata (`desktop_id`, `exec` argv list, `icon`) to secondary launch entries;
 schema 8 entries load unchanged with those fields absent and the executable path in `path`.
-Schema 9 also carries the additive `launch_on_startup` boolean (default `false`): older
-schema 9 files without it load as disabled, and no schema bump is required.
+Schema 9 also carries the additive `launch_on_startup` boolean (default `false`), the additive
+`tun_mtu` integer (default `1380`, clamped to `1280..=1500`), and a `block_quic_udp` default of
+`false`: older schema 9 files without them load as disabled/default MTU, and no schema bump is
+required. Profiles add optional `ws_early_data` (default `0`) and `tls_client_hello_fragment`
+(default `false`); both are ignored when their transport/security does not apply.
 Schema 8 replaces the
 schema 7 single `secondary_app_path` string: a schema 7 file with a non-blank legacy path migrates to a one-entry list (name derived from the executable stem), and saving writes only `secondary_apps`; older defaults: `minimize_to_tray_on_close = true`,
 `connection_mode = "proxy"`, `auto_connect_on_startup = false`, `launch_on_startup = false`,
-`default_route_action = "proxy_auto"`, an empty rule list, `block_quic_udp = true`,
+`default_route_action = "proxy_auto"`, an empty rule list, `block_quic_udp = false`,
 `allow_lan = false`, `lan_port = 10808`, and no LAN credentials. A schema 4
 `tun_dns_server` value migrates into
 `primary_dns`; the secondary defaults to `1.0.0.1`. Routing keys are additive inside schema 4,
@@ -1559,7 +1645,9 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
   1. **Network & Ports:** the loopback SOCKS5/HTTP listener port (`local_socks_port`,
      `1024..=65535`, default `10808`), the `Bypass LAN ranges` switch (`bypass_lan`), the
      `Block IPv6 leaks in TUN mode` switch (`block_ipv6_in_tun`), and the
-     `Block QUIC (UDP 443) over TCP tunnels` switch (`block_quic_udp`, default on).
+     `Block QUIC (UDP 443) over TCP tunnels` switch (`block_quic_udp`, default off; WebRTC and
+     cloud-gaming UDP 443 flows should leave it off), plus TUN MTU preset buttons
+     (`1280`, `1350`, `1380`, `1420`, `1500`; default `1380`).
   2. **DNS Configuration:** the TUN primary and secondary upstream resolvers (`primary_dns` /
      `secondary_dns`, validated IPv4 or IPv6, defaults `1.1.1.1` / `1.0.0.1`) with Cloudflare
      (`1.1.1.1` / `1.0.0.1`), Google (`8.8.8.8` / `8.8.4.4`), Quad9 (`9.9.9.9` /
@@ -1610,13 +1698,13 @@ connection establishes, five seconds after hide-to-tray and every 30 s while hid
      enforced `0600` file / `0700` directory permissions on Unix. On Windows the card reports the
      per-user AppData location protected by the account ACLs instead of Unix modes. Long paths
      truncate inside the card and reveal the full path on hover.
-  7. **About card (Settings):** the project name `NetRust`, `v0.45.6` from
+  7. **About card (Settings):** the project name `NetRust`, `v0.50.0-nightly.1` from
      `env!("CARGO_PKG_VERSION")`, a `NIGHTLY`/`STABLE` badge, and the shared update status card
      (`Check for updates` / `Download & Install` / `Cancel` / `Skip this version` /
      `Restart & Install`, progress, release notes, and red error card with the reason).
 - The sidebar lists eight pages in this order: Home, Profiles, Free Nodes, Routing, Tools, Logs, Settings,
   Info. **Info** sits directly below Settings with the info glyph and opens with an **Info | Logs**
-  segmented switcher. **Info** contains an App Identity card (`NetRust`, `v0.45.6`,
+  segmented switcher. **Info** contains an App Identity card (`NetRust`, `v0.50.0-nightly.1`,
   `NIGHTLY`/`STABLE` badge, session status/uptime, platform/architecture), an Updates card
   (**Experimental (Nightly) updates** toggle, status, Check for updates, Download & Install with
   progress, Cancel, release notes preview, Skip this version, Open Releases fallback), a Links card
@@ -1655,6 +1743,9 @@ of trapping the UI.
   tooltip is live and reads NetRust — <state> plus the routing mode.
 - Menu actions: **Show Window**, **Connect** / **Disconnect**, **Switch Mode (Proxy / TUN)**,
   and **Quit**. Quit stops an active route, restores the desktop proxy, and exits with status 0.
+- On Linux the tray is owned by the `--daemon` process; the UI does not create a tray icon or
+  depend on a compositor tray. Menu **Show Window** asks the attached UI to show itself or
+  spawns `--ui` when none is attached; **Quit** shuts the daemon down cleanly.
 - Activating the icon (left click) shows and focuses the window, exactly like the single-instance
   SHOW_WINDOW signal. Windows installs TrayIconEvent::set_event_handler and
   MenuEvent::set_event_handler at tray creation; each callback queues the action, clones the
@@ -1788,6 +1879,25 @@ the built-in V2Nodes entry, the 563 curated feeds, and every custom entry, with 
 multi-URL add, remove, reset, and Save;
 multiple newline-separated HTTPS URLs are accepted, and labels are generated from GitHub
 owner/repo paths unless a custom name is supplied for a single URL.
+
+### 5.10 Unified v0.50.0 UI primitives, dashboard, and lazy logs
+
+- Desktop and Android share the same dark slate palette and card/badge/row grammar:
+  `ui/theme.rs` exposes `card`, `status_badge`, `stat_tile`, `setting_row`, `toggle_row`, and
+  `pill_button` primitives with fixed spacing/radii instead of per-widget manual geometry;
+  Android `Components.kt` provides matching `NetRustCard`, `StatusPill`, `StatTile`,
+  `SettingToggleRow`, and `SectionHeader`.
+- Home exposes live Ping, Jitter, Loss %, Speed, Uptime, and TUN backend (`Direct L3
+  (ipstack)` with active UDP flows/cap and drop counters) plus quick controls for latency mode,
+  Auto-Failover, Block QUIC, and selected-profile Mux/TLS ClientHello Fragment. With no saved
+  profile, Android Home shows a GET STARTED card with an **Add Profile** action that opens
+  the Profiles tab.
+- Desktop log entries store structured `time_secs`, `target`, and `message` fields; timestamp
+  and target formatting is lazy and the Logs page wraps only visible rows instead of caching
+  every wrapped row. `app_picker` keeps a 64-entry LRU cache for decoded app-icon textures.
+- Settings on both hosts expose Split DNS rules, ordered Auto-Failover candidates, latency
+  mode, Block QUIC, MTU presets (1280/1350/1380/1420/1500, clamped to 1280..=1500), and
+  per-profile Mux, WS Early Data, and TLS ClientHello Fragment options with safe defaults.
 
 ## 6. URI Parser (`crates/netrust-core/src/parser.rs`)
 
@@ -2017,7 +2127,7 @@ It binds `127.0.0.1` by default and `0.0.0.0` only when the user enables LAN/hot
   yields nothing keeps the literal destination. Only this path can report an error after the
   success reply, in which case the socket is closed. Because the policy handle is live, adding
   the first domain rule while connected enables sniffing for new connections immediately.
-  - **QUIC blocking.** With `block_quic_udp` on (default), UDP port 443 datagrams are dropped
+  - **QUIC blocking.** With `block_quic_udp` enabled (default off), UDP port 443 datagrams are dropped
     with one debug log while other UDP flows keep working, and a TCP-only outbound refuses the
     association with a QUIC-specific log line.
 
@@ -2043,7 +2153,9 @@ It does not implement VLESS, VMess, SSH, SOCKS5-outbound, or HTTP-outbound frami
   and a bare IPv6 literal is bracketed. The path is decoded once; the query string is never
   decoded or stripped, so Xray hints such as `?ed=2048` stay in the request target. WS over
   TLS/REALITY always offers only `http/1.1` ALPN (never `h2`), sends one Host header, and keeps
-  early data disabled. The upgrade sends `User-Agent: Go-http-client/1.1`, matching
+  early data disabled unless the profile's additive `ws_early_data` field is nonzero (parsed
+  from `?ed=<bytes>` and clamped to `0..=4096`, then to the transport's 2048-byte ceiling).
+  The upgrade sends `User-Agent: Go-http-client/1.1`, matching
   Xray-core's Go dialer so ISP DPI classifies the request the same way. Early-data hints
   stay in the path while no `Sec-WebSocket-Protocol` early-data payload is sent, because CDN
   edges that reject that header answer `101 Switching Protocols` and then drop the stream.
@@ -2224,13 +2336,17 @@ Only non-secret routing choices travel in argv; the sudo password stays on stdin
 points the OS resolver at the intercepted `198.18.0.1`. The in-process interceptor in the
 engine owns the primary/secondary pair and performs the fallback.
 
-The password is written to the child's stdin followed by a newline; stdin then remains open as the
-lifecycle pipe. The worker prints exactly `TUN_READY` on stdout once routes, tun2proxy, and the DNS
-interception address are active. Stdout is reserved for that protocol line; diagnostics go to stderr with a
-`[TUN]` prefix. The worker waits for `STOP` or EOF on stdin, then restores routes and DNS and
-exits. If the worker exits before readiness, the parent reports the failure; English sudo
-rejections (`Sorry, try again`, `incorrect password`) are classified as authentication failures.
-A password is never passed in argv or written to a log.
+The password is written to the child's stdin followed by a newline. When sudo requires
+authentication it consumes that line; the parent then writes a marked bridge-config line
+(`NETRUST_BRIDGE_CONFIG_V1 <json>`) followed by a newline, and stdin remains open as the lifecycle
+pipe. When sudo's timestamp cache is valid, sudo does not prompt and leaves the password line for
+the child, so the worker skips at most one leading unmarked line before requiring the marked
+config line. Neither line is logged or echoed. The worker prints exactly `TUN_READY` on stdout
+once the Direct L3 Bridge, routes, and the DNS interception address are active. Stdout is reserved
+for that protocol line; diagnostics go to stderr with a `[TUN]` prefix. The worker waits for `STOP`
+or EOF on stdin, then restores routes and DNS and exits. If the worker exits before readiness, the
+parent reports the failure; English sudo rejections (`Sorry, try again`, `incorrect password`) are
+classified as authentication failures. A password is never passed in argv or written to a log.
 
 - Startup is readiness-driven, not sleep-driven. The TUN device is already up when
   `tun::create_as_async` returns, and a thin `ReadyDevice` wrapper signals a `oneshot` on
@@ -2247,8 +2363,9 @@ A password is never passed in argv or written to a log.
 - Linux uses `tun0` on `/dev/net/tun`; Windows uses a Wintun adapter named `netrust0` and requires
   `wintun.dll` next to the executable. The default tunnel layout is `198.19.255.1/32` with the
   on-link subnet `198.19.255.0/24` and virtual peer `198.19.255.2`; both platforms run the TUN
-  interface at MTU 1380 so the outer TLS/WebSocket framing fits PPPoE, mobile-hotspot, and Wi-Fi
-  links. tun2proxy advertises an MSS clamp of `MTU - 40` for IPv4-only TUN and `MTU - 60` when
+  interface at MTU 1380 by default (configurable through the `tun_mtu` preset `1280..=1500`) so
+  the outer TLS/WebSocket framing fits PPPoE, mobile-hotspot, and Wi-Fi links. tun2proxy
+  advertises an MSS clamp of `MTU - 40` for IPv4-only TUN and `MTU - 60` when
   IPv6 is enabled, preventing the inner TCP stack from creating segments that fragment after
   encapsulation. The `/32` tunnel address keeps the connected route narrow so the LAN bypasses
   still win.
@@ -2360,7 +2477,7 @@ A password is never passed in argv or written to a log.
   (250 ms budget) for a TLS ClientHello SNI (TLS record `0x16`, server_name extension) or an HTTP
   `Host` header, and dials the sniffed name so the rule list, including `ProxyIpv4Only` family
   pinning, applies. A connection that yields no name keeps its literal destination.
-- Block QUIC when it cannot work. `block_quic_udp` (default on) makes the listener drop UDP-443
+- Block QUIC when it cannot work. `block_quic_udp` (default off) makes the listener drop UDP-443
   datagrams (one debug log per association) instead of relaying them, so an HTTP/3 client gives
   up on QUIC immediately and uses TLS/TCP. This matters for VLESS-WS and other TCP-only
   outbounds, which cannot carry UDP at all and used to leave the browser in
@@ -3183,8 +3300,8 @@ including any pre-release suffix:
 
 Pre-release version handling:
 
-- Gradle uses `versionName` `0.45.6` with numeric `versionCode` `4525`
-  (strictly above `0.45.2`'s `4521`; core formula
+- Gradle uses `versionName` `0.50.0-nightly.1` with numeric `versionCode` `4901`
+  (above stable `0.45.6`'s `4525` and below final stable `0.50.0`'s planned `5000`; core formula
   `major*10000 + minor*100 + patch` is only a base, so pre-release codes bump
   independently). The publish job reads the actual
   `versionCode` from `android/app/build.gradle.kts` for `nightly.json` and
@@ -3489,3 +3606,54 @@ The first usable release is complete when:
 
 Until these are resolved, the defaults in this document apply. TUN is available through the
 Linux sudo worker and the in-process privileged paths described in 7.4.
+
+## 17. v0.50.0 Phase 1 contract (nightly)
+
+- **Bounded ipstack UDP queues.** `vendor/ipstack` keeps each UDP flow's upstream queue bounded at
+  64 datagrams. The device-read path uses non-blocking `try_send` and drops the newest datagram
+  on overflow, incrementing both a per-flow `IpStackUdpStream::dropped_datagrams()` counter and
+  the process-wide `ipstack::udp_dropped_datagrams()` counter. TCP queues and protocol framing are
+  unchanged; this is the first step toward the Phase 2 Direct In-Core L3 Bridge.
+- **Opt-in QUIC blocking.** `block_quic_udp` defaults to `false` everywhere (Desktop, Android,
+  persisted schema 9 fallback, TUN worker). When enabled it drops only outbound UDP port 443
+  datagrams; TCP port 443 and non-443 UDP (including game/WebRTC traffic) are untouched.
+- **Opt-in WebSocket early data.** `?ed=<bytes>` in a WebSocket path is parsed into the additive
+  `Profile.ws_early_data` field, clamped to `0..=4096` (malformed/missing -> `0`) and forwarded
+  to `meow-transport`'s `WsConfig.max_early_data` only when nonzero; the transport's 2048-byte
+  ceiling still applies. Existing profiles without the field keep early data disabled.
+- **Opt-in TLS ClientHello fragmentation.** `Profile.tls_client_hello_fragment` (default `false`)
+  wraps only the raw TCP stream handed to an outer TLS/REALITY handshake in
+  `core::tls_fragment::ClientHelloFragmentStream`. It splits only the first TLS handshake record
+  (`0x16 0x03 ...`) into 16-byte chunks with 1 ms bounded pacing, caps paced bytes at 4096 per
+  connection, and forwards non-TLS or later writes unchanged. Certificate verification, SNI,
+  ALPN, and normal paths are untouched.
+- **Configurable TUN MTU.** Desktop and Android expose the presets `1280`, `1350`, `1380`, `1420`,
+  `1500`; every path clamps to `1280..=1500` and keeps `1380` as the default. The chosen MTU
+  flows through `NetworkOptions.tun_mtu`, `TunOptions.mtu`, the Linux sudo worker's `--mtu`
+  argument, Windows `platform_set_tun_mtu`, and `run_bridge`'s MSS clamp.
+- **Long-running guards.** Intercepted resolver races acquire a process-wide 32-permit semaphore
+  with a 5-second queue timeout, so a burst of browser lookups cannot fan out unbounded upstream
+  DNS-over-TCP dials. Desktop's `app_icon_texture` cache is bounded to 64 textures with
+  least-recently-used eviction. `v0.45.6` stays intact as the stable safety net; `tun2proxy`
+  removal, the Direct L3 Bridge, single runtime, and UI redesign remain Phase 2/3 work.
+
+## 18. Direct L3 Bridge hardening and live profile switching (nightly.4)
+
+- **Bridge flow semantics.** UDP receive futures are independent of TUN sends and are never
+  cancelled mid-frame. SNI/HTTP Host sniffing and retargeting run only when the active routing
+  policy requires domain names. The bridge TCP idle timeout is 180 seconds, IPv6 flows are
+  dropped when leak blocking is enabled, and failed TCP dials emit RST/ACK through the ipstack
+  stream reset helper. Port 53 interception covers both UDP and TCP DNS flows.
+- **Privileged worker protocol.** After `TUN_READY`, worker stdout carries sanitized
+  `NETRUST_WORKER_LOG_V1 <level>\t<message>` lines forwarded to the UI log sink. Stdin accepts
+  `NETRUST_BRIDGE_UPDATE_V1 <json>` handshakes in addition to `STOP`; an update rebuilds the
+  worker's DirectBridge context, swaps the active context for new flows, and adds a physical
+  `/32` bypass for a changed server address without recreating the TUN interface or routes.
+- **Live connector swap.** The loopback listener and Direct L3 Bridge hold a `LiveConnector`
+  whose inner routed connector is replaced atomically on a profile hot switch. Existing
+  connections drain on their already-dialed upstream streams; new connections use the new
+  profile. Health probes, watchdog state, route counters, and the pinned outbound bind are
+  refreshed without dropping the TUN, VpnService descriptor, or loopback listener.
+- **Desktop Ctrl+V import.** With no text field focused and no editor/modal open, Ctrl+V
+  (Cmd+V on macOS) requests one clipboard paste for profile import; repeated shortcuts while
+  pending are ignored, and focused text inputs keep their normal paste behavior.

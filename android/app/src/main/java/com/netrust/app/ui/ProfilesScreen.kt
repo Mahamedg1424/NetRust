@@ -1,5 +1,6 @@
 package com.netrust.app.ui
 
+import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -78,6 +79,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -181,6 +183,10 @@ fun ProfilesScreen(
     var headerMenuOpen by remember { mutableStateOf(false) }
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    val snapshot by NetRustState.snapshot.collectAsState()
+    val activeProfileId by NetRustState.activeProfileId.collectAsState()
+    val switchingProfile by NetRustState.switchingProfile.collectAsState()
+    val switchFeedback by NetRustState.switchFeedback.collectAsState()
 
     suspend fun refresh() {
         val loaded = withContext(Dispatchers.IO) {
@@ -200,6 +206,36 @@ fun ProfilesScreen(
     fun report(text: String, error: Boolean) {
         message = text
         messageIsError = error
+    }
+
+    LaunchedEffect(switchFeedback?.eventId) {
+        val feedback = switchFeedback ?: return@LaunchedEffect
+        report(feedback.message, !feedback.success)
+        NetRustState.consumeProfileSwitchFeedback(feedback.eventId)
+    }
+
+    LaunchedEffect(switchingProfile?.id) {
+        val target = switchingProfile ?: return@LaunchedEffect
+        report("Switching to ${sanitizeDisplayName(target.name)}...", false)
+    }
+
+    fun switchProfile(profile: SavedProfile) {
+        if (busy) return
+        scope.launch {
+            val routingJson = withContext(Dispatchers.IO) {
+                RoutingStore.load(context).policy.toJson()
+            }
+            if (switchProfileLiveWithFeedback(
+                    context,
+                    profile.id,
+                    profile.name,
+                    profile.json,
+                    routingJson,
+                )
+            ) {
+                selectedId = profile.id
+            }
+        }
     }
 
     fun importText(raw: String) {
@@ -285,6 +321,7 @@ fun ProfilesScreen(
         busy = true
         val displayName = sanitizeDisplayName(profile.name)
         report("Testing $displayName…", false)
+        val probeEpoch = NetRustState.beginProbe(profile.id)
         scope.launch {
             try {
                 val latency = runFfiIo(PROFILE_PING_TIMEOUT_MS) {
@@ -293,9 +330,11 @@ fun ProfilesScreen(
                 withContext(Dispatchers.IO) {
                     ProfileStore.setLatency(context, profile.id, latency.toInt())
                 }
+                NetRustState.recordProbeSample(profile.id, latency.toInt(), probeEpoch)
                 refresh()
                 report("$displayName: $latency ms.", false)
             } catch (error: Throwable) {
+                NetRustState.recordProbeSample(profile.id, null, probeEpoch)
                 report(describeThrowable(error), true)
             } finally {
                 busy = false
@@ -1010,6 +1049,9 @@ fun ProfilesScreen(
                         profile = profile,
                         selected = profile.id == selectedId,
                         busy = busy,
+                        connected = snapshot.connected,
+                        active = profile.id == activeProfileId,
+                        switching = switchingProfile != null,
                         onSelect = {
                             scope.launch {
                                 withContext(Dispatchers.IO) {
@@ -1019,6 +1061,7 @@ fun ProfilesScreen(
                             }
                         },
                         onPing = { testLatency(profile) },
+                        onSwitch = { switchProfile(profile) },
                         onQr = { qrProfile = profile },
                         onExport = { openExport(ProfileExportScope.Single(profile.id)) },
                         onEdit = { editing = profile },
@@ -1473,6 +1516,7 @@ private data class RenderedProfileQr(
 )
 
 @Composable
+@SuppressLint("ProduceStateDoesNotAssignValue")
 private fun ProfileQrDialog(
     profile: SavedProfile,
     onDismiss: () -> Unit,
@@ -1746,6 +1790,10 @@ private class ProfileFormState(
     var sni by mutableStateOf("")
     var host by mutableStateOf("")
     var path by mutableStateOf("")
+    var wsEarlyData by mutableStateOf("0")
+    var tlsClientHelloFragment by mutableStateOf(false)
+    var muxEnabled by mutableStateOf(false)
+    var muxConcurrency by mutableStateOf("8")
     var xhttpMode by mutableStateOf("auto")
     var xhttpExtra by mutableStateOf("")
     var allowInsecure by mutableStateOf(true)
@@ -1806,6 +1854,10 @@ private class ProfileFormState(
         sni = root.stringValue("sni")
         host = root.stringValue("host")
         path = root.stringValue("path")
+        wsEarlyData = root.optInt("ws_early_data", 0).coerceIn(0, 4096).toString()
+        tlsClientHelloFragment = root.optBoolean("tls_client_hello_fragment", false)
+        muxEnabled = root.optBoolean("mux_enabled", false)
+        muxConcurrency = root.optInt("mux_concurrency", 8).coerceIn(1, 128).toString()
         xhttpMode = normalizeXhttpMode(root.stringValue("xhttp_mode"))
         xhttpExtra = root.stringValue("xhttp_extra")
         allowInsecure = ProfileSecurityDefaults.resolveAllowInsecure(
@@ -1843,6 +1895,10 @@ private class ProfileFormState(
         sni = ""
         host = ""
         path = ""
+        wsEarlyData = "0"
+        tlsClientHelloFragment = false
+        muxEnabled = false
+        muxConcurrency = "8"
         xhttpMode = "auto"
         xhttpExtra = ""
         allowInsecure = true
@@ -1973,6 +2029,7 @@ private class ProfileFormState(
                 "reality_short_id", "reality_spider_x", "path", "host", "xhttp_mode",
                 "xhttp_extra", "grpc_authority", "grpc_mode", "flow", "alpn",
                 "custom_payload", "mux_enabled", "mux_concurrency",
+                "ws_early_data", "tls_client_hello_fragment",
             )) {
                 root.remove(field)
             }
@@ -2046,12 +2103,25 @@ private class ProfileFormState(
                     }
                 },
             )
+            if (effectiveTransport == "Ws") {
+                root.put("ws_early_data", wsEarlyData.toIntOrNull()?.coerceIn(0, 4096) ?: 0)
+            } else {
+                root.remove("ws_early_data")
+            }
+            root.put(
+                "tls_client_hello_fragment",
+                effectiveSecurity != "None" && tlsClientHelloFragment,
+            )
         } else {
             root.put("sni", "")
             root.put("host", "")
             root.put("path", "")
+            root.remove("ws_early_data")
+            root.put("tls_client_hello_fragment", false)
             root.remove("allow_insecure")
         }
+        root.put("mux_enabled", muxEnabled)
+        root.put("mux_concurrency", muxConcurrency.toIntOrNull()?.coerceIn(1, 128) ?: 8)
         if (effectiveTransport == "Xhttp") {
             root.put("xhttp_mode", normalizeXhttpMode(xhttpMode))
             root.put("xhttp_extra", xhttpExtra.trim())
@@ -2091,6 +2161,8 @@ private class ProfileFormState(
         .put("flow", "")
         .put("alpn", "")
         .put("custom_payload", "")
+        .put("ws_early_data", 0)
+        .put("tls_client_hello_fragment", false)
         .put("mux_enabled", false)
         .put("mux_concurrency", 8)
 }
@@ -2336,6 +2408,23 @@ private fun ProfileFormFields(
                 modifier = Modifier.fillMaxWidth(),
             )
         }
+        if (transport == "Ws") {
+            OutlinedTextField(
+                value = form.wsEarlyData,
+                onValueChange = { form.wsEarlyData = it.filter(Char::isDigit).take(4) },
+                label = { Text("WS early data bytes (0 = off)") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                supportingText = {
+                    Text(
+                        "Parsed from ?ed= in share links; clamped to 0–4096. Some CDNs reject early data.",
+                        fontSize = 10.sp,
+                    )
+                },
+                textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
         if (transport == "Xhttp") {
             ChoicePicker(
                 label = "XHTTP mode",
@@ -2371,6 +2460,29 @@ private fun ProfileFormFields(
                 onCheckedChange = { form.allowInsecure = it },
             )
         }
+        ToggleRow(
+            title = "Fragment TLS ClientHello",
+            detail = "Opt-in anti-DPI: split only the first TLS handshake write; certificate checks stay unchanged",
+            checked = form.tlsClientHelloFragment,
+            onCheckedChange = { form.tlsClientHelloFragment = it },
+        )
+    }
+    ToggleRow(
+        title = "Enable Mux (sing-mux / h2mux)",
+        detail = "Opt-in. VLESS, VMess, Trojan, and Shadowsocks over TCP/WS share one mux session that can also carry UDP flows, lowering game-flow setup latency when the server supports Mux. gRPC/HTTP2/XHTTP already multiplex and skip this layer.",
+        checked = form.muxEnabled,
+        onCheckedChange = { form.muxEnabled = it },
+    )
+    if (form.muxEnabled) {
+        OutlinedTextField(
+            value = form.muxConcurrency,
+            onValueChange = { form.muxConcurrency = it.filter(Char::isDigit).take(3) },
+            label = { Text("Mux max concurrent streams (1–128)") },
+            singleLine = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            textStyle = MaterialTheme.typography.bodyLarge.copy(textDirection = TextDirection.Ltr),
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
     form.error?.let {
         Text(it, color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
@@ -2629,8 +2741,12 @@ private fun ProfileCard(
     profile: SavedProfile,
     selected: Boolean,
     busy: Boolean,
+    connected: Boolean,
+    active: Boolean,
+    switching: Boolean,
     onSelect: () -> Unit,
     onPing: () -> Unit,
+    onSwitch: () -> Unit,
     onQr: () -> Unit,
     onExport: () -> Unit,
     onEdit: () -> Unit,
@@ -2751,6 +2867,23 @@ private fun ProfileCard(
                     Text("Ping", fontSize = 11.sp, color = NetRustAccentLight, maxLines = 1)
                 }
                 Spacer(Modifier.weight(1f))
+                val switchState = profileSwitchRowState(connected, active, switching)
+                if (switchState != ProfileSwitchRowState.Hidden) {
+                    OutlinedButton(
+                        onClick = onSwitch,
+                        enabled = switchState == ProfileSwitchRowState.Enabled && !busy,
+                        modifier = Modifier.heightIn(min = 44.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            profileSwitchLabel(switching),
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                    Spacer(Modifier.width(4.dp))
+                }
                 Box {
                     IconButton(
                         onClick = { menuOpen = true },

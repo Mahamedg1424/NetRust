@@ -93,8 +93,8 @@ const UDP_DROP_LOG_INTERVAL: Duration = Duration::from_secs(5);
 /// 16 KiB covers DNS, QUIC and WebRTC payloads while keeping the worst case
 /// per association (64 targets x 8 queued datagrams) at 8 MiB.
 const UDP_MAX_DATAGRAM: usize = 16 * 1024;
-/// Idle lifetime of one UDP association. Kept above tun2proxy's 60 s UDP
-/// timeout so NetRust does not evict a session that tun2proxy still considers
+/// Idle lifetime of one UDP association. Kept above Direct L3 bridge's 60 s UDP
+/// timeout so NetRust does not evict a session that Direct L3 bridge still considers
 /// live; an abandoned QUIC/WebRTC flow still releases its upstream socket.
 const UDP_SESSION_IDLE: Duration = Duration::from_secs(65);
 const UDP_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
@@ -121,7 +121,7 @@ pub struct RelayPolicy {
     /// Drop UDP port 443 (QUIC/HTTP3) while the outbound is TCP-based.
     pub block_quic: bool,
     /// Optional credentials enforced for non-loopback clients. Loopback
-    /// clients (browsers on this host, tun2proxy) stay unauthenticated.
+    /// clients (browsers on this host, Direct L3 bridge) stay unauthenticated.
     pub auth: Option<ProxyAuth>,
 }
 
@@ -330,6 +330,7 @@ pub(crate) async fn serve_listeners(
     let activity = Arc::new(ConnectionActivity::default());
     let mut tasks = JoinSet::new();
     let mut capacity_log = CapacityLogLimiter::new();
+    let mut flow_reset = crate::core::direct_bridge::subscribe_flow_reset();
     loop {
         if *shutdown.borrow() {
             break;
@@ -340,6 +341,13 @@ pub(crate) async fn serve_listeners(
                 if changed.is_err() || *shutdown.borrow() {
                     break;
                 }
+            }
+            changed = flow_reset.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                tasks.abort_all();
+                while tasks.join_next().await.is_some() {}
             }
             _ = ticker.tick() => {
                 let (uploaded, downloaded, upload_kbps, download_kbps) =
@@ -901,7 +909,7 @@ async fn handle_socks5(
 
     // A TUN forwards raw IP packets, so a domain rule can only match after a
     // peek at the first client bytes. The peek needs the SOCKS5 success reply
-    // first: tun2proxy forwards the ClientHello only once it has the reply.
+    // first: Direct L3 bridge forwards the ClientHello only once it has the reply.
     let mut target = target;
     let mut replied = false;
     if relay.sniff_domains
@@ -930,7 +938,17 @@ async fn handle_socks5(
         }
     }
 
-    let remote = match timeout(CONNECT_WAIT, connector.connect(&target)).await {
+    let process = if connector.needs_process_lookup() {
+        crate::core::process_lookup::lookup_socket_process_async(peer).await
+    } else {
+        None
+    };
+    let remote = match timeout(
+        CONNECT_WAIT,
+        connector.connect_with_process(&target, process.as_ref()),
+    )
+    .await
+    {
         Ok(Ok(remote)) => remote,
         Ok(Err(error)) => {
             note_connect_failure(traffic, &error);
@@ -1007,6 +1025,11 @@ async fn handle_socks5_udp_associate(
     client_hint: (String, u16),
     phase: &mut ConnectionPhaseGuard,
 ) -> Result<(), String> {
+    let process = if connector.needs_process_lookup() {
+        crate::core::process_lookup::lookup_socket_process_async(peer).await
+    } else {
+        None
+    };
     let (client_host, client_port) = client_hint;
     if !connector.supports_udp() {
         socks_reply(stream, 0x07).await;
@@ -1287,6 +1310,7 @@ async fn handle_socks5_udp_associate(
                     Arc::clone(&socket),
                     source,
                     Arc::clone(connector),
+                    process.clone(),
                     events.clone(),
                     Arc::clone(traffic),
                     Arc::clone(&activity),
@@ -1493,29 +1517,34 @@ async fn run_udp_session(
     socket: Arc<UdpSocket>,
     client: SocketAddr,
     connector: Arc<dyn OutboundConnector>,
+    process: Option<crate::models::ProcessIdentity>,
     events: EventSender,
     traffic: Arc<TrafficCounters>,
     activity: Arc<AtomicU64>,
 ) -> UdpSessionEnd {
     let _udp_flow = traffic.udp_flow_guard();
     let outcome: Result<(), String> = async {
-        let upstream: Arc<dyn OutboundUdp> =
-            match timeout(UDP_CONNECT_WAIT, connector.connect_udp(&target)).await {
-                Ok(Ok(upstream)) => Arc::from(upstream),
-                Ok(Err(error)) => {
-                    if is_upstream_transport_error(&error) {
-                        traffic.note_upstream_failure();
-                    }
-                    return Err(error.to_string());
-                }
-                Err(_) => {
+        let upstream: Arc<dyn OutboundUdp> = match timeout(
+            UDP_CONNECT_WAIT,
+            connector.connect_udp_with_process(&target, process.as_ref()),
+        )
+        .await
+        {
+            Ok(Ok(upstream)) => Arc::from(upstream),
+            Ok(Err(error)) => {
+                if is_upstream_transport_error(&error) {
                     traffic.note_upstream_failure();
-                    return Err(format!(
-                        "UDP handshake timed out after {}s",
-                        UDP_CONNECT_WAIT.as_secs()
-                    ));
                 }
-            };
+                return Err(error.to_string());
+            }
+            Err(_) => {
+                traffic.note_upstream_failure();
+                return Err(format!(
+                    "UDP handshake timed out after {}s",
+                    UDP_CONNECT_WAIT.as_secs()
+                ));
+            }
+        };
         log(
             &events,
             LogLevel::Debug,
@@ -1775,6 +1804,11 @@ async fn handle_http(
     relay: &RelayPolicy,
     phase: &mut ConnectionPhaseGuard,
 ) -> Result<(), String> {
+    let process = if connector.needs_process_lookup() {
+        crate::core::process_lookup::lookup_socket_process_async(peer).await
+    } else {
+        None
+    };
     let (head, extra) = match timeout(CLIENT_HEAD_TIMEOUT, read_http_head(stream)).await {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
@@ -1863,7 +1897,12 @@ async fn handle_http(
         ),
     );
 
-    let remote = match timeout(CONNECT_WAIT, connector.connect(&target)).await {
+    let remote = match timeout(
+        CONNECT_WAIT,
+        connector.connect_with_process(&target, process.as_ref()),
+    )
+    .await
+    {
         Ok(Ok(remote)) => remote,
         Ok(Err(error)) => {
             note_connect_failure(traffic, &error);
@@ -2773,7 +2812,17 @@ async fn handle_http_forward(
         ),
     );
 
-    let remote = match timeout(CONNECT_WAIT, connector.connect(&request.target)).await {
+    let process = if connector.needs_process_lookup() {
+        crate::core::process_lookup::lookup_socket_process_async(peer).await
+    } else {
+        None
+    };
+    let remote = match timeout(
+        CONNECT_WAIT,
+        connector.connect_with_process(&request.target, process.as_ref()),
+    )
+    .await
+    {
         Ok(Ok(remote)) => remote,
         Ok(Err(error)) => {
             note_connect_failure(traffic, &error);
@@ -3240,6 +3289,9 @@ impl TrafficMonitor {
     fn sample(&mut self, now: Instant) -> (u64, u64, f32, f32) {
         let up = self.counters.up.load(Ordering::Relaxed);
         let down = self.counters.down.load(Ordering::Relaxed);
+        // App-lifetime accounting runs on this exact telemetry tick; zero
+        // extra polling threads or timers are introduced.
+        self.counters.observe_lifetime_sample(down, up);
         self.sampled_up = up;
         self.sampled_down = down;
 
@@ -3385,7 +3437,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for ActivityIo<T> {
 /// direction resets the deadline; EOF still half-closes the opposite write
 /// side through `copy_bidirectional_with_sizes`, while a stalled/half-open
 /// peer is aborted after `idle_timeout`.
-async fn copy_bidirectional_with_idle<A, B>(
+pub(crate) async fn copy_bidirectional_with_idle<A, B>(
     local: &mut A,
     remote: B,
     buffer_size: usize,
@@ -4600,6 +4652,7 @@ mod tests {
             Arc::new(DelayedFrameConnector {
                 cancelled: Arc::clone(&cancelled),
             }),
+            None,
             EventSender::new(events_tx),
             Arc::new(TrafficCounters::default()),
             activity,
@@ -4891,6 +4944,7 @@ mod tests {
                 )),
                 cache: Arc::new(crate::core::dns_cache::DnsCache::new(8)),
                 upstream_pool: Arc::new(tun_dns::DnsUpstreamPool::new()),
+                split_dns: Vec::new(),
             }),
             sniff_domains: false,
             block_quic: true,
@@ -5080,6 +5134,40 @@ mod tests {
             .expect("proxy task");
     }
 
+    /// The QUIC toggle is UDP-only: TCP 443 must keep relaying normally.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn block_quic_does_not_affect_tcp_443() {
+        let (echo_addr, echo_task) = echo_server().await;
+        let (proxy, shutdown_tx, task) = start_loopback_proxy(
+            Arc::new(EchoConnector(echo_addr)),
+            RelayPolicy {
+                dns: None,
+                sniff_domains: false,
+                block_quic: true,
+                auth: None,
+            },
+        )
+        .await;
+        let mut client = socks5_connect(proxy, "203.0.113.10", 443).await;
+        client
+            .write_all(b"tcp-443")
+            .await
+            .expect("write tcp 443 payload");
+        let mut reply = [0u8; 7];
+        client
+            .read_exact(&mut reply)
+            .await
+            .expect("read tcp 443 echo");
+        assert_eq!(&reply, b"tcp-443");
+        drop(client);
+        let _ = shutdown_tx.send(true);
+        timeout(Duration::from_secs(2), task)
+            .await
+            .expect("proxy stop timeout")
+            .expect("proxy task");
+        echo_task.abort();
+    }
+
     /// Records the destination the routing layer was asked to dial, so a
     /// sniffed TLS name can be proven to replace the raw TUN address.
     struct TargetRecordingTunnel {
@@ -5118,7 +5206,7 @@ mod tests {
 
         let mut client = socks5_connect(proxy, "142.250.185.78", 443).await;
         // The listener replied success before the peek, so the ClientHello can
-        // follow immediately, exactly like tun2proxy after its SOCKS5 reply.
+        // follow immediately, exactly like Direct L3 bridge after its SOCKS5 reply.
         client
             .write_all(&hello_with_sni("gemini.google.com"))
             .await
@@ -5206,10 +5294,10 @@ mod tests {
     }
 
     #[test]
-    fn udp_lifetimes_outlive_tun2proxy_and_connect_budgets_align() {
+    fn udp_lifetimes_align_with_bridge_budget_and_connect_limits() {
         assert!(
             UDP_SESSION_IDLE
-                > Duration::from_secs(crate::core::tun_mode::TUN2PROXY_UDP_TIMEOUT_SECS)
+                >= Duration::from_secs(crate::core::direct_bridge::BRIDGE_UDP_TIMEOUT_SECS)
         );
         assert!(UDP_CONNECT_WAIT <= Duration::from_secs(10));
         assert!(crate::core::xray_engine::UDP_CONNECT_TIMEOUT <= UDP_CONNECT_WAIT);

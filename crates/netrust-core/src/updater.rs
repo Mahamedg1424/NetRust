@@ -1036,6 +1036,66 @@ pub fn download_verified_update_cancellable(
     Ok(written)
 }
 
+/// Lowercase hex SHA-256 of an in-memory byte slice.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+/// Re-verify a staged update file immediately before it is applied.
+///
+/// The download path hashes the stream while writing, but the installer must
+/// not trust a file that could have been truncated, replaced, or corrupted
+/// between download completion and the atomic rename. Returns the verified
+/// file size after checking the non-empty bound, maximum size, and SHA-256.
+pub fn verify_update_file(path: &Path, expected_sha256: &str) -> Result<u64, String> {
+    let expected = normalize_sha256(expected_sha256)?;
+    let metadata = fs::metadata(path)
+        .map_err(|error| format!("could not inspect the update file: {error}"))?;
+    if !metadata.is_file() {
+        return Err(String::from("the update file is not a regular file"));
+    }
+    let size = metadata.len();
+    if size == 0 {
+        return Err(String::from("the update file is empty"));
+    }
+    if !ensure_update_size(size) {
+        return Err(String::from("update exceeds the maximum accepted size"));
+    }
+    let mut file = fs::File::open(path)
+        .map_err(|error| format!("could not open the update file: {error}"))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut read_total = 0u64;
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|error| format!("could not read the update file: {error}"))?;
+        if read == 0 {
+            break;
+        }
+        read_total = read_total
+            .checked_add(read as u64)
+            .ok_or_else(|| String::from("update is too large"))?;
+        if !ensure_update_size(read_total) {
+            return Err(String::from("update exceeds the maximum accepted size"));
+        }
+        hasher.update(&buffer[..read]);
+    }
+    if read_total == 0 {
+        return Err(String::from("the update file is empty"));
+    }
+    if read_total != size {
+        return Err(String::from("the update file changed while it was verified"));
+    }
+    let digest = hasher.finalize();
+    if format!("{digest:x}") != expected {
+        return Err(String::from("update SHA-256 verification failed"));
+    }
+    Ok(read_total)
+}
+
 fn ensure_update_size(written: u64) -> bool {
     written <= MAX_UPDATE_BYTES
 }
@@ -1537,6 +1597,9 @@ mod tests {
         assert!(!is_newer_version("0.45.0-nightly.10", "0.45.0-nightly.9").unwrap());
         assert!(is_newer_version("0.45.0-nightly.99", "0.45.0").unwrap());
         assert!(!is_newer_version("0.45.0", "0.45.0-nightly.99").unwrap());
+        assert!(is_newer_version("0.50.0-nightly.1", "0.50.0").unwrap());
+        assert!(!is_newer_version("0.50.0", "0.50.0-nightly.1").unwrap());
+        assert!(is_newer_version("0.50.0-nightly.1", "0.50.0-nightly.2").unwrap());
         assert!(is_newer_version("0.44.9", "0.45.0-nightly.1").unwrap());
         assert!(is_newer_version("1.0.0-alpha", "1.0.0-alpha.1").unwrap());
         assert!(is_newer_version("1.0.0-alpha.1", "1.0.0-alpha.beta").unwrap());
@@ -1570,6 +1633,67 @@ mod tests {
         assert_eq!(check.sha256, "c".repeat(64));
         #[cfg(windows)]
         assert_eq!(check.sha256, "a".repeat(64));
+    }
+
+    #[test]
+    fn manifest_ignores_additive_legacy_fields_and_keeps_standard_assets() {
+        let manifest = parse_manifest(
+            br#"{
+                "version": "0.50.0-nightly.9",
+                "channel": "nightly",
+                "prerelease": true,
+                "tag": "v0.50.0-nightly.9",
+                "android_version_code": 4909,
+                "mandatory": false,
+                "changelog": "nightly",
+                "android": {
+                    "url": "https://github.com/Mahamedg1424/NetRust/releases/download/v0.50.0-nightly.9/netrust-0.50.0-nightly.9-android-arm64.apk",
+                    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                },
+                "android_armv7": {
+                    "url": "https://github.com/Mahamedg1424/NetRust/releases/download/v0.50.0-nightly.9/netrust-0.50.0-nightly.9-android-armv7.apk",
+                    "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                },
+                "android_legacy": {
+                    "application_id": "com.netrust.app.legacy",
+                    "version_code": 104909,
+                    "min_sdk": 24,
+                    "target_sdk": 35,
+                    "manual_updates_only": true,
+                    "arm64": {
+                        "url": "https://github.com/Mahamedg1424/NetRust/releases/download/v0.50.0-nightly.9/netrust-legacy-0.50.0-nightly.9-android-arm64-v8a.apk",
+                        "sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+                    },
+                    "armv7": {
+                        "url": "https://github.com/Mahamedg1424/NetRust/releases/download/v0.50.0-nightly.9/netrust-legacy-0.50.0-nightly.9-android-armeabi-v7a.apk",
+                        "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+                    }
+                }
+            }"#,
+        )
+        .expect("additive legacy metadata must parse");
+        assert_eq!(manifest.android_version_code, 4909);
+        assert_eq!(manifest.all_assets().len(), 2);
+        assert!(
+            manifest
+                .all_assets()
+                .iter()
+                .all(|asset| !asset.kind.contains("legacy") && !asset.url.contains("legacy"))
+        );
+        let arm64 = manifest
+            .asset_for_target("android-arm64")
+            .expect("standard arm64 asset");
+        assert!(arm64.url.ends_with("-android-arm64.apk"), "{}", arm64.url);
+        assert_eq!(arm64.sha256, "b".repeat(64));
+        let armv7 = manifest
+            .asset_for_target("android-armv7")
+            .expect("standard armv7 asset");
+        assert!(armv7.url.ends_with("-android-armv7.apk"), "{}", armv7.url);
+        assert_eq!(armv7.sha256, "f".repeat(64));
+        assert_eq!(
+            manifest.asset_for_target("android-x86_64").map(|a| a.url.as_str()),
+            Some(arm64.url.as_str())
+        );
     }
 
     #[test]

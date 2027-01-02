@@ -27,6 +27,7 @@ use crate::core::socket_protect;
 
 const DNS_PORT: u16 = 53;
 const DNS_TIMEOUT: Duration = Duration::from_millis(1_200);
+#[cfg(not(target_os = "android"))]
 const SYSTEM_TIMEOUT: Duration = Duration::from_millis(400);
 const DNS_SERVERS: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)];
 /// Hard deadline around the parallel explicit-resolver race.
@@ -414,6 +415,298 @@ pub(crate) async fn resolve(host: &str, port: u16) -> io::Result<Vec<SocketAddr>
     Ok(addresses)
 }
 
+/// Bounded per-resolver budget for configured direct/local DNS lookups.
+pub(crate) const CONFIGURED_DNS_TIMEOUT: Duration = Duration::from_millis(900);
+/// Bounded cap on one configured DNS lookup across both resolvers and both
+/// address families.
+pub(crate) const CONFIGURED_DNS_TOTAL_TIMEOUT: Duration = Duration::from_millis(1_800);
+const CONFIGURED_CACHE_CAPACITY: usize = 256;
+const CONFIGURED_CACHE_TTL: Duration = Duration::from_secs(60);
+
+struct ConfiguredCacheEntry {
+    addresses: Vec<IpAddr>,
+    expires_at: tokio::time::Instant,
+    last_used: u64,
+}
+
+struct ConfiguredCache {
+    entries: HashMap<(String, IpAddr), ConfiguredCacheEntry>,
+    tick: u64,
+}
+
+impl ConfiguredCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn get(
+        &mut self,
+        host: &str,
+        server: IpAddr,
+        now: tokio::time::Instant,
+    ) -> Option<Vec<IpAddr>> {
+        let key = (normalize_host(host), server);
+        if self
+            .entries
+            .get(&key)
+            .is_some_and(|entry| entry.expires_at <= now)
+        {
+            self.entries.remove(&key);
+            return None;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let entry = self.entries.get_mut(&key)?;
+        entry.last_used = self.tick;
+        Some(entry.addresses.clone())
+    }
+
+    fn insert(
+        &mut self,
+        host: &str,
+        server: IpAddr,
+        addresses: Vec<IpAddr>,
+        now: tokio::time::Instant,
+    ) {
+        if addresses.is_empty() {
+            return;
+        }
+        let key = (normalize_host(host), server);
+        if !self.entries.contains_key(&key) && self.entries.len() >= CONFIGURED_CACHE_CAPACITY {
+            self.entries.retain(|_, entry| entry.expires_at > now);
+            if self.entries.len() >= CONFIGURED_CACHE_CAPACITY
+                && let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(key, _)| key.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let expires_at = now + CONFIGURED_CACHE_TTL;
+        self.entries.insert(
+            key,
+            ConfiguredCacheEntry {
+                addresses,
+                expires_at,
+                last_used: self.tick,
+            },
+        );
+    }
+
+    fn invalidate_host(&mut self, host: &str) {
+        let host = normalize_host(host);
+        self.entries.retain(|(key_host, _), _| key_host != &host);
+    }
+}
+
+/// Resolver configuration used by Proxy-mode routing decisions. Direct rules
+/// resolve through the configured direct/local DNS servers (honoring Split
+/// DNS); Proxy rules keep remote resolution through the tunnel or configured
+/// remote DNS. The OS resolver is deliberately never consulted here.
+#[derive(Clone)]
+pub(crate) struct ConfiguredResolver {
+    primary: IpAddr,
+    secondary: IpAddr,
+    split_dns: Vec<crate::models::SplitDnsRule>,
+    resolver_port: u16,
+    cache: Arc<Mutex<ConfiguredCache>>,
+}
+
+impl ConfiguredResolver {
+    pub(crate) fn new(
+        primary: IpAddr,
+        secondary: IpAddr,
+        split_dns: Vec<crate::models::SplitDnsRule>,
+    ) -> Self {
+        Self {
+            primary,
+            secondary,
+            split_dns,
+            resolver_port: DNS_PORT,
+            cache: Arc::new(Mutex::new(ConfiguredCache::new())),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_resolver_port(mut self, port: u16) -> Self {
+        self.resolver_port = port;
+        self
+    }
+
+    /// Primary and fallback resolvers for `host`, honoring the first matching
+    /// enabled Split DNS rule. A split resolver is authoritative, so both
+    /// entries are that server.
+    pub(crate) fn servers_for(&self, host: &str) -> (IpAddr, IpAddr) {
+        if let Some(server) = self
+            .split_dns
+            .iter()
+            .find(|rule| rule.matches(host))
+            .and_then(crate::models::SplitDnsRule::resolver)
+        {
+            (server, server)
+        } else {
+            (self.primary, self.secondary)
+        }
+    }
+
+    /// Resolve a Direct-matched destination through configured local/direct
+    /// DNS. Primary is tried first with a short bounded budget, then the
+    /// fallback resolver; the OS/ISP resolver is never called.
+    pub(crate) async fn resolve_direct(
+        &self,
+        host: &str,
+        port: u16,
+    ) -> io::Result<Vec<SocketAddr>> {
+        if let Ok(address) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(address, port)]);
+        }
+        let (primary, secondary) = self.servers_for(host);
+        let mut servers = vec![primary];
+        if secondary != primary {
+            servers.push(secondary);
+        }
+        let deadline = tokio::time::Instant::now() + CONFIGURED_DNS_TOTAL_TIMEOUT;
+        let mut last_error = None;
+        for server in servers {
+            let now = tokio::time::Instant::now();
+            if let Some(addresses) = self
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(host, server, now)
+            {
+                return Ok(addresses
+                    .into_iter()
+                    .map(|address| SocketAddr::new(address, port))
+                    .collect());
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                last_error = Some(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "configured DNS lookup budget exhausted",
+                ));
+                break;
+            }
+            let budget = remaining.min(CONFIGURED_DNS_TIMEOUT);
+            match query_configured(server, self.resolver_port, host, budget).await {
+                Ok(addresses) if !addresses.is_empty() => {
+                    let addresses = bound_addresses(
+                        addresses
+                            .into_iter()
+                            .map(|address| SocketAddr::new(address, port))
+                            .collect(),
+                    );
+                    let ips = addresses.iter().map(SocketAddr::ip).collect();
+                    self.cache
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(host, server, ips, tokio::time::Instant::now());
+                    return Ok(addresses);
+                }
+                Ok(_) => {
+                    last_error = Some(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("configured DNS resolver {server} returned no addresses"),
+                    ));
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::TimedOut, "configured DNS lookup timed out")
+        }))
+    }
+
+    /// Drop one hostname from the configured resolver cache.
+    pub(crate) fn invalidate(&self, host: &str) {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .invalidate_host(host);
+    }
+}
+
+async fn query_configured(
+    server: IpAddr,
+    resolver_port: u16,
+    host: &str,
+    budget: Duration,
+) -> io::Result<Vec<IpAddr>> {
+    let name = host.trim_end_matches('.');
+    let mut requests = FuturesUnordered::new();
+    for qtype in [1, 28] {
+        requests.push(query_ip_with_timeout(
+            server,
+            resolver_port,
+            name,
+            qtype,
+            budget,
+        ));
+    }
+    let mut addresses = Vec::new();
+    let mut last_error = None;
+    while let Some(result) = requests.next().await {
+        match result {
+            Ok(found) => addresses.extend(found),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if addresses.is_empty() {
+        Err(last_error.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "DNS resolver returned no addresses",
+            )
+        }))
+    } else {
+        Ok(addresses)
+    }
+}
+
+async fn query_ip_with_timeout(
+    server: IpAddr,
+    resolver_port: u16,
+    name: &str,
+    qtype: u16,
+    budget: Duration,
+) -> io::Result<Vec<IpAddr>> {
+    let id = next_id();
+    let request = build_query(id, name, qtype)?;
+    let bind = if server.is_ipv4() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+    } else {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    };
+    let socket = UdpSocket::bind(bind).await?;
+    socket_protect::guard_socket(&socket)?;
+    let exchange = async {
+        socket.send_to(&request, (server, resolver_port)).await?;
+        let mut response = [0u8; 4096];
+        loop {
+            let (length, source) = socket.recv_from(&mut response).await?;
+            if source.ip() != server || source.port() != resolver_port {
+                continue;
+            }
+            return parse_response(&response[..length], id, qtype);
+        }
+    };
+    match timeout(budget, exchange).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "DNS query timed out",
+        )),
+    }
+}
+
 fn negative_cached(host: &str) -> Option<String> {
     address_cache()
         .lock()
@@ -617,7 +910,7 @@ fn is_expected_source_port(expected: Ipv4Addr, expected_port: u16, source: Socke
 /// forged answer in; the resolver-address check is the primary defense, and
 /// this removes the guessable half. `RandomState` is seeded from the OS, which
 /// avoids adding an RNG dependency for one 16-bit value per DNS query.
-fn next_id() -> u16 {
+pub(crate) fn next_id() -> u16 {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     use std::sync::OnceLock;
@@ -629,7 +922,7 @@ fn next_id() -> u16 {
     hasher.finish() as u16
 }
 
-fn build_query(id: u16, name: &str, qtype: u16) -> io::Result<Vec<u8>> {
+pub(crate) fn build_query(id: u16, name: &str, qtype: u16) -> io::Result<Vec<u8>> {
     let mut packet = Vec::with_capacity(64);
     packet.extend_from_slice(&id.to_be_bytes());
     // Standard query, recursion desired.
@@ -677,7 +970,7 @@ fn build_query(id: u16, name: &str, qtype: u16) -> io::Result<Vec<u8>> {
     Ok(packet)
 }
 
-fn parse_response(packet: &[u8], id: u16, qtype: u16) -> io::Result<Vec<IpAddr>> {
+pub(crate) fn parse_response(packet: &[u8], id: u16, qtype: u16) -> io::Result<Vec<IpAddr>> {
     if packet.len() < 12 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1173,5 +1466,103 @@ mod tests {
             "four parallel probe timeouts must count as one lookup timeout"
         );
         receiver.abort();
+    }
+
+    #[tokio::test]
+    async fn configured_resolver_uses_configured_local_dns_without_os_resolver() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind canned configured DNS");
+        let port = socket.local_addr().expect("resolver addr").port();
+        let server = tokio::spawn(async move {
+            let mut buffer = [0u8; 512];
+            for _ in 0..2 {
+                let (length, source) = socket
+                    .recv_from(&mut buffer)
+                    .await
+                    .expect("configured DNS query");
+                let query = &buffer[..length];
+                let mut cursor = 12;
+                while query[cursor] != 0 {
+                    cursor += 1 + usize::from(query[cursor]);
+                }
+                let qtype = u16::from_be_bytes([query[cursor + 1], query[cursor + 2]]);
+                let mut answer = query.to_vec();
+                answer[2] = 0x81;
+                answer[3] = 0x80;
+                let answer_count: u16 = if qtype == 1 { 1 } else { 0 };
+                answer[6..8].copy_from_slice(&answer_count.to_be_bytes());
+                answer[8..12].fill(0);
+                if qtype == 1 {
+                    answer.extend_from_slice(&[0xC0, 0x0C]);
+                    answer.extend_from_slice(&1u16.to_be_bytes());
+                    answer.extend_from_slice(&1u16.to_be_bytes());
+                    answer.extend_from_slice(&60u32.to_be_bytes());
+                    answer.extend_from_slice(&4u16.to_be_bytes());
+                    answer.extend_from_slice(&[127, 0, 0, 1]);
+                }
+                socket
+                    .send_to(&answer, source)
+                    .await
+                    .expect("configured DNS answer");
+            }
+        });
+        let resolver = ConfiguredResolver::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 53)),
+            Vec::new(),
+        )
+        .with_resolver_port(port);
+        let addresses = resolver
+            .resolve_direct("direct.example", 443)
+            .await
+            .expect("configured direct DNS answer");
+        assert_eq!(
+            addresses,
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443)]
+        );
+        server.await.expect("canned DNS task");
+    }
+
+    #[test]
+    fn configured_resolver_honors_split_dns_and_bounds_its_cache() {
+        let split = ConfiguredResolver::new(
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 53)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 54)),
+            vec![crate::models::SplitDnsRule {
+                enabled: true,
+                pattern: String::from("corp.example.com"),
+                server: String::from("203.0.113.53"),
+            }],
+        );
+        assert_eq!(
+            split.servers_for("api.corp.example.com"),
+            (
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 53)),
+                IpAddr::V4(Ipv4Addr::new(203, 0, 113, 53))
+            )
+        );
+        assert_eq!(
+            split.servers_for("www.example.com"),
+            (
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 53)),
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 54))
+            )
+        );
+
+        let mut cache = ConfiguredCache::new();
+        let now = tokio::time::Instant::now();
+        let server = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 53));
+        let address = vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))];
+        for index in 0..=CONFIGURED_CACHE_CAPACITY {
+            cache.insert(&format!("{index}.example"), server, address.clone(), now);
+        }
+        assert_eq!(cache.entries.len(), CONFIGURED_CACHE_CAPACITY);
+        assert!(
+            cache
+                .get("0.example", server, now + CONFIGURED_CACHE_TTL)
+                .is_none(),
+            "expired configured DNS entries must be dropped"
+        );
     }
 }

@@ -7,7 +7,7 @@ use crate::{
         tcp_flags::{ACK, FIN, PSH, RST, SYN},
         tcp_header_flags, tcp_header_fmt,
     },
-    stream::tcb::{MAX_COUNT_FOR_DUP_ACK, MAX_RETRANSMIT_COUNT, MAX_UNACK, PacketType, READ_BUFFER_SIZE, RTO, Tcb, TcpState},
+    stream::tcb::{MAX_COUNT_FOR_DUP_ACK, MAX_RETRANSMIT_COUNT, PacketType, RTO, Tcb, TcpState},
 };
 use etherparse::{IpNumber, Ipv4Header, Ipv6FlowLabel, TcpHeader, TcpOptionElement};
 use std::{
@@ -72,8 +72,8 @@ impl Default for TcpConfig {
             close_wait_timeout: CLOSE_WAIT_TIMEOUT,
             timeout: TIMEOUT,
             two_msl: TWO_MSL,
-            max_unacked_bytes: MAX_UNACK,
-            read_buffer_size: READ_BUFFER_SIZE,
+            max_unacked_bytes: crate::TCP_MAX_UNACK_BYTES,
+            read_buffer_size: crate::TCP_READ_BUFFER_SIZE,
             max_count_for_dup_ack: MAX_COUNT_FOR_DUP_ACK,
             rto: RTO,
             max_retransmit_count: MAX_RETRANSMIT_COUNT,
@@ -85,38 +85,12 @@ impl Default for TcpConfig {
 #[derive(Debug)]
 enum Shutdown {
     None,
-    Pending(Waker),
     Ready,
 }
 
 impl Shutdown {
-    fn pending(&mut self, w: Waker) {
-        *self = Shutdown::Pending(w);
-    }
     fn ready(&mut self) {
-        if let Shutdown::Pending(w) = self {
-            w.wake_by_ref();
-        }
         *self = Shutdown::Ready;
-    }
-
-    // Just for comparison purpose
-    fn fake_clone(&self) -> Shutdown {
-        match self {
-            Shutdown::None => Shutdown::None,
-            Shutdown::Pending(_) => Shutdown::Pending(Waker::noop().clone()),
-            Shutdown::Ready => Shutdown::Ready,
-        }
-    }
-}
-
-impl std::fmt::Display for Shutdown {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Shutdown::None => write!(f, "None"),
-            Shutdown::Pending(_) => write!(f, "Pending"),
-            Shutdown::Ready => write!(f, "Ready"),
-        }
     }
 }
 
@@ -165,7 +139,7 @@ pub struct IpStackTcpStream {
     write_notify: std::sync::Arc<std::sync::Mutex<Option<Waker>>>,
     destroy_messenger: Option<::tokio::sync::oneshot::Sender<()>>,
     timeout: Pin<Box<tokio::time::Sleep>>,
-    data_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    data_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     data_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
     read_notify: std::sync::Arc<std::sync::Mutex<Option<Waker>>>,
     task_handle: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
@@ -219,7 +193,7 @@ impl IpStackTcpStream {
             write_notify: std::sync::Arc::new(std::sync::Mutex::new(None)),
             destroy_messenger,
             timeout: Box::pin(tokio::time::sleep_until(deadline)),
-            data_tx,
+            data_tx: Some(data_tx),
             data_rx,
             read_notify: std::sync::Arc::new(std::sync::Mutex::new(None)),
             task_handle: None,
@@ -278,6 +252,47 @@ impl IpStackTcpStream {
 
     pub fn stream_sender(&self) -> PacketSender {
         self.stream_sender.clone()
+    }
+
+    /// Fail the connection immediately with RST/ACK.
+    ///
+    /// Direct L3 bridge uses this when it cannot establish or sustain the
+    /// outbound half, so the local TCP client sees a prompt reset instead of
+    /// waiting for retransmission timeouts after the bridge task exits.
+    pub fn reset(&mut self) -> std::io::Result<()> {
+        let nt = self.network_tuple();
+        {
+            let mut tcb = self.tcb.lock().unwrap();
+            if tcb.get_state() != TcpState::Closed {
+                let _ = write_packet_to_device(
+                    &self.up_packet_sender,
+                    nt,
+                    &tcb,
+                    None,
+                    ACK | RST,
+                    None,
+                    None,
+                );
+                tcb.change_state(TcpState::Closed);
+            }
+        }
+        self.shutdown.lock().unwrap().ready();
+        self.read_notify
+            .lock()
+            .unwrap()
+            .take()
+            .map(|w| w.wake_by_ref())
+            .unwrap_or(());
+        self.write_notify
+            .lock()
+            .unwrap()
+            .take()
+            .map(|w| w.wake_by_ref())
+            .unwrap_or(());
+        if let Some(notifier) = &self.exit_notifier {
+            let _ = notifier.try_send(());
+        }
+        Ok(())
     }
 }
 
@@ -356,6 +371,9 @@ impl AsyncWrite for IpStackTcpStream {
             self.read_notify.lock().unwrap().take().map(|w| w.wake_by_ref()).unwrap_or(());
             return Poll::Ready(Err(std::io::Error::new(BrokenPipe, "TCP connection closed")));
         }
+        if !matches!(state, TcpState::Established | TcpState::CloseWait) {
+            return Poll::Ready(Err(std::io::Error::new(BrokenPipe, "TCP write half is closed")));
+        }
 
         if send_window == 0 || is_full {
             self.write_notify.lock().unwrap().replace(cx.waker().clone());
@@ -380,52 +398,51 @@ impl AsyncWrite for IpStackTcpStream {
     }
 
     fn poll_shutdown(self: std::pin::Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let shutdown = { self.shutdown.lock().unwrap().fake_clone() };
-        let (nt, state, seq, is_ready) = {
-            let tcb = self.tcb.lock().unwrap();
-            let is_ready = tcb.get_inflight_packets_total_len() == 0;
-            (self.network_tuple(), tcb.get_state(), tcb.get_seq(), is_ready)
-        };
-        log::trace!("{nt} {state:?}: [poll_shutdown] seq = {seq}, ready = {is_ready}, shutdown {shutdown}",);
-        if state == TcpState::Closed {
-            return Poll::Ready(Ok(()));
-        }
-        match shutdown {
-            Shutdown::None => {
-                if is_ready && state == TcpState::Established {
-                    let mut tcb = self.tcb.lock().unwrap();
-                    send_fin_n_change_state_to_fin_wait1("[poll_shutdown]", nt, &self.up_packet_sender, &mut tcb)?;
-                }
-                self.shutdown.lock().unwrap().pending(cx.waker().clone());
-                Poll::Pending
+        let nt = self.network_tuple();
+        let mut tcb = self.tcb.lock().unwrap();
+        let state = tcb.get_state();
+        let seq = tcb.get_seq();
+        let is_ready = tcb.get_inflight_packets_total_len() == 0;
+        log::trace!("{nt} {state:?}: [poll_shutdown] seq = {seq:?}, ready = {is_ready}");
+        match state {
+            TcpState::Closed | TcpState::LastAck | TcpState::TimeWait => {
+                self.shutdown.lock().unwrap().ready();
+                Poll::Ready(Ok(()))
             }
-            Shutdown::Pending(_) => {
-                if is_ready && state == TcpState::Established {
-                    let mut tcb = self.tcb.lock().unwrap();
-                    send_fin_n_change_state_to_fin_wait1("[poll_shutdown]", nt, &self.up_packet_sender, &mut tcb)?;
+            TcpState::Established | TcpState::CloseWait => {
+                if !is_ready {
+                    self.write_notify.lock().unwrap().replace(cx.waker().clone());
+                    return Poll::Pending;
                 }
-                Poll::Pending
+                log::debug!("{nt} {state:?}: [poll_shutdown] actively sending FIN");
+                write_packet_to_device(&self.up_packet_sender, nt, &tcb, None, ACK | FIN, None, None)?;
+                tcb.increase_seq();
+                if state == TcpState::CloseWait {
+                    tcb.change_state(TcpState::LastAck);
+                    if let Some(exit_notifier) = self.exit_notifier.clone() {
+                        tokio::spawn(task_last_ack(
+                            self.tcb.clone(),
+                            exit_notifier,
+                            nt,
+                            self.up_packet_sender.clone(),
+                            self.config.last_ack_timeout,
+                            self.config.last_ack_max_retries,
+                        ));
+                    }
+                } else {
+                    tcb.change_state(TcpState::FinWait1);
+                }
+                let new_state = tcb.get_state();
+                log::debug!("{nt} {new_state:?}: [poll_shutdown] FIN sent, write half closed");
+                self.shutdown.lock().unwrap().ready();
+                Poll::Ready(Ok(()))
             }
-            Shutdown::Ready => Poll::Ready(Ok(())),
+            _ => {
+                self.shutdown.lock().unwrap().ready();
+                Poll::Ready(Ok(()))
+            }
         }
     }
-}
-
-fn send_fin_n_change_state_to_fin_wait1(hint: &str, nt: NetworkTuple, sender: &PacketSender, tcb: &mut Tcb) -> std::io::Result<()> {
-    let state = tcb.get_state();
-    if !(tcb.get_inflight_packets_total_len() == 0 && state == TcpState::Established) {
-        log::debug!("{nt} {state:?}: {hint} session is not in a valid state to send FIN, skipping...");
-        return Ok(());
-    }
-
-    log::debug!("{nt} {state:?}: {hint} actively send a farewell packet to the other side...");
-    write_packet_to_device(sender, nt, tcb, None, ACK | FIN, None, None)?;
-    tcb.increase_seq();
-    tcb.change_state(TcpState::FinWait1);
-    let state = tcb.get_state();
-    log::debug!("{nt} {state:?}: {hint} now in {state:?} state");
-
-    Ok(())
 }
 
 impl Drop for IpStackTcpStream {
@@ -435,10 +452,12 @@ impl Drop for IpStackTcpStream {
         if let Some(task_handle) = self.task_handle.take() {
             if !task_handle.is_finished() {
                 if let Some(notifier) = self.exit_notifier.take() {
-                    _ = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(notifier.send(())));
+                    // Non-blocking cancellation avoids panicking when a stream
+                    // is dropped outside a Tokio runtime or on a current-thread
+                    // runtime; the task exits on its next loop poll and releases
+                    // its session queue and TCP resources.
+                    let _ = notifier.try_send(());
                 }
-                // synchronously wait for the task to finish
-                _ = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(task_handle));
             } else {
                 log::trace!("{nt} {state:?}: [drop] task already finished, no need to wait exiting");
             }
@@ -459,7 +478,7 @@ impl IpStackTcpStream {
         let shutdown = self.shutdown.clone();
         let write_notify = self.write_notify.clone();
         let read_notify = self.read_notify.clone();
-        let data_tx = self.data_tx.clone();
+        let data_tx = self.data_tx.take();
         let destroy_messenger = self.destroy_messenger.take();
 
         let (exit_task_notifier, exit_monitor) = tokio::sync::mpsc::channel::<()>(10);
@@ -495,6 +514,44 @@ impl IpStackTcpStream {
     }
 }
 
+async fn task_last_ack(
+    tcb: TcbPtr,
+    exit_notifier: tokio::sync::mpsc::Sender<()>,
+    nt: NetworkTuple,
+    pkt_sdr: PacketSender,
+    last_ack_timeout: Duration,
+    last_ack_max_retries: usize,
+) {
+    let hint = "[task_last_ack]";
+    for idx in 1..=last_ack_max_retries {
+        let state = { tcb.lock().unwrap().get_state() };
+        if state == TcpState::Closed {
+            log::debug!("{nt} {state:?}: {hint} session closed, exiting 1...");
+            return;
+        }
+
+        tokio::time::sleep(last_ack_timeout).await;
+
+        {
+            let tcb = tcb.lock().unwrap();
+            let state = tcb.get_state();
+            if state == TcpState::Closed {
+                log::debug!("{nt} {state:?}: {hint} session closed, exiting 2...");
+                return;
+            }
+            log::debug!("{nt} {state:?}: {hint} timer expired, resending ACK|FIN (retry {idx}/{last_ack_max_retries})");
+            _ = write_packet_to_device(&pkt_sdr, nt, &tcb, None, ACK | FIN, None, None);
+        }
+    }
+    {
+        let mut tcb = tcb.lock().unwrap();
+        tcb.change_state(TcpState::Closed);
+        let state = tcb.get_state();
+        log::warn!("{nt} {state:?}: {hint} max retries reached, forcibly closing session");
+    }
+    exit_notifier.send(()).await.unwrap_or(());
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn tcp_main_logic_loop(
     tcb: TcbPtr,
@@ -505,7 +562,7 @@ async fn tcp_main_logic_loop(
     network_tuple: NetworkTuple,
     write_notify: std::sync::Arc<std::sync::Mutex<Option<Waker>>>,
     read_notify: std::sync::Arc<std::sync::Mutex<Option<Waker>>>,
-    data_tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    mut data_tx: Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     mut exit_monitor: tokio::sync::mpsc::Receiver<()>,
 ) -> std::io::Result<()> {
     {
@@ -545,44 +602,6 @@ async fn tcp_main_logic_loop(
             tcb.change_state(TcpState::Closed);
             let state = tcb.get_state();
             log::debug!("{nt} {state:?}: [task_wait_to_close] session closed after {two_msl:?}");
-        }
-        exit_notifier.send(()).await.unwrap_or(());
-    }
-
-    async fn task_last_ack(
-        tcb: TcbPtr,
-        exit_notifier: tokio::sync::mpsc::Sender<()>,
-        nt: NetworkTuple,
-        pkt_sdr: PacketSender,
-        last_ack_timeout: Duration,
-        last_ack_max_retries: usize,
-    ) {
-        let hint = "[task_last_ack]";
-        for idx in 1..=last_ack_max_retries {
-            let state = { tcb.lock().unwrap().get_state() };
-            if state == TcpState::Closed {
-                log::debug!("{nt} {state:?}: {hint} session closed, exiting 1...");
-                return;
-            }
-
-            tokio::time::sleep(last_ack_timeout).await;
-
-            {
-                let tcb = tcb.lock().unwrap();
-                let state = tcb.get_state();
-                if state == TcpState::Closed {
-                    log::debug!("{nt} {state:?}: {hint} session closed, exiting 2...");
-                    return;
-                }
-                log::debug!("{nt} {state:?}: {hint} timer expired, resending ACK|FIN (retry {idx}/{last_ack_max_retries})");
-                _ = write_packet_to_device(&pkt_sdr, nt, &tcb, None, ACK | FIN, None, None);
-            }
-        }
-        {
-            let mut tcb = tcb.lock().unwrap();
-            tcb.change_state(TcpState::Closed);
-            let state = tcb.get_state();
-            log::warn!("{nt} {state:?}: {hint} max retries reached, forcibly closing session");
         }
         exit_notifier.send(()).await.unwrap_or(());
     }
@@ -663,7 +682,7 @@ async fn tcp_main_logic_loop(
 
         if flags & RST == RST {
             tcb.change_state(TcpState::Closed);
-            continue;
+            break;
         }
 
         tcb.update_duplicate_ack_count(incoming_ack);
@@ -732,56 +751,33 @@ async fn tcp_main_logic_loop(
                         }
                         PacketType::Invalid => {}
                     }
-                } else if flags == (ACK | FIN) {
-                    // The other side is closing the connection, we need to send an ACK and change state to CloseWait
-                    tcb.increase_ack();
+                } else if flags & (ACK | FIN) == (ACK | FIN) {
+                    // The peer closed its write half. Deliver any data that
+                    // rode with FIN (including PSH|ACK|FIN), send an ACK, and
+                    // enter CLOSE_WAIT without closing our own write half until
+                    // the application calls shutdown() (or the bounded
+                    // close-wait timeout fires).
+                    if len > 0 {
+                        tcb.add_unordered_packet(incoming_seq, payload);
+                        extract_data_n_write_upstream(&up_packet_sender, &mut tcb, network_tuple, &data_tx, &read_notify)?;
+                    }
+                    acknowledge_fin(&mut tcb, incoming_seq, len);
                     write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, ACK, None, None)?;
                     tcb.change_state(TcpState::CloseWait);
-
-                    let s = tcb.get_state();
-                    let len = tcb.get_inflight_packets_total_len();
-                    if len == 0 {
-                        // All upstream data sent, proceed to LastAck
-                        log::trace!("{network_tuple} {s:?}: {l_info}, {pkt_type:?}, closed by the other side, no upstream data");
-
-                        // Here we don't wait, just send FIN to the other side and change state to LastAck directly,
-                        write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, ACK | FIN, None, None)?;
-                        tcb.increase_seq();
-                        tcb.change_state(TcpState::LastAck);
-
-                        let s = tcb.get_state();
-                        log::trace!("{network_tuple} {s:?}: {l_info}, {pkt_type:?}, wait the last ack from the other side");
-
-                        // Here we set a timer to wait for the last ACK from the other side.
-                        // If the timer expires, we send an ACK|FIN packet to the other side again and wait anthoer timeout
-                        // till the retries reach the limit, and then close the session forcibly.
-                        let up = up_packet_sender.clone();
-                        tokio::spawn(task_last_ack(
-                            tcb_clone.clone(),
-                            exit_notifier,
-                            network_tuple,
-                            up,
-                            config.last_ack_timeout,
-                            config.last_ack_max_retries,
-                        ));
-                    } else {
-                        // Upstream data pending, wake write_notify and wait
-                        write_notify.lock().unwrap().take().map(|w| w.wake_by_ref()).unwrap_or(());
-                        log::debug!("{network_tuple} {state:?}: Waiting for upstream data to complete, inflight packets: {len}",);
-
-                        // Spawn a timeout task to force FIN if upstream is unresponsive
-                        let tcb = tcb_clone.clone();
-                        let up = up_packet_sender.clone();
-                        tokio::spawn(task_timed_out_for_close_wait(
-                            tcb,
-                            exit_notifier,
-                            network_tuple,
-                            up,
-                            config.close_wait_timeout,
-                            config.last_ack_timeout,
-                            config.last_ack_max_retries,
-                        ));
-                    }
+                    data_tx = None;
+                    read_notify.lock().unwrap().take().map(|w| w.wake_by_ref()).unwrap_or(());
+                    write_notify.lock().unwrap().take().map(|w| w.wake_by_ref()).unwrap_or(());
+                    let tcb = tcb_clone.clone();
+                    let up = up_packet_sender.clone();
+                    tokio::spawn(task_timed_out_for_close_wait(
+                        tcb,
+                        exit_notifier,
+                        network_tuple,
+                        up,
+                        config.close_wait_timeout,
+                        config.last_ack_timeout,
+                        config.last_ack_max_retries,
+                    ));
                 } else if flags == (ACK | PSH) && pkt_type == PacketType::NewPacket {
                     if !payload.is_empty() && tcb.get_ack() == incoming_seq {
                         tcb.add_unordered_packet(incoming_seq, payload);
@@ -793,26 +789,7 @@ async fn tcp_main_logic_loop(
                 }
             }
             TcpState::CloseWait => {
-                if flags & ACK == ACK && tcb.get_inflight_packets_total_len() == 0 {
-                    write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, ACK | FIN, None, None)?;
-                    tcb.increase_seq();
-                    tcb.change_state(TcpState::LastAck);
-                    let new_state = tcb.get_state();
-                    log::trace!("{network_tuple} {state:?}: Received ACK|FIN, transitioned to {new_state:?}");
-
-                    // Here we set a timer to wait for the last ACK from the other side.
-                    // If the timer expires, we send an ACK|FIN packet to the other side again and wait anthoer timeout
-                    // till the retries reach the limit, and then close the session forcibly.
-                    let up = up_packet_sender.clone();
-                    tokio::spawn(task_last_ack(
-                        tcb_clone.clone(),
-                        exit_notifier,
-                        network_tuple,
-                        up,
-                        config.last_ack_timeout,
-                        config.last_ack_max_retries,
-                    ));
-                } else {
+                if flags & ACK == ACK {
                     write_notify.lock().unwrap().take().map(|w| w.wake_by_ref()).unwrap_or(());
                 }
             }
@@ -827,62 +804,43 @@ async fn tcp_main_logic_loop(
                 log::trace!("{network_tuple} {state:?}: Received final ACK, transitioned to {new_state:?}");
             }
             TcpState::FinWait1 => {
-                if flags & (ACK | FIN) == (ACK | FIN) && len == 0 {
-                    // If the received packet is an ACK with FIN, we need to send an ACK and change state to TimeWait directly, not to FinWait2
-                    tcb.increase_ack();
+                if flags & FIN == FIN {
+                    if len > 0 {
+                        tcb.add_unordered_packet(incoming_seq, payload);
+                        extract_data_n_write_upstream(&up_packet_sender, &mut tcb, network_tuple, &data_tx, &read_notify)?;
+                    }
+                    acknowledge_fin(&mut tcb, incoming_seq, len);
                     write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, ACK, None, None)?;
                     tcb.change_state(TcpState::TimeWait);
-
+                    data_tx = None;
+                    read_notify.lock().unwrap().take().map(|w| w.wake_by_ref()).unwrap_or(());
                     tokio::spawn(task_wait_to_close(tcb_clone.clone(), exit_notifier, network_tuple, config.two_msl));
-                    let new_state = tcb.get_state();
-                    log::trace!("{network_tuple} {state:?}: Final ACK|FIN received too early, transitioned to {new_state:?} directly");
                 } else if flags & ACK == ACK {
                     tcb.change_state(TcpState::FinWait2);
                     if len > 0 {
-                        // if the other side is still sending data, we need to deal with it like PacketStatus::NewPacket
                         tcb.add_unordered_packet(incoming_seq, payload);
                         extract_data_n_write_upstream(&up_packet_sender, &mut tcb, network_tuple, &data_tx, &read_notify)?;
-                        write_notify.lock().unwrap().take().map(|w| w.wake_by_ref()).unwrap_or(());
                     }
-                    let new_state = tcb.get_state();
-                    log::trace!("{network_tuple} {state:?}: Received ACK, transitioned to {new_state:?}");
-                } else {
-                    // unnormal case, we do nothing here
-                    log::trace!("{network_tuple} {state:?}: Some unnormal case, we do nothing here");
+                    write_notify.lock().unwrap().take().map(|w| w.wake_by_ref()).unwrap_or(());
                 }
             }
             TcpState::FinWait2 => {
-                if flags & (ACK | FIN) == (ACK | FIN) && len == 0 {
-                    tcb.increase_ack();
-                    write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, ACK, None, None)?;
-                    tcb.change_state(TcpState::TimeWait);
-                    tokio::spawn(task_wait_to_close(tcb_clone.clone(), exit_notifier, network_tuple, config.two_msl));
-                    let new_state = tcb.get_state();
-                    log::trace!("{network_tuple} {state:?}: Received final ACK|FIN, transitioned to {new_state:?}");
-                } else if flags & ACK == ACK && len == 0 {
-                    // unnormal case, we do nothing here
-                    let l_ack = tcb.get_ack();
-                    if incoming_seq < l_ack {
-                        log::trace!("{network_tuple} {state:?}: Ignoring duplicate ACK, seq {incoming_seq}, expected {l_ack}");
-                    }
-                } else if flags & ACK == ACK && len > 0 {
-                    if pkt_type == PacketType::KeepAlive {
-                        write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, ACK, None, None)?;
-                    } else {
-                        // if the other side is still sending data, we need to deal with it like PacketStatus::NewPacket
+                if flags & ACK == ACK {
+                    if len > 0 && pkt_type != PacketType::KeepAlive {
                         tcb.add_unordered_packet(incoming_seq, payload);
                         extract_data_n_write_upstream(&up_packet_sender, &mut tcb, network_tuple, &data_tx, &read_notify)?;
-                        write_notify.lock().unwrap().take().map(|w| w.wake_by_ref()).unwrap_or(());
+                    } else if pkt_type == PacketType::KeepAlive {
+                        write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, ACK, None, None)?;
                     }
                     if flags & FIN == FIN {
+                        acknowledge_fin(&mut tcb, incoming_seq, len);
+                        write_packet_to_device(&up_packet_sender, network_tuple, &tcb, None, ACK, None, None)?;
                         tcb.change_state(TcpState::TimeWait);
+                        data_tx = None;
+                        read_notify.lock().unwrap().take().map(|w| w.wake_by_ref()).unwrap_or(());
                         tokio::spawn(task_wait_to_close(tcb_clone.clone(), exit_notifier, network_tuple, config.two_msl));
-                        let new_state = tcb.get_state();
-                        log::trace!("{network_tuple} {state:?}: Received final ACK|FIN, transitioned to {new_state:?}");
                     }
-                } else {
-                    // unnormal case, we do nothing here
-                    log::trace!("{network_tuple} {state:?}: Some unnormal case, we do nothing here");
+                    write_notify.lock().unwrap().take().map(|w| w.wake_by_ref()).unwrap_or(());
                 }
             }
             TcpState::TimeWait if flags & (ACK | FIN) == (ACK | FIN) => {
@@ -896,6 +854,9 @@ async fn tcp_main_logic_loop(
         tcb.update_last_received_ack(incoming_ack);
         tcb.update_send_window(incoming_win);
     } // end of loop
+    drop(data_tx);
+    read_notify.lock().unwrap().take().map(|w| w.wake_by_ref()).unwrap_or(());
+    write_notify.lock().unwrap().take().map(|w| w.wake_by_ref()).unwrap_or(());
     Ok::<(), std::io::Error>(())
 }
 
@@ -903,7 +864,7 @@ fn extract_data_n_write_upstream(
     up_packet_sender: &PacketSender,
     tcb: &mut Tcb,
     network_tuple: NetworkTuple,
-    data_tx: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    data_tx: &Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>,
     read_notify: &std::sync::Arc<std::sync::Mutex<Option<Waker>>>,
 ) -> std::io::Result<()> {
     let (state, seq, ack) = (tcb.get_state(), tcb.get_seq(), tcb.get_ack());
@@ -916,11 +877,22 @@ fn extract_data_n_write_upstream(
     if let Some(data) = tcb.consume_unordered_packets(8192) {
         let hint = if state == TcpState::Established { "normally" } else { "still" };
         log::trace!("{network_tuple} {state:?}: {l_info} {hint} receiving data, len = {}", data.len());
-        data_tx.send(data).map_err(|e| std::io::Error::new(BrokenPipe, e))?;
+        if let Some(sender) = data_tx {
+            let _ = sender.send(data);
+        }
         read_notify.lock().unwrap().take().map(|w| w.wake_by_ref()).unwrap_or(());
         write_packet_to_device(up_packet_sender, network_tuple, tcb, None, ACK, None, None)?;
     }
     Ok(())
+}
+
+/// Advance the receive acknowledgment past a FIN only when every preceding
+/// payload byte was contiguous and already consumed into the local ack.
+fn acknowledge_fin(tcb: &mut Tcb, fin_seq: SeqNum, payload_len: usize) {
+    let fin_next = fin_seq.0.saturating_add(payload_len as u32);
+    if tcb.get_ack().0 == fin_next {
+        tcb.increase_ack();
+    }
 }
 
 /// Send a TCP packet to the downstream device, with the specified flags, sequence number, and payload.

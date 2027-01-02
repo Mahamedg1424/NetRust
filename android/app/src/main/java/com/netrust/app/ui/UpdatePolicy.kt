@@ -19,6 +19,38 @@ enum class UpdateInstallGate {
  */
 object UpdatePolicy {
     const val AUTO_CHECK_INTERVAL_MS: Long = 6L * 60L * 60L * 1000L
+    const val LEGACY_MANUAL_UPDATE_NOTE =
+        "Legacy build (Android 7.0+) - manual updates only"
+
+    fun supportsInAppUpdates(legacyEdition: Boolean): Boolean = !legacyEdition
+
+    fun updateNote(legacyEdition: Boolean): String? =
+        if (legacyEdition) LEGACY_MANUAL_UPDATE_NOTE else null
+
+    /**
+     * Legacy builds never select an update channel or read standard
+     * latest.json/nightly.json manifests: those advertise minSdk 26 APKs.
+     */
+    fun updateChannelFor(legacyEdition: Boolean, receiveNightly: Boolean): String? = when {
+        !supportsInAppUpdates(legacyEdition) -> null
+        receiveNightly -> "nightly"
+        else -> "stable"
+    }
+
+    fun manifestNamesForEdition(legacyEdition: Boolean): List<String> =
+        if (supportsInAppUpdates(legacyEdition)) {
+            listOf("latest.json", "nightly.json")
+        } else {
+            emptyList()
+        }
+
+    /** Manifest keys Legacy must never download, even if a channel is forced. */
+    fun standardApkAssetKeysForEdition(legacyEdition: Boolean): List<String> =
+        if (supportsInAppUpdates(legacyEdition)) {
+            listOf("android", "android_armv7")
+        } else {
+            emptyList()
+        }
 
     fun isNightlyBuild(version: String): Boolean =
         version.trim().trimStart('v').substringAfter('-', "")

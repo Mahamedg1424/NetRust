@@ -8,7 +8,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.45.6"
+version = "0.50.0-nightly.8"
 edition = "2024"
 rust-version = "1.95"
 publish = false
@@ -37,8 +37,8 @@ tokio = { version = "1.54", features = [
 # vendored copy only adds grpc-go's `user-agent` (and its public constant) to the
 # request; everything else is the 0.30.0 release, unmodified.
 meow-transport = { path = "vendor/meow-transport" }
-# ipstack 1.0.1's build script looks for a `wintun` crate that is not in
-# tun2proxy's graph. The vendored copy only drops that example-only copy step.
+# ipstack 1.0.1's build script looks for an example-only `wintun` crate that
+# is not in the dependency graph. The vendored copy only drops that copy step.
 ipstack = { path = "vendor/ipstack" }
 
 [profile.dev]

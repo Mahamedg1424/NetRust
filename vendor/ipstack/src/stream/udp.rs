@@ -1,14 +1,251 @@
 use crate::{
-    IpStackError, PacketReceiver, PacketSender, TTL,
+    IpStackError, PacketSender, TTL,
     packet::{IpHeader, NetworkPacket, TransportHeader},
 };
 use etherparse::{IpNumber, Ipv4Header, Ipv6FlowLabel, Ipv6Header, UdpHeader};
-use std::{future::Future, net::SocketAddr, pin::Pin, time::Duration};
+use std::{
+    collections::VecDeque,
+    future::Future,
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{
+        Arc,
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    task::{Poll, Waker},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::mpsc,
+    sync::mpsc::error::TryRecvError,
     time::Sleep,
 };
+
+/// Maximum datagrams buffered per UDP flow before the oldest datagram is
+/// evicted (drop-oldest keeps real-time UDP/QUIC traffic fresh).
+pub(crate) const UDP_QUEUE_CAPACITY: usize = 64;
+/// Process-wide queued-datagram ceiling across every active UDP flow.
+pub(crate) const MAX_GLOBAL_UDP_DATAGRAMS: usize = 4096;
+/// Process-wide queued-byte ceiling across every active UDP flow.
+pub(crate) const MAX_GLOBAL_UDP_BYTES: usize = 8 * 1024 * 1024;
+/// Fixed per-packet bookkeeping overhead charged against the global byte cap.
+const UDP_QUEUE_PACKET_OVERHEAD: usize = 64;
+
+static GLOBAL_UDP_QUEUED_DATAGRAMS: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_UDP_QUEUED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(Debug, Default)]
+pub(crate) struct UdpQueueMetrics {
+    dropped: AtomicU64,
+}
+
+impl UdpQueueMetrics {
+    fn note_drop(&self) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        crate::note_udp_datagram_dropped();
+    }
+
+    fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+#[derive(Debug)]
+struct UdpQueueState {
+    queue: Mutex<VecDeque<NetworkPacket>>,
+    waker: Mutex<Option<Waker>>,
+    closed: AtomicBool,
+    metrics: UdpQueueMetrics,
+}
+
+impl UdpQueueState {
+    fn new() -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::with_capacity(UDP_QUEUE_CAPACITY)),
+            waker: Mutex::new(None),
+            closed: AtomicBool::new(false),
+            metrics: UdpQueueMetrics::default(),
+        }
+    }
+
+    fn packet_bytes(packet: &NetworkPacket) -> usize {
+        packet
+            .payload
+            .as_ref()
+            .map_or(0, Vec::len)
+            .saturating_add(UDP_QUEUE_PACKET_OVERHEAD)
+    }
+
+    fn release_global(bytes: usize) {
+        GLOBAL_UDP_QUEUED_DATAGRAMS.fetch_sub(1, Ordering::Relaxed);
+        GLOBAL_UDP_QUEUED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    fn push(&self, packet: NetworkPacket) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let bytes = Self::packet_bytes(&packet);
+        while queue.len() >= UDP_QUEUE_CAPACITY {
+            if let Some(old) = queue.pop_front() {
+                Self::release_global(Self::packet_bytes(&old));
+                self.metrics.note_drop();
+            }
+        }
+        loop {
+            let queued_bytes = GLOBAL_UDP_QUEUED_BYTES.load(Ordering::Acquire);
+            let queued_count = GLOBAL_UDP_QUEUED_DATAGRAMS.load(Ordering::Acquire);
+            if queued_count >= MAX_GLOBAL_UDP_DATAGRAMS || queued_bytes.saturating_add(bytes) > MAX_GLOBAL_UDP_BYTES {
+                if let Some(old) = queue.pop_front() {
+                    Self::release_global(Self::packet_bytes(&old));
+                    self.metrics.note_drop();
+                    continue;
+                }
+                self.metrics.note_drop();
+                return;
+            }
+            if GLOBAL_UDP_QUEUED_BYTES
+                .compare_exchange(queued_bytes, queued_bytes + bytes, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                continue;
+            }
+            GLOBAL_UDP_QUEUED_DATAGRAMS.fetch_add(1, Ordering::AcqRel);
+            queue.push_back(packet);
+            drop(queue);
+            if let Some(waker) = self.waker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                waker.wake();
+            }
+            return;
+        }
+    }
+
+    fn pop(&self) -> Option<NetworkPacket> {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let packet = queue.pop_front()?;
+        Self::release_global(Self::packet_bytes(&packet));
+        Some(packet)
+    }
+
+    fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(packet) = queue.pop_front() {
+            Self::release_global(Self::packet_bytes(&packet));
+        }
+        drop(queue);
+        if let Some(waker) = self.waker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            waker.wake();
+        }
+    }
+}
+
+/// Create a bounded per-flow UDP queue for direct packet injection or tests.
+///
+/// The returned sender evicts the oldest datagram when all 64 slots are full
+/// (or when the process-wide queue ceiling is reached) and increments both the
+/// sender's and the process-wide drop counters.
+pub fn bounded_udp_channel() -> (UdpPacketSender, UdpPacketReceiver) {
+    let state = Arc::new(UdpQueueState::new());
+    (
+        UdpPacketSender {
+            state: Arc::clone(&state),
+        },
+        UdpPacketReceiver { state },
+    )
+}
+
+fn bounded_udp_channel_with_metrics() -> (UdpPacketSender, UdpPacketReceiver, Arc<UdpQueueState>) {
+    let state = Arc::new(UdpQueueState::new());
+    (
+        UdpPacketSender {
+            state: Arc::clone(&state),
+        },
+        UdpPacketReceiver {
+            state: Arc::clone(&state),
+        },
+        state,
+    )
+}
+
+/// Bounded sender for one UDP flow. `send` keeps packet processing
+/// non-blocking; a full queue evicts the oldest datagram (or drops the newest
+/// when the process-wide cap cannot be satisfied) and increments the flow and
+/// process-wide drop counters.
+#[derive(Clone, Debug)]
+pub struct UdpPacketSender {
+    state: Arc<UdpQueueState>,
+}
+
+impl UdpPacketSender {
+    /// Enqueue one datagram, evicting the oldest on overflow without blocking.
+    pub fn send(&self, packet: NetworkPacket) -> io::Result<()> {
+        if self.state.closed.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "UDP stream closed"));
+        }
+        self.state.push(packet);
+        Ok(())
+    }
+
+    /// Whether the receiving stream has been dropped.
+    pub fn is_closed(&self) -> bool {
+        self.state.closed.load(Ordering::Acquire)
+    }
+
+    /// Number of datagrams dropped/evicted for this flow.
+    pub fn dropped_datagrams(&self) -> u64 {
+        self.state.metrics.dropped()
+    }
+}
+
+/// Bounded per-flow UDP receiver paired with [`UdpPacketSender`].
+#[derive(Debug)]
+pub struct UdpPacketReceiver {
+    state: Arc<UdpQueueState>,
+}
+
+impl UdpPacketReceiver {
+    fn poll_recv(&mut self, cx: &mut std::task::Context<'_>) -> Poll<Option<NetworkPacket>> {
+        if let Some(packet) = self.state.pop() {
+            return Poll::Ready(Some(packet));
+        }
+        if self.state.closed.load(Ordering::Acquire) {
+            return Poll::Ready(None);
+        }
+        *self.state.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
+        if let Some(packet) = self.state.pop() {
+            return Poll::Ready(Some(packet));
+        }
+        if self.state.closed.load(Ordering::Acquire) {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
+        }
+    }
+
+    /// Non-blocking receive used by tests and diagnostics.
+    pub fn try_recv(&mut self) -> Result<NetworkPacket, TryRecvError> {
+        if let Some(packet) = self.state.pop() {
+            return Ok(packet);
+        }
+        if self.state.closed.load(Ordering::Acquire) {
+            Err(TryRecvError::Disconnected)
+        } else {
+            Err(TryRecvError::Empty)
+        }
+    }
+}
+
+impl Drop for UdpPacketReceiver {
+    fn drop(&mut self) {
+        self.state.close();
+    }
+}
 
 /// A UDP stream in the IP stack.
 ///
@@ -40,8 +277,9 @@ use tokio::{
 pub struct IpStackUdpStream {
     src_addr: SocketAddr,
     dst_addr: SocketAddr,
-    stream_sender: PacketSender,
-    stream_receiver: PacketReceiver,
+    stream_sender: UdpPacketSender,
+    stream_receiver: UdpPacketReceiver,
+    queue_metrics: Arc<UdpQueueState>,
     up_pkt_sender: PacketSender,
     first_payload: Option<Vec<u8>>,
     timeout: Pin<Box<Sleep>>,
@@ -60,13 +298,14 @@ impl IpStackUdpStream {
         timeout_interval: Duration,
         destroy_messenger: Option<::tokio::sync::oneshot::Sender<()>>,
     ) -> Self {
-        let (stream_sender, stream_receiver) = mpsc::unbounded_channel::<NetworkPacket>();
+        let (stream_sender, stream_receiver, queue_metrics) = bounded_udp_channel_with_metrics();
         let deadline = tokio::time::Instant::now() + timeout_interval;
         IpStackUdpStream {
             src_addr,
             dst_addr,
             stream_sender,
             stream_receiver,
+            queue_metrics,
             up_pkt_sender,
             first_payload: Some(payload),
             timeout: Box::pin(tokio::time::sleep_until(deadline)),
@@ -76,8 +315,14 @@ impl IpStackUdpStream {
         }
     }
 
-    pub(crate) fn stream_sender(&self) -> PacketSender {
+    pub(crate) fn stream_sender(&self) -> UdpPacketSender {
         self.stream_sender.clone()
+    }
+
+    /// Number of datagrams dropped for this flow because its bounded queue was
+    /// full.
+    pub fn dropped_datagrams(&self) -> u64 {
+        self.queue_metrics.metrics.dropped()
     }
 
     fn create_rev_packet(&self, ttl: u8, mut payload: Vec<u8>) -> std::io::Result<NetworkPacket> {
@@ -224,6 +469,7 @@ impl Drop for IpStackUdpStream {
 mod tests {
     use super::*;
     use tokio::io::AsyncReadExt;
+    use tokio::sync::mpsc;
 
     fn stream(first_payload: Vec<u8>) -> IpStackUdpStream {
         let (up_tx, _up_rx) = mpsc::unbounded_channel();
@@ -257,5 +503,38 @@ mod tests {
         s.stream_sender().send(pkt).unwrap();
         let mut small = [0u8; 502];
         assert_eq!(s.read(&mut small).await.unwrap(), 502);
+    }
+
+    #[tokio::test]
+    async fn bounded_udp_queue_evicts_oldest_and_counts_overflow() {
+        let mut s = stream(Vec::new());
+        s.first_payload = None;
+        let sender = s.stream_sender();
+        for index in 0..(UDP_QUEUE_CAPACITY + 5) {
+            let packet = s.create_rev_packet(64, vec![index as u8]).unwrap();
+            sender.send(packet).unwrap();
+        }
+        assert_eq!(s.dropped_datagrams(), 5);
+        assert!(
+            crate::udp_dropped_datagrams() >= 5,
+            "process-wide drop metric must observe flow drops"
+        );
+        let mut buffer = [0u8; 8];
+        for index in 5..(UDP_QUEUE_CAPACITY + 5) {
+            let read = s.read(&mut buffer).await.unwrap();
+            assert_eq!(read, 1);
+            assert_eq!(buffer[0], index as u8, "newest queued datagrams are preserved");
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_udp_queue_reports_closed_receiver() {
+        let mut s = stream(Vec::new());
+        s.first_payload = None;
+        let sender = s.stream_sender();
+        let packet = s.create_rev_packet(64, vec![1]).unwrap();
+        drop(s);
+        let error = sender.send(packet).expect_err("closed queue must fail");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 }

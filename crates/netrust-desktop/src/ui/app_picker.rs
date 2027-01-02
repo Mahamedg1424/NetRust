@@ -544,6 +544,22 @@ fn resolve_png_icon(icon: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+const MAX_CACHED_APP_ICONS: usize = 64;
+const APP_ICON_CACHE_ID: &str = "netrust_app_icon_cache";
+
+#[derive(Clone)]
+struct AppIconTextureEntry {
+    path: String,
+    texture: eframe::egui::TextureHandle,
+    last_used: u64,
+}
+
+#[derive(Clone, Default)]
+struct AppIconTextureCache {
+    tick: u64,
+    entries: Vec<AppIconTextureEntry>,
+}
+
 /// Load a desktop entry's PNG icon when one is cheaply resolvable.
 pub fn app_icon_texture(
     ctx: &eframe::egui::Context,
@@ -559,8 +575,20 @@ pub fn app_icon_texture(
         }
     }?;
     let cache_key = path.to_string_lossy().into_owned();
-    let id = eframe::egui::Id::unique(format!("netrust_app_icon:{cache_key}"));
-    if let Some(texture) = ctx.data(|data| data.get_temp::<eframe::egui::TextureHandle>(id)) {
+    let cache_id = eframe::egui::Id::unique(APP_ICON_CACHE_ID);
+    let mut cache = ctx
+        .data(|data| data.get_temp::<AppIconTextureCache>(cache_id))
+        .unwrap_or_default();
+    cache.tick = cache.tick.wrapping_add(1);
+    let tick = cache.tick;
+    if let Some(entry) = cache
+        .entries
+        .iter_mut()
+        .find(|entry| entry.path == cache_key)
+    {
+        entry.last_used = tick;
+        let texture = entry.texture.clone();
+        ctx.data_mut(|data| data.insert_temp(cache_id, cache));
         return Some(texture);
     }
     let bytes = fs::read(&path).ok()?;
@@ -572,7 +600,23 @@ pub fn app_icon_texture(
         color_image,
         eframe::egui::TextureOptions::LINEAR,
     );
-    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+    if cache.entries.len() >= MAX_CACHED_APP_ICONS {
+        let oldest = cache
+            .entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, entry)| entry.last_used)
+            .map(|(index, _)| index);
+        if let Some(index) = oldest {
+            cache.entries.swap_remove(index);
+        }
+    }
+    cache.entries.push(AppIconTextureEntry {
+        path: cache_key,
+        texture: texture.clone(),
+        last_used: tick,
+    });
+    ctx.data_mut(|data| data.insert_temp(cache_id, cache));
     Some(texture)
 }
 
@@ -811,6 +855,63 @@ mod tests {
         assert_eq!(resolve_png_icon(svg.to_string_lossy().as_ref()), None);
         let missing = format!("netrust-missing-icon-{}", std::process::id());
         assert_eq!(resolve_png_icon(&missing), None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn app_icon_texture_cache_evicts_least_recently_used() {
+        let base =
+            std::env::temp_dir().join(format!("netrust-app-icon-evict-{}", std::process::id()));
+        fs::create_dir_all(&base).expect("icon cache fixture dir");
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([10u8, 20, 30, 255]),
+        ))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encode fixture png");
+        let mut paths = Vec::new();
+        for index in 0..(MAX_CACHED_APP_ICONS + 2) {
+            let path = base.join(format!("icon-{index}.png"));
+            fs::write(&path, &png).expect("write fixture png");
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        let ctx = eframe::egui::Context::default();
+        let input = eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(200.0, 200.0),
+            )),
+            ..Default::default()
+        };
+        let mut loaded = 0usize;
+        let mut output = ctx.run_ui(input, |ctx| {
+            for path in &paths {
+                if app_icon_texture(ctx, path).is_some() {
+                    loaded += 1;
+                }
+            }
+        });
+        output.textures_delta.clear();
+        assert_eq!(loaded, paths.len());
+        let cache_id = eframe::egui::Id::unique(APP_ICON_CACHE_ID);
+        let cache = ctx
+            .data(|data| data.get_temp::<AppIconTextureCache>(cache_id))
+            .expect("icon texture cache");
+        assert_eq!(cache.entries.len(), MAX_CACHED_APP_ICONS);
+        assert!(
+            cache
+                .entries
+                .iter()
+                .all(|entry| entry.path != paths[0] && entry.path != paths[1])
+        );
+        assert!(
+            cache
+                .entries
+                .iter()
+                .any(|entry| entry.path == paths[paths.len() - 1])
+        );
         let _ = fs::remove_dir_all(&base);
     }
 

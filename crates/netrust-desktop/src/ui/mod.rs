@@ -30,8 +30,10 @@ pub use flags::{FLAG_HEIGHT, FLAG_WIDTH, paint_country_flag};
 #[cfg(windows)]
 use raw_window_handle::HasWindowHandle as _;
 
+use crate::core::lifecycle::LifecycleReason;
 use crate::core::system_proxy::{SystemProxyAction, SystemProxyController, SystemProxyEvent};
 use crate::core::xray_engine::{EngineEvent, EngineHandle};
+use crate::ipc::EngineClient;
 use crate::models::{AppState, ConnectionStatus, LogLevel, Page, Protocol, ToastKind};
 
 pub mod app_picker;
@@ -46,45 +48,48 @@ pub mod native_dialog;
 pub mod profiles;
 pub mod routing;
 pub mod settings;
+pub mod theme;
 pub mod tools;
 pub mod tray;
 pub mod watchdog;
 
-/// Deep slate app background (#0E1219).
-pub const BG: Color32 = Color32::from_rgb(14, 18, 25);
+/// Obsidian app background: high-contrast neutral dark, no navy cast.
+pub const BG: Color32 = Color32::from_rgb(9, 9, 11);
 /// Top navigation bar surface.
-pub const NAV: Color32 = Color32::from_rgb(11, 15, 22);
-/// Elevated card surface (#151B24).
-pub const CARD: Color32 = Color32::from_rgb(21, 27, 36);
+pub const NAV: Color32 = Color32::from_rgb(6, 6, 8);
+/// Elevated card surface.
+pub const CARD: Color32 = Color32::from_rgb(20, 20, 23);
 /// Raised surface for hovered / selected rows.
-pub const CARD_ALT: Color32 = Color32::from_rgb(29, 38, 51);
+pub const CARD_ALT: Color32 = Color32::from_rgb(31, 31, 36);
 /// Text field and chart well surface.
-pub const INPUT: Color32 = Color32::from_rgb(11, 16, 24);
-/// 1px card border (#222B38).
-pub const BORDER: Color32 = Color32::from_rgb(34, 43, 56);
+pub const INPUT: Color32 = Color32::from_rgb(13, 13, 16);
+/// 1px card border.
+pub const BORDER: Color32 = Color32::from_rgb(45, 45, 52);
 /// Soft border for the top bar.
-pub const BORDER_SOFT: Color32 = Color32::from_rgb(26, 35, 47);
+pub const BORDER_SOFT: Color32 = Color32::from_rgb(32, 32, 38);
 /// Primary text.
-pub const TEXT: Color32 = Color32::from_rgb(235, 240, 248);
+pub const TEXT: Color32 = Color32::from_rgb(246, 246, 248);
 /// Muted text.
-pub const MUTED: Color32 = Color32::from_rgb(143, 155, 173);
-pub const FAINT: Color32 = Color32::from_rgb(89, 103, 123);
-/// Primary blue (#3B82F6).
-pub const ACCENT: Color32 = Color32::from_rgb(59, 130, 246);
-/// Bright blue for text on dark surfaces.
-pub const ACCENT_BRIGHT: Color32 = Color32::from_rgb(96, 165, 250);
+pub const MUTED: Color32 = Color32::from_rgb(164, 164, 174);
+pub const FAINT: Color32 = Color32::from_rgb(112, 112, 124);
+/// Primary electric teal accent.
+pub const ACCENT: Color32 = Color32::from_rgb(13, 148, 136);
+/// Bright teal for text on dark surfaces.
+pub const ACCENT_BRIGHT: Color32 = Color32::from_rgb(45, 212, 191);
 /// Upload cyan (#38BDF8).
 pub const CYAN: Color32 = Color32::from_rgb(56, 189, 248);
-/// Connected / download emerald (#10B981).
-pub const GREEN: Color32 = Color32::from_rgb(16, 185, 129);
-pub const AMBER: Color32 = Color32::from_rgb(251, 191, 36);
+/// Connected / download emerald.
+pub const GREEN: Color32 = Color32::from_rgb(34, 197, 94);
+/// Restrained emerald used for active controls and positive metadata.
+pub const EMERALD: Color32 = Color32::from_rgb(16, 185, 129);
+pub const AMBER: Color32 = Color32::from_rgb(245, 158, 11);
 pub const RED: Color32 = Color32::from_rgb(248, 113, 113);
 pub const PURPLE: Color32 = Color32::from_rgb(167, 139, 250);
 /// Terminal surface.
-pub const TERMINAL: Color32 = Color32::from_rgb(10, 14, 20);
+pub const TERMINAL: Color32 = Color32::from_rgb(8, 8, 10);
 
 /// Consistent card geometry.
-pub const CARD_RADIUS: u8 = 10;
+pub const CARD_RADIUS: u8 = 14;
 pub const CARD_PADDING: i8 = 14;
 
 /// Fixed width of the left navigation rail.
@@ -121,8 +126,9 @@ struct StartupAutoConnect {
 /// The eframe application. All durable widget state lives in [`AppState`].
 pub struct NetrustApp {
     state: AppState,
-    engine: EngineHandle,
+    engine: EngineClient,
     system_proxy: Option<SystemProxyController>,
+    remote_system_proxy_key: Option<(bool, u16)>,
     system_proxy_applied: bool,
     system_proxy_pending: Option<(u64, SystemProxyAction)>,
     system_proxy_retry_at: Option<Instant>,
@@ -136,6 +142,9 @@ pub struct NetrustApp {
     tray_key: Option<(ConnectionStatus, crate::models::ConnectionMode, u16)>,
     /// Set when the tray asked for a real quit; allows the close request.
     quit_requested: bool,
+    /// Set when the daemon requested shutdown or its control socket closed.
+    /// This close path must never be converted into hide-to-tray.
+    daemon_shutdown: bool,
     /// True while the window is hidden (Windows) or minimized (Linux) by the
     /// close-to-tray behaviour. Frames stop scheduling repaints in this state;
     /// only the periodic working-set trim wakes the UI.
@@ -180,6 +189,9 @@ pub struct NetrustApp {
     /// Last routing revision sent to the live engine route. `None` forces a
     /// fresh policy update after connect/reconnect.
     routing_revision_sent: Option<u64>,
+    /// Bounded fallback clipboard reader for Wayland/COSMIC when the window
+    /// system delivers Ctrl+V without an `Event::Paste`.
+    clipboard_fallback: Option<std::sync::mpsc::Receiver<String>>,
     /// Bounded retry state for the login-time auto-connect.
     startup_auto_connect: Option<StartupAutoConnect>,
     /// Native main-window handle, resolved on the first Windows frame. The
@@ -189,11 +201,97 @@ pub struct NetrustApp {
     main_hwnd: Option<isize>,
 }
 
+/// Whether a global Ctrl/Cmd+V shortcut may start a Profiles clipboard
+/// import. Kept pure so focus/modal/tab guards are unit-tested without an
+/// egui context.
+pub(crate) fn clipboard_shortcut_eligible(
+    page: Page,
+    text_input_focused: bool,
+    editor_open: bool,
+    import_open: bool,
+    sudo_prompt_open: bool,
+    routing_editor_open: bool,
+) -> bool {
+    page == Page::Profiles
+        && !text_input_focused
+        && !editor_open
+        && !import_open
+        && !sudo_prompt_open
+        && !routing_editor_open
+}
+
+/// Read the system clipboard without touching the UI thread. Some Wayland
+/// compositors (including COSMIC) do not answer eframe's RequestPaste with an
+/// `Event::Paste`, so this bounded fallback uses the platform clipboard tool
+/// when present. The receiver is drained on the UI thread.
+fn spawn_clipboard_fallback() -> std::sync::mpsc::Receiver<String> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name(String::from("netrust-clipboard"))
+        .spawn(move || {
+            let mut commands: Vec<(&str, Vec<&str>)> = Vec::new();
+            #[cfg(target_os = "linux")]
+            {
+                commands.push(("wl-paste", vec!["--no-newline"]));
+                commands.push(("xclip", vec!["-selection", "clipboard", "-o"]));
+                commands.push(("xsel", vec!["--clipboard", "--output"]));
+            }
+            #[cfg(target_os = "windows")]
+            {
+                commands.push((
+                    "powershell",
+                    vec!["-NoProfile", "-Command", "Get-Clipboard -Raw"],
+                ));
+            }
+            for (program, args) in commands {
+                let Ok(mut child) = std::process::Command::new(program)
+                    .args(&args)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                else {
+                    continue;
+                };
+                let deadline = Instant::now() + Duration::from_millis(900);
+                let finished = loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break true,
+                        Ok(None) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                        _ => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break false;
+                        }
+                    }
+                };
+                if !finished {
+                    continue;
+                }
+                let mut bytes = Vec::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    use std::io::Read as _;
+                    let _ = stdout.read_to_end(&mut bytes);
+                }
+                let text = String::from_utf8_lossy(&bytes).to_string();
+                if !text.trim().is_empty() {
+                    let _ = sender.send(text);
+                    return;
+                }
+            }
+        })
+        .ok();
+    receiver
+}
+
 impl NetrustApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         instance: Option<crate::core::instance::InstanceGuard>,
         initial_open: Option<PathBuf>,
+        remote: bool,
     ) -> Self {
         configure_style(&cc.egui_ctx);
         let mut state = AppState::new();
@@ -274,7 +372,7 @@ impl NetrustApp {
         // setup. Give the network a short grace period and retry a failed
         // startup dial with bounded delays instead of burning an immediate
         // doomed preflight.
-        let startup_auto_connect = if state.settings.auto_connect_on_startup {
+        let startup_auto_connect = if state.settings.auto_connect_on_startup && !remote {
             Some(StartupAutoConnect {
                 attempts: 0,
                 next_at: Instant::now() + STARTUP_CONNECT_GRACE,
@@ -284,44 +382,111 @@ impl NetrustApp {
         } else {
             None
         };
-        let engine = EngineHandle::spawn();
-        state.push_log(
-            LogLevel::Debug,
-            "CORE",
-            "Background engine thread initializing",
-        );
-        let system_proxy = match SystemProxyController::new() {
-            Ok(controller) => Some(controller),
-            Err(error) => {
-                state.push_log(
-                    LogLevel::Error,
-                    "SYSTEM",
-                    format!("Could not start system proxy worker: {error}"),
-                );
-                None
+        let mut engine = if remote {
+            match crate::ipc::connect_remote() {
+                Ok(remote_engine) => {
+                    state.push_log(
+                        LogLevel::Info,
+                        "DAEMON",
+                        "Attached to the NetRust background daemon",
+                    );
+                    remote_engine
+                }
+                Err(error) => {
+                    state.push_log(
+                        LogLevel::Error,
+                        "DAEMON",
+                        format!(
+                            "Could not attach to the NetRust daemon ({error}); starting an in-process engine"
+                        ),
+                    );
+                    EngineClient::local(EngineHandle::spawn())
+                }
+            }
+        } else {
+            state.push_log(
+                LogLevel::Debug,
+                "CORE",
+                "Background engine thread initializing",
+            );
+            EngineClient::local(EngineHandle::spawn())
+        };
+        if remote {
+            // The IPC reader runs independently of the render loop. On native
+            // Wayland an idle/minimized surface may not receive another frame
+            // until the user clicks it, so shutdown must wake eframe directly
+            // and close the viewport from this callback.
+            let wake_ctx = cc.egui_ctx.clone();
+            let fallback_armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            engine.set_wake_callback(move || {
+                wake_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                wake_ctx.request_repaint();
+                if !fallback_armed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    // Bounded last-resort exit if winit is wedged on an idle
+                    // compositor surface and never dispatches the close.
+                    #[cfg(not(test))]
+                    let _ = std::thread::Builder::new()
+                        .name(String::from("netrust-ui-exit-fallback"))
+                        .spawn(|| {
+                            std::thread::sleep(Duration::from_millis(400));
+                            std::process::exit(0);
+                        });
+                }
+            });
+        }
+        let system_proxy = if remote {
+            None
+        } else {
+            match SystemProxyController::new() {
+                Ok(controller) => Some(controller),
+                Err(error) => {
+                    state.push_log(
+                        LogLevel::Error,
+                        "SYSTEM",
+                        format!("Could not start system proxy worker: {error}"),
+                    );
+                    None
+                }
             }
         };
-        let mut tray = tray::TrayService::start();
+        let mut tray = if remote {
+            tray::TrayService::disabled()
+        } else {
+            tray::TrayService::start()
+        };
         state.tray_available = tray.available();
-        state.push_log(
-            if tray.available() {
-                LogLevel::Info
-            } else {
-                LogLevel::Debug
-            },
-            "TRAY",
-            if tray.available() {
-                "System tray icon is available"
-            } else {
-                "No system tray host detected; the window keeps its normal close behaviour"
-            },
-        );
+        if remote {
+            state.push_log(
+                LogLevel::Debug,
+                "TRAY",
+                "Tray icon is owned by the NetRust background daemon",
+            );
+        } else {
+            state.push_log(
+                if tray.available() {
+                    LogLevel::Info
+                } else {
+                    LogLevel::Debug
+                },
+                "TRAY",
+                if tray.available() {
+                    "System tray icon is available"
+                } else {
+                    "No system tray host detected; the window keeps its normal close behaviour"
+                },
+            );
+        }
         tray.update(
             tray::TraySnapshot {
                 state: state.status.label().to_owned(),
                 mode: state.mode.short_label().to_owned(),
                 port: state.active_listener_port(),
                 connected: state.status.is_connected(),
+                profiles: state
+                    .profiles
+                    .iter()
+                    .map(|profile| (profile.id, profile.name.clone()))
+                    .collect(),
             },
             &cc.egui_ctx,
         );
@@ -334,6 +499,7 @@ impl NetrustApp {
             state,
             engine,
             system_proxy,
+            remote_system_proxy_key: None,
             system_proxy_applied: false,
             system_proxy_pending: None,
             system_proxy_retry_at: None,
@@ -341,6 +507,7 @@ impl NetrustApp {
             tray,
             tray_key: None,
             quit_requested: false,
+            daemon_shutdown: false,
             hidden_in_tray: false,
             hidden_trim_at: None,
             connected_trim_at: None,
@@ -365,6 +532,7 @@ impl NetrustApp {
             diag_watchdog_recovering: false,
             persisted_selection,
             routing_revision_sent: None,
+            clipboard_fallback: None,
             startup_auto_connect,
             #[cfg(windows)]
             main_hwnd: None,
@@ -385,11 +553,43 @@ impl NetrustApp {
 
     /// Replace the executable after the tunnel has fully stopped.
     fn finish_update_install(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if self.engine.is_remote() && self.update.appimage_installed {
+            match crate::updater::launch_restart_appimage(&path) {
+                Ok(()) => {
+                    // The replacement process waits for this daemon to exit.
+                    // Deliver Quit before closing this UI so the daemon shuts
+                    // down cleanly and the new process starts a fresh one.
+                    let _ = self.engine.quit_daemon_and_flush();
+                    self.update.appimage_installed = false;
+                    self.pending_install = None;
+                    self.quit_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(error) => {
+                    self.pending_install = None;
+                    self.update.fail_install(error.clone());
+                    self.state.push_log(LogLevel::Error, "UPDATE", error);
+                    self.state.notify(ToastKind::Error, "Update install failed");
+                }
+            }
+            return;
+        }
         // Release the single-instance endpoint before the replacement starts:
         // otherwise the new process sees the old port file, signals this
         // window, and exits as a secondary instance.
         self.instance.take();
-        match crate::updater::install_update(&path) {
+        if self.engine.is_remote() {
+            // The daemon runs the old image too; stop it and wait for the
+            // owner-only socket to disappear so the updated launch starts a
+            // fresh daemon from the replacement binary.
+            self.engine.quit_daemon();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && crate::ipc::ping_daemon() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let sha256 = self.update.ready_sha256.clone();
+        match crate::updater::install_update(&path, sha256.as_deref()) {
             Ok(()) => {
                 self.quit_requested = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -404,7 +604,9 @@ impl NetrustApp {
                     self.instance = Some(guard);
                 }
                 self.pending_install = None;
-                self.update.fail_install(error);
+                self.update.fail_install(error.clone());
+                self.state.push_log(LogLevel::Error, "UPDATE", error);
+                self.state.notify(ToastKind::Error, "Update install failed");
             }
         }
     }
@@ -429,6 +631,19 @@ impl NetrustApp {
             tray::TrayAction::SetTunMode => {
                 self.state.set_mode(crate::models::ConnectionMode::Tun);
                 persist_settings(&mut self.state);
+            }
+            tray::TrayAction::SwitchProfile(id) => {
+                if self.state.switch_profile_live(id) {
+                    self.state.notify(
+                        crate::models::ToastKind::Success,
+                        "Switching profile live; existing connections drain",
+                    );
+                } else {
+                    self.state.notify(
+                        crate::models::ToastKind::Warning,
+                        "Could not switch profile live",
+                    );
+                }
             }
             tray::TrayAction::Quit => {
                 // Stop an active route before the window closes so no tunnel,
@@ -458,6 +673,12 @@ impl NetrustApp {
                 mode: self.state.mode.short_label().to_owned(),
                 port: self.state.active_listener_port(),
                 connected: self.state.status.is_connected(),
+                profiles: self
+                    .state
+                    .profiles
+                    .iter()
+                    .map(|profile| (profile.id, profile.name.clone()))
+                    .collect(),
             },
             ctx,
         );
@@ -466,11 +687,25 @@ impl NetrustApp {
     /// Hide instead of quitting when the tray owns the app lifecycle.
     fn handle_close_request(&mut self, ctx: &egui::Context) {
         let close_requested = ctx.input(|input| input.viewport().close_requested());
+        if self.daemon_shutdown && close_requested {
+            // A daemon Quit or lost control socket is never hide-to-tray:
+            // the UI process must exit completely so no ghost surface remains.
+            self.quit_requested = true;
+            return;
+        }
+        if self.engine.is_remote() && close_requested {
+            // The daemon and tray own the long-lived session. Closing the
+            // window exits this UI process completely (no ghost Wayland
+            // surface, no dock entry); the tunnel keeps running in the daemon.
+            self.quit_requested = true;
+            return;
+        }
         let action = close_decision(
             self.quit_requested,
             close_requested,
             self.state.settings.minimize_to_tray_on_close,
             self.tray.available(),
+            self.daemon_shutdown,
         );
         if action == CloseAction::HideToTray {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -609,19 +844,52 @@ impl NetrustApp {
     }
 
     fn consume_clipboard_paste(&mut self, ctx: &egui::Context) {
-        if !self.state.clipboard_import_pending {
+        let eligible = clipboard_shortcut_eligible(
+            self.state.page,
+            self.state.profile_search_focused,
+            self.state.editor.is_some(),
+            self.state.import.open,
+            self.state.sudo_prompt.is_some(),
+            self.state.routing_editor.is_some(),
+        );
+        if !eligible {
+            self.clipboard_fallback = None;
             return;
         }
+        // Wayland compositors may deliver a native paste event directly on
+        // Ctrl+V even when egui did not expose the shortcut key. Accept it on
+        // the Profiles page before requiring our pending-shortcut marker.
         let pasted = ctx.input(|input| {
             input.events.iter().find_map(|event| match event {
                 egui::Event::Paste(text) if !text.trim().is_empty() => Some(text.clone()),
                 _ => None,
             })
         });
-        if let Some(text) = pasted
-            && self.state.complete_clipboard_import(&text)
+        if let Some(text) = pasted {
+            self.clipboard_fallback = None;
+            if self.state.complete_clipboard_import(&text) {
+                persist_profiles(&mut self.state);
+            }
+            return;
+        }
+        let shortcut = eligible
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::V));
+        if shortcut && self.state.begin_clipboard_import_shortcut() {
+            self.clipboard_fallback = Some(spawn_clipboard_fallback());
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        }
+        if !self.state.clipboard_import_pending {
+            self.clipboard_fallback = None;
+            return;
+        }
+        if let Some(receiver) = self.clipboard_fallback.as_ref()
+            && let Ok(text) = receiver.try_recv()
         {
-            persist_profiles(&mut self.state);
+            self.clipboard_fallback = None;
+            if self.state.complete_clipboard_import(&text) {
+                persist_profiles(&mut self.state);
+            }
+            return;
         }
     }
 
@@ -710,6 +978,17 @@ impl NetrustApp {
                 EngineEvent::Lifecycle { reason, detail } => {
                     self.lifecycle_diag
                         .event("lifecycle", reason.label(), &detail);
+                    match reason {
+                        LifecycleReason::ProfileSwitched => self.state.finish_hot_switch(),
+                        LifecycleReason::ProfileSwitchFailed => {
+                            self.state.fail_hot_switch();
+                            self.state.notify(
+                                crate::models::ToastKind::Warning,
+                                "Profile switch failed; previous upstream kept live",
+                            );
+                        }
+                        _ => {}
+                    }
                 }
                 EngineEvent::SudoAuthFailed => {
                     self.lifecycle_diag.event("failed", "SudoAuthFailed", "");
@@ -789,18 +1068,79 @@ impl NetrustApp {
         }
         if let Some(request) = self.state.take_pending_connection() {
             let recorded = request.clone();
-            if self.engine.connect(
+            let failover_profiles = if self.state.settings.auto_failover_enabled {
+                self.state
+                    .settings
+                    .auto_failover_profile_ids
+                    .iter()
+                    .filter(|id| **id != request.profile.id)
+                    .filter_map(|id| {
+                        self.state
+                            .profiles
+                            .iter()
+                            .find(|profile| profile.id == *id)
+                            .cloned()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if self.engine.connect_with_failover(
                 request.profile,
+                failover_profiles,
                 request.mode,
                 request.network,
                 request.routing_plan,
                 request.sudo_password,
+                0,
+                LifecycleReason::UserStart,
             ) {
                 self.watchdog.record_request(recorded);
                 self.routing_revision_sent = None;
             } else {
                 self.state
                     .mark_failed(String::from("Engine command queue is full"));
+            }
+        }
+        if let Some(request) = self.state.take_pending_hot_switch() {
+            let recorded = request.clone();
+            let failover_profiles = if self.state.settings.auto_failover_enabled {
+                self.state
+                    .settings
+                    .auto_failover_profile_ids
+                    .iter()
+                    .filter(|id| **id != request.profile.id)
+                    .filter_map(|id| {
+                        self.state
+                            .profiles
+                            .iter()
+                            .find(|profile| profile.id == *id)
+                            .cloned()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if self.engine.hot_switch_profile(
+                request.profile,
+                failover_profiles,
+                request.routing_plan,
+            ) {
+                self.watchdog.update_request(recorded);
+                self.routing_revision_sent = None;
+            } else {
+                self.state.fail_hot_switch();
+                self.state.notify(
+                    crate::models::ToastKind::Warning,
+                    "Could not queue profile switch; previous upstream kept live",
+                );
+                self.state.push_log(
+                    LogLevel::Warn,
+                    "CORE",
+                    "Engine command queue is full; profile switch skipped",
+                );
+                self.state
+                    .notify(ToastKind::Warning, "Engine is busy; profile switch skipped");
             }
         }
         if self.state.status == ConnectionStatus::Connected {
@@ -821,6 +1161,18 @@ impl NetrustApp {
     }
 
     fn sync_system_proxy(&mut self) {
+        if self.engine.is_remote() {
+            let should_enable = self.state.mode == crate::models::ConnectionMode::Proxy
+                && self.state.status == ConnectionStatus::Connected
+                && self.state.system_proxy;
+            let port = self.state.active_listener_port();
+            let key = (should_enable, port);
+            if self.remote_system_proxy_key != Some(key) {
+                self.remote_system_proxy_key = Some(key);
+                self.engine.set_system_proxy(should_enable, port);
+            }
+            return;
+        }
         self.drain_system_proxy_events();
 
         if self.system_proxy.is_none() {
@@ -1056,6 +1408,10 @@ pub(crate) fn detected_lan_addresses(ui: &Ui) -> Vec<crate::models::LanInterface
 
 /// Save settings after an explicit user action.
 pub(crate) fn persist_settings(state: &mut AppState) -> bool {
+    #[cfg(test)]
+    if test_disk_persistence_disabled() {
+        return true;
+    }
     match crate::storage::save_settings(&state.settings) {
         Ok(()) => {
             state.push_log(LogLevel::Debug, "SETTINGS", "Saved settings.json");
@@ -1076,6 +1432,10 @@ pub(crate) fn persist_settings(state: &mut AppState) -> bool {
 /// Save settings without replacing the current toast. Used for background
 /// corrections (a rejected sudo password, a selection change).
 pub(crate) fn persist_settings_quiet(state: &mut AppState) {
+    #[cfg(test)]
+    if test_disk_persistence_disabled() {
+        return;
+    }
     if let Err(error) = crate::storage::save_settings(&state.settings) {
         state.push_log(
             LogLevel::Error,
@@ -1087,6 +1447,10 @@ pub(crate) fn persist_settings_quiet(state: &mut AppState) {
 
 /// Save the profile list after an explicit add, edit, delete, or import.
 pub(crate) fn persist_profiles(state: &mut AppState) {
+    #[cfg(test)]
+    if test_disk_persistence_disabled() {
+        return;
+    }
     match crate::storage::save_profiles(&state.profiles) {
         Ok(()) => state.push_log(
             LogLevel::Debug,
@@ -1104,9 +1468,55 @@ pub(crate) fn persist_profiles(state: &mut AppState) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_DISK_PERSISTENCE_DISABLED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn test_disk_persistence_disabled() -> bool {
+    TEST_DISK_PERSISTENCE_DISABLED.with(|flag| flag.get())
+}
+
+/// Headless UI tests exercise the exact click handlers without touching the
+/// user's real config directory. Production saves remain unchanged.
+#[cfg(test)]
+pub(crate) fn with_test_persistence_disabled<R>(f: impl FnOnce() -> R) -> R {
+    TEST_DISK_PERSISTENCE_DISABLED.with(|flag| {
+        let previous = flag.replace(true);
+        let result = f();
+        flag.set(previous);
+        result
+    })
+}
+
 impl eframe::App for NetrustApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.engine.take_already_running() {
+            // Another UI is already attached to the daemon; it was asked to
+            // show itself, so this process exits without creating a second
+            // window or dock entry.
+            self.quit_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if self.engine.take_show_request() {
+            self.show_window(&ctx);
+        }
+        if self.engine.take_shutdown_request() {
+            self.daemon_shutdown = true;
+            self.quit_requested = true;
+            self.hidden_in_tray = false;
+            self.hidden_trim_at = None;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint();
+        }
+        // The daemon/core owns the app-lifetime accumulator; mirror its latest
+        // snapshot so closing to tray and reopening `--ui` preserves TOTAL.
+        self.state
+            .apply_lifetime_traffic(self.engine.lifetime_traffic_snapshot());
         self.watchdog.tick(&mut self.state, &mut self.engine);
         let recovering = self.watchdog.is_recovering();
         if recovering && !self.diag_watchdog_recovering {
@@ -1180,7 +1590,6 @@ impl eframe::App for NetrustApp {
         self.profile_files.poll(&mut self.state);
         self.state.tick();
         self.dispatch_pending();
-        self.consume_clipboard_paste(&ctx);
 
         let (show_requested, opened_files) = self
             .instance
@@ -1261,7 +1670,15 @@ impl eframe::App for NetrustApp {
                     .show(ui, |ui| {
                         crate::updater::show_banner(ui, &mut self.update);
                         match self.state.page {
-                            Page::Home => dashboard::show(ui, &mut self.state, &mut self.secondary),
+                            Page::Home => {
+                                let health = self.engine.stability_snapshot();
+                                dashboard::show_with_health(
+                                    ui,
+                                    &mut self.state,
+                                    &mut self.secondary,
+                                    Some(&health),
+                                );
+                            }
                             Page::Profiles => profiles::show(
                                 ui,
                                 &mut self.state,
@@ -1310,6 +1727,7 @@ impl eframe::App for NetrustApp {
         settings::show_sudo_modal(&ctx, &mut self.state);
         crate::updater::show_dialog(&ctx, &mut self.update);
         toast(&ctx, &self.state);
+        self.consume_clipboard_paste(&ctx);
 
         self.dispatch_pending();
         self.drain_engine_events(&ctx);
@@ -1358,6 +1776,13 @@ impl eframe::App for NetrustApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.update.appimage_installed && self.engine.is_remote() && !self.daemon_shutdown {
+            // The target AppImage is already the new build. Stop the old
+            // daemon cleanly on Quit/window close so the next launch starts
+            // the replacement daemon instead of attaching to the old image.
+            let _ = self.engine.quit_daemon_and_flush();
+            self.update.appimage_installed = false;
+        }
         // Dropping the controller sends a shutdown request, joins its worker,
         // and lets the guard restore the desktop snapshot before exit.
         crate::core::power::set_system_required(false);
@@ -1467,8 +1892,10 @@ pub(crate) fn close_decision(
     close_requested: bool,
     minimize_to_tray: bool,
     tray_available: bool,
+    daemon_shutdown: bool,
 ) -> CloseAction {
-    if !close_requested || quit_requested || !minimize_to_tray || !tray_available {
+    if daemon_shutdown || !close_requested || quit_requested || !minimize_to_tray || !tray_available
+    {
         CloseAction::Quit
     } else {
         CloseAction::HideToTray
@@ -1596,9 +2023,11 @@ pub(crate) fn nav_rail(
             // Pin the live status card to the bottom of the rail. The card has
             // a fixed height, so reserving exactly that space keeps its last
             // row above the window edge.
-            let spacer = (ui.available_height() - RAIL_STATUS_CARD_HEIGHT - RAIL_ITEM_GAP).max(2.0);
+            let spacer =
+                (ui.available_height() - RAIL_STATUS_CARD_HEIGHT - RAIL_ITEM_GAP - 6.0).max(2.0);
             ui.add_space(spacer);
             status = rail_status_card(ui, state);
+            ui.add_space(6.0);
         });
     status
 }
@@ -1723,7 +2152,7 @@ fn rail_status_card(ui: &mut Ui, state: &AppState) -> RailStatusLayout {
                     RichText::new(format!("{host}:{}", state.active_listener_port()))
                         .monospace()
                         .size(9.5)
-                        .color(CYAN),
+                        .color(EMERALD),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     mode_pill = mode_pill_chip(ui, state.mode).rect;
@@ -2135,14 +2564,32 @@ mod tests {
     fn close_request_hides_only_when_a_tray_can_restore_the_window() {
         // X with the setting on and a live tray: keep the tunnel, hide the window.
         assert_eq!(
-            close_decision(false, true, true, true),
+            close_decision(false, true, true, true, false),
             CloseAction::HideToTray
         );
         // Tray Quit, no tray, setting off, or no close request: real exit.
-        assert_eq!(close_decision(true, true, true, true), CloseAction::Quit);
-        assert_eq!(close_decision(false, true, true, false), CloseAction::Quit);
-        assert_eq!(close_decision(false, true, false, true), CloseAction::Quit);
-        assert_eq!(close_decision(false, false, true, true), CloseAction::Quit);
+        assert_eq!(
+            close_decision(true, true, true, true, false),
+            CloseAction::Quit
+        );
+        assert_eq!(
+            close_decision(false, true, true, false, false),
+            CloseAction::Quit
+        );
+        assert_eq!(
+            close_decision(false, true, false, true, false),
+            CloseAction::Quit
+        );
+        assert_eq!(
+            close_decision(false, false, true, true, false),
+            CloseAction::Quit
+        );
+        // A daemon-initiated shutdown must bypass hide-to-tray even when the
+        // window is configured to minimize on close.
+        assert_eq!(
+            close_decision(false, true, true, true, true),
+            CloseAction::Quit
+        );
     }
 
     #[test]
@@ -2231,5 +2678,107 @@ mod tests {
             assert!(hint.contains("wintun.dll"), "{hint}");
         }
         assert!(!tun_driver_label().is_empty());
+    }
+
+    #[test]
+    fn clipboard_shortcut_requires_profiles_tab_without_focus_or_modals() {
+        assert!(clipboard_shortcut_eligible(
+            Page::Profiles,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!clipboard_shortcut_eligible(
+            Page::Home,
+            false,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!clipboard_shortcut_eligible(
+            Page::Profiles,
+            true,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!clipboard_shortcut_eligible(
+            Page::Profiles,
+            false,
+            true,
+            false,
+            false,
+            false
+        ));
+        assert!(!clipboard_shortcut_eligible(
+            Page::Profiles,
+            false,
+            false,
+            true,
+            false,
+            false
+        ));
+        assert!(!clipboard_shortcut_eligible(
+            Page::Profiles,
+            false,
+            false,
+            false,
+            true,
+            false
+        ));
+        assert!(!clipboard_shortcut_eligible(
+            Page::Profiles,
+            false,
+            false,
+            false,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn production_ui_strings_do_not_use_unsupported_arrow_or_symbol_glyphs() {
+        // Keep every UI source literal inside glyphs that are present in both
+        // the proportional and monospace fallback stacks on Linux/Windows.
+        // The old SPEED tile used U+2191 and rendered as a tofu box in the
+        // system monospace/proportional fallback; vector/Phosphor icons now
+        // replace those literals.
+        const SOURCES: &[(&str, &str)] = &[
+            ("app_picker.rs", include_str!("app_picker.rs")),
+            ("dashboard.rs", include_str!("dashboard.rs")),
+            ("files.rs", include_str!("files.rs")),
+            ("flags.rs", include_str!("flags.rs")),
+            ("free_nodes.rs", include_str!("free_nodes.rs")),
+            ("icon.rs", include_str!("icon.rs")),
+            ("info.rs", include_str!("info.rs")),
+            ("logs.rs", include_str!("logs.rs")),
+            ("mod.rs", include_str!("mod.rs")),
+            ("native_dialog.rs", include_str!("native_dialog.rs")),
+            ("profiles.rs", include_str!("profiles.rs")),
+            ("routing.rs", include_str!("routing.rs")),
+            ("settings.rs", include_str!("settings.rs")),
+            ("theme.rs", include_str!("theme.rs")),
+            ("tools.rs", include_str!("tools.rs")),
+            ("tray.rs", include_str!("tray.rs")),
+            ("watchdog.rs", include_str!("watchdog.rs")),
+        ];
+        const FORBIDDEN: &[char] = &[
+            '↑', '↓', '→', '←', '↔', '↕', '⇅', '⇵', '□', '▶', '◀', '✓', '✔', '✗', '✘', '●', '◆',
+            '▲', '▼', '■',
+        ];
+        for (name, source) in SOURCES {
+            let production = source.split("#[cfg(test)]").next().unwrap_or(source);
+            for ch in production.chars() {
+                assert!(
+                    !FORBIDDEN.contains(&ch),
+                    "{name} uses unsupported UI glyph U+{:04X}; use ASCII, a vector painter, or a Phosphor icon",
+                    ch as u32
+                );
+            }
+        }
     }
 }

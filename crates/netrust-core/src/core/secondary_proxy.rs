@@ -148,8 +148,14 @@ pub fn start_secondary_proxy(profile_id: &str, port: u16) -> Result<(), String> 
     drop(resolve_runtime);
 
     let server_ip = resolved;
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let mut bypass: Option<tun_mode::SecondaryBypass> = None;
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let bypass: Option<tun_mode::SecondaryBypass> = None;
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let mut bind_ip: Option<Ipv4Addr> = None;
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let bind_ip: Option<Ipv4Addr> = None;
     if let Some(server_ip) = server_ip {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         if tun_active {

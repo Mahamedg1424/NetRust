@@ -20,6 +20,9 @@ pub enum TrayAction {
     ToggleConnection,
     SetProxyMode,
     SetTunMode,
+    /// Live-switch the connected upstream to a saved profile id.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    SwitchProfile(u64),
     Quit,
 }
 
@@ -33,6 +36,8 @@ pub struct TraySnapshot {
     /// Loopback listener port.
     pub port: u16,
     pub connected: bool,
+    /// Saved profile ids and display names for the quick-switch submenu.
+    pub profiles: Vec<(u64, String)>,
 }
 
 impl TraySnapshot {
@@ -85,9 +90,8 @@ impl TrayService {
         }
     }
 
-    /// An inert service: no platform icon, no daemon, no threads. Test-only:
-    /// the app's `start()` already degrades to this shape when no tray exists.
-    #[cfg(test)]
+    /// An inert service: no platform icon, no daemon, no threads. Used by the
+    /// Linux remote UI (the daemon owns the tray) and by tests.
     pub fn disabled() -> Self {
         let (_sender, actions) = mpsc::channel();
         Self {
@@ -270,7 +274,13 @@ impl ksni::Tray for LinuxTray {
         } else {
             "Connect"
         };
-        vec![
+        let mut switch_items: Vec<ksni::MenuItem<Self>> = Vec::new();
+        if self.snapshot.connected {
+            for (id, name) in &self.snapshot.profiles {
+                switch_items.push(item(name.clone(), TrayAction::SwitchProfile(*id)));
+            }
+        }
+        let mut menu = vec![
             item(String::from("Show Window"), TrayAction::ShowWindow),
             MenuItem::Separator,
             item(connect_label.to_owned(), TrayAction::ToggleConnection),
@@ -288,16 +298,25 @@ impl ksni::Tray for LinuxTray {
                 ],
                 ..Default::default()
             }),
-            MenuItem::Separator,
-            item(String::from("Quit"), TrayAction::Quit),
-        ]
+        ];
+        if !switch_items.is_empty() {
+            menu.push(MenuItem::Separator);
+            menu.push(MenuItem::SubMenu(SubMenu {
+                label: String::from("Switch Profile"),
+                submenu: switch_items,
+                ..Default::default()
+            }));
+        }
+        menu.push(MenuItem::Separator);
+        menu.push(item(String::from("Quit"), TrayAction::Quit));
+        menu
     }
 }
 
-/// Prefix the active mode with a check mark so the submenu shows the state.
-fn mode_entry(mode: &str, active: &str) -> String {
+/// Mark the active mode so the submenu shows the current state.
+pub(crate) fn mode_entry(mode: &str, active: &str) -> String {
     if mode == active {
-        format!("{mode} ✓")
+        format!("{mode} (active)")
     } else {
         mode.to_owned()
     }
@@ -512,6 +531,7 @@ mod tests {
             mode: String::from("TUN"),
             port: 10808,
             connected: true,
+            profiles: Vec::new(),
         };
         assert_eq!(
             snapshot.tooltip(),
@@ -522,6 +542,7 @@ mod tests {
             mode: String::from("Proxy"),
             port: 10809,
             connected: false,
+            profiles: Vec::new(),
         };
         assert_eq!(
             idle.tooltip(),

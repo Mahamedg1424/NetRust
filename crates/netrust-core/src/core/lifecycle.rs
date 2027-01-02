@@ -6,7 +6,7 @@
 //! contain a credential, profile URI, or UUID.
 
 /// Why a tunnel, route, or diagnostic lifecycle transition occurred.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LifecycleReason {
     /// An explicit user/service start request.
     UserStart,
@@ -30,6 +30,12 @@ pub enum LifecycleReason {
     WakeClockJumpIgnored,
     /// The upstream route was rebuilt and is connected again.
     UpstreamReconnected,
+    /// A live profile switch started while the tunnel stayed connected.
+    ProfileSwitching,
+    /// A live profile switch completed; new flows use the replacement.
+    ProfileSwitched,
+    /// A live profile switch failed its bounded preflight; the old upstream stayed live.
+    ProfileSwitchFailed,
     /// The physical network was lost and stayed lost past the settle window.
     NetworkLost,
     /// The 60-second maintenance path reported a recoverable error.
@@ -77,6 +83,9 @@ impl LifecycleReason {
             Self::UpstreamError => "UpstreamError",
             Self::WakeClockJumpIgnored => "WakeClockJumpIgnored",
             Self::UpstreamReconnected => "UpstreamReconnected",
+            Self::ProfileSwitching => "ProfileSwitching",
+            Self::ProfileSwitched => "ProfileSwitched",
+            Self::ProfileSwitchFailed => "ProfileSwitchFailed",
             Self::NetworkLost => "NetworkLost",
             Self::MaintenanceError => "MaintenanceError",
             Self::ServiceOnDestroy => "ServiceOnDestroy",
@@ -111,6 +120,9 @@ impl LifecycleReason {
             Self::UpstreamError,
             Self::WakeClockJumpIgnored,
             Self::UpstreamReconnected,
+            Self::ProfileSwitching,
+            Self::ProfileSwitched,
+            Self::ProfileSwitchFailed,
             Self::NetworkLost,
             Self::MaintenanceError,
             Self::ServiceOnDestroy,

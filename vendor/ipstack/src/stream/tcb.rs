@@ -2,8 +2,6 @@ use super::seqnum::SeqNum;
 use etherparse::TcpHeader;
 use std::{collections::BTreeMap, time::Duration};
 
-pub(super) const MAX_UNACK: u32 = 1024 * 16; // 16KB
-pub(super) const READ_BUFFER_SIZE: usize = 1024 * 16; // 16KB
 pub(super) const MAX_COUNT_FOR_DUP_ACK: usize = 3; // Maximum number of duplicate ACKs before retransmission
 
 /// Retransmission timeout
@@ -119,6 +117,24 @@ impl Tcb {
         if seq < self.ack {
             #[rustfmt::skip]
             log::warn!("{:?}: Received packet seq {seq} < self ack {}, len = {}", self.state, self.ack, buf.len());
+            return;
+        }
+        // Enforce the per-flow receive buffer ceiling here as well as in the
+        // advertised TCP window: a burst of out-of-order packets must not grow
+        // the reassembly map without bound.
+        let existing = self.unordered_packets.get(&seq).map_or(0, Vec::len);
+        let projected = self
+            .get_unordered_packets_total_len()
+            .saturating_sub(existing)
+            .saturating_add(buf.len());
+        if projected > self.read_buffer_size {
+            log::warn!(
+                "{:?}: dropping TCP payload seq {seq}, len = {} (read buffer ceiling {} exceeded, current {})",
+                self.state,
+                buf.len(),
+                self.read_buffer_size,
+                self.get_unordered_packets_total_len()
+            );
             return;
         }
         self.unordered_packets.insert(seq, buf);
@@ -373,8 +389,8 @@ mod tests {
         let mut tcb = Tcb::new(
             SeqNum(1000),
             1500,
-            MAX_UNACK,
-            READ_BUFFER_SIZE,
+            crate::TCP_MAX_UNACK_BYTES,
+            crate::TCP_READ_BUFFER_SIZE,
             MAX_COUNT_FOR_DUP_ACK,
             RTO,
             MAX_RETRANSMIT_COUNT,
@@ -413,8 +429,8 @@ mod tests {
         let mut tcb = Tcb::new(
             SeqNum(1000),
             1500,
-            MAX_UNACK,
-            READ_BUFFER_SIZE,
+            crate::TCP_MAX_UNACK_BYTES,
+            crate::TCP_READ_BUFFER_SIZE,
             MAX_COUNT_FOR_DUP_ACK,
             RTO,
             MAX_RETRANSMIT_COUNT,
@@ -445,8 +461,8 @@ mod tests {
         let mut tcb = Tcb::new(
             SeqNum(1000),
             1500,
-            MAX_UNACK,
-            READ_BUFFER_SIZE,
+            crate::TCP_MAX_UNACK_BYTES,
+            crate::TCP_READ_BUFFER_SIZE,
             MAX_COUNT_FOR_DUP_ACK,
             RTO,
             MAX_RETRANSMIT_COUNT,
@@ -468,8 +484,8 @@ mod tests {
         let mut tcb = Tcb::new(
             SeqNum(1000),
             1500,
-            MAX_UNACK,
-            READ_BUFFER_SIZE,
+            crate::TCP_MAX_UNACK_BYTES,
+            crate::TCP_READ_BUFFER_SIZE,
             MAX_COUNT_FOR_DUP_ACK,
             RTO,
             MAX_RETRANSMIT_COUNT,

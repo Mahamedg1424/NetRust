@@ -1,18 +1,93 @@
 #![doc = include_str!("../README.md")]
 
 use ahash::AHashMap;
-use packet::{NetworkPacket, NetworkTuple, TransportHeader};
-use std::{sync::Arc, time::Duration};
+use packet::{NetworkTuple, TransportHeader};
+pub use packet::NetworkPacket;
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     select,
-    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+    sync::{
+        mpsc::{self, Receiver, Sender, UnboundedReceiver, UnboundedSender, error::TrySendError},
+        watch,
+    },
     task::JoinHandle,
 };
 
 pub(crate) type PacketSender = UnboundedSender<NetworkPacket>;
 pub(crate) type PacketReceiver = UnboundedReceiver<NetworkPacket>;
-pub(crate) type SessionCollection = AHashMap<NetworkTuple, PacketSender>;
+
+/// A session's upstream packet sender. TCP sessions keep the original
+/// unbounded queue; UDP sessions use a bounded drop-on-full queue so a burst
+/// cannot grow memory without bound.
+#[derive(Clone, Debug)]
+pub(crate) enum SessionSender {
+    Unbounded(PacketSender),
+    Bounded(crate::stream::UdpPacketSender),
+}
+
+impl SessionSender {
+    fn send(&self, packet: NetworkPacket) -> io::Result<()> {
+        match self {
+            SessionSender::Unbounded(sender) => sender
+                .send(packet)
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "session closed")),
+            SessionSender::Bounded(sender) => sender.send(packet),
+        }
+    }
+
+    fn is_closed(&self) -> bool {
+        match self {
+            SessionSender::Unbounded(sender) => sender.is_closed(),
+            SessionSender::Bounded(sender) => sender.is_closed(),
+        }
+    }
+}
+
+pub(crate) type SessionCollection = AHashMap<NetworkTuple, SessionSender>;
+
+static UDP_DROPPED_DATAGRAMS: AtomicU64 = AtomicU64::new(0);
+static ACCEPT_DROPPED_STREAMS: AtomicU64 = AtomicU64::new(0);
+
+/// Maximum accepted streams waiting for the bridge consumer before new
+/// connections are dropped instead of growing memory without bound.
+pub const ACCEPT_QUEUE_CAPACITY: usize = 256;
+
+/// Total UDP datagrams dropped because a per-flow bounded queue was full.
+///
+/// Exposed so a long-running session can report queue pressure without
+/// scraping individual streams.
+pub fn udp_dropped_datagrams() -> u64 {
+    UDP_DROPPED_DATAGRAMS.load(Ordering::Relaxed)
+}
+
+/// Total accepted TCP/UDP streams dropped because the bounded accept queue
+/// was full. A bounded accept queue keeps a stalled consumer from growing
+/// unbounded memory during a connection burst.
+pub fn accept_dropped_streams() -> u64 {
+    ACCEPT_DROPPED_STREAMS.load(Ordering::Relaxed)
+}
+
+/// `(read_buffer_bytes, max_unacked_bytes)` per-flow TCP ceilings in effect
+/// for stacks created with [`IpStackConfig::default`].
+pub fn tcp_buffer_limits() -> (usize, u32) {
+    (TCP_READ_BUFFER_SIZE, TCP_MAX_UNACK_BYTES)
+}
+
+fn note_accept_dropped() {
+    ACCEPT_DROPPED_STREAMS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_udp_datagram_dropped() {
+    UDP_DROPPED_DATAGRAMS.fetch_add(1, Ordering::Relaxed);
+}
 
 /// How often abandoned/unclosed flow senders and excess map capacity are
 /// reclaimed while the stack is idle.
@@ -23,7 +98,10 @@ mod packet;
 mod stream;
 
 pub use self::error::{IpStackError, Result};
-pub use self::stream::{IpStackStream, IpStackTcpStream, IpStackUdpStream, IpStackUnknownTransport};
+pub use self::stream::{
+    IpStackStream, IpStackTcpStream, IpStackUdpStream, IpStackUnknownTransport, UdpPacketSender,
+    UdpPacketReceiver, bounded_udp_channel,
+};
 pub use self::stream::{TcpConfig, TcpOptions};
 pub use etherparse::IpNumber;
 
@@ -49,6 +127,13 @@ const TUN_PROTO_IP4: [u8; 2] = [0x00, 0x02];
 /// Minimum MTU required for IPv6 (per RFC 8200 §5: MTU ≥ 1280).
 /// Also satisfies IPv4 minimum MTU (RFC 791 §3.1: 68 bytes).
 const MIN_MTU: u16 = 1280;
+
+/// Per-flow ceiling for out-of-order TCP receive bytes buffered while the
+/// application drains contiguous data. Exposed for engine diagnostics/tests.
+pub const TCP_READ_BUFFER_SIZE: usize = 16 * 1024;
+/// Per-flow ceiling for unacknowledged outbound TCP bytes. Exposed for
+/// engine diagnostics/tests.
+pub const TCP_MAX_UNACK_BYTES: u32 = 16 * 1024;
 
 /// Configuration for the IP stack.
 ///
@@ -224,8 +309,9 @@ impl IpStackConfig {
 /// }
 /// ```
 pub struct IpStack {
-    accept_receiver: UnboundedReceiver<IpStackStream>,
-    handle: JoinHandle<Result<()>>,
+    accept_receiver: Receiver<IpStackStream>,
+    shutdown: watch::Sender<bool>,
+    handle: Option<JoinHandle<Result<()>>>,
 }
 
 impl IpStack {
@@ -257,10 +343,12 @@ impl IpStack {
     where
         Device: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (accept_sender, accept_receiver) = mpsc::unbounded_channel::<IpStackStream>();
+        let (accept_sender, accept_receiver) = mpsc::channel::<IpStackStream>(ACCEPT_QUEUE_CAPACITY);
+        let (shutdown, shutdown_rx) = watch::channel(false);
         IpStack {
             accept_receiver,
-            handle: run(config, device, accept_sender),
+            shutdown,
+            handle: Some(run(config, device, accept_sender, shutdown_rx)),
         }
     }
 
@@ -300,18 +388,35 @@ impl IpStack {
     pub async fn accept(&mut self) -> Result<IpStackStream, IpStackError> {
         self.accept_receiver.recv().await.ok_or(IpStackError::AcceptError)
     }
+
+    /// Stop accepting flows, close every active session queue, and wait for
+    /// the device loop to finish its graceful drain.
+    pub async fn shutdown(mut self) -> Result<()> {
+        let _ = self.shutdown.send(true);
+        let Some(handle) = self.handle.take() else {
+            return Ok(());
+        };
+        match handle.await {
+            Ok(result) => result,
+            Err(error) => Err(IpStackError::IoError(io::Error::other(error))),
+        }
+    }
 }
 
 impl Drop for IpStack {
     fn drop(&mut self) {
-        self.handle.abort();
+        let _ = self.shutdown.send(true);
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
     }
 }
 
 fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     config: IpStackConfig,
     mut device: Device,
-    accept_sender: UnboundedSender<IpStackStream>,
+    accept_sender: Sender<IpStackStream>,
+    mut shutdown: watch::Receiver<bool>,
 ) -> JoinHandle<Result<()>> {
     let mut sessions: SessionCollection = AHashMap::new();
     let (session_remove_tx, mut session_remove_rx) = mpsc::unbounded_channel::<NetworkTuple>();
@@ -329,14 +434,29 @@ fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     tokio::spawn(async move {
         loop {
             select! {
-                Ok(n) = device.read(&mut buffer) => {
-                    if let Err(e) = process_device_read(&buffer[offset..n], &mut sessions, &session_remove_tx, &up_pkt_sender, &config, &accept_sender).await {
-                        let io_err: std::io::Error = e.into();
-                        if io_err.kind() == std::io::ErrorKind::ConnectionRefused {
-                            log::trace!("Received junk data: {io_err}");
-                        } else {
-                            log::warn!("process_device_read error: {io_err}");
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        sessions.clear();
+                        break;
+                    }
+                }
+                read_result = device.read(&mut buffer) => {
+                    match read_result {
+                        Ok(0) => {
+                            sessions.clear();
+                            break;
                         }
+                        Ok(n) => {
+                            if let Err(e) = process_device_read(&buffer[offset..n], &mut sessions, &session_remove_tx, &up_pkt_sender, &config, &accept_sender).await {
+                                let io_err: std::io::Error = e.into();
+                                if io_err.kind() == std::io::ErrorKind::ConnectionRefused {
+                                    log::trace!("Received junk data: {io_err}");
+                                } else {
+                                    log::warn!("process_device_read error: {io_err}");
+                                }
+                            }
+                        }
+                        Err(error) => return Err(error.into()),
                     }
                 }
                 Some(network_tuple) = session_remove_rx.recv() => {
@@ -354,6 +474,7 @@ fn run<Device: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 }
             }
         }
+        Ok(())
     })
 }
 
@@ -363,11 +484,15 @@ async fn process_device_read(
     session_remove_tx: &UnboundedSender<NetworkTuple>,
     up_pkt_sender: &PacketSender,
     config: &IpStackConfig,
-    accept_sender: &UnboundedSender<IpStackStream>,
+    accept_sender: &Sender<IpStackStream>,
 ) -> Result<()> {
     let Ok(packet) = NetworkPacket::parse(data) else {
         let stream = IpStackStream::UnknownNetwork(data.to_owned());
-        accept_sender.send(stream)?;
+        match accept_sender.try_send(stream) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => note_accept_dropped(),
+            Err(TrySendError::Closed(_)) => return Err(IpStackError::AcceptError),
+        }
         return Ok(());
     };
 
@@ -380,7 +505,11 @@ async fn process_device_read(
             config.mtu,
             up_pkt_sender.clone(),
         ));
-        accept_sender.send(stream)?;
+        match accept_sender.try_send(stream) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => note_accept_dropped(),
+            Err(TrySendError::Closed(_)) => return Err(IpStackError::AcceptError),
+        }
         return Ok(());
     }
 
@@ -389,9 +518,13 @@ async fn process_device_read(
         std::collections::hash_map::Entry::Occupied(entry) => {
             let len = packet.payload.as_ref().map(|p| p.len()).unwrap_or(0);
             log::trace!("packet sent to stream: {network_tuple} len {len}");
-            entry.get().send(packet).map_err(std::io::Error::other)?;
+            entry.get().send(packet)?;
         }
         std::collections::hash_map::Entry::Vacant(entry) => {
+            if accept_sender.capacity() == 0 {
+                note_accept_dropped();
+                return Ok(());
+            }
             let (tx, rx) = tokio::sync::oneshot::channel::<()>();
             let ip_stack_stream = create_stream(packet, config, up_pkt_sender.clone(), Some(tx))?;
             let session_remove_tx = session_remove_tx.clone();
@@ -402,7 +535,15 @@ async fn process_device_read(
                 }
             });
             let packet_sender = ip_stack_stream.stream_sender()?;
-            accept_sender.send(ip_stack_stream)?;
+            match accept_sender.try_send(ip_stack_stream) {
+                Ok(()) => {}
+                Err(TrySendError::Full(stream)) => {
+                    note_accept_dropped();
+                    drop(stream);
+                    return Ok(());
+                }
+                Err(TrySendError::Closed(_)) => return Err(IpStackError::AcceptError),
+            }
             entry.insert(packet_sender);
             log::debug!("session created: {network_tuple}");
         }

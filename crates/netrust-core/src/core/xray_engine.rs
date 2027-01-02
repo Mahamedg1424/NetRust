@@ -12,8 +12,8 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -40,21 +40,26 @@ use tokio::net::{TcpSocket, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::time::timeout;
 
+use crate::core::direct_bridge::{self, DirectBridgeConfig, DirectBridgeContext};
 use crate::core::dns;
 use crate::core::dns_cache::{DNS_CACHE_CAPACITY, DnsCache};
 use crate::core::host_checker;
 use crate::core::lifecycle::LifecycleReason;
+use crate::core::lifetime_traffic::LifetimeTrafficAccumulator;
 use crate::core::outbound_iface;
+use crate::core::process_lookup;
 use crate::core::proxy_server;
 use crate::core::socket_config;
 use crate::core::socket_protect;
 use crate::core::ssh_tunnel;
+use crate::core::tls_fragment::ClientHelloFragmentStream;
+use crate::core::tun_dns;
 use crate::core::tun_mode;
 use crate::models::{
-    CompiledRoutingPolicy, ConnectionMode, HostCheckResult, LogLevel, NetworkOptions,
-    PROBE_CONCURRENCY, ProbeKind, ProbeOutcome, ProbeRequest, Profile, Protocol, RouteAction,
-    RoutingPolicyHandle, Security, Transport, normalize_connection_id, normalize_vless_flow,
-    standard_uuid_bytes,
+    CompiledRoutingPolicy, ConnectionMode, HostCheckResult, LifetimeTrafficSnapshot, LogLevel,
+    NetworkOptions, PROBE_CONCURRENCY, ProbeKind, ProbeOutcome, ProbeRequest, ProcessIdentity,
+    Profile, Protocol, RouteAction, RoutingPolicyHandle, Security, Transport,
+    normalize_connection_id, normalize_vless_flow, standard_uuid_bytes,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -390,6 +395,25 @@ pub struct TrafficCounters {
     pub(crate) quic_drops: AtomicU64,
     pub(crate) route_rebuilds: AtomicU64,
     pub(crate) last_error_class: AtomicU64,
+    /// App-lifetime totals and per-profile usage. Updated on the existing
+    /// traffic telemetry tick; never cleared by route resets.
+    pub(crate) lifetime: Mutex<LifetimeTrafficAccumulator>,
+}
+
+/// Compact, numeric-only snapshot emitted by a privileged TUN worker. The
+/// parent engine forwards these fields into its own [`TrafficCounters`] so
+/// dashboards show live bytes/flows instead of frozen parent-side totals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct WorkerStats {
+    pub up: u64,
+    pub down: u64,
+    pub active_tcp: u64,
+    pub active_udp: u64,
+    pub udp_errors: u64,
+    pub quic_drops: u64,
+    pub dropped_flows_full: u64,
+    pub stream_timeouts: u64,
+    pub half_open_resets: u64,
 }
 
 /// Bounded error-class slugs stored as small integers. No error text, host,
@@ -707,6 +731,18 @@ pub struct StabilitySnapshot {
     pub server_pin: bool,
     /// Bounded slug, never free-form error text.
     pub last_err_class: &'static str,
+    /// Datagrams dropped/evicted by the bounded ipstack UDP queues.
+    pub udp_queue_drops: u64,
+    /// Streams dropped because the bounded ipstack accept queue was full.
+    pub accept_overflow: u64,
+    /// Hard cap on concurrent Direct L3 Bridge UDP flows.
+    pub max_active_udp_flows: u64,
+    /// Hard cap on concurrent Direct L3 Bridge TCP flows.
+    pub max_active_tcp_flows: u64,
+    /// Per-flow TCP out-of-order receive buffer ceiling (bytes).
+    pub tcp_read_buffer_bytes: u64,
+    /// Per-flow TCP unacknowledged send buffer ceiling (bytes).
+    pub tcp_max_unacked_bytes: u64,
 }
 
 impl Default for StabilitySnapshot {
@@ -736,6 +772,12 @@ impl Default for StabilitySnapshot {
             dial_stage: "unknown",
             server_pin: false,
             last_err_class: "none",
+            udp_queue_drops: 0,
+            accept_overflow: 0,
+            max_active_udp_flows: 0,
+            max_active_tcp_flows: 0,
+            tcp_read_buffer_bytes: 0,
+            tcp_max_unacked_bytes: 0,
         }
     }
 }
@@ -772,6 +814,69 @@ impl TrafficCounters {
         )
     }
 
+    /// Snapshot the worker-owned counters for one `NETRUST_WORKER_STATS_V1`
+    /// line. Only numbers are exported; no addresses, hosts, or credentials.
+    pub(crate) fn worker_stats(&self) -> WorkerStats {
+        WorkerStats {
+            up: self.up.load(Ordering::Relaxed),
+            down: self.down.load(Ordering::Relaxed),
+            active_tcp: self.active_tcp.load(Ordering::Relaxed),
+            active_udp: self.active_udp.load(Ordering::Relaxed),
+            udp_errors: self.udp_errors.load(Ordering::Relaxed),
+            quic_drops: self.quic_drops.load(Ordering::Relaxed),
+            dropped_flows_full: self.dropped_flows_full.load(Ordering::Relaxed),
+            stream_timeouts: self.stream_timeouts.load(Ordering::Relaxed),
+            half_open_resets: self.half_open_resets.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Clear gauges that only the privileged worker owns when its stdout
+    /// reaches EOF or the runtime stops.
+    pub(crate) fn clear_worker_gauges(&self) {
+        self.active_tcp.store(0, Ordering::Relaxed);
+        self.active_udp.store(0, Ordering::Relaxed);
+    }
+
+    /// Feed one telemetry sample from the active route counters into the
+    /// app-lifetime accumulator. Called on the existing 250 ms traffic tick.
+    pub(crate) fn observe_lifetime_sample(&self, rx_bytes: u64, tx_bytes: u64) {
+        let mut lifetime = self
+            .lifetime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lifetime.observe(rx_bytes, tx_bytes);
+    }
+
+    /// Bind the lifetime accumulator to the profile whose route is starting.
+    pub(crate) fn begin_lifetime_session(&self, profile_id: u64) {
+        let mut lifetime = self
+            .lifetime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lifetime.start_session(profile_id);
+    }
+
+    /// Flush the final active-route counters into the lifetime total before a
+    /// route teardown or reset. The lifetime totals themselves are preserved.
+    pub(crate) fn end_lifetime_session(&self) {
+        let rx_bytes = self.down.load(Ordering::Relaxed);
+        let tx_bytes = self.up.load(Ordering::Relaxed);
+        let mut lifetime = self
+            .lifetime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lifetime.observe(rx_bytes, tx_bytes);
+        lifetime.end_session();
+    }
+
+    /// App-lifetime RX/TX totals plus the per-profile breakdown.
+    pub fn lifetime_snapshot(&self) -> LifetimeTrafficSnapshot {
+        self.lifetime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .snapshot()
+    }
+
     /// Clear both counters when a new route starts.
     pub fn reset(&self) {
         self.up.store(0, Ordering::Relaxed);
@@ -802,6 +907,12 @@ impl TrafficCounters {
         crate::core::tun_mode::reset_session_counters();
         crate::core::socket_protect::reset_session_counters();
         meow_transport::ws::reset_ping_timeout_count();
+        // A fresh route resets the delta baseline; app-lifetime totals and
+        // per-profile history remain intact.
+        self.lifetime
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .reset_baseline();
     }
 
     /// Account one host-supplied traffic sample on the shared lock-free
@@ -953,6 +1064,12 @@ impl TrafficCounters {
             } else {
                 error_class_label(class)
             },
+            udp_queue_drops: ipstack::udp_dropped_datagrams(),
+            accept_overflow: ipstack::accept_dropped_streams(),
+            max_active_udp_flows: crate::core::direct_bridge::MAX_ACTIVE_UDP_FLOWS as u64,
+            max_active_tcp_flows: crate::core::direct_bridge::MAX_ACTIVE_TCP_FLOWS as u64,
+            tcp_read_buffer_bytes: ipstack::TCP_READ_BUFFER_SIZE as u64,
+            tcp_max_unacked_bytes: u64::from(ipstack::TCP_MAX_UNACK_BYTES),
         }
     }
 
@@ -983,6 +1100,60 @@ impl TrafficCounters {
             self.last_rx_bytes_at.load(Ordering::Relaxed),
             self.upstream_failures.load(Ordering::Relaxed),
         )
+    }
+}
+
+/// Applies cumulative worker snapshots to the parent's counters as deltas.
+/// Byte deltas keep the parent activity clock fresh (so the watchdog sees
+/// worker RX progress); error-counter deltas never double count; flow gauges
+/// are absolute because only the privileged worker owns the Direct L3 bridge.
+#[derive(Debug, Default)]
+pub(crate) struct WorkerStatsForwarder {
+    last: WorkerStats,
+}
+
+impl WorkerStatsForwarder {
+    pub(crate) fn apply(&mut self, traffic: &TrafficCounters, stats: &WorkerStats) {
+        let delta = |previous: u64, current: u64| {
+            if current >= previous {
+                current - previous
+            } else {
+                current
+            }
+        };
+        traffic.note_tx(delta(self.last.up, stats.up));
+        traffic.note_rx(delta(self.last.down, stats.down));
+        traffic
+            .active_tcp
+            .store(stats.active_tcp, Ordering::Relaxed);
+        traffic
+            .active_udp
+            .store(stats.active_udp, Ordering::Relaxed);
+        let udp_delta = delta(self.last.udp_errors, stats.udp_errors);
+        let quic_delta = delta(self.last.quic_drops, stats.quic_drops);
+        let dropped_delta = delta(self.last.dropped_flows_full, stats.dropped_flows_full);
+        let timeout_delta = delta(self.last.stream_timeouts, stats.stream_timeouts);
+        let half_open_delta = delta(self.last.half_open_resets, stats.half_open_resets);
+        traffic.udp_errors.fetch_add(udp_delta, Ordering::Relaxed);
+        traffic.quic_drops.fetch_add(quic_delta, Ordering::Relaxed);
+        traffic
+            .dropped_flows_full
+            .fetch_add(dropped_delta, Ordering::Relaxed);
+        traffic
+            .stream_timeouts
+            .fetch_add(timeout_delta, Ordering::Relaxed);
+        traffic
+            .half_open_resets
+            .fetch_add(half_open_delta, Ordering::Relaxed);
+        if udp_delta > 0 {
+            traffic.last_error_class.store(ERR_UDP, Ordering::Relaxed);
+        }
+        if quic_delta > 0 {
+            traffic
+                .last_error_class
+                .store(ERR_QUIC_DROP, Ordering::Relaxed);
+        }
+        self.last = *stats;
     }
 }
 
@@ -1300,6 +1471,24 @@ pub type BoxedUdp = Box<dyn OutboundUdp>;
 pub trait OutboundConnector: Send + Sync {
     async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError>;
 
+    /// Whether the active routing policy contains process/app rules that need
+    /// socket-to-process attribution for this connection.
+    fn needs_process_lookup(&self) -> bool {
+        false
+    }
+
+    /// Connect on behalf of `process`, when the caller could identify the
+    /// originating application. Connectors that do not implement process
+    /// routing delegate to [`Self::connect`].
+    async fn connect_with_process(
+        &self,
+        target: &Target,
+        process: Option<&ProcessIdentity>,
+    ) -> Result<BoxedStream, ConnectError> {
+        let _ = process;
+        self.connect(target).await
+    }
+
     /// Dial a fixed infrastructure endpoint (the TUN DNS upstream) through the
     /// raw tunnel, bypassing the destination rule list.
     ///
@@ -1327,8 +1516,25 @@ pub trait OutboundConnector: Send + Sync {
         ))
     }
 
+    /// Open a UDP association on behalf of `process`.
+    async fn connect_udp_with_process(
+        &self,
+        target: &Target,
+        process: Option<&ProcessIdentity>,
+    ) -> Result<BoxedUdp, ConnectError> {
+        let _ = process;
+        self.connect_udp(target).await
+    }
+
     /// Whether this connector updates [`TrafficCounters`] itself.
     fn counts_traffic(&self) -> bool {
+        false
+    }
+
+    /// Whether destination sniffing (TLS SNI / HTTP Host) is required before
+    /// routing. Empty or all-proxy policies keep the raw IP target, matching
+    /// the loopback relay and avoiding an unnecessary ClientHello wait.
+    fn needs_domain_sniff(&self) -> bool {
         false
     }
 
@@ -1336,6 +1542,99 @@ pub trait OutboundConnector: Send + Sync {
     async fn shutdown(&self) {}
 
     fn describe(&self) -> String;
+}
+
+/// Atomically swappable upstream connector used by the loopback listener and
+/// Direct L3 bridge. Existing connections keep their dialed stream; new
+/// connections resolve the current inner connector on every call.
+pub(crate) struct LiveConnector {
+    inner: RwLock<Arc<dyn OutboundConnector>>,
+}
+
+impl LiveConnector {
+    pub(crate) fn new(inner: Arc<dyn OutboundConnector>) -> Self {
+        Self {
+            inner: RwLock::new(inner),
+        }
+    }
+
+    pub(crate) fn replace(&self, inner: Arc<dyn OutboundConnector>) -> Arc<dyn OutboundConnector> {
+        let mut slot = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::replace(&mut *slot, inner)
+    }
+
+    fn current(&self) -> Arc<dyn OutboundConnector> {
+        Arc::clone(
+            &self
+                .inner
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+}
+
+#[async_trait]
+impl OutboundConnector for LiveConnector {
+    async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+        self.current().connect(target).await
+    }
+
+    async fn connect_with_process(
+        &self,
+        target: &Target,
+        process: Option<&ProcessIdentity>,
+    ) -> Result<BoxedStream, ConnectError> {
+        self.current().connect_with_process(target, process).await
+    }
+
+    fn needs_process_lookup(&self) -> bool {
+        self.current().needs_process_lookup()
+    }
+
+    async fn connect_service(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+        self.current().connect_service(target).await
+    }
+
+    async fn connect_direct_service(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+        self.current().connect_direct_service(target).await
+    }
+
+    fn supports_udp(&self) -> bool {
+        self.current().supports_udp()
+    }
+
+    async fn connect_udp(&self, target: &Target) -> Result<BoxedUdp, ConnectError> {
+        self.current().connect_udp(target).await
+    }
+
+    async fn connect_udp_with_process(
+        &self,
+        target: &Target,
+        process: Option<&ProcessIdentity>,
+    ) -> Result<BoxedUdp, ConnectError> {
+        self.current()
+            .connect_udp_with_process(target, process)
+            .await
+    }
+
+    fn counts_traffic(&self) -> bool {
+        self.current().counts_traffic()
+    }
+
+    fn needs_domain_sniff(&self) -> bool {
+        self.current().needs_domain_sniff()
+    }
+
+    async fn shutdown(&self) {
+        self.current().shutdown().await;
+    }
+
+    fn describe(&self) -> String {
+        self.current().describe()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1429,6 +1728,7 @@ impl EventSender {
 enum EngineCommand {
     Connect {
         profile: Box<Profile>,
+        failover_profiles: Vec<Profile>,
         mode: ConnectionMode,
         network: NetworkOptions,
         routing_plan: Arc<CompiledRoutingPolicy>,
@@ -1443,6 +1743,14 @@ enum EngineCommand {
     },
     /// Swap the active route's compiled routing policy without reconnecting.
     UpdateRouting {
+        routing_plan: Arc<CompiledRoutingPolicy>,
+    },
+    /// Swap the upstream profile while keeping the TUN, VpnService descriptor,
+    /// and loopback listener alive. Existing flows drain on the old upstream;
+    /// new flows use the replacement connector.
+    HotSwitchProfile {
+        profile: Box<Profile>,
+        failover_profiles: Vec<Profile>,
         routing_plan: Arc<CompiledRoutingPolicy>,
     },
     /// Android's default physical network changed (Wi-Fi <-> cellular).
@@ -1472,6 +1780,23 @@ impl EngineControl {
     pub fn disconnect_with_reason(&self, reason: LifecycleReason) -> bool {
         self.commands
             .try_send(EngineCommand::Disconnect { reason })
+            .is_ok()
+    }
+
+    /// Ask the supervisor to swap the active upstream profile without
+    /// restarting the TUN/VpnService descriptor or loopback listener.
+    pub fn hot_switch_profile(
+        &self,
+        profile: Profile,
+        failover_profiles: Vec<Profile>,
+        routing_plan: Arc<CompiledRoutingPolicy>,
+    ) -> bool {
+        self.commands
+            .try_send(EngineCommand::HotSwitchProfile {
+                profile: Box::new(profile),
+                failover_profiles,
+                routing_plan,
+            })
             .is_ok()
     }
 }
@@ -1506,25 +1831,7 @@ impl EngineHandle {
         let thread = std::thread::Builder::new()
             .name(String::from("netrust-engine"))
             .spawn(move || {
-                let runtime = tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    // The engine is I/O-bound; two workers plus a small blocking
-                    // pool cover DNS, file, and TLS setup without reserving a
-                    // 2 MiB stack per default Tokio thread.
-                    .max_blocking_threads(16)
-                    .thread_stack_size(1024 * 1024)
-                    .enable_all()
-                    .build();
-                match runtime {
-                    Ok(runtime) => {
-                        runtime.block_on(run_engine(command_rx, stop_rx, thread_event_tx))
-                    }
-                    Err(error) => {
-                        let _ = thread_event_tx.send(EngineEvent::Failed(format!(
-                            "engine runtime failed: {error}"
-                        )));
-                    }
-                }
+                crate::core::runtime::block_on(run_engine(command_rx, stop_rx, thread_event_tx))
             });
         let thread = match thread {
             Ok(thread) => Some(thread),
@@ -1589,10 +1896,37 @@ impl EngineHandle {
         network_handle: u64,
         reason: LifecycleReason,
     ) -> bool {
+        self.connect_with_failover(
+            profile,
+            Vec::new(),
+            mode,
+            network,
+            routing_plan,
+            sudo_password,
+            network_handle,
+            reason,
+        )
+    }
+
+    /// Connect with an ordered Auto-Failover candidate list. Candidates are
+    /// tried in order after repeated health-probe failures or rebuild errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_failover(
+        &self,
+        profile: Profile,
+        failover_profiles: Vec<Profile>,
+        mode: ConnectionMode,
+        network: NetworkOptions,
+        routing_plan: Arc<CompiledRoutingPolicy>,
+        sudo_password: Option<String>,
+        network_handle: u64,
+        reason: LifecycleReason,
+    ) -> bool {
         self.commands.as_ref().is_some_and(|commands| {
             commands
                 .try_send(EngineCommand::Connect {
                     profile: Box::new(profile),
+                    failover_profiles,
                     mode,
                     network,
                     routing_plan,
@@ -1609,6 +1943,11 @@ impl EngineHandle {
     /// Cumulative `(uploaded, downloaded)` bytes of the current or last route.
     pub fn traffic_snapshot(&self) -> (u64, u64) {
         self.traffic.snapshot()
+    }
+
+    /// App-lifetime RX/TX totals plus the per-profile breakdown.
+    pub fn lifetime_traffic_snapshot(&self) -> LifetimeTrafficSnapshot {
+        self.traffic.lifetime_snapshot()
     }
 
     /// Lock-free stability counters for host diagnostics. Reads only atomics
@@ -1639,6 +1978,26 @@ impl EngineHandle {
         self.commands.as_ref().is_some_and(|commands| {
             commands
                 .try_send(EngineCommand::UpdateRouting { routing_plan })
+                .is_ok()
+        })
+    }
+
+    /// Swap the active profile while connected without dropping the TUN,
+    /// Android VpnService descriptor, or loopback listener. Returns false when
+    /// the command queue is full or the engine has shut down.
+    pub fn hot_switch_profile(
+        &self,
+        profile: Profile,
+        failover_profiles: Vec<Profile>,
+        routing_plan: Arc<CompiledRoutingPolicy>,
+    ) -> bool {
+        self.commands.as_ref().is_some_and(|commands| {
+            commands
+                .try_send(EngineCommand::HotSwitchProfile {
+                    profile: Box::new(profile),
+                    failover_profiles,
+                    routing_plan,
+                })
                 .is_ok()
         })
     }
@@ -1735,6 +2094,7 @@ impl Drop for EngineHandle {
 
 struct PreparedRoute {
     connector: Arc<dyn OutboundConnector>,
+    live_connector: Arc<LiveConnector>,
     probe_connector: Arc<dyn OutboundConnector>,
     probe_target: Result<Target, ConnectError>,
     probe_endpoint: String,
@@ -1747,6 +2107,7 @@ struct PreparedRoute {
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
     tun: Option<tun_mode::TunSession>,
     tun_failure: Option<tokio::sync::watch::Receiver<Option<String>>>,
+    bridge_context: Arc<DirectBridgeContext>,
 }
 
 enum PrepareError {
@@ -1768,6 +2129,8 @@ struct ReadyRoute {
 struct ActiveRoute {
     shutdown: tokio::sync::watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
+    live_connector: Arc<LiveConnector>,
+    traffic: Arc<TrafficCounters>,
     /// Advisory preflight probe that runs once after the route is ready.
     probe_task: Option<tokio::task::JoinHandle<()>>,
     /// End-to-end watchdog probe through the active loopback listener.
@@ -1780,6 +2143,7 @@ struct ActiveRoute {
     health_target: Result<Target, String>,
     tun: Option<tun_mode::TunSession>,
     dns_cache: Arc<DnsCache>,
+    bridge_context: Option<Arc<DirectBridgeContext>>,
 }
 
 impl ActiveRoute {
@@ -1790,6 +2154,9 @@ impl ActiveRoute {
         // physical interface.
         let _ = self.shutdown.send(true);
         outbound_iface::clear_pin();
+        if let Some(context) = &self.bridge_context {
+            direct_bridge::clear_active_context(context);
+        }
         let tun = self.tun.take();
         let probe = self.probe_task.take();
         let health_probe = self.health_probe.take();
@@ -1817,9 +2184,13 @@ impl ActiveRoute {
             }
         };
         tokio::join!(stop_proxy, stop_tun, stop_probe);
+        // Flush the final route bytes before clearing the session baseline.
+        self.traffic.end_lifetime_session();
         // Session boundary: the TUN is gone, so are its DNS answers.
         self.dns_cache.clear();
         dns::clear_resolution_cache();
+        process_lookup::clear_process_cache();
+        crate::core::memory::trim_heap();
     }
 }
 
@@ -1835,6 +2206,10 @@ impl Drop for ActiveRoute {
         }
         self.tun.take();
         outbound_iface::clear_pin();
+        if let Some(context) = &self.bridge_context {
+            direct_bridge::clear_active_context(context);
+        }
+        self.traffic.end_lifetime_session();
         self.dns_cache.clear();
         dns::clear_resolution_cache();
     }
@@ -1848,12 +2223,36 @@ impl Drop for ActiveRoute {
 #[derive(Clone)]
 struct SessionSpec {
     profile: Profile,
+    failover_profiles: Vec<Profile>,
+    failover_index: usize,
     mode: ConnectionMode,
     network: NetworkOptions,
     routing: RoutingPolicyHandle,
     sudo_password: Option<String>,
     dns_cache: Arc<DnsCache>,
     traffic: Arc<TrafficCounters>,
+}
+
+/// Advance an Auto-Failover session to the next ordered candidate. Returns
+/// true when a candidate was selected.
+fn rotate_failover_profile(spec: &mut SessionSpec, events: &EventSender) -> bool {
+    if spec.failover_profiles.is_empty() {
+        return false;
+    }
+    spec.failover_index = (spec.failover_index + 1) % spec.failover_profiles.len();
+    spec.profile = spec.failover_profiles[spec.failover_index].clone();
+    let candidate = spec.failover_index + 1;
+    let total = spec.failover_profiles.len();
+    log(
+        events,
+        LogLevel::Warn,
+        "FAILOVER",
+        format!(
+            "Auto-Failover switched to candidate {candidate}/{total} ({}).",
+            spec.profile.name
+        ),
+    );
+    true
 }
 
 struct ReconnectState {
@@ -2805,6 +3204,270 @@ async fn run_host_batch(
     };
     let _ = events.send(EngineEvent::HostCheckFinished { batch, result });
 }
+async fn hot_switch_upstream(
+    spec: &mut SessionSpec,
+    route: &mut ActiveRoute,
+    profile: Profile,
+    failover_profiles: Vec<Profile>,
+    routing_plan: Arc<CompiledRoutingPolicy>,
+    events: &EventSender,
+    watchdog: &mut Option<UpstreamWatchdog>,
+) -> Result<(), String> {
+    let mut profile = profile;
+    let previous_pin = outbound_iface::snapshot_pin();
+    let old_server_ip = spec.profile.address.parse::<Ipv4Addr>().ok();
+
+    let mut outbound_bind = None;
+    #[cfg(target_os = "linux")]
+    let mut bridge_interface_name = None;
+    #[cfg(not(target_os = "linux"))]
+    let bridge_interface_name: Option<String> = None;
+    let mut server_ip = None;
+    if spec.mode == ConnectionMode::Tun {
+        let resolved = tun_mode::resolve_server_ipv4(&profile).await?;
+        server_ip = Some(resolved);
+        profile = tun_mode::pin_server_ip(&profile, resolved);
+        let bind = match outbound_iface::local_ipv4() {
+            Some(existing) => existing,
+            None => tokio::task::spawn_blocking(move || tun_mode::physical_local_ipv4(resolved))
+                .await
+                .map_err(|error| format!("physical IPv4 detection task failed: {error}"))??,
+        };
+        outbound_bind = Some(bind);
+        #[cfg(target_os = "linux")]
+        {
+            let interface =
+                tokio::task::spawn_blocking(move || tun_mode::physical_interface_name(resolved))
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+            if let Some(interface) = interface.as_deref() {
+                match outbound_iface::set_interface_name(interface) {
+                    Ok(()) => bridge_interface_name = Some(interface.to_owned()),
+                    Err(error) => log(
+                        events,
+                        LogLevel::Warn,
+                        "TUN",
+                        format!(
+                            "Hot-switch SO_BINDTODEVICE pinning on {interface} is unavailable: {error}; falling back to source-address binding."
+                        ),
+                    ),
+                }
+            }
+            let mut pin = outbound_iface::PinGuard::new_linux(bind);
+            pin.commit();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            match tun_mode::physical_interface_index(resolved) {
+                Ok(index) => {
+                    let mut pin = outbound_iface::PinGuard::new(index, bind);
+                    pin.commit();
+                }
+                Err(error) => log(
+                    events,
+                    LogLevel::Warn,
+                    "TUN",
+                    format!(
+                        "Hot-switch physical interface index detection failed: {error}; falling back to source-address binding."
+                    ),
+                ),
+            }
+        }
+    }
+
+    let tunnel_log_target = match profile.protocol {
+        Protocol::Ssh => Some("SSH"),
+        _ => None,
+    };
+    let ssh_log: Option<ssh_tunnel::LogSink> = tunnel_log_target.map(|target| {
+        let events = events.clone();
+        Arc::new(move |level, message| log(&events, level, target, message)) as ssh_tunnel::LogSink
+    });
+    let raw_connector =
+        match build_connector_with(&profile, outbound_bind, Arc::clone(&spec.traffic), ssh_log) {
+            Ok(connector) => connector,
+            Err(error) => {
+                outbound_iface::restore_pin(previous_pin);
+                return Err(error);
+            }
+        };
+    // Preflight through a neutral endpoint rather than the proxy server's own
+    // host:port. REALITY and gRPC TLS profiles expect a normal destination
+    // (typically HTTPS/80 through the tunnel) and may reject a self-target.
+    let preflight_target = Target::new(LATENCY_PROBE_HOST, LATENCY_PROBE_PORT);
+    let mut added_bypass = None;
+    if spec.mode == ConnectionMode::Tun
+        && let Some(server_ip) = server_ip
+        && old_server_ip != Some(server_ip)
+    {
+        if let Some(tun) = route.tun.as_mut()
+            && let Err(error) = tun.add_bypass(server_ip).await
+        {
+            outbound_iface::restore_pin(previous_pin);
+            return Err(error);
+        }
+        added_bypass = Some(server_ip);
+    }
+    let preflight = match preflight_target {
+        Ok(target) => match timeout(PREFLIGHT_TIMEOUT, raw_connector.connect(&target)).await {
+            Ok(Ok(stream)) => {
+                drop(stream);
+                Ok(())
+            }
+            Ok(Err(error)) if probe_error_proves_transport_alive(&error) => Ok(()),
+            Ok(Err(error)) => Err(format!("hot-switch preflight failed: {error}")),
+            Err(_) => Err(format!(
+                "hot-switch preflight timed out after {}s",
+                PREFLIGHT_TIMEOUT.as_secs()
+            )),
+        },
+        Err(error) => Err(error.to_string()),
+    };
+    if let Err(message) = preflight {
+        if let Some(server_ip) = added_bypass
+            && let Some(tun) = route.tun.as_mut()
+        {
+            let _ = tun.remove_bypass(server_ip).await;
+        }
+        outbound_iface::restore_pin(previous_pin);
+        return Err(message);
+    }
+    let health_target = match Target::new(profile.address.clone(), profile.port) {
+        Ok(target) => target,
+        Err(error) => {
+            if let Some(server_ip) = added_bypass
+                && let Some(tun) = route.tun.as_mut()
+            {
+                let _ = tun.remove_bypass(server_ip).await;
+            }
+            outbound_iface::restore_pin(previous_pin);
+            return Err(error.message);
+        }
+    };
+
+    let proxy_dns = (spec.mode == ConnectionMode::Proxy).then(|| {
+        dns::ConfiguredResolver::new(
+            spec.network.tun_dns,
+            spec.network.tun_dns_secondary,
+            spec.network.split_dns_rules.clone(),
+        )
+    });
+    let routed = wrap_with_routing_and_dns(
+        Arc::clone(&raw_connector),
+        RoutingPolicyHandle::new(Arc::clone(&routing_plan)),
+        outbound_bind,
+        events.clone(),
+        proxy_dns,
+    );
+    let previous_connector = route.live_connector.replace(routed);
+
+    if spec.mode == ConnectionMode::Tun {
+        let Some(server_ip) = server_ip else {
+            let _ = route.live_connector.replace(previous_connector);
+            return Err(String::from("hot-switch server address is unavailable"));
+        };
+        let dns = route
+            .bridge_context
+            .as_ref()
+            .map(|context| context.dns.clone())
+            .ok_or_else(|| String::from("Direct L3 Bridge DNS context is unavailable"))?;
+        let new_context = Arc::new(DirectBridgeContext::new(
+            Arc::clone(&route.live_connector) as Arc<dyn OutboundConnector>,
+            dns,
+            events.clone(),
+            Arc::clone(&spec.traffic),
+            spec.network.block_quic,
+            spec.network.block_ipv6_in_tun,
+        ));
+        let bridge_config = DirectBridgeConfig {
+            profile: profile.clone(),
+            routing: routing_plan.source().clone(),
+            dns_server: spec.network.tun_dns,
+            dns_server_secondary: spec.network.tun_dns_secondary,
+            block_quic: spec.network.block_quic,
+            block_ipv6: spec.network.block_ipv6_in_tun,
+            mtu: spec.network.tun_mtu,
+            outbound_bind,
+            interface_name: bridge_interface_name,
+            split_dns_rules: spec.network.split_dns_rules.clone(),
+            server_ip: Some(server_ip),
+        };
+        if let Some(tun) = route.tun.as_mut()
+            && let Err(error) = tun.hot_switch(&bridge_config).await
+        {
+            let _ = route.live_connector.replace(previous_connector);
+            if let Some(server_ip) = added_bypass
+                && let Some(tun) = route.tun.as_mut()
+            {
+                let _ = tun.remove_bypass(server_ip).await;
+            }
+            outbound_iface::restore_pin(previous_pin.clone());
+            return Err(error);
+        }
+        direct_bridge::set_active_context(Arc::clone(&new_context));
+        route.bridge_context = Some(new_context);
+        if let Some(old_server_ip) = old_server_ip
+            && old_server_ip != server_ip
+            && let Some(tun) = route.tun.as_mut()
+            && let Err(error) = tun.remove_bypass(old_server_ip).await
+        {
+            log(
+                events,
+                LogLevel::Warn,
+                "TUN",
+                format!("Could not remove old hot-switch server bypass {old_server_ip}: {error}"),
+            );
+        }
+    } else if let Some(old_context) = route.bridge_context.as_ref() {
+        let new_context = Arc::new(DirectBridgeContext::new(
+            Arc::clone(&route.live_connector) as Arc<dyn OutboundConnector>,
+            old_context.dns.clone(),
+            events.clone(),
+            Arc::clone(&spec.traffic),
+            old_context.block_quic,
+            old_context.block_ipv6,
+        ));
+        direct_bridge::set_active_context(Arc::clone(&new_context));
+        route.bridge_context = Some(new_context);
+    }
+    route.health_connector = Arc::clone(&raw_connector);
+    route.health_target = Ok(health_target);
+    if let Some((_, probe)) = route.health_probe.take() {
+        probe.abort();
+    }
+    if let Some(probe) = route.probe_task.take() {
+        probe.abort();
+    }
+    route.health_seq = 0;
+    // Commit session state only after every fallible step succeeded so a
+    // failed switch leaves the previous profile, routing, and counters intact.
+    spec.failover_profiles = failover_profiles;
+    spec.failover_index = 0;
+    spec.routing.replace(routing_plan);
+    spec.dns_cache.clear();
+    dns::clear_resolution_cache();
+    // Attribute every byte accrued before the switch to the previous profile,
+    // then bind the fresh route counters to the replacement profile.
+    spec.traffic.end_lifetime_session();
+    spec.traffic.reset();
+    spec.traffic.begin_lifetime_session(profile.id);
+    let (tx, rx, _last_tx, _last_rx, failures) = spec.traffic.activity_snapshot();
+    *watchdog = Some(UpstreamWatchdog::new(Instant::now(), tx, rx, failures));
+    let probe_endpoint = profile.endpoint();
+    route.probe_task = Some(spawn_preflight_probe(
+        Arc::clone(&raw_connector),
+        Target::new(LATENCY_PROBE_HOST, LATENCY_PROBE_PORT),
+        probe_endpoint,
+        events.clone(),
+    ));
+    direct_bridge::notify_flow_reset();
+    spec.profile = profile;
+    spec.dns_cache.clear();
+    dns::clear_resolution_cache();
+    Ok(())
+}
+
 async fn run_engine(
     mut commands: mpsc::Receiver<EngineCommand>,
     mut stop: tokio::sync::watch::Receiver<bool>,
@@ -2843,6 +3506,7 @@ async fn run_engine(
                 match command {
                     Some(EngineCommand::Connect {
                         profile,
+                        failover_profiles,
                         mode,
                         network,
                         routing_plan,
@@ -2874,6 +3538,8 @@ async fn run_engine(
                         let current = generation;
                         let spec = SessionSpec {
                             profile: *profile,
+                            failover_profiles,
+                            failover_index: 0,
                             mode,
                             network,
                             routing: RoutingPolicyHandle::new(routing_plan),
@@ -2937,6 +3603,65 @@ async fn run_engine(
                                     policy.rule_count()
                                 ),
                             );
+                        }
+                    }
+                    Some(EngineCommand::HotSwitchProfile {
+                        profile,
+                        failover_profiles,
+                        routing_plan,
+                    }) => {
+                        let (Some(spec), Some(route)) = (active_spec.as_mut(), active.as_mut()) else {
+                            log(
+                                &events,
+                                LogLevel::Warn,
+                                "CORE",
+                                "Ignoring profile hot switch because no route is active.",
+                            );
+                            continue;
+                        };
+                        let _ = events.send(EngineEvent::Lifecycle {
+                            reason: LifecycleReason::ProfileSwitching,
+                            detail: String::from("live profile switch preflight started"),
+                        });
+                        match hot_switch_upstream(
+                            spec,
+                            route,
+                            *profile,
+                            failover_profiles,
+                            routing_plan,
+                            &events,
+                            &mut watchdog,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                process_lookup::clear_process_cache();
+                                crate::core::memory::trim_heap();
+                                let _ = events.send(EngineEvent::Lifecycle {
+                                    reason: LifecycleReason::ProfileSwitched,
+                                    detail: String::from(
+                                        "upstream profile hot-switched; TUN and listener kept alive",
+                                    ),
+                                });
+                                log(
+                                    &events,
+                                    LogLevel::Success,
+                                    "CORE",
+                                    "Upstream profile hot-switched; existing flows drain on the previous upstream and new flows use the replacement.",
+                                );
+                            }
+                            Err(message) => {
+                                let _ = events.send(EngineEvent::Lifecycle {
+                                    reason: LifecycleReason::ProfileSwitchFailed,
+                                    detail: message.clone(),
+                                });
+                                log(
+                                    &events,
+                                    LogLevel::Error,
+                                    "CORE",
+                                    format!("Profile hot switch failed: {message}"),
+                                );
+                            }
                         }
                     }
                     Some(EngineCommand::NotifyNetworkChanged { network_handle }) => {
@@ -3173,6 +3898,9 @@ async fn run_engine(
                 if let Some(confirmed) = confirmed {
                     tun_failure = None;
                     probes.cancel_all().await;
+                    if let Some(spec) = active_spec.as_mut() {
+                        rotate_failover_profile(spec, &events);
+                    }
                     retire_active_route(
                         &mut active,
                         &mut startup,
@@ -3192,6 +3920,8 @@ async fn run_engine(
                     route.dns_cache.maintenance(Instant::now());
                 }
                 dns::maintain_resolution_cache();
+                process_lookup::clear_process_cache();
+                crate::core::memory::trim_heap();
             }
             _ = async {
                 match reconnect_deadline {
@@ -3232,6 +3962,7 @@ async fn run_engine(
                     Ok(prepared) => {
                         let PreparedRoute {
                             connector,
+                            live_connector,
                             probe_connector,
                             probe_target,
                             probe_endpoint,
@@ -3244,8 +3975,10 @@ async fn run_engine(
                             shutdown_rx,
                             tun,
                             tun_failure: failure,
+                            bridge_context,
                         } = prepared;
                         tun_failure = failure;
+                        let route_traffic = Arc::clone(&traffic);
                         let task_events = events.clone();
                         let task = tokio::spawn(async move {
                             proxy_server::serve_listeners(
@@ -3261,6 +3994,8 @@ async fn run_engine(
                         active = Some(ActiveRoute {
                             shutdown,
                             task,
+                            live_connector,
+                            traffic: route_traffic,
                             probe_task: None,
                             health_probe: None,
                             health_seq: 0,
@@ -3271,13 +4006,14 @@ async fn run_engine(
                                 .map_err(|error| error.to_string()),
                             tun,
                             dns_cache,
+                            bridge_context: Some(bridge_context),
                         });
                         reconnect = None;
                         if let Some(spec) = active_spec.as_mut() {
                             // Keep the supervisor's session description in sync
                             // with the port the listener actually bound. Android's
-                            // tun2proxy targets this fixed port, so every rebuilt
-                            // listener must reuse it exactly.
+                            // Direct L3 Bridge targets this fixed port, so every
+                            // rebuilt listener must reuse it exactly.
                             spec.network.local_port = local_port;
                             let (tx, rx, _last_tx, _last_rx, failures) =
                                 spec.traffic.activity_snapshot();
@@ -3313,6 +4049,9 @@ async fn run_engine(
                     }
                     Err(PrepareError::Failed(message)) => {
                         if was_reconnect {
+                            if let Some(spec) = active_spec.as_mut() {
+                                rotate_failover_profile(spec, &events);
+                            }
                             if let Some(state) = reconnect.as_mut() {
                                 state.startup_in_flight = false;
                                 state.attempt = state.attempt.saturating_add(1);
@@ -3335,8 +4074,27 @@ async fn run_engine(
                                 active_spec = None;
                             }
                         } else {
-                            active_spec = None;
-                            let _ = events.send(EngineEvent::Failed(message));
+                            let rotated = active_spec
+                                .as_mut()
+                                .is_some_and(|spec| rotate_failover_profile(spec, &events));
+                            if rotated {
+                                reconnect = Some(ReconnectState {
+                                    attempt: 0,
+                                    next_at: tokio::time::Instant::now(),
+                                    startup_in_flight: false,
+                                });
+                                log(
+                                    &events,
+                                    LogLevel::Warn,
+                                    "FAILOVER",
+                                    format!(
+                                        "Initial route failed ({message}); trying the next Auto-Failover candidate."
+                                    ),
+                                );
+                            } else {
+                                active_spec = None;
+                                let _ = events.send(EngineEvent::Failed(message));
+                            }
                         }
                     }
                 }
@@ -3525,6 +4283,7 @@ fn tun_options(network: &NetworkOptions) -> tun_mode::TunOptions {
         bypass_lan: network.bypass_lan,
         block_ipv6: network.block_ipv6_in_tun,
         block_quic: network.block_quic,
+        mtu: network.tun_mtu,
     }
 }
 
@@ -3546,11 +4305,18 @@ async fn prepare_route(
     let startup_started = Instant::now();
     let original_summary = profile.summary();
     let mut network = network;
+    meow_transport::h2_common::set_low_latency(
+        network.latency_mode == crate::models::LatencyMode::LowLatency,
+    );
     // A previous TUN session may have pinned upstream sockets to a NIC that is
     // no longer correct. Only the TUN branch below installs a new index.
     outbound_iface::clear_pin();
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     let mut interface_pin: Option<outbound_iface::PinGuard> = None;
+    #[cfg(target_os = "linux")]
+    let mut bridge_interface_name: Option<String> = None;
+    #[cfg(not(target_os = "linux"))]
+    let bridge_interface_name: Option<String> = None;
     log(
         events,
         LogLevel::Info,
@@ -3579,7 +4345,7 @@ async fn prepare_route(
     }
 
     let mut profile = profile;
-    // Android attaches tun2proxy after the engine starts, so the desktop TUN
+    // Android attaches Direct L3 bridge after the engine starts, so the desktop TUN
     // pre-resolve path below never runs for it. Warm the platform resolver
     // before the listener is published so the first tunnel flow dials the
     // pinned IPv4 address instead of starting a DNS resolve storm. The
@@ -3761,6 +4527,7 @@ async fn prepare_route(
             }
         };
         let local_ipv4 = outbound_bind;
+        bridge_interface_name = interface.clone();
         let pinned = match interface {
             Some(interface) => match outbound_iface::set_interface_name(&interface) {
                 Ok(()) => {
@@ -3806,8 +4573,11 @@ async fn prepare_route(
         }
     }
     // A new route starts a new session meter even when the same host-owned
-    // counters are reused across reconnects.
+    // counters are reused across reconnects. Flush the previous route's
+    // final bytes into the app-lifetime total first, then bind this profile.
+    traffic.end_lifetime_session();
     traffic.reset();
+    traffic.begin_lifetime_session(profile.id);
     // The SSH route reports into the UI log through this sink.
     let tunnel_log_target = match profile.protocol {
         Protocol::Ssh => Some("SSH"),
@@ -3979,15 +4749,17 @@ async fn prepare_route(
     // sniffing so domain rules match raw IP destinations, and QUIC blocking
     // for TCP-only outbounds. LAN sharing adds non-loopback authentication to
     // the same listener.
+    let dns_intercept = tun_dns::DnsIntercept {
+        address: tun_mode::DNS_ADDRESS,
+        upstream: network.tun_dns,
+        upstream_secondary: network.tun_dns_secondary,
+        policy: routing.clone(),
+        cache: Arc::clone(&dns_cache),
+        upstream_pool: Arc::new(tun_dns::DnsUpstreamPool::new()),
+        split_dns: network.split_dns_rules.clone(),
+    };
     let relay = proxy_server::RelayPolicy {
-        dns: tun_server.map(|_| crate::core::tun_dns::DnsIntercept {
-            address: crate::core::tun_mode::DNS_ADDRESS,
-            upstream: network.tun_dns,
-            upstream_secondary: network.tun_dns_secondary,
-            policy: routing.clone(),
-            cache: Arc::clone(&dns_cache),
-            upstream_pool: Arc::new(crate::core::tun_dns::DnsUpstreamPool::new()),
-        }),
+        dns: tun_server.map(|_| dns_intercept.clone()),
         sniff_domains: tun_server.is_some(),
         block_quic: tun_server.is_some() && network.block_quic,
         auth: network
@@ -3998,7 +4770,31 @@ async fn prepare_route(
                 password: auth.password,
             }),
     };
-    let connector = wrap_with_routing(connector, routing, outbound_bind, events.clone());
+    let proxy_dns = (mode == ConnectionMode::Proxy).then(|| {
+        dns::ConfiguredResolver::new(
+            network.tun_dns,
+            network.tun_dns_secondary,
+            network.split_dns_rules.clone(),
+        )
+    });
+    let routed_connector = wrap_with_routing_and_dns(
+        connector,
+        routing.clone(),
+        outbound_bind,
+        events.clone(),
+        proxy_dns,
+    );
+    let live_connector = Arc::new(LiveConnector::new(routed_connector));
+    let connector: Arc<dyn OutboundConnector> = live_connector.clone();
+    let bridge_context = Arc::new(DirectBridgeContext::new(
+        Arc::clone(&connector),
+        dns_intercept,
+        events.clone(),
+        Arc::clone(&traffic),
+        network.block_quic,
+        network.block_ipv6_in_tun,
+    ));
+    direct_bridge::set_active_context(Arc::clone(&bridge_context));
 
     let (tun, tun_failure) = if let Some(server_ip) = tun_server {
         let sink: tun_mode::LogSink = {
@@ -4009,14 +4805,30 @@ async fn prepare_route(
             let Some(password) = sudo_password.as_deref() else {
                 let message = String::from("sudo password is required to start TUN mode");
                 log(events, LogLevel::Error, "TUN", message.clone());
+                direct_bridge::clear_active_context(&bridge_context);
                 return Err(PrepareError::Failed(message));
+            };
+            let bridge_config = DirectBridgeConfig {
+                profile: profile.clone(),
+                routing: routing.current().source().clone(),
+                dns_server: network.tun_dns,
+                dns_server_secondary: network.tun_dns_secondary,
+                block_quic: network.block_quic,
+                block_ipv6: network.block_ipv6_in_tun,
+                mtu: network.tun_mtu,
+                outbound_bind,
+                interface_name: bridge_interface_name.clone(),
+                split_dns_rules: network.split_dns_rules.clone(),
+                server_ip: Some(server_ip),
             };
             tun_mode::start_privileged_worker(
                 server_ip,
                 &tun_bypass_ips,
                 tun_options(&network),
+                &bridge_config,
                 password,
                 sink,
+                Arc::clone(&traffic),
             )
             .await
             .map(tun_mode::TunSession::Privileged)
@@ -4038,10 +4850,12 @@ async fn prepare_route(
                     "SUDO",
                     "sudo rejected the password; the TUN worker was not started.",
                 );
+                direct_bridge::clear_active_context(&bridge_context);
                 return Err(PrepareError::SudoAuth);
             }
             Err(tun_mode::TunWorkerError::Failed(message)) => {
                 log(events, LogLevel::Error, "TUN", message.clone());
+                direct_bridge::clear_active_context(&bridge_context);
                 return Err(PrepareError::Failed(message));
             }
         }
@@ -4065,6 +4879,7 @@ async fn prepare_route(
     );
     Ok(PreparedRoute {
         connector,
+        live_connector,
         probe_connector,
         probe_target,
         probe_endpoint,
@@ -4077,6 +4892,7 @@ async fn prepare_route(
         shutdown_rx,
         tun,
         tun_failure,
+        bridge_context,
     })
 }
 
@@ -4223,7 +5039,7 @@ fn bind_mixed_listener(
 }
 
 /// Rebind the listener at exactly the port a live session already announced.
-/// Route rebuilds must not move the proxy port: tun2proxy, the LAN URL, and the
+/// Route rebuilds must not move the proxy port: Direct L3 bridge, the LAN URL, and the
 /// Android host keep targeting the port negotiated when the session started.
 fn bind_mixed_listener_exact(
     scope: ListenerScope,
@@ -4391,6 +5207,53 @@ fn build_connector_with(
         Protocol::Shadowsocks => build_shadowsocks_connector(profile, bind_ip)
             .map(|route| Arc::new(route) as Arc<dyn OutboundConnector>),
     }
+}
+
+/// Build the routed connector and DNS interceptor for the privileged worker
+/// from the stdin JSON handshake.
+pub(crate) fn build_bridge_context_from_config(
+    config: &DirectBridgeConfig,
+    events: EventSender,
+    traffic: Arc<TrafficCounters>,
+) -> Result<Arc<DirectBridgeContext>, String> {
+    #[cfg(target_os = "linux")]
+    if let Some(interface) = config.interface_name.as_deref() {
+        outbound_iface::set_interface_name(interface)
+            .map_err(|error| format!("cannot pin worker sockets to {interface}: {error}"))?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = config.interface_name.as_deref();
+    let connector = build_connector_with(
+        &config.profile,
+        config.outbound_bind,
+        Arc::clone(&traffic),
+        None,
+    )?;
+    let policy =
+        RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(&config.routing)));
+    let routed = wrap_with_routing(
+        connector,
+        policy.clone(),
+        config.outbound_bind,
+        events.clone(),
+    );
+    let dns = tun_dns::DnsIntercept {
+        address: tun_mode::DNS_ADDRESS,
+        upstream: config.dns_server,
+        upstream_secondary: config.dns_server_secondary,
+        policy,
+        cache: Arc::new(DnsCache::new(1024)),
+        upstream_pool: Arc::new(tun_dns::DnsUpstreamPool::new()),
+        split_dns: config.split_dns_rules.clone(),
+    };
+    Ok(Arc::new(DirectBridgeContext::new(
+        routed,
+        dns,
+        events,
+        traffic,
+        config.block_quic,
+        config.block_ipv6,
+    )))
 }
 
 /// Probe a node through its actual proxy transport using the same two-phase
@@ -4787,7 +5650,7 @@ fn build_trojan_connector(
         &sni,
         profile.allow_insecure,
         true,
-        dialer_for(bind_ip),
+        dialer_for(bind_ip, fragment_tls_client_hello(profile)),
     );
     if let Some(options) = mux_options_for(profile) {
         adapter = adapter.with_mux(options);
@@ -4822,7 +5685,7 @@ fn build_trojan_xhttp_connector(
         server: profile.address.clone(),
         port: profile.port,
         hex_password,
-        dialer: dialer_for(bind_ip),
+        dialer: dialer_for(bind_ip, fragment_tls_client_hello(profile)),
         handshake_limiter: Arc::new(Semaphore::new(HANDSHAKE_CONCURRENCY)),
         origin_backoff: Arc::new(OriginBackoff::default()),
         lazy_response: matches!(profile.transport, Transport::Grpc | Transport::Http2),
@@ -5006,7 +5869,7 @@ fn build_shadowsocks_connector(
         None,
         None,
         None,
-        dialer_for(bind_ip),
+        dialer_for(bind_ip, fragment_tls_client_hello(profile)),
     )
     .map_err(|error| format!("Shadowsocks adapter: {error}"))?;
     if let Some(options) = mux_options_for(profile) {
@@ -5051,11 +5914,18 @@ fn mux_options_for(profile: &Profile) -> Option<MuxOptions> {
 /// Physical-interface dialer while TUN mode is active, otherwise the same
 /// dialer without a bind so every transport socket still gets the shared
 /// `TCP_NODELAY`/keepalive policy and the mobile socket-protection hook.
-fn dialer_for(bind_ip: Option<Ipv4Addr>) -> Arc<dyn TcpDialer> {
+fn dialer_for(bind_ip: Option<Ipv4Addr>, fragment_client_hello: bool) -> Arc<dyn TcpDialer> {
     match bind_ip {
-        Some(address) => Arc::new(PhysicalDialer::new(address)),
-        None => Arc::new(PhysicalDialer::unbound()),
+        Some(address) => Arc::new(PhysicalDialer::new(address, fragment_client_hello)),
+        None => Arc::new(PhysicalDialer::unbound(fragment_client_hello)),
     }
+}
+
+/// Opt-in TLS ClientHello splitting only applies to an outer TLS/REALITY
+/// handshake; plain-TCP transports ignore the toggle.
+fn fragment_tls_client_hello(profile: &Profile) -> bool {
+    profile.tls_client_hello_fragment
+        && matches!(profile.security, Security::Tls | Security::Reality)
 }
 
 fn build_meow_connector(
@@ -5079,7 +5949,7 @@ fn build_meow_connector(
     let credential = normalize_connection_id(profile.protocol, &profile.credential)?;
     let uuid = resolve_xray_uuid(&credential);
     let chain = build_transport_chain(profile)?;
-    let dialer: Arc<dyn TcpDialer> = dialer_for(bind_ip);
+    let dialer: Arc<dyn TcpDialer> = dialer_for(bind_ip, fragment_tls_client_hello(profile));
     let label = format!(
         "{} {} {}",
         profile.protocol.label(),
@@ -5351,10 +6221,10 @@ fn build_transport_chain(profile: &Profile) -> Result<TransportChain, String> {
     }
 
     if profile.transport == Transport::Ws {
-        // Early data stays disabled: CDN fronts that reject a
-        // `Sec-WebSocket-Protocol` early-data header accept the upgrade and
-        // then drop the stream after `101 Switching Protocols`. The request
-        // path and its query (including Xray's `?ed=` hint) are preserved.
+        // Early data is opt-in through the parsed `?ed=` profile field.
+        // Profiles without the field keep `max_early_data: 0`, so CDN fronts
+        // that reject the early-data header stay on the safe upgrade path.
+        // The request path and its query are always preserved byte-for-byte.
         let layer = WsLayer::new(WsConfig {
             path: normalize_ws_path(&profile.path),
             host_header: Some(ws_host_header(profile)),
@@ -5364,8 +6234,7 @@ fn build_transport_chain(profile: &Profile) -> Result<TransportChain, String> {
                 String::from("User-Agent"),
                 String::from("Go-http-client/1.1"),
             )],
-            // Never prepend early data to the upgrade request.
-            max_early_data: 0,
+            max_early_data: ws_early_data_for_transport(profile),
             diagnostic_alpn: Some(
                 if matches!(profile.security, Security::Tls | Security::Reality) {
                     String::from("http/1.1")
@@ -5634,20 +6503,23 @@ impl ServerAddressPin {
 struct PhysicalDialer {
     local_ip: Option<Ipv4Addr>,
     server_pin: ServerAddressPin,
+    fragment_client_hello: bool,
 }
 
 impl PhysicalDialer {
-    fn new(local_ip: Ipv4Addr) -> Self {
+    fn new(local_ip: Ipv4Addr, fragment_client_hello: bool) -> Self {
         Self {
             local_ip: Some(local_ip),
             server_pin: ServerAddressPin::new(),
+            fragment_client_hello,
         }
     }
 
-    fn unbound() -> Self {
+    fn unbound(fragment_client_hello: bool) -> Self {
         Self {
             local_ip: None,
             server_pin: ServerAddressPin::new(),
+            fragment_client_hello,
         }
     }
 
@@ -5668,12 +6540,12 @@ impl TcpDialer for PhysicalDialer {
         let bind_ip = self.local_ip.or_else(outbound_iface::local_ipv4);
         let stream =
             dial_host_pinned(host, port, bind_ip, DialKind::Proxy, &self.server_pin).await?;
-        Ok(Box::new(stream))
+        Ok(self.wrap_stream(stream))
     }
 
     async fn dial_addr(&self, address: SocketAddr, _internal: bool) -> io::Result<Box<dyn Stream>> {
         let stream = connect_address(address, self.local_ip, DialKind::Proxy).await?;
-        Ok(Box::new(stream))
+        Ok(self.wrap_stream(stream))
     }
 
     async fn dial_udp_conn(
@@ -5714,6 +6586,14 @@ impl TcpDialer for PhysicalDialer {
 }
 
 impl PhysicalDialer {
+    fn wrap_stream(&self, stream: TcpStream) -> Box<dyn Stream> {
+        if self.fragment_client_hello {
+            Box::new(ClientHelloFragmentStream::new(stream))
+        } else {
+            Box::new(stream)
+        }
+    }
+
     async fn dial_udp_candidates(
         &self,
         candidates: Vec<SocketAddr>,
@@ -6505,6 +7385,14 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
             })?
         }
     };
+    direct_udp_remote(target, remote, bind_ip).await
+}
+
+async fn direct_udp_remote(
+    target: &Target,
+    remote: SocketAddr,
+    bind_ip: Option<Ipv4Addr>,
+) -> Result<BoxedUdp, ConnectError> {
     let loopback = !outbound_iface::should_pin_destination(remote.ip());
     let physical_bind = if loopback { None } else { bind_ip };
     if physical_bind.is_some() && remote.is_ipv6() {
@@ -6555,6 +7443,115 @@ async fn direct_udp(target: &Target, bind_ip: Option<Ipv4Addr>) -> Result<BoxedU
     }))
 }
 
+/// Resolve a Direct-matched destination through configured local/direct DNS
+/// (never the OS resolver), then dial the resulting addresses with the normal
+/// Happy-Eyeballs race and one bounded retry on an unreachable family.
+async fn direct_connect_configured(
+    target: &Target,
+    bind_ip: Option<Ipv4Addr>,
+    resolver: &dns::ConfiguredResolver,
+) -> Result<BoxedStream, ConnectError> {
+    if target.host.parse::<IpAddr>().is_ok() {
+        return direct_connect(target, bind_ip).await;
+    }
+    let bind_ip = bind_ip.or_else(outbound_iface::local_ipv4);
+    let stream = timeout(CONNECT_TIMEOUT, async {
+        let addresses = resolver.resolve_direct(&target.host, target.port).await?;
+        let mut candidates =
+            direct_dial_candidates(dial_candidates(addresses, bind_ip), DialKind::Direct);
+        if candidates.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "no usable direct address for {}:{}",
+                    target.host, target.port
+                ),
+            ));
+        }
+        prioritize_demoted_families(&mut candidates, &dns::demoted_addresses(&target.host));
+        let first = race_addresses(candidates, bind_ip, Some(&target.host), DialKind::Direct).await;
+        if let Err(error) = &first
+            && is_unreachable_error(error)
+        {
+            if direct_ipv6_unavailable(activity_clock_ms()) {
+                return Err(io::Error::new(error.kind(), error.to_string()));
+            }
+            resolver.invalidate(&target.host);
+            let fresh = resolver.resolve_direct(&target.host, target.port).await?;
+            let fresh_candidates =
+                direct_dial_candidates(dial_candidates(fresh, bind_ip), DialKind::Direct);
+            if !fresh_candidates.is_empty() {
+                return race_addresses(
+                    fresh_candidates,
+                    bind_ip,
+                    Some(&target.host),
+                    DialKind::Direct,
+                )
+                .await;
+            }
+        }
+        first
+    })
+    .await
+    .map_err(|_| {
+        ConnectError::new(
+            "direct connect",
+            format!("timed out after {}s", CONNECT_TIMEOUT.as_secs()),
+        )
+    })?
+    .map_err(direct_connect_error)?;
+    socket_config::configure_tcp_best_effort(&stream);
+    Ok(Box::new(stream))
+}
+
+async fn direct_udp_configured(
+    target: &Target,
+    bind_ip: Option<Ipv4Addr>,
+    resolver: &dns::ConfiguredResolver,
+) -> Result<BoxedUdp, ConnectError> {
+    if target.host.parse::<IpAddr>().is_ok() {
+        return direct_udp(target, bind_ip).await;
+    }
+    let bind_ip = bind_ip.or_else(outbound_iface::local_ipv4);
+    let addresses = resolver
+        .resolve_direct(&target.host, target.port)
+        .await
+        .map_err(|error| {
+            ConnectError::new(
+                "direct udp resolve",
+                format!(
+                    "cannot resolve {} through configured DNS: {error}",
+                    target.host
+                ),
+            )
+        })?;
+    let mut chosen = None;
+    for address in addresses {
+        if outbound_iface::should_pin_destination(address.ip())
+            && (bind_ip.is_some() || !direct_ipv6_usable())
+            && !address.is_ipv4()
+        {
+            continue;
+        }
+        chosen = Some(address);
+        break;
+    }
+    let remote = chosen.ok_or_else(|| {
+        if !direct_ipv6_usable() {
+            ConnectError::expected(
+                "direct udp resolve",
+                "IPv6 is unavailable on the physical network",
+            )
+        } else {
+            ConnectError::new(
+                "direct udp resolve",
+                format!("{} has no usable address", target.host),
+            )
+        }
+    })?;
+    direct_udp_remote(target, remote, bind_ip).await
+}
+
 /// Per-destination routing decisions layered over one tunnel.
 ///
 /// The wrapper always holds a live [`RoutingPolicyHandle`], so an update sent
@@ -6566,6 +7563,9 @@ struct RoutingRoute {
     policy: RoutingPolicyHandle,
     /// Physical IPv4 address of a TUN session, reused for direct dials.
     direct_bind: Option<Ipv4Addr>,
+    /// Present in Proxy mode: Direct rules use configured local DNS and
+    /// family-pinned Proxy rules resolve remotely through the tunnel.
+    proxy_dns: Option<dns::ConfiguredResolver>,
     events: EventSender,
 }
 
@@ -6592,6 +7592,75 @@ impl RoutingRoute {
         );
         self.note(LogLevel::Warn, message.clone());
         ConnectError::new("routing", message)
+    }
+
+    /// Resolve a family-pinned Proxy rule through the tunnel to the configured
+    /// remote resolver (or the matching Split DNS override). The local OS
+    /// resolver is never consulted when `proxy_dns` is active.
+    async fn pinned_remote(
+        &self,
+        policy: &CompiledRoutingPolicy,
+        target: &Target,
+        family: AddressFamily,
+        index: Option<usize>,
+        resolver: &dns::ConfiguredResolver,
+    ) -> Result<Target, ConnectError> {
+        if target.host.parse::<IpAddr>().is_ok() {
+            return pin_to_family(target, family).await;
+        }
+        let (primary, secondary) = resolver.servers_for(&target.host);
+        let qtype = match family {
+            AddressFamily::V4 => tun_dns::TYPE_A,
+            AddressFamily::V6 => tun_dns::TYPE_AAAA,
+        };
+        let mut servers = vec![primary];
+        if secondary != primary {
+            servers.push(secondary);
+        }
+        let mut last_error = None;
+        for server in servers {
+            match tun_dns::resolve_via_connector(
+                &self.inner,
+                &target.host,
+                server,
+                qtype,
+                Duration::from_millis(900),
+            )
+            .await
+            {
+                Ok(addresses) => {
+                    if let Some(address) =
+                        addresses.into_iter().find(|address| family.wants(*address))
+                    {
+                        let pinned = Target::new(address.to_string(), target.port)
+                            .map_err(|error| ConnectError::new("routing resolve", error.message))?;
+                        self.note(
+                            LogLevel::Debug,
+                            format!(
+                                "{} pinned to {} {} via {} (remote DNS {server}).",
+                                target.authority(),
+                                family.socket_label(),
+                                pinned.host,
+                                self.rule_label(policy, index)
+                            ),
+                        );
+                        return Ok(pinned);
+                    }
+                    last_error = Some(format!(
+                        "configured remote resolver {server} returned no {} answer",
+                        family.record_label()
+                    ));
+                }
+                Err(error) => last_error = Some(error),
+            }
+        }
+        let message = format!(
+            "cannot resolve {} through configured remote DNS: {}",
+            target.host,
+            last_error.unwrap_or_else(|| String::from("no resolver answered"))
+        );
+        self.note(LogLevel::Warn, message.clone());
+        Err(ConnectError::new("routing resolve", message))
     }
 
     /// Resolve the family-restricted target, logging the pinned literal.
@@ -6626,26 +7695,30 @@ impl RoutingRoute {
         }
         Ok(pinned)
     }
-}
 
-#[async_trait]
-impl OutboundConnector for RoutingRoute {
-    async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+    async fn connect_inner(
+        &self,
+        target: &Target,
+        process: Option<&ProcessIdentity>,
+    ) -> Result<BoxedStream, ConnectError> {
         let policy = self.policy.current();
-        let (action, index) = policy.action_for(&target.host);
+        let (action, index) = policy.action_for_target(&target.host, process);
         match action {
-            RouteAction::ProxyAuto => self.inner.connect(target).await,
-            RouteAction::ProxyIpv4Only => {
-                let pinned = self
-                    .pinned(&policy, target, AddressFamily::V4, index)
-                    .await?;
-                self.inner.connect(&pinned).await
-            }
-            RouteAction::ProxyIpv6Only => {
-                let pinned = self
-                    .pinned(&policy, target, AddressFamily::V6, index)
-                    .await?;
-                self.inner.connect(&pinned).await
+            RouteAction::ProxyAuto => self.inner.connect_with_process(target, process).await,
+            RouteAction::ProxyIpv4Only | RouteAction::ProxyIpv6Only => {
+                let family = if action == RouteAction::ProxyIpv4Only {
+                    AddressFamily::V4
+                } else {
+                    AddressFamily::V6
+                };
+                let pinned = match self.proxy_dns.as_ref() {
+                    Some(resolver) => {
+                        self.pinned_remote(&policy, target, family, index, resolver)
+                            .await?
+                    }
+                    None => self.pinned(&policy, target, family, index).await?,
+                };
+                self.inner.connect_with_process(&pinned, process).await
             }
             RouteAction::Direct => {
                 self.note(
@@ -6656,10 +7729,66 @@ impl OutboundConnector for RoutingRoute {
                         self.rule_label(&policy, index)
                     ),
                 );
-                direct_connect(target, self.direct_bind).await
+                match self.proxy_dns.as_ref() {
+                    Some(resolver) => {
+                        direct_connect_configured(target, self.direct_bind, resolver).await
+                    }
+                    None => direct_connect(target, self.direct_bind).await,
+                }
             }
             RouteAction::Block => Err(self.blocked(&policy, target, index)),
         }
+    }
+
+    async fn connect_udp_inner(
+        &self,
+        target: &Target,
+        process: Option<&ProcessIdentity>,
+    ) -> Result<BoxedUdp, ConnectError> {
+        let policy = self.policy.current();
+        let (action, index) = policy.action_for_target(&target.host, process);
+        match action {
+            RouteAction::ProxyAuto => self.inner.connect_udp_with_process(target, process).await,
+            RouteAction::ProxyIpv4Only | RouteAction::ProxyIpv6Only => {
+                let family = if action == RouteAction::ProxyIpv4Only {
+                    AddressFamily::V4
+                } else {
+                    AddressFamily::V6
+                };
+                let pinned = match self.proxy_dns.as_ref() {
+                    Some(resolver) => {
+                        self.pinned_remote(&policy, target, family, index, resolver)
+                            .await?
+                    }
+                    None => self.pinned(&policy, target, family, index).await?,
+                };
+                self.inner.connect_udp_with_process(&pinned, process).await
+            }
+            RouteAction::Direct => match self.proxy_dns.as_ref() {
+                Some(resolver) => direct_udp_configured(target, self.direct_bind, resolver).await,
+                None => direct_udp(target, self.direct_bind).await,
+            },
+            RouteAction::Block => Err(self.blocked(&policy, target, index)),
+        }
+    }
+}
+
+#[async_trait]
+impl OutboundConnector for RoutingRoute {
+    fn needs_process_lookup(&self) -> bool {
+        self.policy.current().has_process_rules()
+    }
+
+    async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+        self.connect_inner(target, None).await
+    }
+
+    async fn connect_with_process(
+        &self,
+        target: &Target,
+        process: Option<&ProcessIdentity>,
+    ) -> Result<BoxedStream, ConnectError> {
+        self.connect_inner(target, process).await
     }
 
     async fn connect_service(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
@@ -6677,26 +7806,20 @@ impl OutboundConnector for RoutingRoute {
             || policy.has_direct_rule()
     }
 
+    fn needs_domain_sniff(&self) -> bool {
+        self.policy.current().needs_domain_sniff()
+    }
+
     async fn connect_udp(&self, target: &Target) -> Result<BoxedUdp, ConnectError> {
-        let policy = self.policy.current();
-        let (action, index) = policy.action_for(&target.host);
-        match action {
-            RouteAction::ProxyAuto => self.inner.connect_udp(target).await,
-            RouteAction::ProxyIpv4Only => {
-                let pinned = self
-                    .pinned(&policy, target, AddressFamily::V4, index)
-                    .await?;
-                self.inner.connect_udp(&pinned).await
-            }
-            RouteAction::ProxyIpv6Only => {
-                let pinned = self
-                    .pinned(&policy, target, AddressFamily::V6, index)
-                    .await?;
-                self.inner.connect_udp(&pinned).await
-            }
-            RouteAction::Direct => direct_udp(target, self.direct_bind).await,
-            RouteAction::Block => Err(self.blocked(&policy, target, index)),
-        }
+        self.connect_udp_inner(target, None).await
+    }
+
+    async fn connect_udp_with_process(
+        &self,
+        target: &Target,
+        process: Option<&ProcessIdentity>,
+    ) -> Result<BoxedUdp, ConnectError> {
+        self.connect_udp_inner(target, process).await
     }
 
     fn counts_traffic(&self) -> bool {
@@ -6719,10 +7842,21 @@ fn wrap_with_routing(
     direct_bind: Option<Ipv4Addr>,
     events: EventSender,
 ) -> Arc<dyn OutboundConnector> {
+    wrap_with_routing_and_dns(connector, policy, direct_bind, events, None)
+}
+
+fn wrap_with_routing_and_dns(
+    connector: Arc<dyn OutboundConnector>,
+    policy: RoutingPolicyHandle,
+    direct_bind: Option<Ipv4Addr>,
+    events: EventSender,
+    proxy_dns: Option<dns::ConfiguredResolver>,
+) -> Arc<dyn OutboundConnector> {
     Arc::new(RoutingRoute {
         inner: connector,
         policy,
         direct_bind,
+        proxy_dns,
         events,
     })
 }
@@ -7181,12 +8315,27 @@ fn parse_alpn(raw: &str) -> Result<Vec<String>, String> {
         .collect()
 }
 
+/// Effective WebSocket early-data byte limit for the vendored transport.
+///
+/// The parsed profile field is clamped to `0..=4096`; the transport itself
+/// caps the header payload at its own `MAX_WS_EARLY_DATA` (2048), so clamp
+/// here as well to avoid a per-connection warning.
+fn ws_early_data_for_transport(profile: &Profile) -> usize {
+    usize::from(
+        profile
+            .ws_early_data
+            .min(crate::models::MAX_WS_EARLY_DATA_BYTES),
+    )
+    .min(meow_transport::ws::MAX_WS_EARLY_DATA)
+}
+
 /// Normalize the HTTP request path for WebSocket transports.
 ///
 /// Decode the path component once (the URI query parser has already decoded
 /// the share-link value once) while preserving the query string byte-for-byte,
-/// including Xray's `?ed=<n>` early-data hint. Early data itself stays disabled,
-/// but stripping `ed` changes CDN cache keys and can trigger 502 responses.
+/// including Xray's `?ed=<n>` early-data hint. Early data is driven by the
+/// additive profile field, while stripping `ed` would change CDN cache keys
+/// and can trigger 502 responses.
 /// Ensure a leading slash and no surrounding whitespace or repeated leading
 /// slashes; never decode the query as part of path normalization.
 fn normalize_ws_path(raw: &str) -> String {
@@ -7790,6 +8939,21 @@ mod tests {
         assert_eq!(
             parse_alpn("h2, http/1.1,,").expect("alpn"),
             vec![String::from("h2"), String::from("http/1.1")]
+        );
+    }
+
+    #[test]
+    fn ws_early_data_is_clamped_to_the_transport_ceiling() {
+        let mut profile = Profile::new(1, Protocol::Vless, "test", "example.com", 443);
+        assert_eq!(ws_early_data_for_transport(&profile), 0);
+        profile.ws_early_data = 4;
+        assert_eq!(ws_early_data_for_transport(&profile), 4);
+        profile.ws_early_data = 2048;
+        assert_eq!(ws_early_data_for_transport(&profile), 2048);
+        profile.ws_early_data = crate::models::MAX_WS_EARLY_DATA_BYTES;
+        assert_eq!(
+            ws_early_data_for_transport(&profile),
+            meow_transport::ws::MAX_WS_EARLY_DATA
         );
     }
 
@@ -8520,6 +9684,22 @@ mod tests {
     }
 
     #[test]
+    fn tun_options_and_network_snapshot_use_configured_custom_mtu() {
+        for mtu in [1280_u16, 1420, 1500] {
+            let settings = crate::models::AppSettings {
+                tun_mtu: mtu,
+                ..crate::models::AppSettings::default()
+            };
+            let network = crate::models::NetworkOptions::from_settings(&settings);
+            assert_eq!(network.tun_mtu, mtu);
+            let options = tun_options(&network);
+            assert_eq!(options.mtu, mtu);
+            assert_eq!(options.dns_server, network.tun_dns);
+            assert_eq!(options.block_quic, network.block_quic);
+        }
+    }
+
+    #[test]
     fn reality_requires_a_valid_public_key() {
         let mut profile = Profile::new(4, Protocol::Vless, "test", "example.com", 443);
         profile.credential = String::from("00000000-0000-4000-8000-000000000004");
@@ -8532,7 +9712,7 @@ mod tests {
         assert!(error.contains("REALITY public key"));
     }
 
-    use crate::models::{RoutingPolicy, RoutingRule, RuleMatchType};
+    use crate::models::{RoutingPolicy, RoutingRule, RuleMatchType, SplitDnsRule};
 
     /// Tunnel stub that fails loudly: a routing decision that reaches it by
     /// mistake fails the test instead of silently succeeding.
@@ -8596,6 +9776,7 @@ mod tests {
                 inner: tunnel.clone(),
                 policy: RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(&policy))),
                 direct_bind: None,
+                proxy_dns: None,
                 events: EventSender::new(tx),
             },
             tunnel,
@@ -8631,6 +9812,7 @@ mod tests {
                 inner: Arc::new(TunnelNeverUsed),
                 policy: RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(&policy))),
                 direct_bind: None,
+                proxy_dns: None,
                 events: EventSender::new(tx),
             },
             rx,
@@ -9026,6 +10208,240 @@ mod tests {
             events,
         );
         assert_eq!(wrapped.describe(), "unused tunnel (routing rules)");
+    }
+
+    struct CannedRemoteDnsTunnel {
+        dialed: std::sync::Mutex<Vec<Target>>,
+        dns_dialed: std::sync::Mutex<Vec<Target>>,
+        answer: [u8; 4],
+    }
+
+    #[async_trait]
+    impl OutboundConnector for CannedRemoteDnsTunnel {
+        async fn connect(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+            self.dialed.lock().expect("dial lock").push(target.clone());
+            Err(ConnectError::new("recording", "the dial was recorded"))
+        }
+
+        async fn connect_service(&self, target: &Target) -> Result<BoxedStream, ConnectError> {
+            self.dns_dialed
+                .lock()
+                .expect("dns dial lock")
+                .push(target.clone());
+            let answer = self.answer;
+            let (client, mut server) = tokio::io::duplex(4096);
+            tokio::spawn(async move {
+                let mut length = [0u8; 2];
+                if server.read_exact(&mut length).await.is_err() {
+                    return;
+                }
+                let mut query = vec![0u8; usize::from(u16::from_be_bytes(length))];
+                if server.read_exact(&mut query).await.is_err() {
+                    return;
+                }
+                let mut response = query.clone();
+                response[2] = 0x81;
+                response[3] = 0x80;
+                response[6..8].copy_from_slice(&1u16.to_be_bytes());
+                response[8..12].fill(0);
+                response.extend_from_slice(&[0xC0, 0x0C]);
+                response.extend_from_slice(&1u16.to_be_bytes());
+                response.extend_from_slice(&1u16.to_be_bytes());
+                response.extend_from_slice(&60u32.to_be_bytes());
+                response.extend_from_slice(&4u16.to_be_bytes());
+                response.extend_from_slice(&answer);
+                let frame_len = (response.len() as u16).to_be_bytes();
+                let _ = server.write_all(&frame_len).await;
+                let _ = server.write_all(&response).await;
+                let _ = server.flush().await;
+            });
+            Ok(Box::new(client))
+        }
+
+        fn describe(&self) -> String {
+            String::from("canned remote DNS tunnel")
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_mode_direct_rule_uses_configured_direct_dns_not_tunnel() {
+        let dns_socket = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind canned direct DNS");
+        let dns_port = dns_socket.local_addr().expect("DNS addr").port();
+        let dns_task = tokio::spawn(async move {
+            let mut buffer = [0u8; 512];
+            for _ in 0..2 {
+                let (length, source) = dns_socket
+                    .recv_from(&mut buffer)
+                    .await
+                    .expect("configured direct DNS query");
+                let query = &buffer[..length];
+                let mut cursor = 12;
+                while query[cursor] != 0 {
+                    cursor += 1 + usize::from(query[cursor]);
+                }
+                let qtype = u16::from_be_bytes([query[cursor + 1], query[cursor + 2]]);
+                let mut answer = query.to_vec();
+                answer[2] = 0x81;
+                answer[3] = 0x80;
+                let answer_count: u16 = if qtype == 1 { 1 } else { 0 };
+                answer[6..8].copy_from_slice(&answer_count.to_be_bytes());
+                answer[8..12].fill(0);
+                if qtype == 1 {
+                    answer.extend_from_slice(&[0xC0, 0x0C]);
+                    answer.extend_from_slice(&1u16.to_be_bytes());
+                    answer.extend_from_slice(&1u16.to_be_bytes());
+                    answer.extend_from_slice(&60u32.to_be_bytes());
+                    answer.extend_from_slice(&4u16.to_be_bytes());
+                    answer.extend_from_slice(&[127, 0, 0, 1]);
+                }
+                dns_socket
+                    .send_to(&answer, source)
+                    .await
+                    .expect("configured direct DNS answer");
+            }
+        });
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind direct destination");
+        let port = listener.local_addr().expect("listener addr").port();
+        let accept = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let (tx, _rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
+        let tunnel = Arc::new(RecordingTunnel::new());
+        let policy = routing_policy(
+            vec![routing_rule(
+                "direct.example",
+                RuleMatchType::DomainSuffix,
+                RouteAction::Direct,
+            )],
+            RouteAction::ProxyAuto,
+        );
+        let resolver = dns::ConfiguredResolver::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 53)),
+            Vec::new(),
+        )
+        .with_resolver_port(dns_port);
+        let route = RoutingRoute {
+            inner: tunnel.clone(),
+            policy: RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(&policy))),
+            direct_bind: None,
+            proxy_dns: Some(resolver),
+            events: EventSender::new(tx),
+        };
+        let stream = timeout(
+            Duration::from_secs(3),
+            route.connect(&Target::new("direct.example", port).expect("target")),
+        )
+        .await
+        .expect("direct DNS lookup timeout")
+        .expect("Direct rule must connect through the configured local DNS answer");
+        drop(stream);
+        assert!(
+            tunnel.dialed().is_empty(),
+            "a Direct rule must never dial the tunnel"
+        );
+        timeout(Duration::from_secs(2), accept)
+            .await
+            .expect("listener accept timeout")
+            .expect("listener accept");
+        dns_task.await.expect("canned direct DNS task");
+    }
+
+    #[tokio::test]
+    async fn proxy_mode_pinned_rule_uses_remote_configured_dns_and_split_dns() {
+        let (tx, _rx) = mpsc::channel(EVENT_QUEUE_CAPACITY);
+        let tunnel = Arc::new(CannedRemoteDnsTunnel {
+            dialed: std::sync::Mutex::new(Vec::new()),
+            dns_dialed: std::sync::Mutex::new(Vec::new()),
+            answer: [192, 0, 2, 55],
+        });
+        let policy = routing_policy(
+            vec![routing_rule(
+                "pinned.example",
+                RuleMatchType::DomainExact,
+                RouteAction::ProxyIpv4Only,
+            )],
+            RouteAction::ProxyAuto,
+        );
+        let resolver = dns::ConfiguredResolver::new(
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 53)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 54)),
+            vec![SplitDnsRule {
+                enabled: true,
+                pattern: String::from("pinned.example"),
+                server: String::from("203.0.113.53"),
+            }],
+        );
+        let route = RoutingRoute {
+            inner: tunnel.clone(),
+            policy: RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(&policy))),
+            direct_bind: None,
+            proxy_dns: Some(resolver),
+            events: EventSender::new(tx),
+        };
+        let error = match route
+            .connect(&Target::new("pinned.example", 443).expect("target"))
+            .await
+        {
+            Ok(_) => panic!("the recording tunnel must report the dial"),
+            Err(error) => error,
+        };
+        assert!(error.message.contains("the dial was recorded"));
+        assert_eq!(
+            tunnel
+                .dns_dialed
+                .lock()
+                .expect("dns dial lock")
+                .iter()
+                .map(Target::authority)
+                .collect::<Vec<_>>(),
+            vec![String::from("203.0.113.53:53")],
+            "the Proxy rule must resolve through the tunnel to the Split DNS server"
+        );
+        assert_eq!(
+            tunnel
+                .dialed
+                .lock()
+                .expect("dial lock")
+                .iter()
+                .map(Target::authority)
+                .collect::<Vec<_>>(),
+            vec![String::from("192.0.2.55:443")],
+            "the tunnel must receive the pinned remote-DNS answer"
+        );
+
+        // ProxyAuto forwards the hostname to the upstream so remote
+        // resolution happens there, never through local/OS DNS first.
+        let passthrough = RoutingRoute {
+            inner: tunnel.clone(),
+            policy: RoutingPolicyHandle::new(Arc::new(CompiledRoutingPolicy::compile(
+                &RoutingPolicy::default(),
+            ))),
+            direct_bind: None,
+            proxy_dns: Some(dns::ConfiguredResolver::new(
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 53)),
+                IpAddr::V4(Ipv4Addr::new(198, 51, 100, 54)),
+                Vec::new(),
+            )),
+            events: EventSender::new(mpsc::channel(EVENT_QUEUE_CAPACITY).0),
+        };
+        let _ = passthrough
+            .connect(&Target::new("forward.example", 443).expect("target"))
+            .await;
+        assert_eq!(
+            tunnel
+                .dialed
+                .lock()
+                .expect("dial lock")
+                .last()
+                .map(Target::authority),
+            Some(String::from("forward.example:443")),
+            "ProxyAuto must keep the hostname for remote resolution"
+        );
     }
 
     fn grpc_test_profile() -> Profile {
@@ -9447,6 +10863,8 @@ mod tests {
         let route = ActiveRoute {
             shutdown,
             task,
+            live_connector: Arc::new(LiveConnector::new(Arc::new(TunnelNeverUsed))),
+            traffic: Arc::new(TrafficCounters::default()),
             probe_task: None,
             health_probe: None,
             health_seq: 0,
@@ -9454,6 +10872,7 @@ mod tests {
             health_target: Err(String::from("unused in this test")),
             tun: None,
             dns_cache: Arc::clone(&cache),
+            bridge_context: None,
         };
         route.stop().await;
         assert!(
@@ -10474,6 +11893,41 @@ mod tests {
         assert!(captured.header("sec-websocket-key").is_some());
         assert_eq!(captured.header("sec-websocket-protocol"), None);
         let _ = stream.write_all(b"ping").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ws_early_data_is_forwarded_when_profile_field_is_nonzero() {
+        let (port, capture) = spawn_ws_tls_mock(WsMockReply::Upgrade);
+        let mut profile = Profile::new(904, Protocol::Vless, "VLESS WS", "127.0.0.1", port);
+        profile.credential = String::from("00000000-0000-4000-8000-000000000004");
+        profile.transport = Transport::Ws;
+        profile.security = Security::Tls;
+        profile.sni = String::from("wrong.example.test");
+        profile.host = String::from("ws.example.test");
+        profile.path = String::from("/ws?ed=4");
+        profile.ws_early_data = 4;
+        profile.allow_insecure = true;
+
+        let chain = build_transport_chain(&profile).expect("VLESS WS TLS chain");
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect mock WS TLS server");
+        let raw: Box<dyn Stream> = Box::new(tcp);
+        let mut stream = chain
+            .connect(raw)
+            .await
+            .expect("VLESS WS TLS chain connect");
+        stream.write_all(b"ping").await.expect("write early data");
+        let captured = timeout(Duration::from_secs(2), capture)
+            .await
+            .expect("capture timeout")
+            .expect("capture dropped");
+        assert_eq!(captured.request_line, "GET /ws?ed=4 HTTP/1.1");
+        assert_eq!(
+            captured.header("sec-websocket-protocol"),
+            Some("cGluZw"),
+            "early data must be forwarded in the upgrade header"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

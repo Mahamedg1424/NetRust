@@ -16,6 +16,7 @@ async-trait = "0.1"
 base64 = { workspace = true }
 flate2 = "1.1"
 futures = { workspace = true }
+ipstack = "1.0.1"
 meow-common = "0.30"
 meow-proxy = { version = "0.30", default-features = false, features = [
     "vless",
@@ -58,7 +59,6 @@ sha1 = "0.10"
 sha2 = "0.10"
 socket2 = { version = "0.6", features = ["all"] }
 tun = { version = "0.8.14", default-features = false, features = ["async"] }
-tun2proxy = { version = "0.8.7", default-features = false }
 tokio = { workspace = true }
 url = "2.5"
 zeroize = "1.8"

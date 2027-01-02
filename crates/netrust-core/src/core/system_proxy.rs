@@ -57,7 +57,7 @@ pub struct SystemProxyGuard {
 /// shutdown the whole restore has to fit in [`SHUTDOWN_DEADLINE`], so each call
 /// receives the remaining time and the sequence stops once the budget is spent.
 #[derive(Clone, Copy, Debug)]
-struct SettingsDeadline(Instant);
+struct SettingsDeadline(#[allow(dead_code)] Instant);
 
 impl SettingsDeadline {
     fn after(budget: Duration) -> Self {
@@ -494,6 +494,11 @@ fn apply_linux(
 ) -> Result<(), String> {
     match snapshot {
         LinuxSnapshot::Gsettings(_) => {
+            // The GNOME manual proxy schema stores host/port pairs rather
+            // than a URL scheme. SOCKS5 clients using this setting send the
+            // destination hostname (ATYP=0x03) to NetRust, and the HTTP/HTTPS
+            // entries use CONNECT with the authority intact, so NetRust's
+            // configured/Split DNS resolves the name instead of the OS.
             let socks_port = socks_port.to_string();
             let http_port = http_port.to_string();
             for (key, value) in [
@@ -651,8 +656,10 @@ fn capture_environment() -> EnvironmentSnapshot {
 
 #[cfg(target_os = "linux")]
 fn apply_environment(socks_port: u16, http_port: u16) {
-    let socks = format!("socks5h://127.0.0.1:{socks_port}");
-    let http = format!("http://127.0.0.1:{http_port}");
+    // `socks5h://` is the explicit remote-DNS form: clients send hostnames to
+    // the local SOCKS5 listener instead of resolving them with OS DNS first.
+    let socks = socks_environment_url(socks_port);
+    let http = http_environment_url(http_port);
     for key in ["ALL_PROXY", "all_proxy"] {
         set_environment(key, &socks);
     }
@@ -662,6 +669,16 @@ fn apply_environment(socks_port: u16, http_port: u16) {
     for key in ["NO_PROXY", "no_proxy"] {
         set_environment(key, NO_PROXY_HOSTS);
     }
+}
+
+#[cfg(target_os = "linux")]
+fn socks_environment_url(socks_port: u16) -> String {
+    format!("socks5h://127.0.0.1:{socks_port}")
+}
+
+#[cfg(target_os = "linux")]
+fn http_environment_url(http_port: u16) -> String {
+    format!("http://127.0.0.1:{http_port}")
 }
 
 #[cfg(target_os = "linux")]
@@ -740,6 +757,9 @@ fn capture_windows() -> Result<WindowsSnapshot, String> {
 fn apply_windows(_snapshot: &WindowsSnapshot, http_port: u16) -> Result<(), String> {
     let key = open_internet_settings()?;
     write_registry_value(key.0, "ProxyEnable", REG_DWORD, &1u32.to_le_bytes())?;
+    // WinINet's HTTP proxy uses CONNECT for HTTPS and forwards the request
+    // authority unchanged, so hostnames reach NetRust for remote resolution.
+    // Raw UDP :53 from apps that ignore this setting still needs TUN mode.
     let server = format!("127.0.0.1:{http_port}");
     write_registry_string(key.0, "ProxyServer", &server)?;
     write_registry_string(key.0, "ProxyOverride", PROXY_OVERRIDE)?;
@@ -890,7 +910,9 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use super::{LinuxSnapshot, SystemProxyGuard, capture_linux};
+    use super::{
+        LinuxSnapshot, SystemProxyGuard, capture_linux, http_environment_url, socks_environment_url,
+    };
 
     fn state_dir() -> PathBuf {
         let unique = SystemTime::now()
@@ -992,6 +1014,16 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn environment_proxy_urls_preserve_remote_dns_hostnames() {
+        assert_eq!(
+            socks_environment_url(10808),
+            "socks5h://127.0.0.1:10808",
+            "SOCKS clients must send hostnames to NetRust, not resolve via OS DNS"
+        );
+        assert_eq!(http_environment_url(8080), "http://127.0.0.1:8080");
     }
 
     #[test]

@@ -14,13 +14,47 @@ android {
         applicationId = "com.netrust.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 4525
-        versionName = "0.45.6"
+        // Standard Android versionCode progression. Legacy uses a separate
+        // package and a +100000 versionCode namespace (see the legacy flavor).
+        versionCode = 4908
+        versionName = "0.50.0-nightly.8"
+    }
 
-        ndk {
-            // Ship a single universal APK with 64-bit and 32-bit ARM plus the
-            // emulator ABI. CI builds and verifies every Rust target below.
-            abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86_64")
+    flavorDimensions += "edition"
+    productFlavors {
+        create("standard") {
+            dimension = "edition"
+            minSdk = 26
+            buildConfigField("boolean", "LEGACY_EDITION", "false")
+            ndk {
+                // Ship a single universal APK with 64-bit and 32-bit ARM plus
+                // the emulator ABI. CI builds and verifies every Rust target below.
+                abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a", "x86_64"))
+            }
+        }
+        create("legacy") {
+            dimension = "edition"
+            applicationIdSuffix = ".legacy"
+            minSdk = 24
+            // Legacy versionCode namespace: standard + 100000 (PR #5's 4525
+            // baseline maps to 104525, current nightly.8 4908 maps to 104908).
+            // Separate package prevents cross-install; the offset keeps codes
+            // monotonic and unambiguous for manual legacy APK updates.
+            versionCode = 104908
+            versionNameSuffix = "-legacy"
+            buildConfigField("boolean", "LEGACY_EDITION", "true")
+            ndk {
+                // Legacy CI packages one split APK per ABI by passing
+                // -PlegacyAbi=<abi>; local builds default to both ARM ABIs.
+                val requestedAbi = (project.findProperty("legacyAbi") as? String)
+                    ?.trim()
+                    .orEmpty()
+                if (requestedAbi.isNotEmpty()) {
+                    abiFilters.add(requestedAbi)
+                } else {
+                    abiFilters.addAll(listOf("armeabi-v7a", "arm64-v8a"))
+                }
+            }
         }
     }
 
@@ -72,6 +106,63 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+        }
+    }
+}
+
+androidComponents {
+    onVariants { variant ->
+        if (variant.flavorName == "legacy") {
+            // Android 7.0/7.1 package parsers and several TV-box installers
+            // need an extracted native-lib layout; keep standard unchanged.
+            variant.packaging.jniLibs.useLegacyPackaging.set(true)
+            variant.proguardFiles.add(
+                project.layout.projectDirectory.file("proguard-legacy-rules.pro"),
+            )
+        }
+    }
+}
+
+// Compatibility aliases for CI workflows that predate the edition flavors.
+// They keep the existing Build Android APK workflow working while the new
+// nightly/release workflow calls the flavor-specific tasks directly.
+afterEvaluate {
+    val standardDebugTest = tasks.findByName("testStandardDebugUnitTest")
+    val legacyDebugTest = tasks.findByName("testLegacyDebugUnitTest")
+    if (standardDebugTest != null && legacyDebugTest != null) {
+        val compatTest = tasks.findByName("testDebugUnitTest")
+            ?: tasks.create("testDebugUnitTest")
+        compatTest.dependsOn(standardDebugTest, legacyDebugTest)
+        compatTest.doLast {
+            val results = layout.buildDirectory.dir("test-results").get().asFile
+            val compatDir = results.resolve("testDebugUnitTest")
+            compatDir.mkdirs()
+            for (name in listOf("testStandardDebugUnitTest", "testLegacyDebugUnitTest")) {
+                val dir = results.resolve(name)
+                if (dir.isDirectory) {
+                    dir.listFiles()?.filter { it.extension == "xml" }?.forEach { file ->
+                        file.copyTo(
+                            File(compatDir, "$name-${file.name}"),
+                            overwrite = true,
+                        )
+                    }
+                }
+            }
+        }
+    }
+    val standardDebugAssemble = tasks.findByName("assembleStandardDebug")
+    if (standardDebugAssemble != null) {
+        val compatAssemble = tasks.findByName("assembleDebug")
+            ?: tasks.create("assembleDebug")
+        compatAssemble.dependsOn(standardDebugAssemble)
+        compatAssemble.doLast {
+            val out = layout.buildDirectory.dir("outputs/apk").get().asFile
+            val src = File(out, "standard/debug/app-standard-debug.apk")
+            if (src.isFile) {
+                val dst = File(out, "debug/app-debug.apk")
+                dst.parentFile.mkdirs()
+                src.copyTo(dst, overwrite = true)
+            }
         }
     }
 }
