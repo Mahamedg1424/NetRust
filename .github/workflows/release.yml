@@ -19,6 +19,11 @@ on:
         required: false
         default: ''
         type: string
+      dry_run:
+        description: 'Build and verify without publishing a tag or release'
+        required: false
+        default: false
+        type: boolean
   workflow_call:
     inputs:
       version:
@@ -33,6 +38,11 @@ on:
         type: string
       nightly:
         description: 'Require a nightly pre-release version and never allow the stable channel'
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: 'Build and verify without publishing a tag or release'
         required: false
         default: false
         type: boolean
@@ -138,13 +148,19 @@ jobs:
           import pathlib
           import xml.etree.ElementTree as ET
 
-          files = sorted(pathlib.Path("android/app/src/main").rglob("*.xml"))
+          files = sorted(pathlib.Path("android/app/src").rglob("*.xml"))
           if not files:
               raise SystemExit("no Android XML files found")
           for path in files:
               ET.parse(path)
               print(f"valid XML: {path}")
           PY
+
+      - name: Validate release Python scripts and Legacy contract
+        run: |
+          set -euo pipefail
+          python3 -m py_compile .github/scripts/*.py
+          python3 .github/scripts/verify_legacy_release_contract.py
 
       - name: Validate PowerShell syntax
         shell: pwsh
@@ -419,6 +435,11 @@ jobs:
           test -n "$(find android/app/src/main/java/uniffi -name '*.kt' -print -quit)"
           echo "Generated Kotlin bindings are present."
 
+      - name: Audit generated UniFFI bindings for API 24-unsafe calls
+        run: |
+          set -euo pipefail
+          python3 .github/scripts/audit_uniffi_bindings.py android/app/src/main/java/uniffi
+
       - name: Upload Kotlin bindings
         uses: actions/upload-artifact@v4
         with:
@@ -520,13 +541,13 @@ jobs:
           export ANDROID_HOME=/usr/local/lib/android/sdk
           export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018
           chmod +x gradlew
-          ./gradlew testDebugUnitTest assembleRelease
+          ./gradlew testStandardDebugUnitTest assembleStandardRelease
 
       - name: Sign release APK with v1/v2/v3 and verify compatibility
         run: |
           set -euo pipefail
           export ANDROID_HOME=/usr/local/lib/android/sdk
-          APK="$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)"
+          APK="$(ls android/app/build/outputs/apk/standard/release/*.apk | head -n 1)"
           test -n "$APK" && test -f "$APK"
           BT="$ANDROID_HOME/build-tools/35.0.0"
           export KS_PASS="${ANDROID_KEYSTORE_PASSWORD:-netrust-ci-fallback}"
@@ -603,7 +624,7 @@ jobs:
           import os
           import xml.etree.ElementTree as ET
 
-          files = sorted(glob.glob("android/app/build/test-results/testDebugUnitTest/*.xml"))
+          files = sorted(glob.glob("android/app/build/test-results/testStandardDebugUnitTest/*.xml"))
           if not files:
               raise SystemExit("no Android JUnit XML results found")
           tests = failures = errors = skipped = 0
@@ -635,7 +656,7 @@ jobs:
       - name: Verify both ARM ABIs are packaged
         run: |
           set -euo pipefail
-          apk="android/app/build/outputs/apk/release/app-release.apk"
+          apk="android/app/build/outputs/apk/standard/release/app-standard-release.apk"
           unzip -l "$apk"
           for abi in armeabi-v7a arm64-v8a x86_64; do
             for soname in libnetrust_ffi.so libc++_shared.so; do
@@ -649,10 +670,19 @@ jobs:
             done
           done
 
+      - name: Scan standard APK DEX for unguarded reachabilityFence and API 25+ references
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          python3 .github/scripts/verify_dex_compat.py \
+            --dexdump "$ANDROID_HOME/build-tools/35.0.0/dexdump" \
+            --mapping android/app/build/outputs/mapping/standardRelease/mapping.txt \
+            android/app/build/outputs/apk/standard/release/app-standard-release.apk
+
       - name: Stage APK
         run: |
-          cp android/app/build/outputs/apk/release/app-release.apk "netrust-${VERSION}-android-arm64.apk"
-          cp android/app/build/outputs/apk/release/app-release.apk "netrust-${VERSION}-android-armv7.apk"
+          cp android/app/build/outputs/apk/standard/release/app-standard-release.apk "netrust-${VERSION}-android-arm64.apk"
+          cp android/app/build/outputs/apk/standard/release/app-standard-release.apk "netrust-${VERSION}-android-armv7.apk"
           ls -l "netrust-${VERSION}-android-arm64.apk" "netrust-${VERSION}-android-armv7.apk"
 
       - name: Upload Android package
@@ -662,6 +692,432 @@ jobs:
           path: |
             netrust-${{ env.VERSION }}-android-arm64.apk
             netrust-${{ env.VERSION }}-android-armv7.apk
+          if-no-files-found: error
+
+  build-android-legacy-rust:
+    name: Build Android Legacy FFI (${{ matrix.abi }}) API 24
+    needs: [version, verify]
+    if: needs.version.outputs.nightly == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: armeabi-v7a
+            target: armv7-linux-androideabi
+          - abi: arm64-v8a
+            target: aarch64-linux-android
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_NDK_HOME: /usr/local/lib/android/sdk/ndk/27.2.12479018
+      ANDROID_NDK_VERSION: 27.2.12479018
+      NETRUST_ANDROID_PROFILE: release
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+
+      - name: Remove local host Cargo config
+        run: rm -f .cargo/config.toml
+
+      - name: Install Android NDK
+        run: |
+          set -euo pipefail
+          export PATH="$PATH:$ANDROID_HOME/cmdline-tools/latest/bin"
+          if [ -d "$ANDROID_NDK_HOME" ]; then
+            echo "Using preinstalled NDK at $ANDROID_NDK_HOME"
+          else
+            yes | sdkmanager --licenses > /dev/null || true
+            sdkmanager "ndk;$ANDROID_NDK_VERSION"
+          fi
+
+      - name: Set up Rust and Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Read Rust toolchain version
+        id: rust-version
+        run: echo "version=$(rustc --version | awk '{print $2}')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Cargo dependencies and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-android-legacy-rust-${{ matrix.abi }}-api24
+          cache-on-failure: true
+
+      - name: Cache cargo-ndk binary
+        id: cargo-ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: ${{ runner.os }}-cargo-ndk-v1
+
+      - name: Install cargo-ndk
+        if: steps.cargo-ndk-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-ndk --locked
+
+      - name: Cache compiled legacy native library
+        id: native-cache
+        uses: actions/cache@v4
+        with:
+          path: android/app/src/legacy/jniLibs/${{ matrix.abi }}
+          key: ${{ runner.os }}-android-legacy-rust-${{ matrix.abi }}-ndk-${{ env.ANDROID_NDK_VERSION }}-api24-rust-${{ steps.rust-version.outputs.version }}-profile-release-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'crates/netrust-core/**', 'crates/netrust-ffi/**', 'vendor/**', 'android/build-rust.sh') }}
+
+      - name: Build legacy native library targeting API 24
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        working-directory: android
+        env:
+          NETRUST_ANDROID_ABI: ${{ matrix.abi }}
+          NETRUST_ANDROID_SKIP_BINDGEN: '1'
+        run: |
+          chmod +x build-rust.sh
+          ./build-rust.sh --api-level 24 --jni-dir app/src/legacy/jniLibs
+
+      - name: Verify legacy ELF API note and symbols
+        run: |
+          set -euo pipefail
+          abi="${{ matrix.abi }}"
+          so="android/app/src/legacy/jniLibs/$abi/libnetrust_ffi.so"
+          cxx="android/app/src/legacy/jniLibs/$abi/libc++_shared.so"
+          readelf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          if [ ! -x "$readelf" ]; then
+            readelf="$(command -v llvm-readelf || command -v readelf)"
+          fi
+          python3 .github/scripts/verify_legacy_elf.py \
+            --so "$so" \
+            --cxx "$cxx" \
+            --readelf "$readelf" \
+            --abi "$abi" \
+            --api-level 24
+          echo "Ready $so ($(stat -c%s "$so") bytes) and $cxx ($(stat -c%s "$cxx") bytes)"
+
+      - name: Upload legacy native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-legacy-jni-${{ matrix.abi }}
+          path: |
+            android/app/src/legacy/jniLibs/${{ matrix.abi }}/libnetrust_ffi.so
+            android/app/src/legacy/jniLibs/${{ matrix.abi }}/libc++_shared.so
+          if-no-files-found: error
+
+  build-android-legacy:
+    name: Build Android Legacy APK
+    needs: [version, verify, build-android-legacy-rust, build-android-bindings]
+    if: needs.version.outputs.nightly == 'true'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      LEGACY_CERT_SHA256: 201096778bff5355dafa3080f2935c0c77dc483c6824ae636489cd46d63be446
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install Android SDK and NDK
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          export PATH="$PATH:$ANDROID_HOME/cmdline-tools/latest/bin"
+          missing=()
+          [ -d "$ANDROID_HOME/ndk/27.2.12479018" ] || missing+=("ndk;27.2.12479018")
+          [ -d "$ANDROID_HOME/platforms/android-35" ] || missing+=("platforms;android-35")
+          [ -d "$ANDROID_HOME/build-tools/35.0.0" ] || missing+=("build-tools;35.0.0")
+          if [ "${#missing[@]}" -eq 0 ]; then
+            echo "Using preinstalled Android SDK/NDK components."
+          else
+            yes | sdkmanager --licenses > /dev/null || true
+            sdkmanager "${missing[@]}"
+          fi
+
+      - name: Set up Gradle with caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ] || \
+             [ -z "$KEY_ALIAS" ] || [ -z "$KEY_PASSWORD" ]; then
+            echo "::warning::Android release signing secrets are not fully configured; using the repository fallback keystore."
+            exit 0
+          fi
+          keystore="$RUNNER_TEMP/legacy-release.keystore"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          chmod 600 "$keystore"
+          test -s "$keystore"
+          echo "ANDROID_KEYSTORE_PATH=$keystore" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Download armeabi-v7a legacy native library
+        uses: actions/download-artifact@v4
+        with:
+          name: android-legacy-jni-armeabi-v7a
+          path: android/app/src/legacy/jniLibs/armeabi-v7a
+
+      - name: Download arm64-v8a legacy native library
+        uses: actions/download-artifact@v4
+        with:
+          name: android-legacy-jni-arm64-v8a
+          path: android/app/src/legacy/jniLibs/arm64-v8a
+
+      - name: Download Kotlin bindings
+        uses: actions/download-artifact@v4
+        with:
+          name: android-bindings
+          path: android/app/src/main/java/uniffi
+
+      - name: Run legacy unit tests
+        working-directory: android
+        run: |
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018
+          chmod +x gradlew
+          ./gradlew testLegacyDebugUnitTest
+
+      - name: Report legacy Android unit test counts
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob
+          import os
+          import xml.etree.ElementTree as ET
+
+          files = sorted(glob.glob("android/app/build/test-results/testLegacyDebugUnitTest/*.xml"))
+          if not files:
+              raise SystemExit("no Android legacy JUnit XML results found")
+          tests = failures = errors = skipped = 0
+          for path in files:
+              root = ET.parse(path).getroot()
+              tests += int(root.attrib.get("tests", 0))
+              failures += int(root.attrib.get("failures", 0))
+              errors += int(root.attrib.get("errors", 0))
+              skipped += int(root.attrib.get("skipped", 0))
+          print(
+              f"ANDROID_LEGACY_TEST_COUNTS files={len(files)} tests={tests} "
+              f"failures={failures} errors={errors} skipped={skipped}"
+          )
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as summary:
+                  summary.write("### Android legacy unit test counts\n\n")
+                  summary.write(
+                      f"- JUnit files: {len(files)}\n"
+                      f"- Tests: {tests}\n"
+                      f"- Failures: {failures}\n"
+                      f"- Errors: {errors}\n"
+                      f"- Skipped: {skipped}\n"
+                  )
+          if failures or errors:
+              raise SystemExit("Android legacy unit tests reported failures or errors")
+          PY
+
+      - name: Lint legacy release variant and report NewApi errors
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018
+          cd android
+          chmod +x gradlew
+          set +e
+          ./gradlew lintLegacyRelease
+          lint_status=$?
+          set -e
+          echo "lintLegacyRelease exit=$lint_status"
+          cd ..
+          python3 - <<'PY'
+          import glob
+          import xml.etree.ElementTree as ET
+
+          reports = sorted(glob.glob("android/app/build/reports/lint-results-legacyRelease.xml"))
+          if not reports:
+              reports = sorted(glob.glob("android/app/build/reports/lint-results-*.xml"))
+          if not reports:
+              raise SystemExit("no legacy lint XML report found")
+          errors = 0
+          new_api_errors = 0
+          for path in reports:
+              root = ET.parse(path).getroot()
+              for issue in root.iter("issue"):
+                  issue_id = issue.attrib.get("id", "")
+                  severity = issue.attrib.get("severity", "")
+                  location = issue.find("location")
+                  where = "?"
+                  if location is not None:
+                      where = (
+                          f"{location.attrib.get('file', '?')}:"
+                          f"{location.attrib.get('line', '?')}"
+                      )
+                  message = issue.attrib.get("message", "")
+                  if issue_id in ("NewApi", "InlinedApi", "ObsoleteSdkInt") or severity in (
+                      "Error",
+                      "Fatal",
+                  ):
+                      print(
+                          f"LINT_ISSUE id={issue_id} severity={severity} "
+                          f"location={where} message={message}"
+                      )
+                  if severity in ("Error", "Fatal"):
+                      errors += 1
+                      if issue_id in ("NewApi", "InlinedApi", "ObsoleteSdkInt"):
+                          new_api_errors += 1
+          if errors:
+              raise SystemExit(
+                  f"lint reported {errors} error/fatal issue(s), "
+                  f"{new_api_errors} NewApi/InlinedApi/ObsoleteSdkInt error(s)"
+              )
+          print(
+              f"LINT_NEWAPI_CHECK_OK reports={len(reports)} errors=0 "
+              f"newapi_errors={new_api_errors}"
+          )
+          PY
+          if [ "$lint_status" -ne 0 ]; then
+            echo "lintLegacyRelease failed with exit code $lint_status" >&2
+            exit "$lint_status"
+          fi
+
+      - name: Build split legacy release APKs
+        working-directory: android
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          export ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018
+          chmod +x gradlew
+          mkdir -p ../dist/android
+          for abi in armeabi-v7a arm64-v8a; do
+            ./gradlew assembleLegacyRelease -PlegacyAbi="$abi"
+            apk="app/build/outputs/apk/legacy/release/app-legacy-release.apk"
+            test -f "$apk"
+            cp "$apk" "../dist/android/netrust-legacy-${VERSION}-android-${abi}.apk"
+          done
+          ls -l ../dist/android/netrust-legacy-*.apk
+
+      - name: Sign and verify legacy split APKs
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          export KS_PASS="${ANDROID_KEYSTORE_PASSWORD:-netrust-ci-fallback}"
+          export KEY_PASS="${ANDROID_KEY_PASSWORD:-netrust-ci-fallback}"
+          KS="${ANDROID_KEYSTORE_PATH:-.github/release-fallback.keystore}"
+          KS_ALIAS="${ANDROID_KEY_ALIAS:-netrust}"
+          LEGACY_VERSION_CODE=$(python3 - <<'PY'
+          import pathlib, re
+          gradle = pathlib.Path("android/app/build.gradle.kts").read_text(encoding="utf-8")
+          match = re.search(r'create\("legacy"\)\s*\{.*?versionCode\s*=\s*(\d+)', gradle, re.S)
+          if match is None:
+              raise SystemExit("legacy versionCode not found")
+          print(match.group(1))
+          PY
+          )
+          echo "LEGACY_VERSION_CODE=$LEGACY_VERSION_CODE"
+          for abi in armeabi-v7a arm64-v8a; do
+            apk="dist/android/netrust-legacy-${VERSION}-android-${abi}.apk"
+            "$BT/apksigner" sign \
+              --ks "$KS" \
+              --ks-key-alias "$KS_ALIAS" \
+              --ks-pass env:KS_PASS \
+              --key-pass env:KEY_PASS \
+              --min-sdk-version 24 \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --v4-signing-enabled false \
+              "$apk"
+            "$BT/apksigner" verify --verbose --print-certs --min-sdk-version 24 "$apk" > "/tmp/legacy_verify_${abi}.txt"
+            cat "/tmp/legacy_verify_${abi}.txt"
+            "$BT/apksigner" verify --verbose --min-sdk-version 21 "$apk" > "/tmp/legacy_verify_v1_${abi}.txt"
+            cat "/tmp/legacy_verify_v1_${abi}.txt"
+            "$BT/aapt" dump badging "$apk" > "/tmp/legacy_badging_${abi}.txt"
+            "$BT/aapt" dump xmltree "$apk" AndroidManifest.xml > "/tmp/legacy_xmltree_${abi}.txt"
+            python3 .github/scripts/verify_legacy_apk.py \
+              --badging "/tmp/legacy_badging_${abi}.txt" \
+              --xmltree "/tmp/legacy_xmltree_${abi}.txt" \
+              --sign "/tmp/legacy_verify_${abi}.txt" \
+              --sign-v1 "/tmp/legacy_verify_v1_${abi}.txt" \
+              --abi "$abi" \
+              --version "$VERSION" \
+              --version-code "$LEGACY_VERSION_CODE" \
+              --cert-sha256 "$LEGACY_CERT_SHA256"
+          done
+
+      - name: Verify legacy split APK contents
+        run: |
+          set -euo pipefail
+          for abi in armeabi-v7a arm64-v8a; do
+            apk="dist/android/netrust-legacy-${VERSION}-android-${abi}.apk"
+            echo "Inspecting $apk"
+            unzip -l "$apk"
+            for soname in libnetrust_ffi.so libc++_shared.so; do
+              entry="lib/$abi/$soname"
+              size=$(unzip -l "$apk" | awk -v target="$entry" '$4 == target {print $1; exit}')
+              if ! [[ "${size:-}" =~ ^[0-9]+$ ]] || [ "$size" -le 0 ]; then
+                echo "missing or empty $entry in $apk" >&2
+                exit 1
+              fi
+              echo "APK contains $entry ($size bytes)"
+            done
+            for other in armeabi-v7a arm64-v8a x86_64; do
+              if [ "$other" = "$abi" ]; then
+                continue
+              fi
+              if unzip -Z1 "$apk" | grep -q "^lib/$other/"; then
+                echo "unexpected foreign ABI lib/$other/ in $apk" >&2
+                exit 1
+              fi
+            done
+          done
+
+      - name: Scan legacy APK DEX for unguarded reachabilityFence and API 25+ references
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME=/usr/local/lib/android/sdk
+          python3 .github/scripts/verify_dex_compat.py \
+            --dexdump "$ANDROID_HOME/build-tools/35.0.0/dexdump" \
+            --mapping android/app/build/outputs/mapping/legacyRelease/mapping.txt \
+            "dist/android/netrust-legacy-${VERSION}-android-armeabi-v7a.apk" \
+            "dist/android/netrust-legacy-${VERSION}-android-arm64-v8a.apk"
+
+      - name: Report legacy APK sizes and SHA-256 digests
+        run: |
+          set -euo pipefail
+          stat -c '%n %s bytes' \
+            "dist/android/netrust-legacy-${VERSION}-android-armeabi-v7a.apk" \
+            "dist/android/netrust-legacy-${VERSION}-android-arm64-v8a.apk" | tee /tmp/legacy_sizes.txt
+          sha256sum \
+            "dist/android/netrust-legacy-${VERSION}-android-armeabi-v7a.apk" \
+            "dist/android/netrust-legacy-${VERSION}-android-arm64-v8a.apk" | tee /tmp/legacy_sha256.txt
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### Legacy APK artifacts"
+              echo '```'
+              cat /tmp/legacy_sizes.txt
+              cat /tmp/legacy_sha256.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload legacy split APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-legacy-package
+          path: |
+            dist/android/netrust-legacy-${{ env.VERSION }}-android-arm64-v8a.apk
+            dist/android/netrust-legacy-${{ env.VERSION }}-android-armeabi-v7a.apk
           if-no-files-found: error
 
   build-linux:
@@ -831,7 +1287,21 @@ jobs:
 
   publish:
     name: Publish release and channel manifest
-    needs: [version, verify, build-linux, build-windows, build-android]
+    needs: [version, verify, build-linux, build-windows, build-android, build-android-legacy]
+    # Dry-run checks build and verify everything but never create a tag or
+    # release. Stable runs skip the nightly-only Legacy jobs; nightly runs
+    # require Legacy success before publishing the 9-asset release.
+    if: >-
+      ${{
+        !inputs.dry_run &&
+        !cancelled() &&
+        needs.version.result == 'success' &&
+        needs.verify.result == 'success' &&
+        needs.build-linux.result == 'success' &&
+        needs.build-windows.result == 'success' &&
+        needs.build-android.result == 'success' &&
+        (needs.version.outputs.nightly != 'true' || needs.build-android-legacy.result == 'success')
+      }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -865,6 +1335,13 @@ jobs:
           name: android-package
           path: dist/android
 
+      - name: Download Android Legacy package
+        if: needs.version.outputs.nightly == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: android-legacy-package
+          path: dist/android
+
       - name: Generate release manifest
         run: |
           python3 - <<'PY'
@@ -882,6 +1359,8 @@ jobs:
           windows_setup = Path(f"dist/windows/netrust-{version}-desktop-windows-x86_64-setup.exe")
           android = Path(f"dist/android/netrust-{version}-android-arm64.apk")
           android_armv7 = Path(f"dist/android/netrust-{version}-android-armv7.apk")
+          legacy_arm64 = Path(f"dist/android/netrust-legacy-{version}-android-arm64-v8a.apk")
+          legacy_armv7 = Path(f"dist/android/netrust-legacy-{version}-android-armeabi-v7a.apk")
           repo = os.environ["GITHUB_REPOSITORY"]
           base = f"https://github.com/{repo}/releases/download/v{version}"
           # The manifest must advertise the same monotonic versionCode that
@@ -892,6 +1371,16 @@ jobs:
           if version_code_match is None:
               raise SystemExit("android/app/build.gradle.kts is missing versionCode")
           android_version_code = int(version_code_match.group(1))
+          legacy_version_code = None
+          if nightly:
+              legacy_code_match = re.search(
+                  r'create\("legacy"\)\s*\{.*?versionCode\s*=\s*(\d+)', gradle, re.S
+              )
+              if legacy_code_match is None:
+                  raise SystemExit("android/app/build.gradle.kts is missing legacy versionCode")
+              legacy_version_code = int(legacy_code_match.group(1))
+              if legacy_version_code != android_version_code + 100_000:
+                  raise SystemExit("legacy versionCode must equal standard versionCode + 100000")
           artifacts = {
               "linux": {
                   "url": f"{base}/netrust-{version}-desktop-linux-x86_64.zip",
@@ -925,9 +1414,27 @@ jobs:
                   "prerelease": True,
                   "tag": f"v{version}",
                   "android_version_code": android_version_code,
+                  "android_legacy_version_code": legacy_version_code,
                   "mandatory": False,
                   "changelog": f"NetRust {version} nightly pre-release for testing; it is not the stable channel.",
                   **artifacts,
+                  # Strictly additive, optional Legacy metadata. Standard
+                  # updaters ignore unknown keys and never select these APKs.
+                  "android_legacy": {
+                      "application_id": "com.netrust.app.legacy",
+                      "version_code": legacy_version_code,
+                      "min_sdk": 24,
+                      "target_sdk": 35,
+                      "manual_updates_only": True,
+                      "arm64": {
+                          "url": f"{base}/netrust-legacy-{version}-android-arm64-v8a.apk",
+                          "sha256": hashlib.sha256(legacy_arm64.read_bytes()).hexdigest(),
+                      },
+                      "armv7": {
+                          "url": f"{base}/netrust-legacy-{version}-android-armeabi-v7a.apk",
+                          "sha256": hashlib.sha256(legacy_armv7.read_bytes()).hexdigest(),
+                      },
+                  },
               }
               output = Path("nightly.json")
           else:
@@ -969,7 +1476,7 @@ jobs:
               "",
               "- Stable update manifest: **not modified** (`latest.json` untouched)",
               "- Nightly manifest with download URLs and SHA-256 checksums: `nightly.json`",
-              "- Artifacts: Linux ZIP and AppImage, Windows ZIP and Setup, Android arm64 and armv7 APKs",
+              "- Artifacts: Linux ZIP and AppImage, Windows ZIP and Setup, Android arm64 and armv7 APKs, plus NetRust Legacy arm64-v8a and armeabi-v7a split APKs (manual updates only)",
           ]
           Path("release_notes.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
           PY
@@ -983,8 +1490,9 @@ jobs:
 
       - name: Prune stale release assets
         # Tag re-runs can leave assets from an earlier attempt. Remove every
-        # asset on the target tag before the release action uploads the seven
-        # authoritative files. Nightly runs additionally refuse to delete
+        # asset on the target tag before the release action uploads the
+        # authoritative files (7 for stable, 9 for nightly including the two
+        # Legacy APKs). Nightly runs additionally refuse to delete
         # latest.json even though they only ever target their own tag.
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1047,6 +1555,8 @@ jobs:
             dist/windows/netrust-${{ env.VERSION }}-desktop-windows-x86_64-setup.exe
             dist/android/netrust-${{ env.VERSION }}-android-arm64.apk
             dist/android/netrust-${{ env.VERSION }}-android-armv7.apk
+            dist/android/netrust-legacy-${{ env.VERSION }}-android-arm64-v8a.apk
+            dist/android/netrust-legacy-${{ env.VERSION }}-android-armeabi-v7a.apk
             nightly.json
           fail_on_unmatched_files: true
 
@@ -1077,6 +1587,30 @@ jobs:
           expected_code = int(code_match.group(1)) if code_match else -1
           if expected_code <= 0 or manifest.get("android_version_code") != expected_code:
               raise SystemExit("manifest android_version_code mismatch")
+          legacy_manifest = manifest.get("android_legacy")
+          if nightly:
+              legacy_code_match = re.search(
+                  r'create\("legacy"\)\s*\{.*?versionCode\s*=\s*(\d+)', gradle, re.S
+              )
+              expected_legacy_code = (
+                  int(legacy_code_match.group(1)) if legacy_code_match else -1
+              )
+              if expected_legacy_code != expected_code + 100_000:
+                  raise SystemExit("legacy versionCode must equal standard versionCode + 100000")
+              if not isinstance(legacy_manifest, dict):
+                  raise SystemExit("nightly manifest is missing android_legacy metadata")
+              if (
+                  legacy_manifest.get("application_id") != "com.netrust.app.legacy"
+                  or legacy_manifest.get("version_code") != expected_legacy_code
+                  or manifest.get("android_legacy_version_code") != expected_legacy_code
+                  or legacy_manifest.get("min_sdk") != 24
+                  or legacy_manifest.get("target_sdk") != 35
+                  or legacy_manifest.get("manual_updates_only") is not True
+              ):
+                  raise SystemExit("nightly android_legacy metadata mismatch")
+          else:
+              if "android_legacy" in manifest or "android_legacy_version_code" in manifest:
+                  raise SystemExit("stable manifest must not include nightly Legacy metadata")
           repo = os.environ["GITHUB_REPOSITORY"]
           release = json.loads(
               subprocess.check_output(
@@ -1098,6 +1632,11 @@ jobs:
               entry = manifest[key]
               name = entry["url"].rsplit("/", 1)[-1]
               expected[name] = entry["sha256"]
+          if nightly:
+              for key in ("arm64", "armv7"):
+                  entry = legacy_manifest[key]
+                  name = entry["url"].rsplit("/", 1)[-1]
+                  expected[name] = entry["sha256"]
           expected[manifest_name] = hashlib.sha256(Path(manifest_name).read_bytes()).hexdigest()
           with tempfile.TemporaryDirectory() as tmp:
               for name, expected_sha in expected.items():

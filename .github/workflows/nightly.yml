@@ -16,6 +16,11 @@ on:
         required: false
         default: ''
         type: string
+      dry_run:
+        description: 'Build and verify Standard + Legacy Android without publishing a tag or release'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -37,4 +42,5 @@ jobs:
       version: ${{ inputs.version || '' }}
       ref: ${{ inputs.ref || '' }}
       nightly: true
+      dry_run: ${{ inputs.dry_run || false }}
     secrets: inherit
