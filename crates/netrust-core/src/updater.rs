@@ -1063,8 +1063,8 @@ pub fn verify_update_file(path: &Path, expected_sha256: &str) -> Result<u64, Str
     if !ensure_update_size(size) {
         return Err(String::from("update exceeds the maximum accepted size"));
     }
-    let mut file = fs::File::open(path)
-        .map_err(|error| format!("could not open the update file: {error}"))?;
+    let mut file =
+        fs::File::open(path).map_err(|error| format!("could not open the update file: {error}"))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     let mut read_total = 0u64;
@@ -1087,7 +1087,9 @@ pub fn verify_update_file(path: &Path, expected_sha256: &str) -> Result<u64, Str
         return Err(String::from("the update file is empty"));
     }
     if read_total != size {
-        return Err(String::from("the update file changed while it was verified"));
+        return Err(String::from(
+            "the update file changed while it was verified",
+        ));
     }
     let digest = hasher.finalize();
     if format!("{digest:x}") != expected {
@@ -1691,7 +1693,9 @@ mod tests {
         assert!(armv7.url.ends_with("-android-armv7.apk"), "{}", armv7.url);
         assert_eq!(armv7.sha256, "f".repeat(64));
         assert_eq!(
-            manifest.asset_for_target("android-x86_64").map(|a| a.url.as_str()),
+            manifest
+                .asset_for_target("android-x86_64")
+                .map(|a| a.url.as_str()),
             Some(arm64.url.as_str())
         );
     }

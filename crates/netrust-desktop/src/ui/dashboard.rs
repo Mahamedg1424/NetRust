@@ -498,14 +498,9 @@ fn quick_controls_bar(ui: &mut Ui, state: &mut AppState) {
                 tls_fragment_chip_tooltip(selected, fragment, connected),
             )
         };
-        if theme::pill_button(
-            ui,
-            if mux { "Mux On" } else { "Mux Off" },
-            mux,
-            EMERALD,
-        )
-        .on_hover_text(mux_tooltip)
-        .clicked()
+        if theme::pill_button(ui, if mux { "Mux On" } else { "Mux Off" }, mux, EMERALD)
+            .on_hover_text(mux_tooltip)
+            .clicked()
         {
             if let Some(enabled) = state.toggle_selected_profile_mux() {
                 persist_profiles(state);
@@ -3959,7 +3954,10 @@ mod tests {
                 .unwrap_or_else(|| {
                     panic!(
                         "missing painted text {text:?}; painted: {:?}",
-                        self.painted.iter().map(|(text, _)| text).collect::<Vec<_>>()
+                        self.painted
+                            .iter()
+                            .map(|(text, _)| text)
+                            .collect::<Vec<_>>()
                     )
                 })
         }

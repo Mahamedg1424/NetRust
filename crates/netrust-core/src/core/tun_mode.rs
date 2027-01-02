@@ -6415,8 +6415,7 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
             assert_eq!(options.mtu, crate::models::MIN_TUN_MTU);
 
             for configured in [1280_u16, 1420] {
-                let mut args: Vec<String> =
-                    base.iter().map(|arg| (*arg).to_owned()).collect();
+                let mut args: Vec<String> = base.iter().map(|arg| (*arg).to_owned()).collect();
                 args.extend([String::from("--mtu"), configured.to_string()]);
                 let options = parse_worker_args(args)
                     .expect("parse configured mtu")
@@ -6424,6 +6423,5 @@ No       Manual    256  ::1/128                     1  Loopback Pseudo-Interface
                 assert_eq!(options.mtu, configured);
             }
         }
-
     }
 }

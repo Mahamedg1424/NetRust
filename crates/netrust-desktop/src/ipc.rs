@@ -930,7 +930,10 @@ mod remote {
             let Some(sender) = self.commands.as_ref() else {
                 return false;
             };
-            if sender.try_send(ManagerRequest::QuitAndFlush(ack_tx)).is_err() {
+            if sender
+                .try_send(ManagerRequest::QuitAndFlush(ack_tx))
+                .is_err()
+            {
                 return false;
             }
             ack_rx

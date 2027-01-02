@@ -13,8 +13,8 @@ use crate::models::{
     SplitDnsRule, ToastKind, parse_tun_mtu,
 };
 use crate::ui::{
-    ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, BORDER, CARD, CHECK, COPY, CYAN, FAINT, GEAR, GLOBE,
-    EMERALD, GREEN, MAGNIFYING_GLASS, MUTED, RED, SHIELD_CHECK, TEXT, TRASH, X, card, chip,
+    ACCENT_BRIGHT, AMBER, ARROW_CLOCKWISE, BORDER, CARD, CHECK, COPY, CYAN, EMERALD, FAINT, GEAR,
+    GLOBE, GREEN, MAGNIFYING_GLASS, MUTED, RED, SHIELD_CHECK, TEXT, TRASH, X, card, chip,
     detected_lan_addresses, field_label, icon_text, page_heading_with_icon, persist_profiles,
     persist_settings, primary_button, secondary_button, secret_input, text_input,
 };
@@ -432,14 +432,16 @@ fn profile_tuning_card(ui: &mut Ui, state: &mut AppState) {
                 profile.transport.display(),
                 profile.security.label()
             ))
-                .size(11.0)
-                .strong()
-                .color(TEXT),
+            .size(11.0)
+            .strong()
+            .color(TEXT),
         );
         ui.label(
-            RichText::new("Stored on this profile; Home reads the same Mux and TLS Fragment flags.")
-                .size(10.0)
-                .color(FAINT),
+            RichText::new(
+                "Stored on this profile; Home reads the same Mux and TLS Fragment flags.",
+            )
+            .size(10.0)
+            .color(FAINT),
         );
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -1477,7 +1479,10 @@ mod tests {
                 .unwrap_or_else(|| {
                     panic!(
                         "missing painted text {text:?}; painted: {:?}",
-                        self.painted.iter().map(|(text, _)| text).collect::<Vec<_>>()
+                        self.painted
+                            .iter()
+                            .map(|(text, _)| text)
+                            .collect::<Vec<_>>()
                     )
                 })
         }
@@ -1544,7 +1549,10 @@ mod tests {
                     Align::Max => Pos2::new(text.pos.x - size.x, text.pos.y),
                     _ => text.pos,
                 };
-                out.push((text.galley.text().to_owned(), Rect::from_min_size(min, size)));
+                out.push((
+                    text.galley.text().to_owned(),
+                    Rect::from_min_size(min, size),
+                ));
             }
             egui::Shape::Vec(shapes) => {
                 for shape in shapes {
@@ -1566,10 +1574,12 @@ mod tests {
         crate::ui::with_test_persistence_disabled(|| {
             let mut harness = SettingsHarness::new(vec2(1200.0, 2800.0));
             assert!(harness.painted.iter().any(|(text, _)| text == "Mux Off"));
-            assert!(harness
-                .painted
-                .iter()
-                .any(|(text, _)| text == "TLS Fragment Off"));
+            assert!(
+                harness
+                    .painted
+                    .iter()
+                    .any(|(text, _)| text == "TLS Fragment Off")
+            );
 
             harness.click_text("Mux Off");
             assert!(
@@ -1590,10 +1600,12 @@ mod tests {
                     .expect("selected")
                     .tls_client_hello_fragment
             );
-            assert!(harness
-                .painted
-                .iter()
-                .any(|(text, _)| text == "TLS Fragment On"));
+            assert!(
+                harness
+                    .painted
+                    .iter()
+                    .any(|(text, _)| text == "TLS Fragment On")
+            );
 
             harness.click_text("Mux On");
             harness.click_text("TLS Fragment On");
@@ -1608,10 +1620,12 @@ mod tests {
         crate::ui::with_test_persistence_disabled(|| {
             let mut harness = SettingsHarness::new(vec2(1000.0, 1200.0));
             assert!(harness.painted.iter().any(|(text, _)| text == "TUN MTU"));
-            assert!(harness
-                .painted
-                .iter()
-                .any(|(text, _)| text == "Reset (1380)"));
+            assert!(
+                harness
+                    .painted
+                    .iter()
+                    .any(|(text, _)| text == "Reset (1380)")
+            );
             assert_eq!(harness.state.settings.tun_mtu, DEFAULT_TUN_MTU);
 
             for invalid in ["1279", "1501", "abc", "576", "9000"] {
@@ -1632,33 +1646,41 @@ mod tests {
             harness.replace_input("1501");
             harness.click_text("Apply");
             assert_eq!(harness.state.settings.tun_mtu, DEFAULT_TUN_MTU);
-            assert!(harness
-                .painted
-                .iter()
-                .any(|(text, _)| text == "Enter 1280–1500"));
+            assert!(
+                harness
+                    .painted
+                    .iter()
+                    .any(|(text, _)| text == "Enter 1280–1500")
+            );
 
             harness.replace_input("1420");
             assert_eq!(harness.state.settings.tun_mtu, 1420);
-            assert!(!harness
-                .painted
-                .iter()
-                .any(|(text, _)| text == "Enter 1280–1500"));
+            assert!(
+                !harness
+                    .painted
+                    .iter()
+                    .any(|(text, _)| text == "Enter 1280–1500")
+            );
 
             harness.state.status = ConnectionStatus::Connected;
             harness.state.mode = crate::models::ConnectionMode::Tun;
             harness.render();
-            assert!(harness
-                .painted
-                .iter()
-                .any(|(text, _)| text == "Reconnect to apply new MTU"));
+            assert!(
+                harness
+                    .painted
+                    .iter()
+                    .any(|(text, _)| text == "Reconnect to apply new MTU")
+            );
 
             harness.click_text("Reset (1380)");
             assert_eq!(harness.state.settings.tun_mtu, DEFAULT_TUN_MTU);
             assert!(harness.painted.iter().any(|(text, _)| text == "1380"));
-            assert!(!harness
-                .painted
-                .iter()
-                .any(|(text, _)| text == "Enter 1280–1500"));
+            assert!(
+                !harness
+                    .painted
+                    .iter()
+                    .any(|(text, _)| text == "Enter 1280–1500")
+            );
 
             for width in [1000.0_f32, 1200.0] {
                 harness.window = vec2(width, 1200.0);

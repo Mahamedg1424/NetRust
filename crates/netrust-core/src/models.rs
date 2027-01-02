@@ -6855,7 +6855,10 @@ mod tests {
             assert_eq!(parse_tun_mtu(&mtu.to_string()), Ok(mtu));
         }
         for mtu in [0, 576, 1279, 1501, 9000] {
-            assert_eq!(validate_tun_mtu(mtu), Err(String::from(TUN_MTU_RANGE_ERROR)));
+            assert_eq!(
+                validate_tun_mtu(mtu),
+                Err(String::from(TUN_MTU_RANGE_ERROR))
+            );
             assert_eq!(
                 parse_tun_mtu(&mtu.to_string()),
                 Err(String::from(TUN_MTU_RANGE_ERROR))
@@ -6878,8 +6881,8 @@ mod tests {
         assert_eq!(old.tun_mtu, DEFAULT_TUN_MTU);
         assert_eq!(old.tun_mtu, 1380);
 
-        let custom: AppSettings = serde_json::from_str(r#"{"tun_mtu":1420}"#)
-            .expect("custom MTU JSON must deserialize");
+        let custom: AppSettings =
+            serde_json::from_str(r#"{"tun_mtu":1420}"#).expect("custom MTU JSON must deserialize");
         assert_eq!(custom.tun_mtu, 1420);
         let network = NetworkOptions::from_settings(&AppSettings {
             tun_mtu: 1280,
@@ -6902,7 +6905,12 @@ mod tests {
         state.selected_profile_id = Some(1);
 
         assert!(!state.selected_profile().expect("selected").mux_enabled);
-        assert!(!state.selected_profile().expect("selected").tls_fragment_applies());
+        assert!(
+            !state
+                .selected_profile()
+                .expect("selected")
+                .tls_fragment_applies()
+        );
         assert!(!state.selected_profile().expect("selected").mux_applies());
         assert_eq!(state.toggle_selected_profile_mux(), Some(true));
         assert!(state.selected_profile().expect("selected").mux_enabled);

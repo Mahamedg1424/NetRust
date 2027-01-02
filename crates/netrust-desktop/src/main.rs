@@ -135,7 +135,10 @@ fn main() -> eframe::Result<()> {
         }
     }
     #[cfg(target_os = "linux")]
-    if std::env::args().skip(1).any(|argument| argument == "--quit-daemon") {
+    if std::env::args()
+        .skip(1)
+        .any(|argument| argument == "--quit-daemon")
+    {
         return match ipc::quit_daemon_as_ui() {
             Ok(()) => Ok(()),
             Err(error) => {

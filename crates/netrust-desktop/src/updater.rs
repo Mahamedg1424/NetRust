@@ -555,9 +555,8 @@ impl UpdateUi {
                         self.ready = Some(path);
                         if installed {
                             self.appimage_installed = true;
-                            self.status_message = String::from(
-                                "Update installed and verified. Restart to finish.",
-                            );
+                            self.status_message =
+                                String::from("Update installed and verified. Restart to finish.");
                         } else {
                             self.appimage_installed = false;
                             self.status_message =
@@ -573,11 +572,7 @@ impl UpdateUi {
                     } else {
                         String::from("Update downloaded and verified; restart to install")
                     };
-                    state.push_log(
-                        LogLevel::Info,
-                        "UPDATE",
-                        message,
-                    );
+                    state.push_log(LogLevel::Info, "UPDATE", message);
                 }
                 Event::InstallFailed(message) => {
                     self.progress = None;
@@ -1991,7 +1986,10 @@ mod tests {
         assert!(!stale.exists());
         assert!(!stale_part.exists());
         let backup = backup_appimage_path(&target).expect("backup path");
-        assert_eq!(std::fs::read(&backup).expect("backup"), &b"old-nightly-7"[..]);
+        assert_eq!(
+            std::fs::read(&backup).expect("backup"),
+            &b"old-nightly-7"[..]
+        );
         let _ = std::fs::remove_dir_all(&directory);
     }
 

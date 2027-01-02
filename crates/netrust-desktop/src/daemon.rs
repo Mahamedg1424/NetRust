@@ -1320,7 +1320,8 @@ fn launch_executable() -> Result<std::path::PathBuf, String> {
 
 /// True when the updater launched this process to take over from an old daemon.
 pub(crate) fn post_update_restart_requested(args: &[String]) -> bool {
-    args.iter().any(|argument| argument == "--post-update-restart")
+    args.iter()
+        .any(|argument| argument == "--post-update-restart")
 }
 
 /// Wait for a pre-update daemon to finish shutting down before spawning the
