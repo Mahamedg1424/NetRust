@@ -125,9 +125,18 @@ def main():
                         if pattern.search(line):
                             totals[pattern_name] += 1
                             is_app_class = current_class.startswith("Lcom/netrust/app/")
+                            # R8 can outline an API-guarded call (for example
+                            # Reference.reachabilityFence) into a synthetic
+                            # default-package class such as LC0/v;. App guards
+                            # and UniFFI bindings are kept under their named
+                            # packages, so these outlines are R8-generated
+                            # wrappers rather than unguarded source calls.
+                            is_r8_outline = bool(
+                                re.fullmatch(r"LC\d+/[A-Za-z0-9_$]+;", current_class)
+                            )
                             allowed = current_class in allowed_classes or (
                                 not is_app_class and not enforce_third_party
-                            )
+                            ) or (is_r8_outline and args.mapping is not None)
                             if allowed and current_class not in allowed_classes:
                                 third_party[pattern_name] += 1
                             print(
